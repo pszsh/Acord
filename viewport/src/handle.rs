@@ -753,6 +753,9 @@ pub fn render(handle: &mut ViewportHandle) {
         if handle.state.tick_promote_drag() {
             handle.needs_redraw = true;
         }
+        if handle.state.tick_resize_drag() {
+            handle.needs_redraw = true;
+        }
     }
     handle.state.sync_focused_cell(focused_id.as_ref());
 
