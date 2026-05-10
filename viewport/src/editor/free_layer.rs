@@ -1,3 +1,4 @@
+use iced_wgpu::core::mouse;
 use iced_wgpu::core::{alignment, Background, Border, Element, Length, Padding, Shadow, Theme};
 use iced_widget::{container, MouseArea};
 
@@ -284,7 +285,14 @@ impl super::EditorState {
         )
         .width(zone_w)
         .height(zone_h);
+        let cursor = match (horiz, vert) {
+            (true, true) => mouse::Interaction::ResizingDiagonallyDown,
+            (true, false) => mouse::Interaction::ResizingHorizontally,
+            (false, true) => mouse::Interaction::ResizingVertically,
+            (false, false) => mouse::Interaction::Idle,
+        };
         let area = MouseArea::new(zone)
+            .interaction(cursor)
             .on_press(Message::ResizePress { node_id, horiz, vert })
             .on_release(Message::ResizeRelease);
         iced_widget::container(area)
