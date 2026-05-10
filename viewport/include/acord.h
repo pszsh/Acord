@@ -173,4 +173,14 @@ void browser_send_command(struct BrowserHandle *handle, uint32_t command);
 
 uint32_t viewport_render_mode(struct ViewportHandle *handle);
 
+/**
+ * returns 0 for free, 1 for relative, 2 for anchored layout mode.
+ */
+uint32_t viewport_layout_mode(struct ViewportHandle *handle);
+
+/**
+ * returns true when 0.25-line snapping is on for drags and resizes.
+ */
+bool viewport_snapping(struct ViewportHandle *handle);
+
 #endif  /* ACORD_VIEWPORT_H */

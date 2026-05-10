@@ -298,6 +298,17 @@ class IcedViewportView: NSView {
         return viewport_render_mode(h)
     }
 
+    /// Returns 0 = Free, 1 = Relative, 2 = Anchored.
+    func layoutMode() -> UInt32 {
+        guard let h = viewportHandle else { return 0 }
+        return viewport_layout_mode(h)
+    }
+
+    func snapping() -> Bool {
+        guard let h = viewportHandle else { return false }
+        return viewport_snapping(h)
+    }
+
     func setSettingsView(themeMode: String, lineIndicator: String, gutterRainbow: Bool, autoSaveDir: String) {
         guard let h = viewportHandle else { return }
         themeMode.withCString { t in

@@ -67,6 +67,16 @@ pub enum RenderMode {
     View,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayoutMode {
+    /// objects float on layers above zero with absolute coordinates
+    Free,
+    /// objects stay on layer 0 and reorder by drag
+    Relative,
+    /// objects sit at fixed positions and layer 0 wraps around the cutouts
+    Anchored,
+}
+
 /// gutter line-number and cursorline display mode
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LineIndicator {
@@ -183,6 +193,10 @@ pub enum Message {
     ResizePress { node_id: FreeNodeId, horiz: bool, vert: bool },
     /// mouse released after a resize press.
     ResizeRelease,
+    /// switches between free, relative, and anchored layout modes.
+    SetLayoutMode(LayoutMode),
+    /// toggles 0.25-line snap on drags and resizes.
+    ToggleSnapping,
     ToggleMenu(MenuCategory),
     CloseMenu,
     Shell(ShellAction),
@@ -193,6 +207,7 @@ pub enum MenuCategory {
     File,
     Edit,
     Render,
+    Mode,
     View,
 }
 
@@ -214,10 +229,11 @@ pub enum ShellAction {
 }
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
-const MENU_CATS: [(MenuCategory, &'static str); 4] = [
+const MENU_CATS: [(MenuCategory, &'static str); 5] = [
     (MenuCategory::File,   "File"),
     (MenuCategory::Edit,   "Edit"),
     (MenuCategory::Render, "Render"),
+    (MenuCategory::Mode,   "Mode"),
     (MenuCategory::View,   "View"),
 ];
 
@@ -497,6 +513,8 @@ pub struct EditorState {
     pub promote_snapshot_pushed: bool,
     pub resize_drag: Option<ResizeDragState>,
     pub active_free: Option<FreeNodeId>,
+    pub layout_mode: LayoutMode,
+    pub snapping: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -620,7 +638,17 @@ impl EditorState {
             promote_snapshot_pushed: false,
             resize_drag: None,
             active_free: None,
+            layout_mode: LayoutMode::Free,
+            snapping: false,
         }
+    }
+
+    /// rounds a coordinate to the nearest 0.25-line increment.
+    fn snap_to_grid(&self, value: f32) -> f32 {
+        if !self.snapping { return value; }
+        let unit = self.font_size * 0.325;
+        if unit <= 0.0 { return value; }
+        (value / unit).round() * unit
     }
 
     /// applies the current cursor delta to any active promote drag.
@@ -644,8 +672,8 @@ impl EditorState {
         if let Some(pd) = self.promote_drag.as_mut() { pd.escalated = true; }
         let placement = FreePlacement {
             layer,
-            x: origin.0 + dx,
-            y: origin.1 + dy,
+            x: self.snap_to_grid(origin.0 + dx),
+            y: self.snap_to_grid(origin.1 + dy),
             w: size.0,
             h: size.1,
         };
@@ -664,8 +692,8 @@ impl EditorState {
             let dy = self.cursor_pos.y - rd.start_cursor.y;
             (rd.node_id.clone(), dx, dy, rd.start_size, rd.axes, rd.snapshot_pushed)
         };
-        let new_w = if axes.0 { (start_size.0 + dx).max(60.0) } else { start_size.0 };
-        let new_h = if axes.1 { (start_size.1 + dy).max(40.0) } else { start_size.1 };
+        let new_w = if axes.0 { self.snap_to_grid((start_size.0 + dx).max(60.0)) } else { start_size.0 };
+        let new_h = if axes.1 { self.snap_to_grid((start_size.1 + dy).max(40.0)) } else { start_size.1 };
         let changed = self
             .free_placements
             .get(&node_id)
@@ -752,6 +780,7 @@ impl EditorState {
     /// arms a drag promotion for any free-layer node in live mode.
     fn start_promote(&mut self, node_id: FreeNodeId, fallback_table_idx: Option<usize>) {
         if !matches!(self.render_mode, RenderMode::Live) { return; }
+        if !matches!(self.layout_mode, LayoutMode::Free) { return; }
         let existing = self.free_placements.get(&node_id).copied();
         let (origin, size, layer) = match existing {
             Some(p) => ((p.x, p.y), (p.w, p.h), p.layer),
@@ -3590,6 +3619,13 @@ impl EditorState {
             Message::ResizeRelease => {
                 self.resize_drag = None;
             }
+            Message::SetLayoutMode(mode) => {
+                self.layout_mode = mode;
+                self.snapping = !matches!(mode, LayoutMode::Free);
+            }
+            Message::ToggleSnapping => {
+                self.snapping = !self.snapping;
+            }
         }
     }
 
@@ -4807,6 +4843,13 @@ impl EditorState {
                 sep(),
                 item("Evaluate",                "Ctrl+E",       Message::SmartEval),
             ],
+            MenuCategory::Mode => vec![
+                item("Free",     if matches!(self.layout_mode, LayoutMode::Free)     { "•" } else { "" }, Message::SetLayoutMode(LayoutMode::Free)),
+                item("Relative", if matches!(self.layout_mode, LayoutMode::Relative) { "•" } else { "" }, Message::SetLayoutMode(LayoutMode::Relative)),
+                item("Anchored", if matches!(self.layout_mode, LayoutMode::Anchored) { "•" } else { "" }, Message::SetLayoutMode(LayoutMode::Anchored)),
+                sep(),
+                item("Snapping", if self.snapping { "✓" } else { "" }, Message::ToggleSnapping),
+            ],
             MenuCategory::View => vec![
                 item("Zoom In",                 "Ctrl+=",       Message::ZoomIn),
                 item("Zoom Out",                "Ctrl+-",       Message::ZoomOut),
@@ -4825,6 +4868,7 @@ impl EditorState {
                 MenuCategory::File => "Export as Rust Library".len(),
                 MenuCategory::Edit => "Insert Table".len(),
                 MenuCategory::Render => "Evaluate".len(),
+                MenuCategory::Mode => "Anchored".len(),
                 MenuCategory::View => "Reset Zoom".len(),
             };
             let max_hint_chars = 13_usize; // widest hint string in chars

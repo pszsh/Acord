@@ -171,6 +171,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         mainMenu.addItem(buildFileMenu())
         mainMenu.addItem(buildEditMenu())
         mainMenu.addItem(buildRenderMenu())
+        mainMenu.addItem(buildModeMenu())
         mainMenu.addItem(buildViewMenu())
         mainMenu.addItem(buildWindowMenu())
 
@@ -340,6 +341,32 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         let viewItem = NSMenuItem(title: "View", action: #selector(setViewMode), keyEquivalent: "")
         viewItem.target = self
         menu.addItem(viewItem)
+
+        item.submenu = menu
+        return item
+    }
+
+    private func buildModeMenu() -> NSMenuItem {
+        let item = NSMenuItem()
+        let menu = NSMenu(title: "Mode")
+
+        let freeItem = NSMenuItem(title: "Free", action: #selector(setLayoutModeFree), keyEquivalent: "")
+        freeItem.target = self
+        menu.addItem(freeItem)
+
+        let relativeItem = NSMenuItem(title: "Relative", action: #selector(setLayoutModeRelative), keyEquivalent: "")
+        relativeItem.target = self
+        menu.addItem(relativeItem)
+
+        let anchoredItem = NSMenuItem(title: "Anchored", action: #selector(setLayoutModeAnchored), keyEquivalent: "")
+        anchoredItem.target = self
+        menu.addItem(anchoredItem)
+
+        menu.addItem(.separator())
+
+        let snappingItem = NSMenuItem(title: "Snapping", action: #selector(toggleSnapping), keyEquivalent: "")
+        snappingItem.target = self
+        menu.addItem(snappingItem)
 
         item.submenu = menu
         return item
@@ -647,6 +674,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         let mode = viewport?.renderMode() ?? 0
+        let layout = viewport?.layoutMode() ?? 0
         switch menuItem.action {
         case #selector(setLiveMode):
             menuItem.state = mode == 0 ? .on : .off
@@ -654,6 +682,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             menuItem.state = mode == 1 ? .on : .off
         case #selector(setViewMode):
             menuItem.state = mode == 2 ? .on : .off
+        case #selector(setLayoutModeFree):
+            menuItem.state = layout == 0 ? .on : .off
+        case #selector(setLayoutModeRelative):
+            menuItem.state = layout == 1 ? .on : .off
+        case #selector(setLayoutModeAnchored):
+            menuItem.state = layout == 2 ? .on : .off
+        case #selector(toggleSnapping):
+            menuItem.state = (viewport?.snapping() ?? false) ? .on : .off
         default:
             break
         }
@@ -674,6 +710,22 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
     @objc private func setViewMode() {
         viewport?.sendCommand(13)
+    }
+
+    @objc private func setLayoutModeFree() {
+        viewport?.sendCommand(17)
+    }
+
+    @objc private func setLayoutModeRelative() {
+        viewport?.sendCommand(18)
+    }
+
+    @objc private func setLayoutModeAnchored() {
+        viewport?.sendCommand(19)
+    }
+
+    @objc private func toggleSnapping() {
+        viewport?.sendCommand(20)
     }
 
     @objc private func formatDocument() {

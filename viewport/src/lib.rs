@@ -450,6 +450,10 @@ pub extern "C" fn viewport_send_command(handle: *mut ViewportHandle, command: u3
         12 => h.state.update(editor::Message::SetRenderMode(editor::RenderMode::Editor)),
         13 => h.state.update(editor::Message::SetRenderMode(editor::RenderMode::View)),
         16 => h.state.settings_open = !h.state.settings_open,
+        17 => h.state.update(editor::Message::SetLayoutMode(editor::LayoutMode::Free)),
+        18 => h.state.update(editor::Message::SetLayoutMode(editor::LayoutMode::Relative)),
+        19 => h.state.update(editor::Message::SetLayoutMode(editor::LayoutMode::Anchored)),
+        20 => h.state.update(editor::Message::ToggleSnapping),
         _ => return,
     };
     h.needs_redraw = true;
@@ -659,4 +663,28 @@ pub extern "C" fn viewport_render_mode(handle: *mut ViewportHandle) -> u32 {
         editor::RenderMode::Editor => 1,
         editor::RenderMode::View => 2,
     }
+}
+
+/// returns 0 for free, 1 for relative, 2 for anchored layout mode.
+#[unsafe(no_mangle)]
+pub extern "C" fn viewport_layout_mode(handle: *mut ViewportHandle) -> u32 {
+    let h = match unsafe { handle.as_mut() } {
+        Some(h) => h,
+        None => return 0,
+    };
+    match h.state.layout_mode {
+        editor::LayoutMode::Free => 0,
+        editor::LayoutMode::Relative => 1,
+        editor::LayoutMode::Anchored => 2,
+    }
+}
+
+/// returns true when 0.25-line snapping is on for drags and resizes.
+#[unsafe(no_mangle)]
+pub extern "C" fn viewport_snapping(handle: *mut ViewportHandle) -> bool {
+    let h = match unsafe { handle.as_mut() } {
+        Some(h) => h,
+        None => return false,
+    };
+    h.state.snapping
 }
