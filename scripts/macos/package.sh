@@ -18,6 +18,7 @@ set -euo pipefail
 #       cargo install cargo-zigbuild
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+source "$ROOT/scripts/_build-dirs.sh"
 cd "$ROOT"
 
 case "$(uname -s)" in
@@ -141,7 +142,7 @@ build_macos() {
     export ZERO_AR_DATE=0
     cargo build --release -p acord-viewport --target "$rust_target"
 
-    local rust_lib="$ROOT/target/$rust_target/release"
+    local rust_lib="$CARGO_TARGET_DIR/$rust_target/release"
     [ -f "$rust_lib/libacord_viewport.a" ] \
         || { echo "ERROR: libacord_viewport.a missing for $rust_target" >&2; exit 1; }
 
@@ -187,7 +188,7 @@ build_windows() {
     rm -rf "$stage"
     mkdir -p "$stage"
 
-    cp "$ROOT/target/$rust_target/release/acord.exe" "$stage/Acord.exe"
+    cp "$CARGO_TARGET_DIR/$rust_target/release/acord.exe" "$stage/Acord.exe"
     [ -f "$ICON_PNG" ] && cp "$ICON_PNG" "$stage/icon.png"
     [ -f "$ROOT/LICENCE" ] && cp "$ROOT/LICENCE" "$stage/LICENCE"
     [ -f "$ROOT/README.md" ] && cp "$ROOT/README.md" "$stage/README.md"
@@ -214,7 +215,7 @@ build_linux() {
     rm -rf "$stage"
     mkdir -p "$stage"
 
-    cp "$ROOT/target/$rust_target/release/acord" "$stage/Acord"
+    cp "$CARGO_TARGET_DIR/$rust_target/release/acord" "$stage/Acord"
     chmod +x "$stage/Acord"
     [ -f "$ICON_PNG" ] && cp "$ICON_PNG" "$stage/icon.png"
     [ -f "$ROOT/LICENCE" ] && cp "$ROOT/LICENCE" "$stage/LICENCE"

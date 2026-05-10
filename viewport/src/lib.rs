@@ -19,6 +19,20 @@
 
 use std::ffi::{c_char, c_void, CStr, CString};
 
+/// Gated diagnostic logging — `eprintln!` to stderr, prefixed with the
+/// callsite. Compiles to nothing outside debug builds on iOS.
+/// AcordApp.swift's captureStderr() pumps stderr → stdout + NSLog so output
+/// shows up under `cargo xtask debug-ios --console`.
+#[macro_export]
+macro_rules! ios_dlog {
+    ($($arg:tt)*) => {{
+        #[cfg(all(debug_assertions, target_os = "ios"))]
+        {
+            eprintln!("[viewport {}:{}] {}", file!(), line!(), format!($($arg)*));
+        }
+    }};
+}
+
 pub mod block;
 pub mod blocks;
 pub mod bridge;
@@ -136,12 +150,20 @@ pub extern "C" fn viewport_create(
     scale: f32,
 ) -> *mut ViewportHandle {
     install_panic_hook();
+    ios_dlog!("viewport_create: w={width} h={height} scale={scale} font={:?}", crate::syntax::EDITOR_FONT);
     if nsview.is_null() {
+        ios_dlog!("viewport_create: nsview NULL — bailing");
         return std::ptr::null_mut();
     }
     match handle::create(nsview, width, height, scale) {
-        Some(h) => Box::into_raw(Box::new(h)),
-        None => std::ptr::null_mut(),
+        Some(h) => {
+            ios_dlog!("viewport_create: ok — surface ready");
+            Box::into_raw(Box::new(h))
+        }
+        None => {
+            ios_dlog!("viewport_create: handle::create returned None");
+            std::ptr::null_mut()
+        }
     }
 }
 
@@ -176,6 +198,7 @@ pub extern "C" fn viewport_resize(
         None => return,
     };
     handle::resize(h, width, height, scale);
+    h.state.viewport_size = (width, height);
     h.needs_redraw = true;
 }
 

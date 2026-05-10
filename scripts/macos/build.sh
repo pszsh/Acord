@@ -2,6 +2,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+source "$ROOT/scripts/_build-dirs.sh"
 cd "$ROOT"
 
 case "$(uname -s)" in
@@ -16,7 +17,7 @@ MACOS="$CONTENTS/MacOS"
 RESOURCES="$CONTENTS/Resources"
 
 SDK=$(xcrun --show-sdk-path)
-RUST_LIB="$ROOT/target/release"
+RUST_LIB="$CARGO_TARGET_DIR/release"
 
 export MACOSX_DEPLOYMENT_TARGET=14.0
 export ZERO_AR_DATE=0

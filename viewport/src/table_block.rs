@@ -131,6 +131,10 @@ pub enum TableMessage {
     /// Click on a column-header sort arrow: cycles that column through
     /// Neutral → Asc → Desc → Neutral and re-applies the composite sort.
     CycleSort(usize),
+    /// mouse pressed on the corner select-all marker, arms a free-layer drag.
+    PromoteCornerPress,
+    /// mouse released on the corner select-all marker, ends or cancels the drag.
+    PromoteCornerRelease,
 }
 
 /// Trait-implementing block for tables. Owns all the per-table mutable state
@@ -852,6 +856,7 @@ impl TableBlock {
                 // so we just clear the bookkeeping.
                 self.end_drag_select();
             }
+            TableMessage::PromoteCornerPress | TableMessage::PromoteCornerRelease => {}
         }
     }
 
@@ -1254,7 +1259,7 @@ where
         // Visible whenever the chrome is active so the user always has a
         // reachable affordance once they've touched the table once.
         let corner: Element<'a, Message, Theme, iced_wgpu::Renderer> = if chrome_active {
-            iced_widget::button(
+            let inner = container(
                 text("\u{25A0}")
                     .size(corner_font)
                     .font(EDITOR_FONT)
@@ -1262,9 +1267,20 @@ where
             .width(Length::Fixed(ROW_NUMBER_WIDTH))
             .height(Length::Fixed(header_h))
             .padding(Padding { top: 0.0, right: 0.0, bottom: 0.0, left: 0.0 })
-            .style(plus_button_style)
-            .on_press(on_msg(TableMessage::SelectAll))
-            .into()
+            .style(|_theme: &Theme| {
+                let p = palette::current();
+                container::Style {
+                    background: None,
+                    border: Border::default(),
+                    text_color: Some(p.overlay0),
+                    shadow: Shadow::default(),
+                    snap: false,
+                }
+            });
+            MouseArea::new(inner)
+                .on_press(on_msg(TableMessage::PromoteCornerPress))
+                .on_release(on_msg(TableMessage::PromoteCornerRelease))
+                .into()
         } else {
             container(text(""))
                 .width(Length::Fixed(ROW_NUMBER_WIDTH))

@@ -2,6 +2,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+source "$ROOT/scripts/_build-dirs.sh"
 cd "$ROOT"
 
 case "$(uname -s)" in
@@ -37,7 +38,7 @@ fi
 STAGE="$ROOT/build/bin"
 mkdir -p "$STAGE"
 
-cp "$ROOT/target/release/acord" "$STAGE/Acord"
+cp "$CARGO_TARGET_DIR/release/acord" "$STAGE/Acord"
 chmod +x "$STAGE/Acord"
 
 # Rasterize the SVG icon next to the binary so load_window_icon picks it up.

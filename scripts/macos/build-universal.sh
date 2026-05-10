@@ -2,6 +2,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+source "$ROOT/scripts/_build-dirs.sh"
 cd "$ROOT"
 
 case "$(uname -s)" in
@@ -23,11 +24,11 @@ rustup target add aarch64-apple-darwin x86_64-apple-darwin
 cargo build --release -p acord-viewport --target aarch64-apple-darwin
 cargo build --release -p acord-viewport --target x86_64-apple-darwin
 
-mkdir -p "$ROOT/target/universal"
+mkdir -p "$CARGO_TARGET_DIR/universal"
 lipo -create \
-  "$ROOT/target/aarch64-apple-darwin/release/libacord_viewport.a" \
-  "$ROOT/target/x86_64-apple-darwin/release/libacord_viewport.a" \
-  -output "$ROOT/target/universal/libacord_viewport.a"
+  "$CARGO_TARGET_DIR/aarch64-apple-darwin/release/libacord_viewport.a" \
+  "$CARGO_TARGET_DIR/x86_64-apple-darwin/release/libacord_viewport.a" \
+  -output "$CARGO_TARGET_DIR/universal/libacord_viewport.a"
 
 # TODO: regenerate AppIcon.icns from assets/Acord.svg here (see build.sh).
 
@@ -37,7 +38,7 @@ cp "$ROOT/macos/Info.plist" "$CONTENTS/Info.plist"
 
 echo "Compiling Swift (Universal)..."
 SWIFT_FILES=("$ROOT"/macos/src/*.swift)
-RUST_INCLUDES=(-import-objc-header "$ROOT/viewport/include/acord.h" -L "$ROOT/target/universal" -lacord_viewport)
+RUST_INCLUDES=(-import-objc-header "$ROOT/viewport/include/acord.h" -L "$CARGO_TARGET_DIR/universal" -lacord_viewport)
 
 swiftc -target arm64-apple-macosx14.0 -sdk "$SDK" "${RUST_INCLUDES[@]}" \
   -framework Cocoa -framework SwiftUI -framework Metal -framework MetalKit -O \

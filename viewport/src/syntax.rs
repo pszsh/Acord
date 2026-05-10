@@ -75,11 +75,11 @@ const MD_BOLD_ITALIC: u8 = 44;
 /// cosmic-text / fontdb to resolve real Bold, Italic and BoldItalic faces,
 /// which the generic monospace fallback does not reliably do on macOS because
 /// cosmic-text hardcodes its default monospace family to "Noto Sans Mono".
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub const EDITOR_FONT: Font = Font::with_name("Menlo");
 #[cfg(target_os = "windows")]
 pub const EDITOR_FONT: Font = Font::with_name("Consolas");
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "windows")))]
 pub const EDITOR_FONT: Font = Font::with_name("DejaVu Sans Mono");
 
 #[derive(Clone, PartialEq)]

@@ -2,6 +2,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+source "$ROOT/scripts/_build-dirs.sh"
 cd "$ROOT"
 
 case "$(uname -s)" in
@@ -29,9 +30,29 @@ case "$TARGET" in
         ;;
 esac
 
+# debug.sh sets ACORD_IOS_CONFIG=debug to flip cargo to the dev profile and
+# pass -D DEBUG / -Onone / -g to swiftc. install.sh leaves it unset → release.
+CONFIG="${ACORD_IOS_CONFIG:-release}"
+case "$CONFIG" in
+    release)
+        CARGO_FLAGS=(--release)
+        CARGO_PROFILE_DIR="release"
+        SWIFT_OPT_FLAGS=(-O)
+        ;;
+    debug)
+        CARGO_FLAGS=()
+        CARGO_PROFILE_DIR="debug"
+        SWIFT_OPT_FLAGS=(-Onone -g -D DEBUG)
+        ;;
+    *)
+        echo "ACORD_IOS_CONFIG must be release or debug (got '$CONFIG')" >&2
+        exit 2
+        ;;
+esac
+
 BUILD="$ROOT/build"
 APP="$BUILD/ios/Acord.app"
-RUST_LIB="$ROOT/target/$RUST_TARGET/release"
+RUST_LIB="$CARGO_TARGET_DIR/$RUST_TARGET/$CARGO_PROFILE_DIR"
 
 SDK="$(xcrun --sdk "$SDK_NAME" --show-sdk-path)"
 
@@ -40,8 +61,8 @@ export CC=/usr/bin/clang
 export CXX=/usr/bin/clang++
 export IPHONEOS_DEPLOYMENT_TARGET=17.0
 
-echo "Building Rust workspace for $RUST_TARGET (release)..."
-cargo build --release --target "$RUST_TARGET" -p acord-viewport
+echo "Building Rust workspace for $RUST_TARGET ($CONFIG)..."
+cargo build "${CARGO_FLAGS[@]}" --target "$RUST_TARGET" -p acord-viewport
 
 if [ ! -f "$RUST_LIB/libacord_viewport.a" ]; then
     echo "ERROR: libacord_viewport.a not found at $RUST_LIB" >&2
@@ -53,18 +74,32 @@ rm -rf "$APP"
 mkdir -p "$APP"
 cp "$ROOT/ios/Info.plist" "$APP/Info.plist"
 
-# generate icon (PNG variants required by iOS) — single 1024 master, scaled to bundle entries.
-SVG="$ROOT/assets/Acord.svg"
-if [ -f "$SVG" ] && command -v rsvg-convert >/dev/null 2>&1; then
-    echo "Generating app icons..."
-    for size in 20 29 40 58 60 76 80 87 120 152 167 180 1024; do
-        rsvg-convert --width="$size" --height="$size" "$SVG" -o "$APP/AppIcon-${size}.png"
-    done
+# asset catalog → compiled Assets.car + partial Info.plist via actool.
+# regenerate the source PNGs from the SVG so a fresh checkout doesn't need
+# a manual icon-rebuild step.
+bash "$ROOT/scripts/ios/generate-icons.sh"
+
+ACTOOL_PARTIAL="$BUILD/ios/actool-partial-info.plist"
+mkdir -p "$BUILD/ios"
+echo "Compiling asset catalog..."
+xcrun actool "$ROOT/ios/Assets.xcassets" \
+    --compile "$APP" \
+    --platform "$SDK_NAME" \
+    --minimum-deployment-target 17.0 \
+    --app-icon AppIcon \
+    --output-partial-info-plist "$ACTOOL_PARTIAL" \
+    --target-device ipad \
+    --target-device iphone \
+    >/dev/null
+
+# merge the actool partial plist (icon name + variants) into Info.plist.
+if [ -f "$ACTOOL_PARTIAL" ]; then
+    /usr/libexec/PlistBuddy -c "Merge $ACTOOL_PARTIAL" "$APP/Info.plist" 2>/dev/null || true
 fi
 
 RUST_FLAGS=(-import-objc-header "$ROOT/viewport/include/acord.h" -L "$RUST_LIB" -lacord_viewport)
 
-echo "Compiling Swift (release)..."
+echo "Compiling Swift ($CONFIG)..."
 xcrun -sdk "$SDK_NAME" swiftc \
     -target "$SWIFT_TARGET" \
     -sdk "$SDK" \
@@ -76,7 +111,10 @@ xcrun -sdk "$SDK_NAME" swiftc \
     -framework MetalKit \
     -framework CoreGraphics \
     -framework CoreFoundation \
-    -O \
+    -framework Photos \
+    -framework AVFoundation \
+    -framework UniformTypeIdentifiers \
+    "${SWIFT_OPT_FLAGS[@]}" \
     -o "$APP/Acord" \
     "$ROOT"/ios/src/*.swift
 

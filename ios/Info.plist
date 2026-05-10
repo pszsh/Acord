@@ -60,5 +60,68 @@
     <true/>
     <key>UIFileSharingEnabled</key>
     <true/>
+    <key>UISupportsDocumentBrowser</key>
+    <true/>
+    <key>CFBundleDocumentTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleTypeName</key>
+            <string>Markdown</string>
+            <key>CFBundleTypeRole</key>
+            <string>Editor</string>
+            <key>LSHandlerRank</key>
+            <string>Default</string>
+            <key>LSItemContentTypes</key>
+            <array>
+                <string>net.daringfireball.markdown</string>
+                <string>public.plain-text</string>
+            </array>
+            <key>CFBundleTypeExtensions</key>
+            <array>
+                <string>md</string>
+                <string>markdown</string>
+                <string>mdown</string>
+                <string>txt</string>
+            </array>
+        </dict>
+    </array>
+    <key>NSPhotoLibraryUsageDescription</key>
+    <string>Acord uses your photo library to embed images into notes.</string>
+    <key>NSPhotoLibraryAddUsageDescription</key>
+    <string>Acord saves rendered notes and exported PDFs to your photo library.</string>
+    <key>NSCameraUsageDescription</key>
+    <string>Acord uses the camera to attach photos directly to notes.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Acord uses the microphone to attach voice notes.</string>
+    <key>NSDocumentsFolderUsageDescription</key>
+    <string>Acord reads and writes notes from your chosen documents folder.</string>
+    <key>NSDownloadsFolderUsageDescription</key>
+    <string>Acord opens and saves notes in your Downloads folder.</string>
+    <key>UTExportedTypeDeclarations</key>
+    <array>
+        <dict>
+            <key>UTTypeIdentifier</key>
+            <string>net.daringfireball.markdown</string>
+            <key>UTTypeDescription</key>
+            <string>Markdown</string>
+            <key>UTTypeConformsTo</key>
+            <array>
+                <string>public.plain-text</string>
+            </array>
+            <key>UTTypeTagSpecification</key>
+            <dict>
+                <key>public.filename-extension</key>
+                <array>
+                    <string>md</string>
+                    <string>markdown</string>
+                    <string>mdown</string>
+                </array>
+                <key>public.mime-type</key>
+                <array>
+                    <string>text/markdown</string>
+                </array>
+            </dict>
+        </dict>
+    </array>
 </dict>
 </plist>

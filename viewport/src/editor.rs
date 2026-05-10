@@ -173,6 +173,12 @@ pub enum Message {
     InlineResultRelease,
     /// double-click on an inline result
     InlineResultDoubleClick { block_id: crate::selection::BlockId, after_line: usize },
+    /// mouse pressed on a heading or hr block, arms a free-layer drag.
+    BlockPromotePress(crate::selection::BlockId),
+    /// mouse pressed on an inline image, arms a free-layer drag.
+    ImagePromotePress { block_id: crate::selection::BlockId, after_line: usize, src: String },
+    /// mouse released after a block or image promote press.
+    PromoteRelease,
     ToggleMenu(MenuCategory),
     CloseMenu,
     Shell(ShellAction),
@@ -312,6 +318,36 @@ enum LayerItem<'a> {
     Image(&'a ComputedImage),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum FreeNodeId {
+    Block(crate::selection::BlockId),
+    Table(crate::selection::BlockId, usize),
+    Tree(crate::selection::BlockId, usize),
+    Image(crate::selection::BlockId, usize, String),
+}
+
+/// position and size of a free-layer object in editor-content coordinates.
+#[derive(Debug, Clone, Copy)]
+pub struct FreePlacement {
+    pub layer: u8,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+/// pending drag state for promoting a block onto a free layer.
+#[derive(Debug, Clone)]
+pub struct PromoteDragState {
+    pub node_id: FreeNodeId,
+    pub start_cursor: Point,
+    pub origin: (f32, f32),
+    pub size: (f32, f32),
+    pub layer: u8,
+    pub escalated: bool,
+    pub fallback_table_idx: Option<usize>,
+}
+
 impl LayerItem<'_> {
     fn element_height(&self, line_h: f32, font_size: f32) -> f32 {
         match self {
@@ -437,6 +473,11 @@ pub struct EditorState {
     pub pending_shell_action: Option<ShellAction>,
     pub settings_open: bool,
     pub settings_view: SettingsView,
+
+    pub free_placements: HashMap<FreeNodeId, FreePlacement>,
+    pub frozen_doc_size: Option<(f32, f32)>,
+    pub viewport_size: (f32, f32),
+    pub promote_drag: Option<PromoteDragState>,
 }
 
 #[derive(Debug, Clone)]
@@ -553,7 +594,75 @@ impl EditorState {
             pending_shell_action: None,
             settings_open: false,
             settings_view: SettingsView::default(),
+            free_placements: HashMap::new(),
+            frozen_doc_size: None,
+            viewport_size: (0.0, 0.0),
+            promote_drag: None,
         }
+    }
+
+    /// applies the current cursor delta to any active promote drag.
+    pub fn tick_promote_drag(&mut self) -> bool {
+        let (node_id, layer, origin, size, dx, dy, was_escalated) = {
+            let Some(pd) = self.promote_drag.as_ref() else { return false };
+            let dx = self.cursor_pos.x - pd.start_cursor.x;
+            let dy = self.cursor_pos.y - pd.start_cursor.y;
+            (pd.node_id.clone(), pd.layer, pd.origin, pd.size, dx, dy, pd.escalated)
+        };
+        let dist_sq = dx * dx + dy * dy;
+        let threshold_sq = 16.0;
+        if dist_sq < threshold_sq && !was_escalated {
+            return false;
+        }
+        if let Some(pd) = self.promote_drag.as_mut() { pd.escalated = true; }
+        let placement = FreePlacement {
+            layer,
+            x: origin.0 + dx,
+            y: origin.1 + dy,
+            w: size.0,
+            h: size.1,
+        };
+        self.free_placements.insert(node_id, placement);
+        if self.frozen_doc_size.is_none() && self.viewport_size != (0.0, 0.0) {
+            self.frozen_doc_size = Some(self.viewport_size);
+        }
+        true
+    }
+
+    /// arms a drag promotion for any free-layer node in live mode.
+    fn start_promote(&mut self, node_id: FreeNodeId, fallback_table_idx: Option<usize>) {
+        if !matches!(self.render_mode, RenderMode::Live) { return; }
+        let existing = self.free_placements.get(&node_id).copied();
+        let default_size = (360.0, 240.0);
+        let (origin, size, layer) = match existing {
+            Some(p) => ((p.x, p.y), (p.w, p.h), p.layer),
+            None => ((self.cursor_pos.x, self.cursor_pos.y), default_size, 1),
+        };
+        self.promote_drag = Some(PromoteDragState {
+            node_id,
+            start_cursor: self.cursor_pos,
+            origin,
+            size,
+            layer,
+            escalated: false,
+            fallback_table_idx,
+        });
+    }
+
+    /// arms a corner-drag promotion for the table at a layout index.
+    pub fn begin_promote_table_corner(&mut self, block_idx: usize) {
+        let Some(&block_id) = self.layout.get(block_idx) else { return };
+        self.start_promote(FreeNodeId::Block(block_id), Some(block_idx));
+    }
+
+    /// arms a drag promotion for a heading or hr block.
+    pub fn begin_promote_block(&mut self, block_id: crate::selection::BlockId) {
+        self.start_promote(FreeNodeId::Block(block_id), None);
+    }
+
+    /// arms a drag promotion for an inline image at a specific anchor.
+    pub fn begin_promote_image(&mut self, block_id: crate::selection::BlockId, after_line: usize, src: String) {
+        self.start_promote(FreeNodeId::Image(block_id, after_line, src), None);
     }
 
     /// returns the queued shell action and clears it
@@ -2841,6 +2950,23 @@ impl EditorState {
                 self.update_find_matches();
             }
             Message::TableMsg(idx, tmsg) => {
+                match &tmsg {
+                    TableMessage::PromoteCornerPress => {
+                        self.begin_promote_table_corner(idx);
+                        return;
+                    }
+                    TableMessage::PromoteCornerRelease => {
+                        if let Some(pd) = self.promote_drag.take() {
+                            if !pd.escalated {
+                                if let Some(fb_idx) = pd.fallback_table_idx {
+                                    self.update(Message::TableMsg(fb_idx, TableMessage::SelectAll));
+                                }
+                            }
+                        }
+                        return;
+                    }
+                    _ => {}
+                }
                 let structural = matches!(
                     &tmsg,
                     TableMessage::InsertRowAbove
@@ -3312,6 +3438,15 @@ impl EditorState {
                 self.inline_press = None;
                 self.handle_result_extract(block_id, after_line);
             }
+            Message::BlockPromotePress(block_id) => {
+                self.begin_promote_block(block_id);
+            }
+            Message::ImagePromotePress { block_id, after_line, src } => {
+                self.begin_promote_image(block_id, after_line, src);
+            }
+            Message::PromoteRelease => {
+                self.promote_drag = None;
+            }
         }
     }
 
@@ -3406,7 +3541,11 @@ impl EditorState {
             })
             .into()
         } else {
-            self.view_blocks()
+            let editor = self.view_blocks();
+            match self.build_free_overlay() {
+                Some(overlay) => iced_widget::stack![editor, overlay].into(),
+                None => editor,
+            }
         };
 
         let mode_label = match self.render_mode {
@@ -3507,6 +3646,9 @@ impl EditorState {
 
         let mut global_line = 0usize;
         for (bi, &block_id) in self.layout.iter().enumerate() {
+            if self.free_placements.contains_key(&FreeNodeId::Block(block_id)) {
+                continue;
+            }
             let block = self.registry.get(&block_id).unwrap();
             let any = block.as_any();
 
@@ -3659,14 +3801,14 @@ impl EditorState {
 
             if let Some(hb) = any.downcast_ref::<HeadingBlock>() {
                 let layered = <HeadingBlock as BlockTrait<Message>>::view(hb, &ctx);
-                block_elements.push(layered.base);
+                block_elements.push(self.wrap_block_with_promote(layered.base, hb.id));
                 global_line += 1;
                 continue;
             }
 
             if let Some(hr) = any.downcast_ref::<HrBlock>() {
                 let layered = <HrBlock as BlockTrait<Message>>::view(hr, &ctx);
-                block_elements.push(layered.base);
+                block_elements.push(self.wrap_block_with_promote(layered.base, hr.id));
                 global_line += 1;
                 continue;
             }
@@ -3830,16 +3972,22 @@ impl EditorState {
         }
         for ct in &self.computed_tables {
             if ct.anchor.block_id == block_id {
+                let id = FreeNodeId::Table(ct.anchor.block_id, ct.anchor.after_line);
+                if self.free_placements.contains_key(&id) { continue; }
                 items.push((ct.anchor.after_line, LayerItem::Table(ct)));
             }
         }
         for ct in &self.computed_trees {
             if ct.anchor.block_id == block_id {
+                let id = FreeNodeId::Tree(ct.anchor.block_id, ct.anchor.after_line);
+                if self.free_placements.contains_key(&id) { continue; }
                 items.push((ct.anchor.after_line, LayerItem::Tree(ct)));
             }
         }
         for img in &self.computed_images {
             if img.anchor.block_id == block_id {
+                let id = FreeNodeId::Image(img.anchor.block_id, img.anchor.after_line, img.src.clone());
+                if self.free_placements.contains_key(&id) { continue; }
                 items.push((img.anchor.after_line, LayerItem::Image(img)));
             }
         }
@@ -3917,40 +4065,9 @@ impl EditorState {
                     });
                 }
                 LayerItem::Table(ct) => {
-                    let mut table_rows: Vec<Element<'a, Message, Theme, iced_wgpu::Renderer>> = Vec::new();
-                    for (ri, row) in ct.rows.iter().enumerate() {
-                        let is_header = ri == 0;
-                        let cells: Vec<Element<'a, Message, Theme, iced_wgpu::Renderer>> = row.iter()
-                            .enumerate()
-                            .map(|(ci, cell)| {
-                                let cw = ct.col_widths.get(ci).copied().unwrap_or(80.0);
-                                let mut txt = iced_widget::text(cell)
-                                    .font(syntax::EDITOR_FONT)
-                                    .size(self.font_size)
-                                    .color(oklab::lighten_for_size(p.text, self.font_size));
-                                if is_header {
-                                    txt = txt.font(Font { weight: iced_wgpu::core::font::Weight::Bold, ..syntax::EDITOR_FONT });
-                                }
-                                iced_widget::container(txt)
-                                .width(Length::Fixed(cw))
-                                .padding(Padding { top: 2.0, right: 8.0, bottom: 2.0, left: 8.0 })
-                                .style(move |_theme: &Theme| {
-                                    let bg_alpha = if is_header { 0.12 } else { 0.06 };
-                                    container::Style {
-                                        background: Some(Background::Color(Color { a: bg_alpha, ..p.surface1 })),
-                                        border: Border { color: p.surface1, width: 0.5, radius: border::Radius::default() },
-                                        text_color: None,
-                                        shadow: Shadow::default(),
-                                        snap: false,
-                                    }
-                                })
-                                .into()
-                            })
-                            .collect();
-                        table_rows.push(iced_widget::row(cells).into());
-                    }
+                    let inner = self.build_computed_table_widget(ct);
                     let el: Element<'a, Message, Theme, iced_wgpu::Renderer> =
-                        iced_widget::container(iced_widget::column(table_rows))
+                        iced_widget::container(inner)
                             .padding(Padding { top: 4.0, right: 8.0, bottom: 4.0, left: 40.0 })
                             .width(Length::Fill)
                             .into();
@@ -3990,16 +4107,222 @@ impl EditorState {
                             .width(Length::Fill)
                             .into()
                         };
+                    let wrapped = self.wrap_image_with_promote(
+                        el,
+                        img.anchor.block_id,
+                        img.anchor.after_line,
+                        img.src.clone(),
+                    );
                     anchored.push(AnchoredItem {
                         after_line: *after_line,
                         height: item.element_height(lh, self.font_size),
-                        element: el,
+                        element: wrapped,
                     });
                 }
             }
         }
 
         anchored
+    }
+
+    /// builds a column of cell rows from a computed table.
+    fn build_computed_table_widget<'a>(
+        &self,
+        ct: &'a ComputedTable,
+    ) -> Element<'a, Message, Theme, iced_wgpu::Renderer> {
+        let p = palette::current();
+        let mut table_rows: Vec<Element<'a, Message, Theme, iced_wgpu::Renderer>> = Vec::new();
+        for (ri, row) in ct.rows.iter().enumerate() {
+            let is_header = ri == 0;
+            let cells: Vec<Element<'a, Message, Theme, iced_wgpu::Renderer>> = row.iter()
+                .enumerate()
+                .map(|(ci, cell)| {
+                    let cw = ct.col_widths.get(ci).copied().unwrap_or(80.0);
+                    let mut txt = iced_widget::text(cell)
+                        .font(syntax::EDITOR_FONT)
+                        .size(self.font_size)
+                        .color(oklab::lighten_for_size(p.text, self.font_size));
+                    if is_header {
+                        txt = txt.font(Font { weight: iced_wgpu::core::font::Weight::Bold, ..syntax::EDITOR_FONT });
+                    }
+                    iced_widget::container(txt)
+                        .width(Length::Fixed(cw))
+                        .padding(Padding { top: 2.0, right: 8.0, bottom: 2.0, left: 8.0 })
+                        .style(move |_theme: &Theme| {
+                            let bg_alpha = if is_header { 0.12 } else { 0.06 };
+                            container::Style {
+                                background: Some(Background::Color(Color { a: bg_alpha, ..p.surface1 })),
+                                border: Border { color: p.surface1, width: 0.5, radius: border::Radius::default() },
+                                text_color: None,
+                                shadow: Shadow::default(),
+                                snap: false,
+                            }
+                        })
+                        .into()
+                })
+                .collect();
+            table_rows.push(iced_widget::row(cells).into());
+        }
+        iced_widget::column(table_rows).into()
+    }
+
+    /// wraps a block element with the promote press/release mouse area in live mode.
+    fn wrap_block_with_promote<'a>(
+        &self,
+        elem: Element<'a, Message, Theme, iced_wgpu::Renderer>,
+        block_id: crate::selection::BlockId,
+    ) -> Element<'a, Message, Theme, iced_wgpu::Renderer> {
+        if !matches!(self.render_mode, RenderMode::Live) {
+            return elem;
+        }
+        MouseArea::new(elem)
+            .on_press(Message::BlockPromotePress(block_id))
+            .on_release(Message::PromoteRelease)
+            .into()
+    }
+
+    /// wraps an inline image element with the promote press/release mouse area in live mode.
+    fn wrap_image_with_promote<'a>(
+        &self,
+        elem: Element<'a, Message, Theme, iced_wgpu::Renderer>,
+        block_id: crate::selection::BlockId,
+        after_line: usize,
+        src: String,
+    ) -> Element<'a, Message, Theme, iced_wgpu::Renderer> {
+        if !matches!(self.render_mode, RenderMode::Live) {
+            return elem;
+        }
+        MouseArea::new(elem)
+            .on_press(Message::ImagePromotePress { block_id, after_line, src })
+            .on_release(Message::PromoteRelease)
+            .into()
+    }
+
+    /// builds the overlay widget for a single block at the given layout index.
+    fn build_free_block_widget(
+        &self,
+        block_id: crate::selection::BlockId,
+    ) -> Option<Element<'_, Message, Theme, iced_wgpu::Renderer>> {
+        let bi = self.layout.iter().position(|id| *id == block_id)?;
+        let block = self.registry.get(&block_id)?;
+        let any = block.as_any();
+        if let Some(tab) = any.downcast_ref::<TableBlock>() {
+            let editing_cell = match self.editing.as_ref() {
+                Some(path) if path.block_id == tab.id => match &path.inner {
+                    crate::selection::InnerPath::Cell { row, col } => Some((*row, *col)),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let block_idx = bi;
+            return Some(table_block::table_view(
+                tab,
+                editing_cell,
+                self.font_size,
+                &self.computed_cells,
+                move |tmsg| Message::TableMsg(block_idx, tmsg),
+            ));
+        }
+        let ctx: ViewCtx<'_, Message> = ViewCtx {
+            block_index: bi,
+            selection: &self.selection,
+            focus: self.focus.as_ref(),
+            editing: self.editing.as_ref(),
+            font_size: self.font_size,
+            is_dark: true,
+            on_text_action: |idx, action| Message::BlockAction(idx, action),
+            on_table_msg: |idx, tmsg| Message::TableMsg(idx, tmsg),
+            computed_cells: &self.computed_cells,
+        };
+        if let Some(hb) = any.downcast_ref::<HeadingBlock>() {
+            return Some(<HeadingBlock as BlockTrait<Message>>::view(hb, &ctx).base);
+        }
+        if let Some(hr) = any.downcast_ref::<HrBlock>() {
+            return Some(<HrBlock as BlockTrait<Message>>::view(hr, &ctx).base);
+        }
+        if let Some(tree) = any.downcast_ref::<TreeBlock>() {
+            return Some(<TreeBlock as BlockTrait<Message>>::view(tree, &ctx).base);
+        }
+        None
+    }
+
+    /// stacks free-placed objects at absolute positions over the editor body.
+    fn build_free_overlay(&self) -> Option<Element<'_, Message, Theme, iced_wgpu::Renderer>> {
+        if self.free_placements.is_empty() {
+            return None;
+        }
+        let mut placed: Vec<(&FreeNodeId, &FreePlacement)> = self.free_placements.iter().collect();
+        placed.sort_by_key(|(_, pl)| pl.layer);
+
+        let mut layers: Vec<Element<'_, Message, Theme, iced_wgpu::Renderer>> = Vec::new();
+        for &(id, placement) in &placed {
+            let inner_opt: Option<Element<'_, Message, Theme, iced_wgpu::Renderer>> = match id {
+                FreeNodeId::Table(block_id, after_line) => self
+                    .computed_tables
+                    .iter()
+                    .find(|ct| ct.anchor.block_id == *block_id && ct.anchor.after_line == *after_line)
+                    .map(|ct| self.build_computed_table_widget(ct)),
+                FreeNodeId::Block(block_id) => self
+                    .build_free_block_widget(*block_id)
+                    .map(|el| self.wrap_block_with_promote(el, *block_id)),
+                FreeNodeId::Image(block_id, after_line, src) => self
+                    .computed_images
+                    .iter()
+                    .find(|img| img.anchor.block_id == *block_id
+                        && img.anchor.after_line == *after_line
+                        && img.src == *src)
+                    .map(|img| {
+                        let inner: Element<'_, Message, Theme, iced_wgpu::Renderer> =
+                            if let Some(entry) = self.image_cache.get(&img.src) {
+                                iced_widget::image(entry.handle.clone())
+                                    .width(Length::Fill)
+                                    .height(Length::Fill)
+                                    .into()
+                            } else {
+                                let p = palette::current();
+                                iced_widget::text(format!("[image: {}]", img.alt))
+                                    .font(syntax::EDITOR_FONT)
+                                    .size(self.font_size)
+                                    .color(p.overlay0)
+                                    .into()
+                            };
+                        self.wrap_image_with_promote(
+                            inner,
+                            img.anchor.block_id,
+                            img.anchor.after_line,
+                            img.src.clone(),
+                        )
+                    }),
+                FreeNodeId::Tree(_, _) => None,
+            };
+            let Some(inner) = inner_opt else { continue };
+
+            let sized = iced_widget::container(iced_widget::scrollable(inner))
+                .width(Length::Fixed(placement.w))
+                .height(Length::Fixed(placement.h))
+                .style(|_theme: &Theme| {
+                    let p = palette::current();
+                    container::Style {
+                        background: Some(Background::Color(p.base)),
+                        border: Border { color: p.surface1, width: 1.0, radius: 4.0.into() },
+                        text_color: None,
+                        shadow: Shadow::default(),
+                        snap: false,
+                    }
+                });
+
+            let positioned = iced_widget::container(sized)
+                .padding(Padding { top: placement.y, right: 0.0, bottom: 0.0, left: placement.x })
+                .width(Length::Fill)
+                .height(Length::Fill);
+            layers.push(positioned.into());
+        }
+
+        if layers.is_empty() {
+            None
+        } else {
+            Some(iced_widget::stack(layers).into())
+        }
     }
 
     /// builds the context menu overlay for a right-clicked cell

@@ -7,16 +7,28 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		13355EBDA35C1D1A4C56C4B6 /* ViewportController.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1D4361480B1086E42F1C44D /* ViewportController.swift */; };
+		451B55F9A56914484DE9F387 /* MenuBar.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1CC2AF06102C6AF52E50D50 /* MenuBar.swift */; };
 		52FAB9972C318EE0F234F494 /* IcedViewportView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4AF21EB9858D4F182A323DAA /* IcedViewportView.swift */; };
 		951153057A1C3373C77657DF /* AcordApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = E391F925E2727D13659EDA02 /* AcordApp.swift */; };
+		A6236C78901D9A1CDF17D665 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 22A61FD61FB3606DC153A210 /* Assets.xcassets */; };
+		C138920C883B9BF2BF57BCFA /* PermissionsManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5FB74A74224F1D3571524FA8 /* PermissionsManager.swift */; };
 		F0306F25CA56D707AE2E27A0 /* IcedViewportRepresentable.swift in Sources */ = {isa = PBXBuildFile; fileRef = 19D7F3B08824BF5E9E468EF2 /* IcedViewportRepresentable.swift */; };
+		F10B810345E36162B23064AF /* DocumentPicker.swift in Sources */ = {isa = PBXBuildFile; fileRef = F50B6D3A3481F01ECC66CDBD /* DocumentPicker.swift */; };
+		F6003A9958CB3CA65BAFE23F /* Debug.swift in Sources */ = {isa = PBXBuildFile; fileRef = CF09AEF6E0546502D3FB36BE /* Debug.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
 		19D7F3B08824BF5E9E468EF2 /* IcedViewportRepresentable.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IcedViewportRepresentable.swift; sourceTree = "<group>"; };
+		22A61FD61FB3606DC153A210 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		4AF21EB9858D4F182A323DAA /* IcedViewportView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IcedViewportView.swift; sourceTree = "<group>"; };
+		5FB74A74224F1D3571524FA8 /* PermissionsManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PermissionsManager.swift; sourceTree = "<group>"; };
+		A1D4361480B1086E42F1C44D /* ViewportController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ViewportController.swift; sourceTree = "<group>"; };
 		C3417095D399AB8B216B5139 /* Acord.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = Acord.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		CF09AEF6E0546502D3FB36BE /* Debug.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Debug.swift; sourceTree = "<group>"; };
+		D1CC2AF06102C6AF52E50D50 /* MenuBar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MenuBar.swift; sourceTree = "<group>"; };
 		E391F925E2727D13659EDA02 /* AcordApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AcordApp.swift; sourceTree = "<group>"; };
+		F50B6D3A3481F01ECC66CDBD /* DocumentPicker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DocumentPicker.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXGroup section */
@@ -32,6 +44,7 @@
 			isa = PBXGroup;
 			children = (
 				FD6FF6B76E15E1EA3D0E676B /* src */,
+				22A61FD61FB3606DC153A210 /* Assets.xcassets */,
 				76C61BCA6D25861221CA6340 /* Products */,
 			);
 			sourceTree = "<group>";
@@ -40,8 +53,13 @@
 			isa = PBXGroup;
 			children = (
 				E391F925E2727D13659EDA02 /* AcordApp.swift */,
+				CF09AEF6E0546502D3FB36BE /* Debug.swift */,
+				F50B6D3A3481F01ECC66CDBD /* DocumentPicker.swift */,
 				19D7F3B08824BF5E9E468EF2 /* IcedViewportRepresentable.swift */,
 				4AF21EB9858D4F182A323DAA /* IcedViewportView.swift */,
+				D1CC2AF06102C6AF52E50D50 /* MenuBar.swift */,
+				5FB74A74224F1D3571524FA8 /* PermissionsManager.swift */,
+				A1D4361480B1086E42F1C44D /* ViewportController.swift */,
 			);
 			path = src;
 			sourceTree = "<group>";
@@ -54,6 +72,7 @@
 			buildConfigurationList = 3E9D564CF91C62A230D65F8C /* Build configuration list for PBXNativeTarget "Acord" */;
 			buildPhases = (
 				BEED27C37617469B917539A1 /* Sources */,
+				5C3B8F8816A1704304EF6942 /* Resources */,
 			);
 			buildRules = (
 			);
@@ -100,14 +119,30 @@
 		};
 /* End PBXProject section */
 
+/* Begin PBXResourcesBuildPhase section */
+		5C3B8F8816A1704304EF6942 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A6236C78901D9A1CDF17D665 /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
 /* Begin PBXSourcesBuildPhase section */
 		BEED27C37617469B917539A1 /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
 				951153057A1C3373C77657DF /* AcordApp.swift in Sources */,
+				F6003A9958CB3CA65BAFE23F /* Debug.swift in Sources */,
+				F10B810345E36162B23064AF /* DocumentPicker.swift in Sources */,
 				F0306F25CA56D707AE2E27A0 /* IcedViewportRepresentable.swift in Sources */,
 				52FAB9972C318EE0F234F494 /* IcedViewportView.swift in Sources */,
+				451B55F9A56914484DE9F387 /* MenuBar.swift in Sources */,
+				C138920C883B9BF2BF57BCFA /* PermissionsManager.swift in Sources */,
+				13355EBDA35C1D1A4C56C4B6 /* ViewportController.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -187,9 +222,8 @@
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
-				LIBRARY_SEARCH_PATHS = (
-					"$(PROJECT_DIR)/../target/$(SWIFT_PLATFORM_TARGET_PREFIX)/release",
-				);
+				"LIBRARY_SEARCH_PATHS[sdk=iphoneos*]" = "/tmp/acord/target/aarch64-apple-ios/release";
+				"LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*]" = "/tmp/acord/target/aarch64-apple-ios-sim/release";
 				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
 				MTL_FAST_MATH = YES;
 				ONLY_ACTIVE_ARCH = YES;
@@ -258,9 +292,8 @@
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
-				LIBRARY_SEARCH_PATHS = (
-					"$(PROJECT_DIR)/../target/$(SWIFT_PLATFORM_TARGET_PREFIX)/release",
-				);
+				"LIBRARY_SEARCH_PATHS[sdk=iphoneos*]" = "/tmp/acord/target/aarch64-apple-ios/release";
+				"LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*]" = "/tmp/acord/target/aarch64-apple-ios-sim/release";
 				MTL_ENABLE_DEBUG_INFO = NO;
 				MTL_FAST_MATH = YES;
 				OTHER_LDFLAGS = (

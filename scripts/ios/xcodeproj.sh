@@ -2,6 +2,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+source "$ROOT/scripts/_build-dirs.sh"
 cd "$ROOT"
 
 if ! command -v xcodegen >/dev/null 2>&1; then
@@ -19,6 +20,9 @@ export IPHONEOS_DEPLOYMENT_TARGET=17.0
 echo "Building Rust staticlibs for both iOS targets (release)..."
 cargo build --release --target aarch64-apple-ios -p acord-viewport
 cargo build --release --target aarch64-apple-ios-sim -p acord-viewport
+
+# regenerate the asset catalog so xcode picks up the latest svg.
+bash "$ROOT/scripts/ios/generate-icons.sh"
 
 cd "$ROOT/ios"
 echo "Generating Acord.xcodeproj..."

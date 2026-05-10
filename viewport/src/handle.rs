@@ -113,11 +113,11 @@ pub fn create_native(
     height: f32,
     scale: f32,
 ) -> Option<ViewportHandle> {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     let backends = wgpu::Backends::METAL;
     #[cfg(target_os = "windows")]
     let backends = wgpu::Backends::DX12;
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "windows")))]
     let backends = wgpu::Backends::VULKAN | wgpu::Backends::GL;
 
     let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
@@ -147,6 +147,12 @@ pub fn create_native(
 
     let caps = surface.get_capabilities(&adapter);
     let format = caps.formats.first().copied()?;
+    let alpha_mode = caps.alpha_modes.first().copied().unwrap_or(wgpu::CompositeAlphaMode::Auto);
+    crate::ios_dlog!(
+        "surface formats={:?} chose={:?} alpha_modes={:?} chose={:?} adapter={}",
+        caps.formats, format, caps.alpha_modes, alpha_mode,
+        adapter.get_info().name,
+    );
 
     surface.configure(
         &device,
@@ -156,11 +162,7 @@ pub fn create_native(
             width: phys_w.max(1),
             height: phys_h.max(1),
             present_mode: wgpu::PresentMode::AutoVsync,
-            alpha_mode: caps
-                .alpha_modes
-                .first()
-                .copied()
-                .unwrap_or(wgpu::CompositeAlphaMode::Auto),
+            alpha_mode,
             view_formats: vec![],
             desired_maximum_frame_latency: 2,
         },
@@ -175,6 +177,11 @@ pub fn create_native(
         Shell::headless(),
     );
 
+    // NOTE: `Font::DEFAULT` is cosmic-text's hardcoded "Noto Sans Mono" which
+    // iOS doesn't ship — we override per-span with EDITOR_FONT, but anything
+    // unstyled falls back to this missing font. If iOS shows invisible text
+    // while spans render, this is the suspect.
+    crate::ios_dlog!("renderer init font=Font::DEFAULT (= cosmic 'Noto Sans Mono', iOS likely missing) editor_font={:?}", crate::syntax::EDITOR_FONT);
     let renderer = iced_wgpu::Renderer::new(engine, Font::DEFAULT, Pixels(16.0));
 
     let viewport =
@@ -743,6 +750,9 @@ pub fn render(handle: &mut ViewportHandle) {
     // anchor the context menu at the current position in the same frame.
     if let Some(pt) = handle.cursor.position() {
         handle.state.cursor_pos = pt;
+        if handle.state.tick_promote_drag() {
+            handle.needs_redraw = true;
+        }
     }
     handle.state.sync_focused_cell(focused_id.as_ref());
 
@@ -770,6 +780,26 @@ pub fn render(handle: &mut ViewportHandle) {
     let style = Style {
         text_color: Color::WHITE,
     };
+
+    // First-frame palette/theme dump so we can spot a "white text on white
+    // background" misconfiguration. Then a periodic re-log so palette swaps
+    // mid-session show up too.
+    {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static FRAME: AtomicU64 = AtomicU64::new(0);
+        let n = FRAME.fetch_add(1, Ordering::Relaxed);
+        if n == 0 || n == 60 || n % 600 == 0 {
+            let p = palette::current();
+            let _ = (n, &p, &theme, &style);
+            crate::ios_dlog!(
+                "render frame={n} theme=Dark style.text={:?} palette.base={:?} palette.text={:?} palette.surface0={:?}",
+                style.text_color,
+                p.base,
+                p.text,
+                p.surface0,
+            );
+        }
+    }
 
     let mut ui = UserInterface::build(
         handle.state.view(),

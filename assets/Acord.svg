@@ -1,12 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
-<svg viewBox="0 0 489.61898 491.035" version="1.1" id="svg29" width="489.61899" height="491.035" xmlns="http://www.w3.org/2000/svg" preserveAspectRatio="none" xmlns:bx="https://boxy-svg.com">
+<svg viewBox="28.548 28.642 432.523 433.752" version="1.1" id="svg29" width="489.61899" height="491.035" xmlns="http://www.w3.org/2000/svg" preserveAspectRatio="none" xmlns:bx="https://boxy-svg.com">
   <defs id="defs26">
     <path id="text-path-1" d="m 77.219,406.062 c 77.897,-187.809 190.069,-151.33 256.629,-99.786 18.407,14.254 76.718,135.623 76.524,160.854"/>
     <path id="path-2" d="m 77.219,406.062 c 77.897,-187.809 190.069,-151.33 256.629,-99.786 18.407,14.254 76.718,135.623 76.524,160.854"/>
     <path id="path-3" d="m 77.219,406.062 c 77.897,-187.809 190.069,-151.33 256.629,-99.786 18.407,14.254 76.718,135.623 76.524,160.854"/>
-    <filter id="drop-shadow-filter-0" bx:preset="drop-shadow 1 0 2 20 1 #fff" color-interpolation-filters="sRGB" x="-50%" y="-50%" width="200%" height="200%">
+    <filter id="drop-shadow-filter-0" bx:preset="drop-shadow 1 0 2 5 1 #fff" color-interpolation-filters="sRGB" x="-50%" y="-50%" width="200%" height="200%">
       <title>Drop shadow</title>
-      <feGaussianBlur in="SourceAlpha" stdDeviation="20"/>
+      <feGaussianBlur in="SourceAlpha" stdDeviation="5"/>
       <feOffset dx="0" dy="2"/>
       <feComponentTransfer result="offsetblur">
         <feFuncA id="spread-ctrl" type="linear" slope="2"/>
@@ -22,7 +22,7 @@
       <feGaussianBlur in="SourceAlpha" stdDeviation="4"/>
       <feOffset dx="-3" dy="10"/>
       <feComponentTransfer result="offsetblur">
-        <feFuncA id="spread-ctrl" type="linear" slope="1.74"/>
+        <feFuncA id="spread-ctrl-2" type="linear" slope="1.74"/>
       </feComponentTransfer>
       <feFlood flood-color="#fff"/>
       <feComposite in2="offsetblur" operator="in"/>
