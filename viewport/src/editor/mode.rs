@@ -1,0 +1,86 @@
+use crate::blocks;
+use crate::heading_block::HeadingBlock;
+use crate::hr_block::HrBlock;
+use crate::text_block::TextBlock;
+use crate::text_widget::{Action, Motion};
+
+use super::{block_editor_id, RenderMode};
+
+impl super::EditorState {
+    /// returns the layout block ids belonging to the module anchored by the given block.
+    pub fn module_block_ids(&self, anchor: crate::selection::BlockId) -> Vec<crate::selection::BlockId> {
+        let Some(start) = self.layout.iter().position(|id| *id == anchor) else { return Vec::new() };
+        let anchor_block = match self.registry.get(&anchor) {
+            Some(b) => b,
+            None => return Vec::new(),
+        };
+        let any = anchor_block.as_any();
+        let is_module_anchor = any.is::<HeadingBlock>() || any.is::<HrBlock>();
+        if !is_module_anchor {
+            return vec![anchor];
+        }
+        let mut ids = vec![anchor];
+        for &next_id in &self.layout[start + 1..] {
+            let Some(block) = self.registry.get(&next_id) else { break };
+            let any = block.as_any();
+            if any.is::<HeadingBlock>() || any.is::<HrBlock>() {
+                break;
+            }
+            ids.push(next_id);
+        }
+        ids
+    }
+
+    pub fn enter_editor_mode(&mut self) {
+        if self.render_mode == RenderMode::Editor { return; }
+        self.push_undo_snapshot();
+        let full = self.full_text();
+        self.clear_blocks();
+        let lang = self.lang_str();
+        self.push_block(Box::new(TextBlock::new(blocks::next_id(), &full, 0, lang)));
+        self.recount_block_lines();
+        self.set_focused_block(0);
+        self.render_mode = RenderMode::Editor;
+        self.all_blocks_selected = false;
+        self.editing = None;
+        self.eval_results.clear();
+        self.computed_tables.clear();
+        self.computed_trees.clear();
+        self.computed_cells.clear();
+        self.content_mut().perform(Action::Move(Motion::DocumentStart));
+        self.content_mut().perform(Action::Select(Motion::DocumentEnd));
+        if let Some(tb) = self.text_block_at(0) {
+            self.pending_focus = Some(block_editor_id(tb.id));
+        }
+    }
+
+    /// switches back to live mode and reparses the buffer into blocks
+    pub fn exit_editor_mode(&mut self) {
+        if self.render_mode != RenderMode::Editor { return; }
+        let text = self.content().text();
+        let lang = self.lang_str();
+        self.replace_blocks(blocks::parse_blocks(&text, &lang));
+        self.recount_block_lines();
+        if self.focused_block >= self.block_count() {
+            self.set_focused_block(0);
+        }
+        self.render_mode = RenderMode::Live;
+        self.reparse();
+    }
+
+    /// switches to view mode
+    pub fn enter_view_mode(&mut self) {
+        if self.render_mode == RenderMode::View { return; }
+        if self.render_mode == RenderMode::Editor {
+            let text = self.content().text();
+            let lang = self.lang_str();
+            self.replace_blocks(blocks::parse_blocks(&text, &lang));
+            self.recount_block_lines();
+            if self.focused_block >= self.block_count() {
+                self.set_focused_block(0);
+            }
+            self.reparse();
+        }
+        self.render_mode = RenderMode::View;
+    }
+}

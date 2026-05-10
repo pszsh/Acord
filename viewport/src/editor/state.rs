@@ -1,0 +1,220 @@
+use std::collections::HashMap;
+use std::time::Instant;
+
+use iced_wgpu::core::keyboard::Modifiers;
+use iced_wgpu::core::widget::Id as WidgetId;
+use iced_wgpu::core::Point;
+use iced_widget::markdown;
+
+use crate::blocks::{self, BoxedBlock};
+use crate::table_block::TableBlock;
+use crate::text_widget;
+
+use super::types::{
+    ComputedImage, ComputedTable, ComputedTree, ContextMenuState, EditKind, FindState,
+    FreeNodeId, FreePlacement, ImageCacheEntry, InlinePressState, InlineResult, LayoutMode,
+    LineIndicator, MenuCategory, PromoteDragState, RenderMode, ResizeDragState, SettingsView,
+    ShellAction, UndoSnapshot,
+};
+
+pub struct EditorState {
+    pub registry: HashMap<crate::selection::BlockId, BoxedBlock>,
+    pub layout: Vec<crate::selection::BlockId>,
+    pub modules: Vec<crate::module::Module>,
+    pub focused_block: usize,
+    pub font_size: f32,
+    pub preview: bool,
+    pub render_mode: RenderMode,
+    pub parsed: Vec<markdown::Item>,
+    pub lang: Option<String>,
+    pub(super) scroll_offset: f32,
+    pub(super) eval_dirty: bool,
+    pub(super) last_edit: Instant,
+
+    pub(super) undo_stack: Vec<UndoSnapshot>,
+    pub(super) redo_stack: Vec<UndoSnapshot>,
+    pub(super) last_edit_kind: EditKind,
+    pub(super) last_edit_time: Instant,
+
+    pub find: FindState,
+    pub pending_focus: Option<WidgetId>,
+
+    pub(super) fallback_text: text_widget::Content,
+
+    /// live keyboard modifier state
+    pub mods: Modifiers,
+
+    pub(crate) selection: crate::selection::Selection,
+    /// the single path that keys are routed to
+    pub(crate) focus: Option<crate::selection::NodePath>,
+    /// path of the cell currently in text-input edit mode
+    #[allow(dead_code)]
+    pub(crate) editing: Option<crate::selection::NodePath>,
+    /// cmd+a escalation flag for whole-document selection
+    pub cmd_a_armed: bool,
+    /// whole-document selection mode flag
+    pub all_blocks_selected: bool,
+    /// latest cursor position in viewport coordinates
+    pub cursor_pos: Point,
+    /// pending pixel scroll delta forwarded to the document scrollable
+    pub pending_scroll: f32,
+    /// active context menu state, if any
+    pub context_menu: Option<ContextMenuState>,
+
+    pub eval_results: Vec<InlineResult>,
+    pub computed_tables: Vec<ComputedTable>,
+    pub computed_trees: Vec<ComputedTree>,
+    /// per-cell evaluated formula results, keyed by (block_id, col, row)
+    pub computed_cells: HashMap<(crate::selection::BlockId, u32, u32), acord_core::interp::Value>,
+
+    /// active long-press state for the result-copy gesture
+    pub inline_press: Option<InlinePressState>,
+
+    /// gutter line-indicator mode
+    pub line_indicator: LineIndicator,
+    /// whether the gutter line numbers cycle through the rainbow palette
+    pub gutter_rainbow: bool,
+
+    /// pending clipboard text, drained by the shell each frame
+    pub pending_clipboard: Option<String>,
+
+    pub computed_images: Vec<ComputedImage>,
+    pub image_cache: HashMap<String, ImageCacheEntry>,
+
+    /// previous global cursor line, used to detect line changes
+    pub(super) prev_cursor_line: usize,
+
+    pub menu_open: Option<MenuCategory>,
+    pub pending_shell_action: Option<ShellAction>,
+    pub settings_open: bool,
+    pub settings_view: SettingsView,
+
+    pub free_placements: HashMap<FreeNodeId, FreePlacement>,
+    pub frozen_doc_size: Option<(f32, f32)>,
+    pub viewport_size: (f32, f32),
+    pub promote_drag: Option<PromoteDragState>,
+    pub promote_snapshot_pushed: bool,
+    pub resize_drag: Option<ResizeDragState>,
+    pub active_free: Option<FreeNodeId>,
+    pub layout_mode: LayoutMode,
+    pub snapping: bool,
+}
+
+impl EditorState {
+    pub fn new() -> Self {
+        let sample = "# ";
+        let block_vec = blocks::parse_blocks(sample, "rust");
+        let (registry, layout) = Self::vec_to_registry(block_vec);
+        Self {
+            registry,
+            layout,
+            modules: Vec::new(),
+            focused_block: 0,
+            font_size: 14.0,
+            preview: false,
+            render_mode: RenderMode::Live,
+            parsed: Vec::new(),
+            lang: Some("rust".into()),
+            scroll_offset: 0.0,
+            eval_dirty: false,
+            last_edit: Instant::now(),
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            last_edit_kind: EditKind::Other,
+            last_edit_time: Instant::now(),
+            find: FindState::new(),
+            pending_focus: None,
+            fallback_text: text_widget::Content::with_text(""),
+            mods: Modifiers::default(),
+            selection: crate::selection::Selection::None,
+            focus: None,
+            editing: None,
+            cmd_a_armed: false,
+            all_blocks_selected: false,
+            cursor_pos: Point::ORIGIN,
+            context_menu: None,
+            pending_scroll: 0.0,
+            eval_results: Vec::new(),
+            computed_tables: Vec::new(),
+            computed_trees: Vec::new(),
+            computed_cells: HashMap::new(),
+            inline_press: None,
+            line_indicator: LineIndicator::On,
+            gutter_rainbow: true,
+            pending_clipboard: None,
+            computed_images: Vec::new(),
+            image_cache: HashMap::new(),
+            prev_cursor_line: 0,
+            menu_open: None,
+            pending_shell_action: None,
+            settings_open: false,
+            settings_view: SettingsView::default(),
+            free_placements: HashMap::new(),
+            frozen_doc_size: None,
+            viewport_size: (0.0, 0.0),
+            promote_drag: None,
+            promote_snapshot_pushed: false,
+            resize_drag: None,
+            active_free: None,
+            layout_mode: LayoutMode::Free,
+            snapping: false,
+        }
+    }
+
+    /// returns the queued shell action and clears it
+    pub fn take_pending_shell_action(&mut self) -> Option<ShellAction> {
+        self.pending_shell_action.take()
+    }
+
+    pub fn take_pending_focus(&mut self) -> Option<WidgetId> {
+        self.pending_focus.take()
+    }
+
+    /// drains the accumulated wheel-scroll delta
+    pub fn take_pending_scroll(&mut self) -> Option<f32> {
+        if self.pending_scroll.abs() < f32::EPSILON {
+            self.pending_scroll = 0.0;
+            return None;
+        }
+        let v = self.pending_scroll;
+        self.pending_scroll = 0.0;
+        Some(v)
+    }
+
+    pub fn set_lang_from_ext(&mut self, ext: &str) {
+        self.lang = super::lang_from_extension(ext);
+    }
+
+    pub(super) fn lang_str(&self) -> String {
+        self.lang.clone().unwrap_or_default()
+    }
+
+    /// returns the tab width in spaces
+    pub(super) fn tab_width(&self) -> usize {
+        4
+    }
+
+    pub(super) fn line_height(&self) -> f32 {
+        self.font_size * 1.3
+    }
+
+    /// returns true while an eval debounce is pending
+    pub fn has_pending_eval(&self) -> bool {
+        self.eval_dirty
+            || self.inline_press.as_ref().is_some_and(|s| !s.fired_long_press)
+            || self.layout.iter().any(|id| {
+                self.registry.get(id)
+                    .and_then(|b| b.as_any().downcast_ref::<TableBlock>())
+                    .is_some_and(|tb| tb.has_pending_hover())
+            })
+    }
+
+    /// walks the live blocks in document order.
+    pub fn iter_blocks(&self) -> impl Iterator<Item = &BoxedBlock> {
+        self.layout.iter().filter_map(move |id| self.registry.get(id))
+    }
+
+    pub fn get_clean_text(&self) -> String {
+        self.full_text()
+    }
+}

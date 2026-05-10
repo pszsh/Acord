@@ -1,0 +1,451 @@
+use std::collections::HashMap;
+use std::time::Instant;
+
+use iced_wgpu::core::text::Highlight;
+use iced_wgpu::core::{border, padding, Font, Point};
+use iced_widget::markdown;
+
+use crate::palette;
+use crate::table_block::TableMessage;
+use crate::text_widget;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenderMode {
+    /// blocks rendered, eval runs, tables interactive
+    Live,
+    /// raw markdown in one text_editor, no eval, no block splitting
+    Editor,
+    /// read-only rendered view
+    View,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayoutMode {
+    /// objects float on layers above zero with absolute coordinates
+    Free,
+    /// objects stay on layer 0 and reorder by drag
+    Relative,
+    /// objects sit at fixed positions and layer 0 wraps around the cutouts
+    Anchored,
+}
+
+/// gutter line-number and cursorline display mode
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineIndicator {
+    /// absolute line numbers with full-row cursorline band
+    On,
+    /// no line numbers and no cursorline band
+    Off,
+    /// vim-style relative line numbers with cursorline band
+    Vim,
+}
+
+impl LineIndicator {
+    pub fn from_str(s: &str) -> Self {
+        match s {
+            "off" => LineIndicator::Off,
+            "vim" => LineIndicator::Vim,
+            _ => LineIndicator::On,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub enum Message {
+    BlockAction(usize, text_widget::Action),
+    FocusBlock(usize),
+    EditorAction(text_widget::Action),
+    TogglePreview,
+    MarkdownLink(markdown::Uri),
+    InsertTable,
+    ToggleBold,
+    ToggleItalic,
+    ToggleStrike,
+    ToggleUnderline,
+    ToggleBlockquote,
+    /// wraps the selection in matching delimiters, or unwraps an existing pair
+    WrapWith(&'static str, &'static str),
+    /// inserts paired `[]` or `{}` and places the cursor between them
+    AutoPair(&'static str, &'static str),
+    /// incremental scope exit, then newline-sandwich placement
+    FixUp,
+    Evaluate,
+    /// evaluates every module in document order
+    EvalAll,
+    SmartEval,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
+    Undo,
+    Redo,
+    ToggleFind,
+    HideFind,
+    FindQueryChanged(String),
+    FindNext,
+    FindPrev,
+    ReplaceQueryChanged(String),
+    ReplaceOne,
+    ReplaceAll,
+    TableMsg(usize, TableMessage),
+    DeleteCurrentTable,
+    FocusedTableOp(TableMessage),
+    TableTab,
+    TableShiftTab,
+    TableEnter,
+    /// up arrow on a table's top row escapes upward
+    EscapeTableUp(usize),
+    /// down arrow on a table's last row escapes downward
+    EscapeTableDown(usize),
+    /// moves the focused cell up by one row, staying inside the same table
+    TableMoveUp,
+    /// moves the focused cell down by one row, staying inside the same table
+    TableMoveDown,
+    /// moves the focused cell left by one column
+    TableMoveLeft,
+    /// moves the focused cell right by one column
+    TableMoveRight,
+    /// backspace or delete on a selected (not editing) cell
+    ClearSelectedCell,
+    /// second cmd+a press escalates to whole-document selection
+    SelectAllBlocks,
+    /// backspace or delete while all blocks are selected
+    ClearAllBlocks,
+    /// cmd+backspace while all blocks are selected
+    DeleteAllBlocks,
+    /// right-click on a table cell
+    ShowContextMenu { block_idx: usize },
+    /// explicitly closes the context menu
+    HideContextMenu,
+    /// pushes a literal string into the clipboard out-channel
+    CopyLiteral(String),
+    /// copies the current table selection as TSV
+    CopyFocusedTableSelection,
+    /// escape from cell edit mode
+    ExitCellEdit,
+    /// replaces the selected cell with one character and enters edit mode
+    EnterCellEditWithChar(char),
+    /// tab key indents the current line
+    IndentTab,
+    OutdentTab,
+    SetRenderMode(RenderMode),
+    /// mouse pressed on an inline result, arms the long-press timer
+    InlineResultPress { block_id: crate::selection::BlockId, after_line: usize },
+    /// mouse released anywhere, cancels a pending long-press
+    InlineResultRelease,
+    /// double-click on an inline result
+    InlineResultDoubleClick { block_id: crate::selection::BlockId, after_line: usize },
+    /// mouse pressed on a heading or hr block, arms a free-layer drag.
+    BlockPromotePress(crate::selection::BlockId),
+    /// mouse pressed on an inline image, arms a free-layer drag.
+    ImagePromotePress { block_id: crate::selection::BlockId, after_line: usize, src: String },
+    /// mouse released after a block or image promote press.
+    PromoteRelease,
+    /// mouse pressed on a resize band of a free-layer object.
+    ResizePress { node_id: FreeNodeId, horiz: bool, vert: bool },
+    /// mouse released after a resize press.
+    ResizeRelease,
+    /// switches between free, relative, and anchored layout modes.
+    SetLayoutMode(LayoutMode),
+    /// toggles 0.25-line snap on drags and resizes.
+    ToggleSnapping,
+    ToggleMenu(MenuCategory),
+    CloseMenu,
+    Shell(ShellAction),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuCategory {
+    File,
+    Edit,
+    Render,
+    Mode,
+    View,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShellAction {
+    NewNote,
+    Open,
+    Save,
+    SaveAs,
+    Quit,
+    Settings,
+    ExportCrate,
+    Print,
+    ToggleBrowser,
+    SetThemeMode(String),
+    SetLineIndicator(String),
+    SetGutterRainbow(bool),
+    PickAutoSaveDir,
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub(super) const MENU_CATS: [(MenuCategory, &'static str); 5] = [
+    (MenuCategory::File,   "File"),
+    (MenuCategory::Edit,   "Edit"),
+    (MenuCategory::Render, "Render"),
+    (MenuCategory::Mode,   "Mode"),
+    (MenuCategory::View,   "View"),
+];
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub(super) fn cat_btn_width(label: &str, char_w: f32, pad_x: f32) -> f32 {
+    label.chars().count() as f32 * char_w + pad_x * 2.0
+}
+
+pub const RESULT_PREFIX: &str = "→ ";
+
+/// long-press and double-click state for inline eval results
+#[derive(Debug, Clone)]
+pub struct InlinePressState {
+    pub block_id: crate::selection::BlockId,
+    pub after_line: usize,
+    pub started_at: Instant,
+    pub fired_long_press: bool,
+}
+
+pub(super) const LONG_PRESS_MS: u128 = 300;
+
+pub const ERROR_PREFIX: &str = "⚠ ";
+
+pub(super) const EVAL_DEBOUNCE_MS: u128 = 300;
+
+/// anchor linking a computed item to a text block
+#[derive(Debug, Clone)]
+pub struct Anchor {
+    pub block_id: crate::selection::BlockId,
+    pub after_line: usize,
+}
+
+/// inline eval result text or error message
+#[derive(Debug, Clone)]
+pub struct InlineResult {
+    pub anchor: Anchor,
+    pub text: String,
+    pub is_error: bool,
+}
+
+impl InlineResult {
+    pub fn element_height(&self, line_h: f32) -> f32 { line_h }
+}
+
+/// computed table produced by `/=|` evaluation
+#[derive(Debug, Clone)]
+pub struct ComputedTable {
+    pub anchor: Anchor,
+    pub rows: Vec<Vec<String>>,
+    pub col_widths: Vec<f32>,
+}
+
+impl ComputedTable {
+    pub fn element_height(&self, line_h: f32) -> f32 {
+        let row_h = line_h + 4.0;
+        let outer_pad = 4.0 + 4.0;
+        self.rows.len().max(1) as f32 * row_h + outer_pad
+    }
+}
+
+/// computed tree produced by `/=\` evaluation
+#[derive(Debug, Clone)]
+pub struct ComputedTree {
+    pub anchor: Anchor,
+    pub data: serde_json::Value,
+}
+
+impl ComputedTree {
+    pub fn element_height(&self, font_size: f32) -> f32 {
+        crate::tree_block::element_height(&self.data, font_size)
+    }
+}
+
+/// embedded image referenced by `![alt](src)`
+#[derive(Debug, Clone)]
+pub struct ComputedImage {
+    pub anchor: Anchor,
+    pub src: String,
+    pub alt: String,
+    /// pre-computed display height, or a placeholder while loading
+    pub display_height: f32,
+}
+
+/// cached image data keyed by source path or URL
+pub struct ImageCacheEntry {
+    pub handle: iced_widget::image::Handle,
+    pub width: u32,
+    pub height: u32,
+}
+
+pub(super) const IMAGE_PLACEHOLDER_H: f32 = 24.0;
+pub(super) const IMAGE_MAX_H: f32 = 600.0;
+pub(super) const IMAGE_PADDING: f32 = 48.0;
+pub(super) const IMAGE_VPAD: f32 = 4.0;
+
+/// reference to a computed layer item for interleaved rendering
+pub(super) enum LayerItem<'a> {
+    Inline(&'a InlineResult),
+    Table(&'a ComputedTable),
+    Tree(&'a ComputedTree),
+    Image(&'a ComputedImage),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum FreeNodeId {
+    Block(crate::selection::BlockId),
+    Table(crate::selection::BlockId, usize),
+    Tree(crate::selection::BlockId, usize),
+    Image(crate::selection::BlockId, usize, String),
+}
+
+/// position and size of a free-layer object in editor-content coordinates.
+#[derive(Debug, Clone, Copy)]
+pub struct FreePlacement {
+    pub layer: u8,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+/// pending drag state for promoting a block onto a free layer.
+#[derive(Debug, Clone)]
+pub struct PromoteDragState {
+    pub node_id: FreeNodeId,
+    pub start_cursor: Point,
+    pub origin: (f32, f32),
+    pub size: (f32, f32),
+    pub layer: u8,
+    pub escalated: bool,
+    pub fallback_table_idx: Option<usize>,
+}
+
+/// pending drag state for resizing a free-layer object from an edge band.
+#[derive(Debug, Clone)]
+pub struct ResizeDragState {
+    pub node_id: FreeNodeId,
+    pub start_cursor: Point,
+    pub start_size: (f32, f32),
+    pub axes: (bool, bool),
+    pub snapshot_pushed: bool,
+}
+
+impl LayerItem<'_> {
+    pub(super) fn element_height(&self, line_h: f32, font_size: f32) -> f32 {
+        match self {
+            Self::Inline(r) => r.element_height(line_h),
+            Self::Table(t) => t.element_height(line_h),
+            Self::Tree(t) => t.element_height(font_size),
+            Self::Image(img) => img.display_height + IMAGE_VPAD * 2.0,
+        }
+    }
+}
+
+pub const FIND_INPUT_ID: &str = "find_input";
+pub const REPLACE_INPUT_ID: &str = "replace_input";
+/// stable widget id for the document scrollable
+pub const DOC_SCROLLABLE_ID: &str = "doc_scrollable";
+pub(super) const UNDO_MAX: usize = 200;
+pub(super) const COALESCE_MS: u128 = 500;
+
+pub(super) struct UndoSnapshot {
+    pub(super) text: String,
+    pub(super) cursor_line: usize,
+    pub(super) cursor_col: usize,
+    pub(super) free_placements: HashMap<FreeNodeId, FreePlacement>,
+    pub(super) frozen_doc_size: Option<(f32, f32)>,
+}
+
+#[derive(PartialEq, Eq, Clone, Copy)]
+pub(super) enum EditKind {
+    Insert,
+    Backspace,
+    Delete,
+    Enter,
+    Paste,
+    Other,
+}
+
+pub struct FindState {
+    pub visible: bool,
+    pub query: String,
+    pub replacement: String,
+    pub matches: Vec<(usize, usize)>,
+    pub current: usize,
+}
+
+impl FindState {
+    pub(super) fn new() -> Self {
+        Self {
+            visible: false,
+            query: String::new(),
+            replacement: String::new(),
+            matches: Vec::new(),
+            current: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SettingsView {
+    pub theme_mode: String,
+    pub line_indicator: String,
+    pub gutter_rainbow: bool,
+    pub auto_save_dir: String,
+}
+
+impl Default for SettingsView {
+    fn default() -> Self {
+        Self {
+            theme_mode: "auto".to_string(),
+            line_indicator: "on".to_string(),
+            gutter_rainbow: true,
+            auto_save_dir: String::new(),
+        }
+    }
+}
+
+/// per-eval table name to id bookkeeping
+pub struct TableIndex {
+    pub keys: HashMap<String, crate::selection::BlockId>,
+    pub canonical: HashMap<crate::selection::BlockId, String>,
+}
+
+pub(super) fn resolve_ref_key(
+    r: &acord_core::interp::FormulaRef,
+    table_index: &TableIndex,
+) -> Option<String> {
+    match &r.block {
+        Some(b) => {
+            let k = format!("{}::{}", b.to_lowercase(), r.table.to_lowercase());
+            if table_index.keys.contains_key(&k) { Some(k) } else { None }
+        }
+        None => {
+            let bare = r.table.to_lowercase();
+            if table_index.keys.contains_key(&bare) { Some(bare) } else { None }
+        }
+    }
+}
+
+/// on-screen context menu state anchored at viewport coordinates
+#[derive(Debug, Clone)]
+pub struct ContextMenuState {
+    pub block_idx: usize,
+    pub x: f32,
+    pub y: f32,
+}
+
+pub(super) fn md_style() -> markdown::Style {
+    let p = palette::current();
+    markdown::Style {
+        font: Font::default(),
+        inline_code_highlight: Highlight {
+            background: p.surface0.into(),
+            border: border::rounded(4),
+        },
+        inline_code_padding: padding::left(2).right(2),
+        inline_code_color: p.green,
+        inline_code_font: Font::MONOSPACE,
+        code_block_font: Font::MONOSPACE,
+        link_color: p.blue,
+    }
+}

@@ -1,0 +1,206 @@
+use std::collections::HashMap;
+
+use crate::blocks::BoxedBlock;
+use crate::table_block::TableBlock;
+use crate::text_block::TextBlock;
+use crate::text_widget::{self, Cursor, Position};
+
+impl super::EditorState {
+    pub(super) fn vec_to_registry(blocks: Vec<BoxedBlock>) -> (HashMap<crate::selection::BlockId, BoxedBlock>, Vec<crate::selection::BlockId>) {
+        let mut registry = HashMap::with_capacity(blocks.len());
+        let mut layout = Vec::with_capacity(blocks.len());
+        for block in blocks {
+            let id = block.id();
+            layout.push(id);
+            registry.insert(id, block);
+        }
+        (registry, layout)
+    }
+
+    pub(super) fn registry_to_vec(&mut self) -> Vec<BoxedBlock> {
+        self.layout.iter().filter_map(|id| self.registry.remove(id)).collect()
+    }
+
+    pub(super) fn replace_blocks(&mut self, blocks: Vec<BoxedBlock>) {
+        self.registry.clear();
+        self.layout.clear();
+        for block in blocks {
+            let id = block.id();
+            self.layout.push(id);
+            self.registry.insert(id, block);
+        }
+    }
+
+    pub(super) fn block_at(&self, idx: usize) -> Option<&BoxedBlock> {
+        self.layout.get(idx).and_then(|id| self.registry.get(id))
+    }
+
+    pub(super) fn block_at_mut(&mut self, idx: usize) -> Option<&mut BoxedBlock> {
+        self.layout.get(idx).copied().and_then(move |id| self.registry.get_mut(&id))
+    }
+
+    pub(super) fn insert_block(&mut self, idx: usize, block: BoxedBlock) {
+        let id = block.id();
+        self.layout.insert(idx, id);
+        self.registry.insert(id, block);
+    }
+
+    pub(super) fn remove_block(&mut self, idx: usize) -> Option<BoxedBlock> {
+        if idx < self.layout.len() {
+            let id = self.layout.remove(idx);
+            self.registry.remove(&id)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn push_block(&mut self, block: BoxedBlock) {
+        let id = block.id();
+        self.layout.push(id);
+        self.registry.insert(id, block);
+    }
+
+    pub(super) fn clear_blocks(&mut self) {
+        self.layout.clear();
+        self.registry.clear();
+    }
+
+    pub(super) fn block_count(&self) -> usize {
+        self.layout.len()
+    }
+
+    pub(super) fn recount_block_lines(&mut self) {
+        let mut line = 0;
+        for &id in &self.layout {
+            if let Some(block) = self.registry.get_mut(&id) {
+                block.set_start_line(line);
+                line += block.line_count();
+            }
+        }
+    }
+
+    pub(super) fn clear_layers_for_blocks(&mut self, ids: &[crate::selection::BlockId]) {
+        self.eval_results.retain(|r| !ids.contains(&r.anchor.block_id));
+        self.computed_tables.retain(|t| !ids.contains(&t.anchor.block_id));
+        self.computed_trees.retain(|t| !ids.contains(&t.anchor.block_id));
+    }
+
+    pub(super) fn block_index_at_line(&self, global_line: usize) -> Option<usize> {
+        for (i, &id) in self.layout.iter().enumerate() {
+            if let Some(block) = self.registry.get(&id) {
+                let start = block.start_line();
+                let end = start + block.line_count();
+                if global_line >= start && global_line < end {
+                    return Some(i);
+                }
+            }
+        }
+        None
+    }
+
+    pub(super) fn text_block_at(&self, idx: usize) -> Option<&TextBlock> {
+        self.block_at(idx).and_then(|b| b.as_any().downcast_ref::<TextBlock>())
+    }
+
+    pub(super) fn text_block_at_mut(&mut self, idx: usize) -> Option<&mut TextBlock> {
+        self.block_at_mut(idx)
+            .and_then(|b| b.as_any_mut().downcast_mut::<TextBlock>())
+    }
+
+    pub(super) fn table_block_at(&self, idx: usize) -> Option<&TableBlock> {
+        self.block_at(idx).and_then(|b| b.as_any().downcast_ref::<TableBlock>())
+    }
+
+    pub(super) fn table_block_at_mut(&mut self, idx: usize) -> Option<&mut TableBlock> {
+        self.block_at_mut(idx)
+            .and_then(|b| b.as_any_mut().downcast_mut::<TableBlock>())
+    }
+
+    /// returns the layout index of a block id, if any.
+    pub(super) fn index_of_block_id(&self, bid: crate::selection::BlockId) -> Option<usize> {
+        self.layout.iter().position(|&id| id == bid)
+    }
+
+    pub(super) fn first_text_block_index(&self) -> Option<usize> {
+        self.layout.iter().enumerate().find_map(|(i, id)| {
+            self.registry.get(id).and_then(|b| {
+                if b.as_any().is::<TextBlock>() { Some(i) } else { None }
+            })
+        })
+    }
+
+    fn merge_text_pair(first: &str, second: &str) -> String {
+        if first.is_empty() {
+            second.to_string()
+        } else if second.is_empty() {
+            first.to_string()
+        } else {
+            format!("{}\n{}", first, second)
+        }
+    }
+
+    pub(super) fn merge_with_previous(&mut self, idx: usize) -> bool {
+        if idx == 0 {
+            return false;
+        }
+        let prev_idx = idx - 1;
+        if !self.text_block_at(prev_idx).is_some() {
+            self.remove_block(prev_idx);
+            let new_focus = prev_idx.min(self.block_count().saturating_sub(1));
+            self.set_focused_block(new_focus);
+            self.recount_block_lines();
+            return true;
+        }
+        let prev_text = self
+            .text_block_at(prev_idx)
+            .map(|tb| tb.content.text())
+            .unwrap_or_default();
+        let cur_text = self
+            .text_block_at(idx)
+            .map(|tb| tb.content.text())
+            .unwrap_or_default();
+        let merged = Self::merge_text_pair(&prev_text, &cur_text);
+        let prev_line_count = self
+            .text_block_at(prev_idx)
+            .map(|tb| tb.content.line_count())
+            .unwrap_or(1);
+        if let Some(tb) = self.text_block_at_mut(prev_idx) {
+            tb.content = text_widget::Content::with_text(&merged);
+        }
+        self.remove_block(idx);
+        self.set_focused_block(prev_idx);
+        self.safe_move_to(Cursor {
+            position: Position { line: prev_line_count.saturating_sub(1), column: 0 },
+            selection: None,
+        });
+        self.recount_block_lines();
+        true
+    }
+
+    pub(super) fn merge_with_next(&mut self, idx: usize) -> bool {
+        let next_idx = idx + 1;
+        if next_idx >= self.block_count() {
+            return false;
+        }
+        if !self.text_block_at(next_idx).is_some() {
+            self.remove_block(next_idx);
+            self.recount_block_lines();
+            return true;
+        }
+        let cur_text = self
+            .text_block_at(idx)
+            .map(|tb| tb.content.text())
+            .unwrap_or_default();
+        let next_text = self
+            .text_block_at(next_idx)
+            .map(|tb| tb.content.text())
+            .unwrap_or_default();
+        let merged = Self::merge_text_pair(&cur_text, &next_text);
+        if let Some(tb) = self.text_block_at_mut(idx) {
+            tb.content = text_widget::Content::with_text(&merged);
+        }
+        self.remove_block(next_idx);
+        self.recount_block_lines();
+        true
+    }
+}
