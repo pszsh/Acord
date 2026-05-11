@@ -152,6 +152,14 @@ pub enum Message {
     ToggleMenu(MenuCategory),
     CloseMenu,
     Shell(ShellAction),
+    /// turns the minimap on/off entirely.
+    ToggleMinimap(bool),
+    /// toggles between hover-only fade and always-on visibility.
+    ToggleMinimapHoverOnly(bool),
+    /// pointer entered or left the minimap region.
+    MinimapHover(bool),
+    /// click on the minimap, value is the y-fraction in 0.0..1.0.
+    MinimapJump(f32),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

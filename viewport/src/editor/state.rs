@@ -74,6 +74,14 @@ pub struct EditorState {
     pub line_indicator: LineIndicator,
     /// whether the gutter line numbers cycle through the rainbow palette
     pub gutter_rainbow: bool,
+    /// minimap on/off master switch
+    pub minimap_enabled: bool,
+    /// minimap fades in only on hover (and only when no mouse button is held)
+    pub minimap_hover_only: bool,
+    /// last frame any pointer button was held — suppresses the hover reveal
+    pub minimap_drag_suppress: bool,
+    /// pointer is currently inside the minimap region
+    pub minimap_hovered: bool,
 
     /// pending clipboard text, drained by the shell each frame
     pub pending_clipboard: Option<String>,
@@ -141,6 +149,10 @@ impl EditorState {
             inline_press: None,
             line_indicator: LineIndicator::On,
             gutter_rainbow: true,
+            minimap_enabled: true,
+            minimap_hover_only: true,
+            minimap_drag_suppress: false,
+            minimap_hovered: false,
             pending_clipboard: None,
             computed_images: Vec::new(),
             image_cache: HashMap::new(),

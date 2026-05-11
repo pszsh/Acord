@@ -398,6 +398,14 @@ impl super::EditorState {
         !tb.selection.is_empty() || tb.spillover.is_some()
     }
 
+    /// jumps the focused text block's internal scroll to the given fraction (0.0..1.0).
+    pub(super) fn jump_to_fraction(&mut self, frac: f32) {
+        let frac = frac.clamp(0.0, 1.0);
+        let line_count = self.content().line_count().max(1);
+        let target = ((line_count as f32 * frac) as usize).min(line_count.saturating_sub(1));
+        self.content_mut().jump_to_line(target);
+    }
+
     /// builds the clipboard payload from the focused table
     pub(super) fn copy_focused_table_selection(&self) -> Option<String> {
         let block = self.block_at(self.focused_block)?;

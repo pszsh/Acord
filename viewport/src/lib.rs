@@ -42,6 +42,7 @@ pub mod export;
 pub mod handle;
 pub mod heading_block;
 pub mod hr_block;
+pub mod minimap;
 pub mod module;
 pub mod oklab;
 pub mod palette;

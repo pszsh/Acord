@@ -935,6 +935,18 @@ impl super::EditorState {
             Message::ToggleSnapping => {
                 self.snapping = !self.snapping;
             }
+            Message::ToggleMinimap(on) => {
+                self.minimap_enabled = on;
+            }
+            Message::ToggleMinimapHoverOnly(on) => {
+                self.minimap_hover_only = on;
+            }
+            Message::MinimapHover(over) => {
+                self.minimap_hovered = over;
+            }
+            Message::MinimapJump(frac) => {
+                self.jump_to_fraction(frac);
+            }
         }
     }
 }

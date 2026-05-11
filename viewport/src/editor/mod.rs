@@ -361,11 +361,18 @@ impl EditorState {
             inner
         };
 
-        let with_ctx: Element<'_, Message, Theme, iced_wgpu::Renderer> =
-            if let Some(menu_state) = &self.context_menu {
-                iced_widget::stack![inner, self.context_menu_view(menu_state)].into()
+        let with_minimap: Element<'_, Message, Theme, iced_wgpu::Renderer> =
+            if let Some(overlay) = self.minimap_overlay() {
+                iced_widget::stack![inner, overlay].into()
             } else {
                 inner
+            };
+
+        let with_ctx: Element<'_, Message, Theme, iced_wgpu::Renderer> =
+            if let Some(menu_state) = &self.context_menu {
+                iced_widget::stack![with_minimap, self.context_menu_view(menu_state)].into()
+            } else {
+                with_minimap
             };
 
         if let Some(popup) = self.spillover_view() {
@@ -373,6 +380,46 @@ impl EditorState {
         } else {
             with_ctx
         }
+    }
+
+    /// builds the right-edge minimap as a hover-aware overlay.
+    fn minimap_overlay(&self) -> Option<Element<'_, Message, Theme, iced_wgpu::Renderer>> {
+        if !self.minimap_enabled { return None; }
+        if self.render_mode != RenderMode::Editor { return None; }
+
+        let text = self.full_text();
+        if text.is_empty() { return None; }
+
+        let lines = crate::minimap::classify_text(&text);
+        if lines.is_empty() { return None; }
+
+        let scroll = self.content().scroll_line();
+        let line_h = self.line_height().max(1.0);
+        let visible_lines = (self.viewport_size.1 / line_h).max(1.0) as usize;
+
+        let suppressed = self.minimap_hover_only && !self.minimap_hovered;
+
+        let data = crate::minimap::MinimapData {
+            lines,
+            viewport_first: scroll,
+            viewport_last: scroll.saturating_add(visible_lines),
+            hovered: self.minimap_hovered,
+            suppressed,
+        };
+
+        let strip_w = self.font_size * 6.0;
+        let canvas = crate::minimap::minimap(data, strip_w, Message::MinimapJump);
+
+        let hover_zone = iced_widget::mouse_area(canvas)
+            .on_enter(Message::MinimapHover(true))
+            .on_exit(Message::MinimapHover(false));
+
+        let aligned = iced_widget::container(hover_zone)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(iced_wgpu::core::alignment::Horizontal::Right);
+
+        Some(aligned.into())
     }
 
     /// renders the spillover popup of the first table that has one open

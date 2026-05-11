@@ -881,6 +881,20 @@ impl Content {
     pub fn is_empty(&self) -> bool {
         self.0.borrow().editor.is_empty()
     }
+
+    /// returns cosmic-text's current top-of-viewport scroll line.
+    pub fn scroll_line(&self) -> usize {
+        self.0.borrow().editor.buffer().scroll().line
+    }
+
+    /// scrolls cosmic-text so the given logical line lands at viewport top.
+    pub fn jump_to_line(&mut self, target: usize) {
+        let current = self.scroll_line() as i32;
+        let delta = target as i32 - current;
+        if delta != 0 {
+            self.perform(Action::Scroll { lines: delta });
+        }
+    }
 }
 
 impl Clone for Content {
@@ -1498,7 +1512,7 @@ where
         _defaults: &renderer::Style,
         layout: Layout<'_>,
         _cursor: mouse::Cursor,
-        _viewport: &Rectangle,
+        viewport: &Rectangle,
     ) {
         let bounds = layout.bounds();
 
@@ -1603,22 +1617,46 @@ where
             let highlighter_borrow = state.highlighter.borrow();
             let highlighter_any: &dyn std::any::Any = &*highlighter_borrow;
             let syntax_highlighter = highlighter_any.downcast_ref::<crate::syntax::SyntaxHighlighter>();
-            {
-                let mut paras = state.retained_paragraphs.borrow_mut();
-                paras.clear();
-                let metrics = state.line_metrics.borrow();
-                for i in 0..line_count {
-                    let line_text = buffer.lines[i].text();
-                    let attrs_list = buffer.lines[i].attrs_list();
+
+            let p = crate::palette::current();
+            let font_size_px: f32 = f32::from(text_size);
+            let metrics = state.line_metrics.borrow();
+            let mut paras = state.retained_paragraphs.borrow_mut();
+            paras.clear();
+
+            // viewport-y bounds in screen space — anything outside is clipped
+            // away by the renderer, so skip the shape + paragraph build.
+            let view_top = viewport.y;
+            let view_bot = viewport.y + viewport.height;
+
+            for line_i in 0..line_count {
+                let m = match metrics.get(line_i) {
+                    Some(m) => m,
+                    None => continue,
+                };
+                // Pre-scroll lines carry visual_rows == 0 (cosmic hasn't
+                // shaped them, layout_opt returns None) — skip so we don't
+                // pile unshaped paragraphs at the same y.
+                if m.visual_rows == 0 {
+                    continue;
+                }
+                let y = text_bounds.y + m.widget_y;
+                let row_h = m.visual_rows as f32 * line_h;
+
+                let visible = y + row_h > view_top && y < view_bot;
+
+                if visible {
+                    let line_text = buffer.lines[line_i].text();
+                    let attrs_list = buffer.lines[line_i].attrs_list();
                     let glyphs: Vec<cosmic_text::LayoutGlyph> =
-                        buffer.lines[i].layout_opt()
+                        buffer.lines[line_i].layout_opt()
                             .map(|layouts| layouts.iter().flat_map(|l| l.glyphs.iter().cloned()).collect())
                             .unwrap_or_default();
-                    let marker_ranges = if active_cursor_line == Some(i) {
+                    let marker_ranges = if active_cursor_line == Some(line_i) {
                         Vec::new()
                     } else {
                         syntax_highlighter
-                            .map(|h| h.line_marker_ranges(i, line_text))
+                            .map(|h| h.line_marker_ranges(line_i, line_text))
                             .unwrap_or_default()
                     };
                     let spans = build_color_spans(
@@ -1626,13 +1664,12 @@ where
                         &glyphs,
                         attrs_list,
                         font,
-                        f32::from(text_size),
+                        font_size_px,
                         &marker_ranges,
                     );
-                    let visual_rows = metrics.get(i).map(|m| m.visual_rows).unwrap_or(1).max(1);
                     paras.push(iced_graphics::text::Paragraph::with_spans(Text {
                         content: spans.as_slice(),
-                        bounds: Size::new(text_bounds.width, visual_rows as f32 * line_h),
+                        bounds: Size::new(text_bounds.width, m.visual_rows as f32 * line_h),
                         size: text_size,
                         line_height: self.line_height,
                         font,
@@ -1641,62 +1678,40 @@ where
                         shaping: text::Shaping::Advanced,
                         wrapping: self.wrapping,
                     }));
-                }
-            }
 
-            let p = crate::palette::current();
-            let font_size_px: f32 = f32::from(text_size);
-            let paras = state.retained_paragraphs.borrow();
-            let metrics = state.line_metrics.borrow();
-            for line_i in 0..line_count {
-                // Pull line position from the Vec layout published.
-                let m = match metrics.get(line_i) {
-                    Some(m) => m,
-                    None => continue,
-                };
-                // Pre-scroll lines carry visual_rows == 0 (cosmic hasn't
-                // shaped them, layout_opt returns None) — skip them so
-                // we don't draw unshaped paragraphs piled at the same y.
-                if m.visual_rows == 0 {
-                    continue;
-                }
-                let y = text_bounds.y + m.widget_y;
-                let row_h = m.visual_rows as f32 * line_h;
+                    if self.is_focused_block
+                        && self.cursor_line == Some(line_i)
+                        && self.line_indicator != crate::editor::LineIndicator::Off
+                    {
+                        let band = Color { a: 0.06, ..p.text };
+                        renderer.fill_quad(
+                            renderer::Quad {
+                                bounds: Rectangle::new(
+                                    Point::new(bounds.x, y),
+                                    Size::new(bounds.width, row_h),
+                                ),
+                                border: Border::default(),
+                                ..renderer::Quad::default()
+                            },
+                            Background::Color(band),
+                        );
+                    }
 
-                // Cursorline tint — full editor width (incl. gutter),
-                // covers all visual rows of the wrapped logical line.
-                if self.is_focused_block
-                    && self.cursor_line == Some(line_i)
-                    && self.line_indicator != crate::editor::LineIndicator::Off
-                {
-                    let band = Color { a: 0.06, ..p.text };
-                    renderer.fill_quad(
-                        renderer::Quad {
-                            bounds: Rectangle::new(
-                                Point::new(bounds.x, y),
-                                Size::new(bounds.width, row_h),
-                            ),
-                            border: Border::default(),
-                            ..renderer::Quad::default()
-                        },
-                        Background::Color(band),
+                    if self.show_gutter {
+                        self.draw_gutter_line(renderer, line_i, bounds, y, line_h, gw, &p, font_size_px);
+                    }
+
+                    renderer.fill_paragraph(
+                        paras.last().unwrap(),
+                        Point::new(text_bounds.x, y),
+                        style.value,
+                        text_bounds,
                     );
                 }
 
-                // Gutter — line decor stripe + line number, in the strip
-                // between bounds.x and text_bounds.x.
-                if self.show_gutter {
-                    self.draw_gutter_line(renderer, line_i, bounds, y, line_h, gw, &p, font_size_px);
-                }
-
-                renderer.fill_paragraph(
-                    &paras[line_i],
-                    Point::new(text_bounds.x, y),
-                    style.value,
-                    text_bounds,
-                );
-
-                // After this line, draw any anchored children
+                // children are advanced regardless of visibility so they stay
+                // associated with the correct line; the child's own draw will
+                // be culled by the renderer when off-screen.
                 while child_idx < self.anchored_children.len()
                     && self.anchored_children[child_idx].after_line == line_i
                 {
@@ -1708,14 +1723,13 @@ where
                             _defaults,
                             children_layouts[child_idx],
                             _cursor,
-                            _viewport,
+                            viewport,
                         );
                     }
                     child_idx += 1;
                 }
             }
 
-            // Draw remaining children after last text line
             while child_idx < self.anchored_children.len() {
                 if child_idx < children_layouts.len() {
                     self.anchored_children[child_idx].element.as_widget().draw(
@@ -1725,7 +1739,7 @@ where
                         _defaults,
                         children_layouts[child_idx],
                         _cursor,
-                        _viewport,
+                        viewport,
                     );
                 }
                 child_idx += 1;
