@@ -1,9 +1,4 @@
-//! Document parsing and block-list utilities.
-//!
-//! Owns the markdown -> `Vec<BoxedBlock>` parser plus the round-trip helpers
-//! (serialize, recount lines, locate by line). Every block kind lives in its
-//! own module behind the `Block` trait; this file deals with document-wide
-//! concerns only.
+//! markdown to block-list parser and document-wide utilities.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -22,7 +17,7 @@ pub fn next_id() -> u64 {
     NEXT_BLOCK_ID.fetch_add(1, Ordering::Relaxed)
 }
 
-/// Split text into lines, preserving trailing empty lines that `str::lines()` drops.
+/// splits text into lines, preserving trailing empty lines.
 fn split_lines(text: &str) -> Vec<&str> {
     let mut lines: Vec<&str> = text.lines().collect();
     if text.ends_with('\n') {
@@ -231,11 +226,7 @@ pub fn parse_blocks(text: &str, lang: &str) -> Vec<BoxedBlock> {
     blocks
 }
 
-/// Incremental reparse: compare existing block kinds + spans to the new
-/// classification, reuse boxed instances where the slot matches, rebuild the
-/// rest. Preserves cursor state for unchanged text blocks because the
-/// `text_editor::Content` instance is moved (not recreated) when both the
-/// kind tag and the line span match.
+/// reparses blocks incrementally, reusing existing instances at matching slots.
 pub fn reparse_incremental(old_blocks: &mut Vec<BoxedBlock>, text: &str, lang: &str) {
     let lines: Vec<&str> = if text.is_empty() {
         Vec::new()
@@ -255,12 +246,7 @@ pub fn reparse_incremental(old_blocks: &mut Vec<BoxedBlock>, text: &str, lang: &
         .collect();
 
     if old_descriptors == new_descriptors {
-        // Same structure: update text content in place for text blocks; for
-        // non-text kinds, rebuild from the span only when the serialized form
-        // actually changed — preserves heading/table/tree internal state on
-        // typical edits while still picking up content swaps (e.g. opening
-        // a note whose first heading lives at the same line as the previous
-        // note's heading).
+        // same structure: update text in place, rebuild non-text only on content change
         for (block, span) in old_blocks.iter_mut().zip(spans.iter()) {
             block.set_start_line(span.start);
             let block_text = lines[span.start..span.end].join("\n");
@@ -278,9 +264,7 @@ pub fn reparse_incremental(old_blocks: &mut Vec<BoxedBlock>, text: &str, lang: &
         return;
     }
 
-    // Structure changed: rebuild, reusing blocks at matching positions. Match
-    // is by (kind_tag, start_line); the boxed instance is `mem::replace`'d so
-    // any preserved state (text editor cursor, table focus, drag) survives.
+    // structure changed: rebuild, reusing blocks at matching (kind_tag, start_line) positions
     let placeholder = || -> BoxedBlock {
         Box::new(TextBlock::new(0, "", 0, String::new()))
     };
@@ -328,8 +312,7 @@ fn span_kind_tag(kind: SpanKind) -> &'static str {
     }
 }
 
-/// Serialize blocks back to document text. Eval-result tables and trees are
-/// skipped — they're regenerated from source on every load.
+/// serializes blocks back to document text, skipping eval-result tables and trees.
 pub fn serialize_blocks(blocks: &[BoxedBlock]) -> String {
     let mut parts = Vec::new();
     for block in blocks {
@@ -341,8 +324,7 @@ pub fn serialize_blocks(blocks: &[BoxedBlock]) -> String {
             continue;
         }
         let md = block.to_md();
-        // For text blocks, push even empty strings — they preserve the empty
-        // line gap between adjacent non-text blocks.
+        // empty text blocks preserve line gaps between adjacent non-text blocks
         if tag == "text" || !md.is_empty() {
             parts.push(md);
         }
@@ -350,7 +332,7 @@ pub fn serialize_blocks(blocks: &[BoxedBlock]) -> String {
     parts.join("\n")
 }
 
-/// Update document-relative start_line on every block based on its line_count.
+/// recalculates document-relative start_line on every block.
 pub fn recount_lines(blocks: &mut [BoxedBlock]) {
     let mut line = 0;
     for block in blocks.iter_mut() {
@@ -359,7 +341,7 @@ pub fn recount_lines(blocks: &mut [BoxedBlock]) {
     }
 }
 
-/// Find the block index containing a given global line number.
+/// finds the block index containing a given global line number.
 pub fn block_at_line(blocks: &[BoxedBlock], global_line: usize) -> Option<usize> {
     for (i, block) in blocks.iter().enumerate() {
         let start = block.start_line();

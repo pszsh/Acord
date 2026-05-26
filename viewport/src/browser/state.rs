@@ -15,7 +15,7 @@ pub struct BrowserState {
     pub scale: f32,
     pub renaming: Option<PathBuf>,
     pub rename_text: String,
-    /// holds the next path the host shell should open; drained each frame.
+    /// next path the host shell should open, drained each frame.
     pub pending_open: Option<PathBuf>,
     pub context_menu: Option<ContextMenu>,
     pub drag: Option<DragState>,
@@ -31,7 +31,7 @@ pub struct DragState {
     pub items: Vec<PathBuf>,
     pub start: Point,
     pub current: Point,
-    /// false until the cursor has moved past DRAG_THRESHOLD_PX from start.
+    /// set once the cursor moves past DRAG_THRESHOLD_PX from start.
     pub active: bool,
     pub hover: Option<DragHover>,
 }
@@ -51,7 +51,7 @@ impl DragState {
 #[derive(Debug, Clone)]
 pub struct ContextMenu {
     pub anchor: Point,
-    /// None when the right-click landed between cards.
+    /// absent for right-clicks between cards.
     pub target: Option<ContextTarget>,
 }
 
@@ -138,8 +138,7 @@ impl BrowserState {
                 let plain_press = !mods.command() && !mods.shift();
                 let already_selected = self.selected.contains(&path) && self.selected.len() >= 1;
                 if plain_press && already_selected && self.renaming.is_none() {
-                    // Path is already part of the selection; arm a drag instead
-                    // of collapsing the selection to just this one card.
+                    // arm a drag rather than collapsing a multi-selection.
                     let items: Vec<PathBuf> = self.selected.iter().cloned().collect();
                     self.drag = Some(DragState {
                         items,
@@ -348,7 +347,7 @@ impl BrowserState {
         self.selected.contains(&item.path)
     }
 
-    /// True when `item` is part of an active (cursor moved past threshold) drag.
+    /// active-drag membership check for the given item.
     pub fn is_dragging(&self, item: &BrowserItem) -> bool {
         match self.drag.as_ref() {
             Some(d) if d.active => d.items.iter().any(|p| p == &item.path),
@@ -356,8 +355,7 @@ impl BrowserState {
         }
     }
 
-    /// True when `item` is the currently hovered drop target during an active drag,
-    /// and dropping there would actually do something (target isn't part of the drag).
+    /// valid drop-target check for the given item during an active drag.
     pub fn is_drop_target(&self, item: &BrowserItem) -> bool {
         match self.drag.as_ref() {
             Some(d) if d.active => match &d.hover {
@@ -372,7 +370,7 @@ impl BrowserState {
         item.kind == BrowserItemKind::File
     }
 
-    /// True when a context menu was opened on an item that's part of the live selection.
+    /// context menu target overlaps the live selection.
     pub fn context_acts_on_selection(&self) -> bool {
         match self.context_menu.as_ref().and_then(|m| m.target.as_ref()) {
             Some(t) => self.selected.contains(&t.item_path),

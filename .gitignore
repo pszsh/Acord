@@ -1,4 +1,7 @@
 .DS_Store
 target/
 build/
+*.xcodeproj
+*.xcassets
+*.pbxproj
 dist/

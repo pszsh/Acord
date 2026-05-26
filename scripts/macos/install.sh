@@ -14,7 +14,7 @@ DEST="/Applications/Acord.app"
 
 bash "$ROOT/scripts/macos/build.sh"
 
-# Kill running instance before replacing.
+# kill running instance
 pkill -f "Acord.app/Contents/MacOS/Acord" 2>/dev/null || true
 sleep 0.5
 

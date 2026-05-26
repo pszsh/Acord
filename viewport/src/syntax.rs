@@ -12,12 +12,10 @@ use crate::palette;
 pub const EVAL_RESULT_KIND: u8 = 24;
 pub const EVAL_ERROR_KIND: u8 = 25;
 
-// --- Cordial (eval-line) tokens. Start at 50 to leave room above the
-// markdown range. A single hand-rolled scanner (`highlight_cordial`) dispatches
-// on these so every Cordial visual element — the `/=` sigil, the `@` ref
-// prefix, `::`, table/block names, cell addresses, keywords, builtins,
-// numbers, strings, comments — gets its own color.
+// cordial token IDs, starting at 50 above the markdown range.
 const COR_EVAL_SIGIL: u8 = 50;
+const COR_EVAL_TABLE_SUFFIX: u8 = 68;
+const COR_EVAL_TREE_SUFFIX: u8 = 69;
 const COR_AT_SIGIL: u8 = 51;
 const COR_COLON_COLON: u8 = 52;
 const COR_REF_COLON: u8 = 53;
@@ -33,18 +31,12 @@ const COR_OPERATOR: u8 = 62;
 const COR_BRACKET: u8 = 63;
 const COR_TYPE_ANN: u8 = 64;
 
-// Per-identifier rainbow. Each user-introduced name (let, fn, params, for var,
-// math-form fn def) gets one of eight palette slots, picked with a stride
-// that avoids adjacent colors landing on consecutive identifiers. Subsequent
-// references resolve to the same slot so the name reads the same color
-// throughout the document.
+// per-identifier rainbow: 8 palette slots, hop-of-3 stride to separate adjacent names.
 const USER_IDENT_BASE: u8 = 70;
 pub const USER_IDENT_PALETTE_SIZE: u8 = 8;
 pub const USER_IDENT_HOP: u32 = 3;
 
-/// The 8-slot rainbow shared by user-identifier highlighting and the gutter
-/// line-number rainbow. Same hop-of-3 walk through the same palette so the
-/// two systems read as one design.
+/// maps an index into the 8-slot rainbow palette via hop-of-3 stride.
 pub fn rainbow_color(idx: u32) -> Color {
     let slot = ((idx * USER_IDENT_HOP) % USER_IDENT_PALETTE_SIZE as u32) as u8;
     highlight_color(USER_IDENT_BASE + slot)
@@ -70,11 +62,7 @@ const MD_TASK_OPEN: u8 = 42;
 const MD_TASK_DONE: u8 = 43;
 const MD_BOLD_ITALIC: u8 = 44;
 
-/// The monospace family used for the editor body and every inline highlight
-/// span. Naming the family explicitly (rather than `Family::Monospace`) forces
-/// cosmic-text / fontdb to resolve real Bold, Italic and BoldItalic faces,
-/// which the generic monospace fallback does not reliably do on macOS because
-/// cosmic-text hardcodes its default monospace family to "Noto Sans Mono".
+/// named monospace family, forcing fontdb to resolve real Bold/Italic faces per platform.
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub const EDITOR_FONT: Font = Font::with_name("Menlo");
 #[cfg(target_os = "windows")]
@@ -86,6 +74,8 @@ pub const EDITOR_FONT: Font = Font::with_name("DejaVu Sans Mono");
 pub struct SyntaxSettings {
     pub lang: String,
     pub source: String,
+    /// doc-wide user-ident to rainbow-slot map, computed across all text blocks.
+    pub user_idents: HashMap<String, u8>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -111,54 +101,62 @@ pub struct SyntaxHighlighter {
     current_line: usize,
     line_decors: Vec<LineDecor>,
     user_idents: HashMap<String, u8>,
-    /// per-line tree-sitter spans for fenced code body lines, by absolute line index.
+    /// per-line tree-sitter spans for fenced code body lines, keyed by absolute line index.
     code_block_spans: HashMap<usize, Vec<(Range<usize>, SyntaxHighlight)>>,
+    /// line count at last full rebuild, drives incremental skip.
+    prev_line_count: usize,
 }
 
 impl SyntaxHighlighter {
     fn rebuild(&mut self, source: &str) {
-        self.spans = highlight_source(source, &self.lang);
+        let new_line_count = source.split('\n').count();
+        let structure_changed = new_line_count != self.prev_line_count;
+
         self.line_offsets.clear();
         let mut offset = 0;
         for line in source.split('\n') {
             self.line_offsets.push(offset);
             offset += line.len() + 1;
         }
-        let classified = classify_document(source);
-        self.line_kinds = classified.into_iter().map(|cl| cl.kind).collect();
 
-        self.line_decors.clear();
-        let mut in_fence = false;
-        for (i, raw_line) in source.split('\n').enumerate() {
-            let is_md = i < self.line_kinds.len() && self.line_kinds[i] == LineKind::Markdown;
-            if is_md {
-                let trimmed = raw_line.trim_start();
-                if trimmed.starts_with("```") {
-                    in_fence = !in_fence;
-                    self.line_decors.push(LineDecor::FenceMarker);
-                } else if in_fence {
-                    self.line_decors.push(LineDecor::CodeBlock);
-                } else if is_horizontal_rule(trimmed) {
-                    self.line_decors.push(LineDecor::HorizontalRule);
-                } else if trimmed.starts_with("> ") || trimmed == ">" {
-                    self.line_decors.push(LineDecor::Blockquote);
+        if structure_changed {
+            self.spans = highlight_source(source, &self.lang);
+            let classified = classify_document(source);
+            self.line_kinds = classified.into_iter().map(|cl| cl.kind).collect();
+
+            self.line_decors.clear();
+            let mut in_fence = false;
+            for (i, raw_line) in source.split('\n').enumerate() {
+                let is_md = i < self.line_kinds.len() && self.line_kinds[i] == LineKind::Markdown;
+                if is_md {
+                    let trimmed = raw_line.trim_start();
+                    if trimmed.starts_with("```") {
+                        in_fence = !in_fence;
+                        self.line_decors.push(LineDecor::FenceMarker);
+                    } else if in_fence {
+                        self.line_decors.push(LineDecor::CodeBlock);
+                    } else if is_horizontal_rule(trimmed) {
+                        self.line_decors.push(LineDecor::HorizontalRule);
+                    } else if trimmed.starts_with("> ") || trimmed == ">" {
+                        self.line_decors.push(LineDecor::Blockquote);
+                    } else {
+                        self.line_decors.push(LineDecor::None);
+                    }
                 } else {
+                    if in_fence { in_fence = false; }
                     self.line_decors.push(LineDecor::None);
                 }
-            } else {
-                if in_fence { in_fence = false; }
-                self.line_decors.push(LineDecor::None);
             }
+
+            self.scan_fenced_code_blocks(source);
+            self.prev_line_count = new_line_count;
         }
 
         self.in_fenced_code = false;
         self.current_line = 0;
-
-        self.scan_user_idents(source);
-        self.scan_fenced_code_blocks(source);
     }
 
-    /// runs each language-tagged fenced block through tree-sitter and stashes per-line spans.
+    /// highlights language-tagged fenced blocks via tree-sitter, stashing per-line spans.
     fn scan_fenced_code_blocks(&mut self, source: &str) {
         self.code_block_spans.clear();
         let lines: Vec<&str> = source.split('\n').collect();
@@ -233,86 +231,8 @@ impl SyntaxHighlighter {
         }
     }
 
-    /// Walk the source, find every identifier introduction site (let, fn,
-    /// for, math-form fn def, params), and assign each unique name a slot
-    /// in the user-ident rainbow. Subsequent references in `highlight_cordial`
-    /// look the name up here.
-    fn scan_user_idents(&mut self, source: &str) {
-        self.user_idents.clear();
-        let mut next_slot: u32 = 0;
 
-        for line in source.split('\n') {
-            let trimmed = line.trim_start();
-            let bytes = trimmed.as_bytes();
-
-            // `let IDENT...`
-            if let Some(rest) = trimmed.strip_prefix("let ") {
-                let mut i = 0;
-                let rb = rest.as_bytes();
-                while i < rb.len() && rb[i] == b' ' { i += 1; }
-                let name_start = i;
-                while i < rb.len() && (rb[i].is_ascii_alphanumeric() || rb[i] == b'_') { i += 1; }
-                if i > name_start {
-                    assign_user_ident(&mut self.user_idents, &mut next_slot, &rest[name_start..i]);
-                }
-                while i < rb.len() && rb[i] == b' ' { i += 1; }
-                if i < rb.len() && rb[i] == b'(' {
-                    extract_paren_idents(&rest[i + 1..], &mut self.user_idents, &mut next_slot);
-                }
-                continue;
-            }
-
-            // `fn IDENT(...)`
-            if let Some(rest) = trimmed.strip_prefix("fn ") {
-                let mut i = 0;
-                let rb = rest.as_bytes();
-                while i < rb.len() && rb[i] == b' ' { i += 1; }
-                let name_start = i;
-                while i < rb.len() && (rb[i].is_ascii_alphanumeric() || rb[i] == b'_') { i += 1; }
-                if i > name_start {
-                    assign_user_ident(&mut self.user_idents, &mut next_slot, &rest[name_start..i]);
-                }
-                while i < rb.len() && rb[i] == b' ' { i += 1; }
-                if i < rb.len() && rb[i] == b'(' {
-                    extract_paren_idents(&rest[i + 1..], &mut self.user_idents, &mut next_slot);
-                }
-                continue;
-            }
-
-            // `for IDENT in ...`
-            if let Some(rest) = trimmed.strip_prefix("for ") {
-                let rb = rest.as_bytes();
-                let mut i = 0;
-                while i < rb.len() && rb[i] == b' ' { i += 1; }
-                let name_start = i;
-                while i < rb.len() && (rb[i].is_ascii_alphanumeric() || rb[i] == b'_') { i += 1; }
-                if i > name_start {
-                    assign_user_ident(&mut self.user_idents, &mut next_slot, &rest[name_start..i]);
-                }
-                continue;
-            }
-
-            // `IDENT(...) = ...` math-form fn def, OR `IDENT = ...` assignment
-            let mut i = 0;
-            let name_start = i;
-            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') { i += 1; }
-            if i > name_start {
-                let name = &trimmed[name_start..i];
-                let mut j = i;
-                while j < bytes.len() && bytes[j] == b' ' { j += 1; }
-                if j < bytes.len() {
-                    if bytes[j] == b'(' {
-                        assign_user_ident(&mut self.user_idents, &mut next_slot, name);
-                        extract_paren_idents(&trimmed[j + 1..], &mut self.user_idents, &mut next_slot);
-                    } else if bytes[j] == b'=' && (j + 1 >= bytes.len() || bytes[j + 1] != b'=') {
-                        assign_user_ident(&mut self.user_idents, &mut next_slot, name);
-                    }
-                }
-            }
-        }
-    }
-
-    /// byte ranges of inline format markers on a non-fenced markdown line, empty otherwise.
+    /// byte ranges of inline format markers on a non-fenced markdown line.
     pub fn line_marker_ranges(&self, line_idx: usize, line_text: &str) -> Vec<Range<usize>> {
         if line_idx >= self.line_kinds.len() {
             return Vec::new();
@@ -401,10 +321,80 @@ impl SyntaxHighlighter {
     }
 }
 
-/// Scan a Cordial line (or an eval line) and emit per-token highlight
-/// spans. Idempotent, single-pass; each branch either consumes a whole
-/// token or advances one byte. Unknown bytes get no highlight (they fall
-/// through to the editor's default text color).
+/// assigns each introduced identifier (let, fn, for, params) a rainbow slot at doc scope.
+pub fn scan_user_idents_in(source: &str) -> HashMap<String, u8> {
+    let mut map: HashMap<String, u8> = HashMap::new();
+    let mut next_slot: u32 = 0;
+
+    for line in source.split('\n') {
+        let trimmed = line.trim_start();
+        let bytes = trimmed.as_bytes();
+
+        if let Some(rest) = trimmed.strip_prefix("let ") {
+            let mut i = 0;
+            let rb = rest.as_bytes();
+            while i < rb.len() && rb[i] == b' ' { i += 1; }
+            let name_start = i;
+            while i < rb.len() && (rb[i].is_ascii_alphanumeric() || rb[i] == b'_') { i += 1; }
+            if i > name_start {
+                assign_user_ident(&mut map, &mut next_slot, &rest[name_start..i]);
+            }
+            while i < rb.len() && rb[i] == b' ' { i += 1; }
+            if i < rb.len() && rb[i] == b'(' {
+                extract_paren_idents(&rest[i + 1..], &mut map, &mut next_slot);
+            }
+            continue;
+        }
+
+        if let Some(rest) = trimmed.strip_prefix("fn ") {
+            let mut i = 0;
+            let rb = rest.as_bytes();
+            while i < rb.len() && rb[i] == b' ' { i += 1; }
+            let name_start = i;
+            while i < rb.len() && (rb[i].is_ascii_alphanumeric() || rb[i] == b'_') { i += 1; }
+            if i > name_start {
+                assign_user_ident(&mut map, &mut next_slot, &rest[name_start..i]);
+            }
+            while i < rb.len() && rb[i] == b' ' { i += 1; }
+            if i < rb.len() && rb[i] == b'(' {
+                extract_paren_idents(&rest[i + 1..], &mut map, &mut next_slot);
+            }
+            continue;
+        }
+
+        if let Some(rest) = trimmed.strip_prefix("for ") {
+            let rb = rest.as_bytes();
+            let mut i = 0;
+            while i < rb.len() && rb[i] == b' ' { i += 1; }
+            let name_start = i;
+            while i < rb.len() && (rb[i].is_ascii_alphanumeric() || rb[i] == b'_') { i += 1; }
+            if i > name_start {
+                assign_user_ident(&mut map, &mut next_slot, &rest[name_start..i]);
+            }
+            continue;
+        }
+
+        let mut i = 0;
+        let name_start = i;
+        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') { i += 1; }
+        if i > name_start {
+            let name = &trimmed[name_start..i];
+            let mut j = i;
+            while j < bytes.len() && bytes[j] == b' ' { j += 1; }
+            if j < bytes.len() {
+                if bytes[j] == b'(' {
+                    assign_user_ident(&mut map, &mut next_slot, name);
+                    extract_paren_idents(&trimmed[j + 1..], &mut map, &mut next_slot);
+                } else if bytes[j] == b'=' && (j + 1 >= bytes.len() || bytes[j + 1] != b'=') {
+                    assign_user_ident(&mut map, &mut next_slot, name);
+                }
+            }
+        }
+    }
+
+    map
+}
+
 fn assign_user_ident(map: &mut HashMap<String, u8>, slot: &mut u32, name: &str) {
     if name.is_empty()
         || is_cordial_keyword(name)
@@ -432,8 +422,7 @@ fn extract_paren_idents(s: &str, map: &mut HashMap<String, u8>, slot: &mut u32) 
             b'(' => { depth += 1; i += 1; }
             b')' => { depth -= 1; i += 1; }
             b':' => {
-                // Skip the type identifier that follows; type names belong
-                // to the type-annotation color, not the user-ident rainbow.
+                // skip type identifier following the colon.
                 i += 1;
                 while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') { i += 1; }
                 while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') { i += 1; }
@@ -454,36 +443,40 @@ fn highlight_cordial(line: &str, user_idents: &HashMap<String, u8>) -> Vec<(Rang
     let mut spans: Vec<(Range<usize>, SyntaxHighlight)> = Vec::new();
     let mut i = 0;
 
-    // Opening `/=`, `/=|`, `/=\` sigil (with optional leading whitespace).
+    // /= sigil green, | table suffix yellow, \ tree suffix red.
     let leading = line.len() - line.trim_start().len();
     if leading + 2 <= len && &bytes[leading..leading + 2] == b"/=" {
-        let sigil_end = if leading + 3 <= len
-            && (bytes[leading + 2] == b'|' || bytes[leading + 2] == b'\\')
-        {
-            leading + 3
-        } else {
-            leading + 2
-        };
-        spans.push((leading..sigil_end, SyntaxHighlight { kind: COR_EVAL_SIGIL }));
-        i = sigil_end;
+        spans.push((leading..leading + 2, SyntaxHighlight { kind: COR_EVAL_SIGIL }));
+        i = leading + 2;
+        if i < len {
+            let suffix_kind = match bytes[i] {
+                b'|' => Some(COR_EVAL_TABLE_SUFFIX),
+                b'\\' => Some(COR_EVAL_TREE_SUFFIX),
+                _ => None,
+            };
+            if let Some(kind) = suffix_kind {
+                spans.push((i..i + 1, SyntaxHighlight { kind }));
+                i += 1;
+            }
+        }
     }
 
     while i < len {
         let c = bytes[i];
 
-        // Whitespace: skip.
+        // whitespace
         if c == b' ' || c == b'\t' || c == b'\r' {
             i += 1;
             continue;
         }
 
-        // Line comment: `// …` — rest of line.
+        // line comment
         if c == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
             spans.push((i..len, SyntaxHighlight { kind: COR_COMMENT }));
             break;
         }
 
-        // String literal.
+        // string literal
         if c == b'"' {
             let start = i;
             i += 1;
@@ -495,15 +488,13 @@ fn highlight_cordial(line: &str, user_idents: &HashMap<String, u8>) -> Vec<(Rang
             continue;
         }
 
-        // `@` cell reference: @[Block::]Table[:A1[:B4]] or @T[A1:B4].
+        // @ cell reference
         if c == b'@' {
             spans.push((i..i + 1, SyntaxHighlight { kind: COR_AT_SIGIL }));
             i += 1;
-            // First ident.
             let n1_start = i;
             while i < len && is_ident_byte(bytes[i]) { i += 1; }
             let n1_end = i;
-            // Is it a block qualifier? Look for `::` after.
             if i + 1 < len && bytes[i] == b':' && bytes[i + 1] == b':' {
                 if n1_end > n1_start {
                     spans.push((n1_start..n1_end, SyntaxHighlight { kind: COR_BLOCK_NAME }));
@@ -518,7 +509,6 @@ fn highlight_cordial(line: &str, user_idents: &HashMap<String, u8>) -> Vec<(Rang
             } else if n1_end > n1_start {
                 spans.push((n1_start..n1_end, SyntaxHighlight { kind: COR_TABLE_NAME }));
             }
-            // Optional `:A1` or `:A1:B2` cell/range target.
             if i < len && bytes[i] == b':' {
                 spans.push((i..i + 1, SyntaxHighlight { kind: COR_REF_COLON }));
                 i += 1;
@@ -529,7 +519,6 @@ fn highlight_cordial(line: &str, user_idents: &HashMap<String, u8>) -> Vec<(Rang
                     i = consume_cell_addr(bytes, i, &mut spans);
                 }
             } else if i < len && bytes[i] == b'[' {
-                // Bracket range: `[A1:B2]`.
                 spans.push((i..i + 1, SyntaxHighlight { kind: COR_BRACKET }));
                 i += 1;
                 i = consume_cell_addr(bytes, i, &mut spans);
@@ -546,10 +535,7 @@ fn highlight_cordial(line: &str, user_idents: &HashMap<String, u8>) -> Vec<(Rang
             continue;
         }
 
-        // Numeric literal (integer or decimal, with optional leading `-`
-        // in operator-valid position — keep it simple: only recognise as
-        // a number when we're right after an operator or at the start of
-        // whitespace, otherwise leave `-` to the operator scanner).
+        // numeric literal
         if c.is_ascii_digit()
             || (c == b'.' && i + 1 < len && bytes[i + 1].is_ascii_digit())
         {
@@ -561,7 +547,7 @@ fn highlight_cordial(line: &str, user_idents: &HashMap<String, u8>) -> Vec<(Rang
             continue;
         }
 
-        // Identifier → keyword / builtin / type-annotation / user-rainbow.
+        // identifier: keyword / builtin / type-annotation / user-rainbow
         if is_ident_byte(c) && !c.is_ascii_digit() {
             let start = i;
             while i < len && is_ident_byte(bytes[i]) { i += 1; }
@@ -578,28 +564,28 @@ fn highlight_cordial(line: &str, user_idents: &HashMap<String, u8>) -> Vec<(Rang
             continue;
         }
 
-        // `::` as a namespace separator outside of a ref (e.g. `use mod::item`).
+        // :: namespace separator
         if c == b':' && i + 1 < len && bytes[i + 1] == b':' {
             spans.push((i..i + 2, SyntaxHighlight { kind: COR_COLON_COLON }));
             i += 2;
             continue;
         }
 
-        // Plain `:` — likely a type annotation colon in `let x: T = …`.
+        // plain colon (type annotation)
         if c == b':' {
             spans.push((i..i + 1, SyntaxHighlight { kind: COR_REF_COLON }));
             i += 1;
             continue;
         }
 
-        // Bracket / brace / paren — separate color from operators.
+        // brackets / parens / commas
         if matches!(c, b'(' | b')' | b'{' | b'}' | b'[' | b']' | b',') {
             spans.push((i..i + 1, SyntaxHighlight { kind: COR_BRACKET }));
             i += 1;
             continue;
         }
 
-        // Operator run: consume a contiguous block of operator bytes.
+        // operator run
         if is_operator_byte(c) {
             let start = i;
             while i < len && is_operator_byte(bytes[i]) { i += 1; }
@@ -622,9 +608,6 @@ fn consume_cell_addr(
     while i < bytes.len() && bytes[i].is_ascii_alphabetic() { i += 1; }
     let letters_end = i;
     while i < bytes.len() && bytes[i].is_ascii_digit() { i += 1; }
-    // Only tag as a cell address when we matched BOTH letters AND digits —
-    // otherwise we're looking at a bare identifier or a digit run that
-    // some other branch should have handled.
     if i > start && letters_end > start && i > letters_end {
         spans.push((start..i, SyntaxHighlight { kind: COR_CELL_ADDR }));
     }
@@ -643,9 +626,6 @@ fn is_operator_byte(b: u8) -> bool {
 fn is_cordial_keyword(w: &str) -> bool {
     matches!(w, "let" | "fn" | "if" | "else" | "while" | "for" | "in"
         | "return" | "use" | "is" | "true" | "false" | "and" | "or" | "not"
-        // Function-inversion DSL — two forms:
-        //   programmer:  let lfreq = solve!(l, f0)   // or `solve!(l from f0)`
-        //   math:        let lfreq(freq, c) = l where f0(l, c) = freq
         | "solve" | "where" | "from")
 }
 
@@ -656,6 +636,15 @@ fn is_cordial_builtin(w: &str) -> bool {
         | "sqrt" | "abs" | "floor" | "ceil" | "round" | "ln" | "log"
         // collections
         | "len" | "range" | "push"
+        // higher-order
+        | "map" | "each" | "fold" | "reduce" | "all" | "any"
+        | "filter" | "find" | "take_while" | "skip_while" | "inspect" | "tap"
+        | "take" | "skip" | "drop" | "chunk" | "window"
+        | "zip" | "flatten" | "flat_map"
+        | "sort" | "sort_by" | "distinct" | "unique"
+        | "delta" | "scan"
+        // ring module (gated by `use ring`)
+        | "ring" | "iter" | "peek" | "history"
         // aggregates
         | "sum" | "avg" | "min" | "max" | "count" | "std_devp" | "std_devs"
         // constants
@@ -667,9 +656,6 @@ fn is_cordial_type_annotation(w: &str) -> bool {
     matches!(w, "int" | "float" | "bool" | "str" | "number" | "array" | "vec")
 }
 
-/// Did the scanner just emit a `:` span? Used so a type name following a
-/// `:` picks up the type-annotation color only in the `let x: T = …` shape,
-/// never when it happens to sit elsewhere on the line.
 fn last_token_is_colon(spans: &[(Range<usize>, SyntaxHighlight)]) -> bool {
     matches!(spans.last(), Some((_, h)) if h.kind == COR_REF_COLON)
 }
@@ -737,16 +723,8 @@ fn parse_inline(text: &str, base: usize) -> Vec<(Range<usize>, SyntaxHighlight)>
             continue;
         }
 
-        // cosmic-text's partial reshape (called by iced's text_editor after
-        // add_span) drops the new run's attrs on the FIRST glyph of the new
-        // attribute run, so `*hello*` would render with "h" plain and "ello"
-        // italic. Workaround: emit the bold/italic span covering the opening
-        // marker bytes too — the marker becomes the "lost first glyph" and
-        // the first letter of the inner text gets the style. The marker span
-        // pushed first is overridden by the bold/italic span that follows
-        // because cosmic-text uses the LAST add_span to win on overlap.
-        // Markers (`*`, `**`, `***`) end up italic/bold themselves, which is
-        // imperceptible at typical font sizes.
+        // workaround: extend bold/italic spans to cover opening markers,
+        // counteracting cosmic-text's partial reshape glyph-attr drop.
 
         if i + 2 < len && bytes[i] == b'*' && bytes[i + 1] == b'*' && bytes[i + 2] == b'*' {
             if let Some(end) = find_triple_star(bytes, i + 3) {
@@ -774,7 +752,6 @@ fn parse_inline(text: &str, base: usize) -> Vec<(Range<usize>, SyntaxHighlight)>
                             let kind = if h.kind == MD_ITALIC { MD_BOLD_ITALIC } else { h.kind };
                             spans.push((r, SyntaxHighlight { kind }));
                         }
-                        // Extend bold over closing marker for visual consistency.
                         spans.push((base + end..base + end + 2, SyntaxHighlight { kind: MD_BOLD }));
                     }
                 }
@@ -924,8 +901,9 @@ impl highlighter::Highlighter for SyntaxHighlighter {
             in_fenced_code: false,
             current_line: 0,
             line_decors: Vec::new(),
-            user_idents: HashMap::new(),
+            user_idents: settings.user_idents.clone(),
             code_block_spans: HashMap::new(),
+            prev_line_count: 0,
         };
         h.rebuild(&settings.source);
         h
@@ -933,6 +911,7 @@ impl highlighter::Highlighter for SyntaxHighlighter {
 
     fn update(&mut self, new_settings: &Self::Settings) {
         self.lang = new_settings.lang.clone();
+        self.user_idents = new_settings.user_idents.clone();
         self.rebuild(&new_settings.source);
     }
 
@@ -955,7 +934,19 @@ impl highlighter::Highlighter for SyntaxHighlighter {
             return vec![(0..line.len(), SyntaxHighlight { kind: EVAL_ERROR_KIND })].into_iter();
         }
 
-        let is_markdown = ln < self.line_kinds.len()
+        // pure-code mode bypasses cordial and markdown classifiers.
+        let is_pure_code = !self.lang.is_empty();
+
+        if !is_pure_code
+            && ln < self.line_kinds.len()
+            && matches!(self.line_kinds[ln], LineKind::Cordial | LineKind::Eval | LineKind::Comment)
+        {
+            if self.in_fenced_code { self.in_fenced_code = false; }
+            return highlight_cordial(line, &self.user_idents).into_iter();
+        }
+
+        let is_markdown = !is_pure_code
+            && ln < self.line_kinds.len()
             && self.line_kinds[ln] == LineKind::Markdown;
 
         if is_markdown {
@@ -971,23 +962,9 @@ impl highlighter::Highlighter for SyntaxHighlighter {
                 return vec![(0..line.len(), SyntaxHighlight { kind: MD_CODE_BLOCK })].into_iter();
             }
 
-            // Markdown lines always return md_spans, even when empty —
-            // falling through to the code path would let plain prose pick up
-            // Rust keyword highlighting on words like "let", "type", "return".
             return self.highlight_markdown(line).into_iter();
         } else if self.in_fenced_code {
             self.in_fenced_code = false;
-        }
-
-        // Non-markdown lines are Cordial / Eval / Comment — hand-rolled
-        // Cordial scanner, not the generic tree-sitter path (which uses
-        // the configured `lang`, wrong for Cordial). Each token gets its
-        // own color: `/=`, `@`, `::`, table / block names, cell addresses,
-        // keywords, builtins, numbers, strings, comments.
-        if ln < self.line_kinds.len()
-            && matches!(self.line_kinds[ln], LineKind::Cordial | LineKind::Eval | LineKind::Comment)
-        {
-            return highlight_cordial(line, &self.user_idents).into_iter();
         }
 
         if ln >= self.line_offsets.len() {
@@ -1062,7 +1039,9 @@ pub fn highlight_color(kind: u8) -> Color {
         23 => p.text,
         24 => p.green,
         25 => p.maroon,
-        COR_EVAL_SIGIL => p.teal,
+        COR_EVAL_SIGIL => p.green,
+        COR_EVAL_TABLE_SUFFIX => p.yellow,
+        COR_EVAL_TREE_SUFFIX => p.red,
         COR_AT_SIGIL => p.mauve,
         COR_COLON_COLON => p.flamingo,
         COR_REF_COLON => p.flamingo,
@@ -1101,8 +1080,6 @@ pub fn highlight_color(kind: u8) -> Color {
 }
 
 pub fn highlight_font(kind: u8) -> Option<Font> {
-    // Spans inherit the named family from EDITOR_FONT so fontdb can pick up
-    // the real Bold, Italic and BoldItalic faces of the system monospace.
     match kind {
         MD_HEADING_MARKER => Some(Font { weight: Weight::Bold, ..EDITOR_FONT }),
         MD_H1 => Some(Font { weight: Weight::Black, ..EDITOR_FONT }),
@@ -1121,7 +1098,7 @@ pub fn highlight_font(kind: u8) -> Option<Font> {
     }
 }
 
-/// maps a fenced-code label to a tree-sitter language id, recursing on the trailing extension for dotted labels.
+/// maps a fenced-code label to a tree-sitter language id.
 fn canonical_code_lang(label: &str) -> Option<String> {
     let label = label.trim().to_ascii_lowercase();
     if label.is_empty() {

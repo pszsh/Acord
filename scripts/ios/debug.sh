@@ -1,9 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Builds debug, installs to the chosen target, and launches with stdio attached
-# so Swift print() AND Rust eprintln!() (via captureStderr in AcordApp) stream
-# straight into this terminal.
+# debug build + install + launch with stdio attached
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 source "$ROOT/scripts/_build-dirs.sh"

@@ -21,7 +21,7 @@ pub struct MinimapLine {
     pub kind: LineKind,
 }
 
-/// classifies a single source line for minimap colouring.
+/// classifies a single source line by minimap colour category.
 pub fn classify(line: &str) -> MinimapLine {
     let trimmed = line.trim_start();
     let kind = if trimmed.is_empty() {

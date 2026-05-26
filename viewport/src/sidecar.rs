@@ -1,43 +1,4 @@
-//! Embedded sidecar archive.
-//!
-//! Markdown is the floor — `.md` files stay readable in vim and on GitHub —
-//! but Numbers-class table features (positional metadata, per-cell formatting,
-//! formulas, references) don't fit in markdown.
-//!
-//! Acord stores rich metadata in the SAME `.md` file as a base64-encoded zip
-//! wrapped in an HTML comment appended to the end of the document:
-//!
-//! ```text
-//! ...the user's markdown content...
-//!
-//! <!-- acord-archive
-//! UEsDBBQAAAAIA...base64...AAAA
-//! -->
-//! ```
-//!
-//! Why this shape:
-//! - HTML comments are valid markdown — every renderer (GitHub, Bear, Obsidian)
-//!   treats them as invisible. Vim shows them as a single comment block, not
-//!   as binary garbage.
-//! - Base64 stays text-clean — no `\0` bytes, vim won't flag the file as
-//!   binary, `git diff` is still legible (modulo a wide line at the bottom).
-//! - The zip's central directory makes it trivial to add more entries later
-//!   (per-block scratch state, formula caches, embedded images) without
-//!   changing the framing.
-//!
-//! Per-table linking is positional: the Nth non-eval table in document layout
-//! order is sidecar key "N". No proprietary tags appear in the markdown body.
-//! Identity is runtime state derived from the document, never written to disk.
-//!
-//! The archive is structured like a Rust crate — each block is a submodule
-//! file under `src/`, and `config.toml` holds display-only metadata (col
-//! widths, row heights, cell styles). Save direction only: the markdown is
-//! always the source of truth; the archive is regenerated fresh on every save.
-//! On load, only `config.toml` is read for display metadata. If missing or
-//! malformed, start fresh — next save overwrites.
-//!
-//! Eval result tables are explicitly NOT persisted. Only the source `/= expr`
-//! line goes into markdown; the result table re-renders fresh on load.
+//! Embedded sidecar archive: rich table metadata stored as a zip inside the .md file.
 
 use std::collections::HashMap;
 use std::io::{Cursor, Read, Write};
@@ -48,26 +9,17 @@ use serde::{Deserialize, Serialize};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
-/// Sentinel that opens the embedded archive comment. Anything from this string
-/// to the matching `-->` is the archive payload (base64-encoded zip).
 const ARCHIVE_OPEN: &str = "<!-- acord-archive";
 const ARCHIVE_CLOSE: &str = "-->";
 
-/// Root-level display metadata file inside the zip. Holds col widths, row
-/// heights, cell styles, formulas — things that don't affect evaluation.
 const CONFIG_ENTRY: &str = "config.toml";
-/// Directory inside the zip holding one `.cord` file per block. Each file
-/// contains TOML front-matter + source, structured like a crate submodule.
 const SRC_DIR: &str = "src/";
 
-/// Top-level schema of a `<file>.acord.toml` companion. Versioned so we can
-/// migrate later as the Numbers-class table feature set grows.
+/// top-level versioned schema of the sidecar config.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Sidecar {
-    /// Schema version. Bump on incompatible changes.
     #[serde(default = "default_version")]
     pub version: u32,
-    /// Table metadata indexed by `[#id]` markers in the markdown.
     #[serde(default)]
     pub tables: HashMap<String, TableSidecar>,
 }
@@ -78,20 +30,12 @@ fn default_version() -> u32 {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct TableSidecar {
-    /// Per-column widths in pixels. Same length as the table's column count
-    /// (or shorter; missing entries fall back to the editor's default width).
     #[serde(default)]
     pub col_widths: Vec<f32>,
-    /// Sparse per-row explicit heights. Keys are row indices serialized as
-    /// strings (TOML's native key type); convert with `parse::<usize>()` at
-    /// the boundary. A table with a few resized rows doesn't carry the
-    /// default for every other row.
     #[serde(default)]
     pub row_heights: HashMap<String, f32>,
-    /// Per-cell metadata indexed by spreadsheet-style address ("A1", "D2", ...).
     #[serde(default)]
     pub cells: HashMap<String, CellSidecar>,
-    /// Cell formulas indexed by spreadsheet address.
     #[serde(default)]
     pub formulas: HashMap<String, String>,
 }
@@ -108,9 +52,7 @@ pub struct CellSidecar {
     pub align: Option<String>,
 }
 
-/// Reads sidecar TOML. Returns `Default` on parse error so a corrupt sidecar
-/// never blocks opening a markdown file — the user just loses the rich metadata
-/// until they re-save.
+/// reads sidecar TOML, defaulting on parse error.
 pub struct SidecarReader {
     inner: Sidecar,
 }
@@ -130,10 +72,7 @@ impl SidecarReader {
     }
 }
 
-/// Accumulates sidecar entries during a save pass. Each block's `to_md` writes
-/// its side-channel state into the writer; after the pass, `flush` produces the
-/// TOML text to write to disk (or `None` if there's nothing to write — empty
-/// sidecars should be deleted from disk to avoid littering).
+/// accumulates sidecar entries during a save pass, flushing to TOML or None.
 pub struct SidecarWriter {
     inner: Sidecar,
 }
@@ -152,7 +91,7 @@ impl SidecarWriter {
         self.inner.tables.insert(id, data);
     }
 
-    /// Returns the serialized TOML, or `None` if the sidecar has no entries.
+    /// serializes to TOML, or None when empty.
     pub fn flush(self) -> Option<String> {
         if self.inner.tables.is_empty() {
             return None;
@@ -171,19 +110,13 @@ impl Default for SidecarWriter {
 // Embedded archive: split markdown text into (body, optional sidecar)
 // ----------------------------------------------------------------------------
 
-/// Result of pulling an archive out of an `.md` file. `markdown` is the user
-/// content with the archive comment stripped; `sidecar` is the parsed config
-/// (or `None` if the file had no archive).
+/// markdown body with the archive comment stripped, plus parsed sidecar config.
 pub struct LoadedDoc {
     pub markdown: String,
     pub sidecar: Option<Sidecar>,
 }
 
-/// Pull an embedded archive out of a markdown file. If the file has no
-/// `<!-- acord-archive ... -->` comment, returns the text unchanged with
-/// `sidecar = None`. Failure modes (truncated comment, bad base64, malformed
-/// zip, malformed TOML) all degrade gracefully to "no sidecar" — the user
-/// never loses access to their markdown content because of corrupted metadata.
+/// extracts an embedded archive comment, degrading gracefully on any failure.
 pub fn extract_archive(text: &str) -> LoadedDoc {
     let Some(open_idx) = text.rfind(ARCHIVE_OPEN) else {
         return LoadedDoc {
@@ -211,8 +144,7 @@ pub fn extract_archive(text: &str) -> LoadedDoc {
     }
 }
 
-/// A single block's source file for the archive. Written to `src/<filename>`
-/// inside the zip. Content is TOML front-matter + `---` separator + raw source.
+/// single block source file written to src/ inside the archive zip.
 pub struct BlockFile {
     pub filename: String,
     pub content: String,
@@ -233,9 +165,7 @@ pub fn extract_archive_bytes(bytes: &[u8]) -> Option<Sidecar> {
     toml::from_str::<Sidecar>(&toml_text).ok()
 }
 
-/// magic separating the markdown body from the appended raw zip; the surrounding NULs
-/// trip text editors into "binary mode" so the archive shows up as garbage, not as
-/// readable base64.
+/// binary sentinel separating markdown from appended raw zip bytes.
 pub const BINARY_SENTINEL: &[u8] = b"\n\x00ACORD-ARCHIVE\x00\n";
 
 /// appends raw zip bytes after the markdown body, separated by BINARY_SENTINEL.
@@ -268,8 +198,7 @@ fn rfind_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).rposition(|w| w == needle)
 }
 
-/// legacy embed format: base64-encoded zip inside an HTML comment. Kept for the
-/// round-trip tests and the load-side back-compat path; new saves go through embed_in_md.
+/// legacy embed format: base64-encoded zip inside an HTML comment.
 pub fn embed_archive(markdown: &str, sidecar: &Sidecar, block_files: &[BlockFile]) -> String {
     let Some(zip_bytes) = build_archive_bytes(sidecar, block_files) else {
         return markdown.to_string();
@@ -289,8 +218,6 @@ pub fn embed_archive(markdown: &str, sidecar: &Sidecar, block_files: &[BlockFile
 }
 
 fn strip_trailing_blank_lines(s: &str) -> String {
-    // Walk back over consecutive trailing newlines / whitespace lines so that
-    // round-tripping a doc with an archive doesn't accumulate blank lines.
     let mut end = s.len();
     let bytes = s.as_bytes();
     while end > 0 {
@@ -310,8 +237,6 @@ fn strip_trailing_blank_lines(s: &str) -> String {
 }
 
 fn decode_archive_payload(payload: &str) -> Option<Sidecar> {
-    // Strip whitespace inside the comment so the wrapping is invisible to the
-    // decoder.
     let cleaned: String = payload.chars().filter(|c| !c.is_whitespace()).collect();
     let zip_bytes = B64.decode(cleaned.as_bytes()).ok()?;
     let toml_text = read_zip(&zip_bytes)?;
@@ -430,8 +355,6 @@ mod tests {
 
     #[test]
     fn extract_with_corrupt_payload_recovers_markdown() {
-        // Garbage in the comment body must NOT eat the user's markdown — they
-        // get the body back, sidecar None.
         let doc = "# Body\n\nstuff\n\n<!-- acord-archive\nnot-actually-base64!!!\n-->\n";
         let loaded = extract_archive(doc);
         assert!(loaded.markdown.contains("# Body"));

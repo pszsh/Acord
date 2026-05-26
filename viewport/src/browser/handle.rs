@@ -21,7 +21,7 @@ use crate::palette;
 use super::state::{BrowserMessage, BrowserState};
 use super::ui;
 
-/// Owns the browser window's wgpu surface, iced renderer, and BrowserState.
+/// wgpu surface, iced renderer, and state for one browser window.
 pub struct BrowserHandle {
     pub surface: wgpu::Surface<'static>,
     pub device: wgpu::Device,
@@ -40,7 +40,7 @@ pub struct BrowserHandle {
     pub needs_redraw: bool,
 }
 
-/// The browser doesn't read or write the system clipboard.
+/// clipboard stub, discards all reads and writes.
 struct NoopClipboard;
 
 impl clipboard::Clipboard for NoopClipboard {
@@ -48,7 +48,7 @@ impl clipboard::Clipboard for NoopClipboard {
     fn write(&mut self, _kind: clipboard::Kind, _contents: String) {}
 }
 
-/// Caller must keep the underlying winit Window alive for the surface's lifetime.
+/// creates the wgpu surface, iced renderer, and browser state from raw window handles.
 pub fn create(
     raw_display: RawDisplayHandle,
     raw_window: RawWindowHandle,
@@ -61,7 +61,7 @@ pub fn create(
     let backends = wgpu::Backends::METAL;
     #[cfg(target_os = "windows")]
     let backends = wgpu::Backends::DX12;
-    // accept GL alongside Vulkan so distros without a Vulkan ICD still get a browser surface.
+    // Vulkan + GL fallback
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     let backends = wgpu::Backends::VULKAN | wgpu::Backends::GL;
 
@@ -156,7 +156,7 @@ pub fn create(
     })
 }
 
-/// One frame: drains pending events into messages, applies them, then redraws.
+/// drains pending events into messages, applies state updates, and redraws.
 pub fn render(handle: &mut BrowserHandle) {
     let pending = !handle.events.is_empty();
     if !handle.needs_redraw && !pending {
@@ -174,7 +174,7 @@ pub fn render(handle: &mut BrowserHandle) {
         .events
         .push(Event::Window(window::Event::RedrawRequested(iced_wgpu::core::time::Instant::now())));
 
-    // pre-scans events so the modifier and cursor state are visible to message handlers fired this frame.
+    // pre-scan: update modifier and cursor state before message dispatch
     for ev in &handle.events {
         match ev {
             Event::Keyboard(iced_wgpu::core::keyboard::Event::ModifiersChanged(m)) => {

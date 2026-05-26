@@ -18,11 +18,7 @@ use crate::syntax::EDITOR_FONT;
 
 const MIN_COL_WIDTH: f32 = 60.0;
 const DEFAULT_COL_WIDTH: f32 = 120.0;
-/// Sanity cap for double-click auto-fit. Drag past it for explicit override.
 const AUTO_FIT_MAX: f32 = 600.0;
-/// Approximate monospace glyph advance at the editor's default font size.
-/// Used when the renderer's actual font_size isn't available (e.g. during
-/// table construction). Tracks `font_size * 0.6` for size 13.
 const APPROX_CHAR_W: f32 = 7.8;
 const CELL_PADDING: Padding = Padding {
     top: 2.0,
@@ -32,14 +28,9 @@ const CELL_PADDING: Padding = Padding {
 };
 const ROW_NUMBER_WIDTH: f32 = 26.0;
 const PLUS_BUTTON_THICKNESS: f32 = 14.0;
-/// Default per-row height. Calibrated to match the natural height of an iced
-/// text_input at size 13 with CELL_PADDING — 13pt font + ~1.3 line height +
-/// 4px vertical padding + 2px border ≈ 23.
 const ROW_HEIGHT_ESTIMATE: f32 = 23.0;
 const MIN_ROW_HEIGHT: f32 = 18.0;
 const ROW_RESIZE_HANDLE_HEIGHT: f32 = 3.0;
-/// Vertical gap between rows. Slightly tighter than RESIZE_HANDLE_WIDTH —
-/// the horizontal gap stays at 4 so the resize handle has enough hit area.
 const CELL_GAP_Y: f32 = 2.0;
 
 #[derive(Debug, Clone, Copy)]
@@ -48,23 +39,12 @@ pub enum ReorderDrag {
     Row { from: usize, target: usize, start_y: f32 },
 }
 
-/// Modifier state at the moment of a selection click or drag. Computed by
-/// editor.rs from its tracked modifier state, then passed in via the
-/// table-state mutation methods. The modifier determines the OPERATION on
-/// the existing selection — single-cell click vs rectangular drag is
-/// orthogonal to the modifier and determined by gesture (click = 1 cell,
-/// drag = rectangle).
+/// modifier-derived operation applied to the selection on click or drag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SelectionMode {
-    /// No modifier — selection becomes only the clicked cell (or drag rect).
     Replace,
-    /// Cmd — toggle (XOR): each touched cell is added if absent, removed if
-    /// present.
     Toggle,
-    /// Shift — add (union): each touched cell is added; nothing is removed.
     Extend,
-    /// Cmd+Shift — remove (subtract): each touched cell is removed; nothing
-    /// is added.
     Subtract,
 }
 
@@ -72,32 +52,17 @@ pub enum SelectionMode {
 pub enum TableMessage {
     CellChanged(usize, usize, String),
     FocusCell(usize, usize),
-    /// Single click on a cell — select it but stay out of edit mode. Cell
-    /// renders as static text with a tinted background. The Numbers/Excel
-    /// "I might do something to this cell" gesture.
+    /// single-cell selection without entering edit mode.
     SelectCell(usize, usize),
-    /// Double click on a cell — enter edit mode. Cell renders as a text_input
-    /// and gets iced focus. Same target as `SelectCell`, but the editor's
-    /// `editing` field is also set to this cell's `NodePath`.
+    /// double-click enters edit mode on the cell.
     EditCell(usize, usize),
-    /// Click on the corner-cell delete affordance. The editor's TableMsg arm
-    /// promotes this to a top-level `DeleteCurrentTable` so undo + block
-    /// removal go through the same path as the keyboard shortcut.
     DeleteTable,
-    /// Click on the corner-cell drag handle. Selects the whole table —
-    /// every cell renders highlighted, plain Backspace clears all cells,
-    /// Cmd+Backspace deletes the table outright. Single-cell click clears
-    /// this back to single-cell selection.
+    /// selects the whole table (corner-cell click).
     SelectAll,
-    /// Plain Backspace/Delete with `table_selected == true` — empty every
-    /// cell's content but leave the row/column structure intact.
+    /// empties every cell's content, preserving row/column structure.
     ClearAll,
-    /// Right-click on a cell. Promoted in editor.rs to a top-level
-    /// `ShowContextMenu` carrying the cursor anchor position.
     ContextMenu(usize, usize),
-    /// Mouse entered a cell. Used by the drag-select system: when a drag
-    /// is armed (post-click, pre-release), each `CellEnter` extends the
-    /// selection rectangle to that cell. No-op when no drag is active.
+    /// drag-select extension: expands the rectangle to the entered cell.
     CellEnter(usize, usize),
     AddRow,
     AddColumn,
@@ -113,100 +78,47 @@ pub enum TableMessage {
     BeginColReorder(usize),
     BeginRowReorder(usize),
     EndDrag,
-    /// Double-click on the column resize handle: fit width to the widest
-    /// cell content in the column. f32 carries the current font_size so the
-    /// pixel width tracks zoom level.
+    /// double-click auto-fits column width to content at given font_size.
     AutoFitCol(usize, f32),
-    /// Toggle the per-table word-wrap mode. Wrap on (default): rows grow to
-    /// fit; nothing clips. Wrap off: cells clip; spillover popup reveals
-    /// content on click or 3s hover.
     ToggleWrap,
-    /// Open the spillover popup for a cell. Replaces any existing spillover
-    /// (only one open per table at a time). Click on a clipped cell when
-    /// `wrap == false`.
     OpenSpillover(usize, usize),
-    /// Close the active spillover popup. Click outside, ESC, or any cell
-    /// selection change.
     CloseSpillover,
-    /// Click on a column-header sort arrow: cycles that column through
-    /// Neutral → Asc → Desc → Neutral and re-applies the composite sort.
+    /// cycles column sort: Neutral -> Asc -> Desc -> Neutral.
     CycleSort(usize),
-    /// mouse pressed on the corner select-all marker, arms a free-layer drag.
     PromoteCornerPress,
-    /// mouse released on the corner select-all marker, ends or cancels the drag.
     PromoteCornerRelease,
 }
 
-/// Trait-implementing block for tables. Owns all the per-table mutable state
-/// directly (rows, widths, focus, drags, selection) — no separate `TableState`
-/// HashMap. Lives in `EditorState::blocks` as a `Box<dyn Block>`.
+/// table block owning all per-table mutable state (rows, widths, focus, drags, selection).
 pub struct TableBlock {
     pub id: BlockId,
     pub start_line: usize,
-    /// User-assigned name from a ### or #### heading directly above this table.
-    /// H3 = global scope, H4 = block-scoped. None for unnamed tables.
     pub table_name: Option<String>,
     pub rows: Vec<Vec<String>>,
     pub col_widths: Vec<f32>,
-    /// Per-row explicit height override. None means use ROW_HEIGHT_ESTIMATE.
     pub row_heights: Vec<Option<f32>>,
-    /// Last cell that had focus. PRESERVED across blur so keyboard shortcuts
-    /// (Cmd+Opt+Arrow, Cmd+Shift+T, Tab/Enter) keep targeting the right cell
-    /// even when the user has clicked elsewhere in the document.
+    /// preserved across blur for keyboard shortcut targeting.
     pub focused_cell: Option<(usize, usize)>,
-    /// True only on frames where iced's focus is currently inside one of this
-    /// table's cells. Used for "active editing chrome" (ABCD/123 headers) which
-    /// must DISAPPEAR when the user clicks out, even though focused_cell is kept.
     pub is_active: bool,
-    /// Whole-table selection mode. Set by clicking the corner select-all
-    /// affordance. All cells render highlighted; plain Backspace/Delete
-    /// clears every cell's content; Cmd+Backspace deletes the whole table.
-    /// Cleared the moment a single cell is clicked.
     pub table_selected: bool,
-    /// Eval-result tables set this so the widget disables cell editing while
-    /// keeping selection and Cmd-C intact. Markdown tables keep it false.
     pub read_only: bool,
-    /// True for eval-result tables (regenerated on every eval). Skipped during
-    /// markdown serialization.
     pub is_eval_result: bool,
-    /// Active column-resize drag: (col index, original width at drag start, drag-start x).
     pub resize_drag: Option<(usize, f32, f32)>,
-    /// Active row-resize drag: (row index, original height at drag start, drag-start y).
     pub row_resize_drag: Option<(usize, f32, f32)>,
     pub reorder_drag: Option<ReorderDrag>,
     pub selection: std::collections::HashSet<(usize, usize)>,
     pub selection_anchor: Option<(usize, usize)>,
-    /// Drag-rectangle origin. Set on cell click; cleared on mouse release.
-    /// When `Some`, every cell-enter event extends the rectangle.
     pub drag_select_start: Option<(usize, usize)>,
-    /// SelectionMode captured at the moment the drag started — keeps the
-    /// modifier semantics constant for the duration of the drag, even if
-    /// the user releases the modifier mid-drag.
     pub drag_select_mode: Option<SelectionMode>,
-    /// Selection state at the moment the drag started. Each `cell_enter`
-    /// during the drag recomputes the selection by re-applying the mode
-    /// against the baseline + the current rectangle. Without a baseline,
-    /// repeated rectangle redraws would compound (e.g. Toggle mode would
-    /// flip cells multiple times as the rectangle grows and shrinks).
+    /// selection snapshot at drag start, prevents compounding on rectangle redraws.
     pub drag_select_baseline: std::collections::HashSet<(usize, usize)>,
     pub last_cursor_x: f32,
     pub last_cursor_y: f32,
-    /// Composite sort. Each entry is `(col_idx, dir)`. The first entry is
-    /// the dominant sort key; later entries break ties within groups of
-    /// equal dominant values. Empty = no sort active (visual neutral).
+    /// composite sort keys, first entry dominant, later entries break ties.
     pub sort_priority: Vec<(usize, SortDir)>,
-    /// When true (default), cell text word-wraps and each row grows to fit
-    /// the tallest wrapped cell — no content ever clips. When false, content
-    /// is hard-clipped at the cell bounds and the spillover popup reveals
-    /// the full text on click or hover.
     pub wrap: bool,
-    /// Currently spilled-over cell, if any. Only one popup at a time per
-    /// table. Set by click or 3s hover when `wrap == false`.
     pub spillover: Option<(usize, usize)>,
-    /// Cell currently being hovered with the dwell timer running. Captured
-    /// on CellEnter; consumed by `tick_hover` after the 3s threshold to
-    /// open the spillover popup. Cleared on any meaningful interaction
-    /// (click, edit, drag, scroll) so a brief mouseover never triggers.
+    /// dwell timer for hover-to-spillover, cleared on any interaction.
     pub hover_armed: Option<(usize, usize, std::time::Instant)>,
 }
 
@@ -231,9 +143,6 @@ impl TableBlock {
     ) -> Self {
         let col_count = rows.iter().map(|r| r.len()).max().unwrap_or(0);
         let col_widths = col_widths_override.unwrap_or_else(|| {
-            // For eval result tables, size columns to fit content; for markdown
-            // tables, fit each column to its header so the new wrap-on default
-            // gives short headers a tight column and lets long body text wrap.
             if is_eval_result {
                 (0..col_count)
                     .map(|ci| {
@@ -287,8 +196,7 @@ impl TableBlock {
         }
     }
 
-    /// 3s dwell threshold for hover-to-spillover. Independent of the eval
-    /// debounce so a slow-typing user doesn't accidentally trigger popups.
+    /// triggers spillover popup after 3s hover dwell on a clipped cell.
     pub fn check_hover_spillover(&mut self) -> bool {
         if self.wrap { self.hover_armed = None; return false; }
         let Some((r, c, started)) = self.hover_armed else { return false; };
@@ -303,16 +211,12 @@ impl TableBlock {
         true
     }
 
-    /// Has a hover dwell timer running. Used by `has_pending_eval`-equivalent
-    /// to keep the vsync loop ticking until the 3s threshold fires.
+    /// true when a hover dwell timer needs vsync ticks.
     pub fn has_pending_hover(&self) -> bool {
         !self.wrap && self.hover_armed.is_some()
     }
 
-    /// Build the canonical clipboard payload for the current selection.
-    /// Single cell: just the cell text. Multiple cells: TSV — tabs between
-    /// columns, newlines between rows. Excel/Numbers/Sheets parse this
-    /// natively when pasted back in. Returns None if nothing is selected.
+    /// builds a TSV clipboard payload from the current cell selection.
     pub fn copy_selection_payload(&self) -> Option<String> {
         if self.selection.is_empty() {
             return None;
@@ -341,11 +245,7 @@ impl TableBlock {
         Some(lines.join("\n"))
     }
 
-    /// Resize `col` to fit its widest cell content (header + body) at
-    /// `font_size`. Width = max char count × monospace char width + horizontal
-    /// padding, clamped to [MIN_COL_WIDTH, AUTO_FIT_MAX]. The cap keeps a
-    /// pathological cell from blowing the table off-screen — drag past it
-    /// for explicit override.
+    /// resizes column to fit widest cell content at the given font_size.
     pub fn auto_fit_col(&mut self, col: usize, font_size: f32) {
         if col >= self.col_widths.len() { return; }
         let max_chars = self.rows.iter()
@@ -359,10 +259,7 @@ impl TableBlock {
         self.col_widths[col] = raw.max(MIN_COL_WIDTH).min(AUTO_FIT_MAX);
     }
 
-    /// Cycle the sort state of `col`: Neutral → Asc → Desc → Neutral.
-    /// First click on a previously-neutral column appends it to the
-    /// END of the priority list (least dominant). Re-clicking advances
-    /// its direction in place; the third click removes it.
+    /// cycles sort state for a column: Neutral -> Asc -> Desc -> Neutral.
     pub fn cycle_sort(&mut self, col: usize) {
         if let Some(idx) = self.sort_priority.iter().position(|(c, _)| *c == col) {
             match self.sort_priority[idx].1 {
@@ -375,17 +272,14 @@ impl TableBlock {
         self.apply_sort();
     }
 
-    /// Sort state for a column, if any. Used by the header chrome to pick
-    /// the arrow tint and the optional precedence badge.
+    /// returns sort direction and priority index for a column, if sorted.
     pub fn sort_state_for(&self, col: usize) -> Option<(SortDir, usize)> {
         self.sort_priority.iter().enumerate().find_map(|(i, (c, d))| {
             if *c == col { Some((*d, i)) } else { None }
         })
     }
 
-    /// Apply the composite sort to the data rows (everything below row 0,
-    /// which is the header). Stable across equal keys so existing intra-
-    /// group order is preserved.
+    /// stable-sorts data rows (below the header) by the composite sort keys.
     pub fn apply_sort(&mut self) {
         if self.sort_priority.is_empty() || self.rows.len() <= 2 { return; }
         let priority = self.sort_priority.clone();
@@ -410,19 +304,8 @@ impl TableBlock {
         self.rows.len()
     }
 
-    /// Apply a modifier-aware single-cell click to the multi-cell selection
-    /// set. Called by `EditorState::update`'s TableMsg arm after it reads
-    /// `self.mods` and derives the `SelectionMode`. Mutates `selection`,
-    /// `selection_anchor`, and `focused_cell` in place.
-    ///
-    /// Also arms a drag-select: snapshots the selection BEFORE this click as
-    /// the baseline so that if the user drags to other cells, the rectangle
-    /// can be re-applied against the baseline (without compounding repeated
-    /// applications of the modifier op).
+    /// applies a modifier-aware cell click, arming drag-select with a baseline snapshot.
     pub fn apply_click_selection(&mut self, row: usize, col: usize, mode: SelectionMode) {
-        // Baseline = selection state before the click. The drag handler
-        // recomputes from this so the rectangle can shrink/grow without
-        // compounding (e.g. toggling the same cell twice).
         let baseline = self.selection.clone();
 
         match mode {
@@ -432,7 +315,6 @@ impl TableBlock {
                 self.selection_anchor = Some((row, col));
             }
             SelectionMode::Toggle => {
-                // Cmd = invert this cell.
                 if self.selection.contains(&(row, col)) {
                     self.selection.remove(&(row, col));
                     if self.selection.is_empty() {
@@ -446,16 +328,12 @@ impl TableBlock {
                 }
             }
             SelectionMode::Extend => {
-                // Shift = add this cell (no removal). Drag extends with a
-                // rectangle (also additive).
                 self.selection.insert((row, col));
                 if self.selection_anchor.is_none() {
                     self.selection_anchor = Some((row, col));
                 }
             }
             SelectionMode::Subtract => {
-                // Cmd+Shift = remove this cell (no addition). Drag removes
-                // a rectangle.
                 self.selection.remove(&(row, col));
                 if self.selection.is_empty() {
                     self.selection_anchor = None;
@@ -466,15 +344,12 @@ impl TableBlock {
         self.is_active = true;
         self.table_selected = false;
 
-        // Arm the drag. Subsequent CellEnter events extend the rectangle.
         self.drag_select_start = Some((row, col));
         self.drag_select_mode = Some(mode);
         self.drag_select_baseline = baseline;
     }
 
-    /// Extend the active drag-rectangle to (row, col). Recomputes the
-    /// selection from the baseline + drag mode + current rectangle. No-op
-    /// if no drag is active.
+    /// extends the drag-rectangle to (row, col), recomputing selection from baseline.
     pub fn apply_drag_to(&mut self, row: usize, col: usize) {
         let Some(start) = self.drag_select_start else { return };
         let Some(mode) = self.drag_select_mode else { return };
@@ -524,7 +399,6 @@ impl TableBlock {
         self.focused_cell = Some((row, col));
     }
 
-    /// Clear the drag-select state. Called from EndDrag.
     pub fn end_drag_select(&mut self) {
         self.drag_select_start = None;
         self.drag_select_mode = None;
@@ -548,21 +422,10 @@ impl TableBlock {
                 self.focused_cell = Some((row, col));
             }
             TableMessage::SelectCell(row, col) => {
-                // Single click — selected, not editing. The editor's
-                // `editing` field is cleared by the editor-level dispatch
-                // in `EditorState::update`'s `TableMsg` arm. The actual
-                // multi-cell selection update happens via `apply_click_selection`,
-                // called from the editor's TableMsg arm AFTER it has read
-                // `self.mods` to derive the SelectionMode. Here we only mark
-                // the cell as the focus point and clear table-level selection.
                 self.focused_cell = Some((row, col));
                 self.is_active = true;
                 self.table_selected = false;
                 self.hover_armed = None;
-                // Wrap-off mode: a click that lands on a different cell
-                // re-targets the spillover popup. Clicking the same cell
-                // again toggles it closed so the user can dismiss without
-                // an explicit ESC.
                 if !self.wrap {
                     self.spillover = match self.spillover {
                         Some(prev) if prev == (row, col) => None,
@@ -573,30 +436,17 @@ impl TableBlock {
                 }
             }
             TableMessage::EditCell(row, col) => {
-                // Double click — selected AND editing. The editor's
-                // `editing` field is set, and `pending_focus` is queued so
-                // iced moves keyboard focus to the cell's text_input on the
-                // next frame.
                 self.focused_cell = Some((row, col));
                 self.is_active = true;
                 self.hover_armed = None;
                 self.spillover = None;
             }
             TableMessage::DeleteTable => {
-                // Handled at the editor level — the TableMsg arm in
-                // editor.rs promotes this to DeleteCurrentTable. The block
-                // itself does nothing here, but we still need to ensure the
-                // table is registered as focused so the editor's
-                // focused_table_index() finds it.
                 if self.focused_cell.is_none() {
                     self.focused_cell = Some((0, 0));
                 }
             }
             TableMessage::SelectAll => {
-                // Whole-table selection. Mark every cell as selected via the
-                // table_selected flag — cell rendering keys off this for the
-                // highlighted look. focused_cell stays where it was so
-                // arrow keys can drop back into single-cell mode naturally.
                 self.table_selected = true;
                 self.is_active = true;
                 if self.focused_cell.is_none() {
@@ -614,24 +464,11 @@ impl TableBlock {
                 }
             }
             TableMessage::ContextMenu(_row, _col) => {
-                // Right-click is purely a menu trigger — it does NOT modify
-                // selection state. The context menu operates on whatever was
-                // already selected. The editor.rs TableMsg arm handles the
-                // overlay anchor; this branch is intentionally a no-op.
             }
             TableMessage::CellEnter(row, col) => {
-                // Drag-select extension: only acts when a drag is armed.
-                // Without an active drag, hovering over cells is a no-op
-                // (every cell still fires CellEnter on every mouse-over,
-                // which is a tiny per-frame cost).
                 if self.drag_select_start.is_some() {
                     self.apply_drag_to(row, col);
                 }
-                // Hover-to-spillover dwell: only meaningful with wrap off
-                // (clipped cells are the ones that benefit). Re-arming on a
-                // different cell resets the timer; same-cell re-entry leaves
-                // the existing timer alone so a tiny twitch doesn't restart
-                // the dwell.
                 if !self.wrap {
                     let already_armed = matches!(
                         self.hover_armed,
@@ -664,7 +501,6 @@ impl TableBlock {
                     return;
                 }
                 let Some((fr, _)) = self.focused_cell else { return };
-                // Never insert above the header row — treat as insert-below-header.
                 let insert_at = fr.max(1).min(self.rows.len());
                 let cols = self.col_count();
                 self.rows.insert(insert_at, vec![String::new(); cols]);
@@ -815,8 +651,6 @@ impl TableBlock {
             TableMessage::ToggleWrap => {
                 if self.read_only { return; }
                 self.wrap = !self.wrap;
-                // Switching to wrap-on auto-closes any open spillover —
-                // wrapped content is no longer clipped, so the popup is moot.
                 if self.wrap { self.spillover = None; }
             }
             TableMessage::OpenSpillover(row, col) => {
@@ -851,9 +685,6 @@ impl TableBlock {
                         }
                     }
                 }
-                // Also tear down the cell drag-select. The selection state
-                // has already been committed by the last `apply_drag_to`,
-                // so we just clear the bookkeeping.
                 self.end_drag_select();
             }
             TableMessage::PromoteCornerPress | TableMessage::PromoteCornerRelease => {}
@@ -1019,11 +850,7 @@ impl TableBlock {
         self.focused_cell.map(|(r, c)| cell_id(self.id, r, c))
     }
 
-    /// True if this table carries metadata that markdown alone can't
-    /// represent — non-default column widths, explicit row heights, or
-    /// cell formulas (markdown would otherwise serialize the raw `/=...`
-    /// text into the cell, but round-tripping via the sidecar keeps the
-    /// formula label separate from the computed display).
+    /// true when non-default widths, explicit row heights, or cell formulas need sidecar persistence.
     pub fn has_persistent_metadata(&self) -> bool {
         if self.col_widths.iter().any(|w| (*w - DEFAULT_COL_WIDTH).abs() > f32::EPSILON) {
             return true;
@@ -1231,17 +1058,11 @@ where
     let mut col_elements: Vec<Element<'a, Message, Theme, iced_wgpu::Renderer>> = Vec::new();
     let read_only = block.read_only;
     let reserve_chrome = !read_only;
-    // Derived sizes that scale with the editor's zoom level.
     let chrome_font = font_size * 0.77;
     let corner_font = font_size * 0.69;
     let plus_font = font_size * 0.85;
     let row_h = font_size * 1.3 + CELL_PADDING.top + CELL_PADDING.bottom + 2.0;
     let header_h = chrome_font * 1.3;
-    // Chrome (ABCD column letters, 123 row numbers) appears whenever the table
-    // has a selected cell, not just when iced widget focus is in a cell. Without
-    // the focused_cell branch the chrome would vanish the moment selection mode
-    // takes over from edit mode, hiding the visual cue that the table is yours
-    // to manipulate.
     let chrome_active = !read_only
         && (block.focused_cell.is_some()
             || block.is_active
@@ -1250,14 +1071,6 @@ where
 
     if reserve_chrome {
         let mut header_row_cells: Vec<Element<'a, Message, Theme, iced_wgpu::Renderer>> = Vec::new();
-        // Corner cell at (row-numbers ⨉ column-letters). The "select-all"
-        // affordance — click to mark the whole table as selected. With the
-        // table selected, plain Backspace clears every cell, Cmd+Backspace
-        // deletes the table outright. Eventually this same handle will also
-        // be the drag origin for moving the table around the document, in
-        // line with the broader plan to make every chunk-level node draggable.
-        // Visible whenever the chrome is active so the user always has a
-        // reachable affordance once they've touched the table once.
         let corner: Element<'a, Message, Theme, iced_wgpu::Renderer> = if chrome_active {
             let inner = container(
                 text("\u{25A0}")
@@ -1425,11 +1238,7 @@ where
             let c = ci;
 
             let is_editing_this = editing_cell == Some((ri, ci));
-            // A cell renders selected ONLY because it's in the selection set
-            // (or the table-wide select-all mode is on). The HashSet is the
-            // sole source of truth — `focused_cell` is preserved across blur
-            // for keyboard targeting, so it's not a valid selection signal.
-            let is_focused_this = block.selection.contains(&(ri, ci))
+                let is_focused_this = block.selection.contains(&(ri, ci))
                 || block.table_selected;
 
             let font = if is_header {
@@ -1441,9 +1250,7 @@ where
             let cell_element: Element<'a, Message, Theme, iced_wgpu::Renderer> = if is_editing_this
                 || read_only
             {
-                // Edit mode (or eval-result table that the user can still
-                // copy from) — use the real text_input.
-                let is_eval = read_only;
+                    let is_eval = read_only;
                 let style_fn = move |_theme: &Theme, _status: text_input::Status| -> text_input::Style {
                     if is_header { header_cell_style_for(is_eval) } else { cell_input_style_for(is_eval) }
                 };
@@ -1457,28 +1264,16 @@ where
                 if !read_only {
                     input = input.on_input(move |val| on_msg(TableMessage::CellChanged(r, c, val)));
                 }
-                // Pin the wrapper to row_h so a manually-resized row keeps its
-                // height when the user double-clicks to enter edit mode —
-                // text_input alone would snap back to its natural font-size height.
                 container(input)
                     .width(Length::Fixed(width))
                     .height(Length::Fixed(row_h))
                     .into()
             } else {
-                // Selected-but-not-editing or fully unfocused cell. Renders
-                // as a static text widget inside a container styled to match
-                // the text_input's bounds — visually identical to the edit
-                // form modulo a tinted background when this cell is the
-                // current selection.
                 let label_color = if is_header {
                     palette::widget_surface().header_accent
                 } else {
                     palette::widget_surface().body_text
                 };
-                // Show the computed formula value when this cell is a
-                // `/=...` formula and the eval loop produced a result.
-                // Any cell without a computed entry (plain values, eval
-                // errors during parse/topo pre-pass) falls back to raw.
                 let display_text: String = if cell.trim_start().starts_with("/=") {
                     match computed_cells.get(&(block_id, ci as u32, ri as u32)) {
                         Some(v) => v.display(),
@@ -1554,9 +1349,6 @@ where
             iced_widget::row(row_cells).spacing(0.0).into();
         col_elements.push(row_el);
 
-        // Row resize band — 3px hit area below each row, drags row height.
-        // Skipped for read_only tables (eval results aren't meant to be
-        // structurally edited).
         if !read_only {
             let resize_row = ri;
             let band_w: f32 = (if reserve_chrome { ROW_NUMBER_WIDTH } else { 0.0 })
@@ -1653,9 +1445,7 @@ where
     outer
 }
 
-/// Wrap-aware row height. Manual override wins. Then if wrap is on, fit to
-/// the tallest wrapped cell (chars × char_w / col_width gives an approximate
-/// line count). Otherwise fall back to the default single-line row height.
+/// computes wrap-aware row height, manual override taking precedence.
 fn compute_row_height(
     block: &TableBlock,
     ri: usize,
@@ -1701,8 +1491,7 @@ pub fn column_letter(mut idx: usize) -> String {
     s
 }
 
-/// Natural alphanumeric comparison: contiguous digit runs compare as
-/// integers so `R10` sorts after `R2`. Letter runs compare case-insensitive.
+/// natural alphanumeric comparison, digit runs compared as integers.
 fn compare_alphanumeric(a: &str, b: &str) -> std::cmp::Ordering {
     use std::cmp::Ordering;
     let mut ai = a.chars().peekable();

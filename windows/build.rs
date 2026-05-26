@@ -9,7 +9,7 @@ fn main() {
 
         println!("cargo:rerun-if-changed={svg}");
 
-        // Rasterize SVG → PNGs → ICO.
+        // rasterize SVG to PNGs to ICO.
         let _ = std::fs::create_dir_all(tmp);
         let sizes = [16, 24, 32, 48, 64, 128, 256];
         let mut pngs = Vec::new();
@@ -39,7 +39,7 @@ fn main() {
             return;
         }
 
-        // Tell the linker to include the compiled resource.
+        // link the compiled resource into the binary.
         let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
         println!("cargo:rustc-link-arg-bins={manifest_dir}/{res}");
         println!("cargo:warning=icon embedded via llvm-windres");

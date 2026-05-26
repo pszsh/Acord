@@ -11,12 +11,7 @@ pub fn push_mouse_event(handle: &mut ViewportHandle, x: f32, y: f32, button: u8,
 
     handle.events.push(Event::Mouse(mouse::Event::CursorMoved { position }));
 
-    // Sentinel: button == 255 means "pointer move only — do not fire any
-    // ButtonPressed/Released event." Used by mouseMoved and mouseDragged in
-    // the Swift shell. Without this, every drag tick would re-fire
-    // ButtonPressed(Left) and iced's text_editor would interpret each tick as
-    // a new click, restarting the active selection on every frame and making
-    // click+drag selection twitch / over-highlight.
+    // button==255 sentinel: pointer move only, no press/release event
     if button == 255 {
         return;
     }

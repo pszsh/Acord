@@ -66,33 +66,25 @@ pub use text::editor::{
     Action, Cursor, Edit, Line, LineEnding, Motion, Position, Selection,
 };
 
-/// An anchored child element rendered at a line boundary within the text widget.
-/// The caller builds these using existing rendering code; the widget just draws them in order.
+/// anchored child element rendered at a line boundary within the text widget.
 pub struct AnchoredItem<'a, Message, Theme = iced_wgpu::core::Theme> {
     pub after_line: usize,
     pub height: f32,
     pub element: Element<'a, Message, Theme, iced_wgpu::Renderer>,
 }
 
-/// Per-logical-line metrics. Stored on State so layout publishes once
-/// and every consumer (draw, cursor, hit-test) reads the same data.
+/// per-logical-line metrics published once by layout, read by all consumers.
 #[derive(Clone, Default, Debug)]
 pub struct LineMetric {
-    /// Widget-y of this line's first visual row (relative to text_bounds.y).
+    /// widget-y of first visual row (relative to text_bounds.y).
     pub widget_y: f32,
-    /// Cosmic-text's viewport-relative y of this line's first visual row —
-    /// matches the y produced by `Selection::Caret(position).y` and what
-    /// `Action::Click { y }` consumes (already scroll-adjusted, items
-    /// invisible to it). Diverges from `widget_y` whenever an anchored
-    /// item sits between this line and `scroll.line`.
+    /// cosmic-text viewport-relative y, diverges from widget_y around anchored items.
     pub viewport_y: f32,
-    /// Number of visual rows this logical line occupies after wrap.
+    /// visual rows after wrap.
     pub visual_rows: usize,
 }
 
-/// Translate a cosmic-reported y (`Selection::Caret`, `Selection::Range`)
-/// into our widget-y so cursor + selection rectangles draw on top of the
-/// text rows the compositor actually rendered.
+/// translates cosmic-reported y into widget-y for cursor/selection rendering.
 fn cosmic_y_to_widget_y(metrics: &[LineMetric], cosmic_y: f32, _line_h: f32) -> f32 {
     if metrics.is_empty() { return cosmic_y; }
     for i in (0..metrics.len() - 1).rev() {
@@ -103,8 +95,7 @@ fn cosmic_y_to_widget_y(metrics: &[LineMetric], cosmic_y: f32, _line_h: f32) -> 
     metrics[0].widget_y + (cosmic_y - metrics[0].viewport_y)
 }
 
-/// Translate a widget-y (mouse coords) back into the y cosmic-text expects
-/// for click/drag actions — the inverse of `cosmic_y_to_widget_y`.
+/// translates widget-y (mouse coords) back into cosmic-text y for click/drag actions.
 fn widget_y_to_cosmic_y(metrics: &[LineMetric], widget_y: f32, line_h: f32) -> f32 {
     if metrics.len() < 2 { return widget_y; }
     let line_count = metrics.len() - 1;
@@ -126,15 +117,13 @@ fn widget_y_to_cosmic_y(metrics: &[LineMetric], widget_y: f32, line_h: f32) -> f
     tail.viewport_y + (widget_y - tail.widget_y).max(0.0)
 }
 
-/// Distance-driven fade ratio for the gutter rainbow. `0.0` at the cursor
-/// (full saturation), `1.0` at the far end of the fade window.
 const GUTTER_FADE_CYCLES: f32 = 2.5;
 fn gutter_fade_t(distance: usize) -> f32 {
     let max_d = GUTTER_FADE_CYCLES * crate::syntax::USER_IDENT_PALETTE_SIZE as f32;
     (distance as f32 / max_d).min(1.0)
 }
 
-/// builds iced Spans from cosmic glyphs, grouping by (color, weight, style) and skipping marker ranges.
+/// builds iced Spans from cosmic glyphs, grouping by color/weight/style and skipping marker ranges.
 fn build_color_spans<'a>(
     text: &'a str,
     glyphs: &[cosmic_text::LayoutGlyph],
@@ -172,7 +161,6 @@ fn build_color_spans<'a>(
         }
     }
 
-    /// span grouping key — color repr plus iced weight/style.
     type StyleKey = (Option<u32>, IcedWeight, IcedStyle);
 
     let style_at = |byte_idx: usize| -> (IcedWeight, IcedStyle) {
@@ -201,7 +189,6 @@ fn build_color_spans<'a>(
         spans.push(span);
     };
 
-    // subtract every marker range from the full line range.
     let visible_segments: Vec<std::ops::Range<usize>> = if marker_ranges.is_empty() {
         vec![0..text.len()]
     } else {
@@ -226,7 +213,6 @@ fn build_color_spans<'a>(
     };
 
     if glyphs.is_empty() {
-        // empty line — fall back to line-level attrs.
         let (w, s) = style_at(0);
         let key: StyleKey = (None, w, s);
         let mut spans = Vec::new();
@@ -547,33 +533,31 @@ where
         self
     }
 
-    /// Sets the anchored child elements to draw at line boundaries.
-    /// Items must be sorted by after_line.
+    /// sets the anchored child elements to draw at line boundaries, sorted by after_line.
     pub fn anchored(mut self, items: Vec<AnchoredItem<'a, Message, Theme>>) -> Self {
         self.anchored_children = items;
         self
     }
 
-    /// Sets the global line offset for gutter numbering.
+    /// sets the global line offset for gutter numbering.
     pub fn gutter_offset(mut self, offset: usize) -> Self {
         self.gutter_offset = offset;
         self
     }
 
-    /// Marks this widget as the focused editing block.
+    /// marks the widget as the focused editing block.
     pub fn focused(mut self, focused: bool) -> Self {
         self.is_focused_block = focused;
         self
     }
 
-    /// Reserve a left strip for line numbers + decoration stripes.
+    /// reserves a left strip for line numbers and decoration stripes.
     pub fn show_gutter(mut self, show: bool) -> Self {
         self.show_gutter = show;
         self
     }
 
-    /// Cursor's current line within this block. `None` when not focused.
-    /// Drives both the cursorline tint and the gutter rainbow center.
+    /// cursor's current line within the block, driving cursorline tint and gutter rainbow.
     pub fn cursor_line(mut self, line: Option<usize>) -> Self {
         self.cursor_line = line;
         self
@@ -594,10 +578,7 @@ where
         self
     }
 
-    /// Width of the gutter strip given a line count. Caller passes the
-    /// count so this never touches `self.content` (which would deadlock
-    /// when called from inside layout/draw — those already hold the
-    /// content's RefCell).
+    /// gutter strip width for the given line count.
     fn gutter_width_for(&self, line_count: usize) -> f32 {
         if !self.show_gutter { return 0.0; }
         let total = self.gutter_offset + line_count;
@@ -623,6 +604,11 @@ where
     ) {
         use crate::syntax::LineDecor;
         use crate::editor::LineIndicator;
+
+        let widget_bottom = bounds.y + bounds.height - self.padding.bottom;
+        if y + line_h > widget_bottom {
+            return;
+        }
 
         let gutter_left = bounds.x + self.padding.left;
         let gutter_right = gutter_left + gw;
@@ -887,7 +873,7 @@ impl Content {
         self.0.borrow().editor.buffer().scroll().line
     }
 
-    /// scrolls cosmic-text so the given logical line lands at viewport top.
+    /// repositions cosmic-text's scroll to the given logical line.
     pub fn jump_to_line(&mut self, target: usize) {
         let current = self.scroll_line() as i32;
         let delta = target as i32 - current;
@@ -932,17 +918,10 @@ pub struct State<Highlighter: text::Highlighter> {
     highlighter: RefCell<Highlighter>,
     highlighter_settings: Highlighter::Settings,
     highlighter_format_address: usize,
-    /// Paragraphs built during draw() — kept alive so the renderer's Weak refs
-    /// survive until the prepare() phase processes them.
+    /// paragraphs kept alive across draw->prepare for the renderer's Weak refs.
     retained_paragraphs: RefCell<Vec<iced_graphics::text::Paragraph>>,
-    /// Per-logical-line metrics published by `layout()`. Every consumer
-    /// (draw, cursor caret, click/drag hit-testing, IME) reads from this
-    /// same Vec — there is no parallel computation. Length = line_count
-    /// + 1, with the trailing sentinel marking widget/buffer y past the
-    /// last line.
+    /// per-logical-line metrics published by layout, read by all consumers.
     line_metrics: RefCell<Vec<LineMetric>>,
-    /// Gutter strip width, also published by layout. Same single-source
-    /// rule: events translate click x by reading this, never recomputing.
     gutter_width: std::cell::Cell<f32>,
 }
 
@@ -1092,11 +1071,6 @@ where
             self.text_size.unwrap_or_else(|| renderer.default_size()),
         ).into();
 
-        // Single source-of-truth: walk lines + anchored children once and
-        // build per-line metrics. Each LineMetric records the widget-y +
-        // buffer-y of that line's first visual row, plus the wrap count.
-        // Draw, cursor positioning, click/drag — every consumer reads from
-        // this same Vec so they cannot drift.
         let mut child_nodes = Vec::with_capacity(self.anchored_children.len());
         let child_limits = layout::Limits::new(
             Size::ZERO,
@@ -1104,32 +1078,14 @@ where
         );
         let buffer = internal.editor.buffer();
         let line_count = buffer.lines.len();
-        // Seed widget_y from cosmic-text's internal scroll so the metrics
-        // we publish reflect ACTUAL on-screen positions, not no-scroll
-        // positions. Without this seeding, draw renders text at unscrolled
-        // y while the cursor (computed via cosmic's scroll-aware selection)
-        // appears to drift — the classic "two sources of truth" violation.
-        // Anchor cosmic's viewport-y at scroll.line top: cosmic's
-        // `Selection::Caret(position).y` for a cursor sitting on the very
-        // first visible visual row equals `-scroll.vertical`, regardless
-        // of how many logical lines came before. Pre-scroll lines are not
-        // shaped (`layout_opt() == None`) and contribute 0 visual rows in
-        // cosmic's own bookkeeping — mirror that so the two y-spaces
-        // agree.
         let scroll = buffer.scroll();
         let mut metrics: Vec<LineMetric> = Vec::with_capacity(line_count + 1);
         let mut widget_y = -scroll.vertical;
         let mut viewport_y = -scroll.vertical;
-        // Pre-scroll lines: cosmic treats them as 0 rows, but we still
-        // need a widget-y so any bottom-anchored items render relative to
-        // a stable bottom. For the cursor/selection mapping to work the
-        // viewport_y must stay parked at -scroll.vertical for them
-        // (cosmic has no addressable y above scroll.line).
         for _ in 0..scroll.line.min(line_count) {
             metrics.push(LineMetric { widget_y, viewport_y, visual_rows: 0 });
         }
         let mut next_child = 0;
-        // Skip anchored children that sit above the scroll line.
         while next_child < self.anchored_children.len()
             && self.anchored_children[next_child].after_line < scroll.line
         {
@@ -1164,7 +1120,6 @@ where
                 next_child += 1;
             }
         }
-        // Remaining children after last line — they sit below all text.
         while next_child < self.anchored_children.len() {
             let child = &mut self.anchored_children[next_child];
             let mut node = child.element.as_widget_mut().layout(
@@ -1181,17 +1136,12 @@ where
             child_nodes.push(node);
             next_child += 1;
         }
-        // Push sentinel AFTER trailing children are placed, so the
-        // sentinel widget_y reflects the true bottom of the stream.
         metrics.push(LineMetric { widget_y, viewport_y, visual_rows: 0 });
         let extra = widget_y - viewport_y;
         *state.line_metrics.borrow_mut() = metrics;
 
         match self.height {
             Length::Fill | Length::FillPortion(_) | Length::Fixed(_) => {
-                // Fixed/Fill: caller specified the height. Honor it as-is —
-                // anchored items live within that height; trailing space
-                // would otherwise create phantom gaps below the block.
                 layout::Node::with_children(limits.max(), child_nodes)
             }
             Length::Shrink => {
@@ -1219,7 +1169,6 @@ where
         shell: &mut Shell<'_, Message>,
         _viewport: &Rectangle,
     ) {
-        // Forward events to anchored children first
         if !self.anchored_children.is_empty() {
             let children_layouts: Vec<_> = layout.children().collect();
             for (i, child) in self.anchored_children.iter_mut().enumerate() {
@@ -1562,8 +1511,6 @@ where
         let text_size = self.text_size.unwrap_or_else(|| renderer.default_size());
         let line_h: f32 = self.line_height.to_absolute(text_size).into();
 
-        // Gutter background — only the strip below top_pad so the title-bar
-        // / traffic-light area doesn't get painted.
         if self.show_gutter && self.padding.top < bounds.height {
             let p = crate::palette::current();
             renderer.fill_quad(
@@ -1599,16 +1546,11 @@ where
                 );
             }
         } else {
-            // Sequential stream: text lines (layer 0) interleaved with
-            // anchored children (layer 1) in one continuous pass. Cursorline
-            // tint and gutter line numbers are drawn on the SAME y as the
-            // line's paragraph — single source of truth.
             let buffer = internal.editor.buffer();
             let line_count = buffer.lines.len();
             let mut child_idx = 0;
             let children_layouts: Vec<_> = layout.children().collect();
 
-            // cursor line draws raw cosmic glyphs, other lines strip marker bytes for WYS.
             let active_cursor_line = if self.is_focused_block {
                 self.cursor_line
             } else {
@@ -1624,8 +1566,6 @@ where
             let mut paras = state.retained_paragraphs.borrow_mut();
             paras.clear();
 
-            // viewport-y bounds in screen space — anything outside is clipped
-            // away by the renderer, so skip the shape + paragraph build.
             let view_top = viewport.y;
             let view_bot = viewport.y + viewport.height;
 
@@ -1634,9 +1574,6 @@ where
                     Some(m) => m,
                     None => continue,
                 };
-                // Pre-scroll lines carry visual_rows == 0 (cosmic hasn't
-                // shaped them, layout_opt returns None) — skip so we don't
-                // pile unshaped paragraphs at the same y.
                 if m.visual_rows == 0 {
                     continue;
                 }
@@ -1709,9 +1646,6 @@ where
                     );
                 }
 
-                // children are advanced regardless of visibility so they stay
-                // associated with the correct line; the child's own draw will
-                // be culled by the renderer when off-screen.
                 while child_idx < self.anchored_children.len()
                     && self.anchored_children[child_idx].after_line == line_i
                 {

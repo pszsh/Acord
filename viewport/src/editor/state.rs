@@ -45,7 +45,7 @@ pub struct EditorState {
     pub mods: Modifiers,
 
     pub(crate) selection: crate::selection::Selection,
-    /// the single path that keys are routed to
+    /// current key-routing path
     pub(crate) focus: Option<crate::selection::NodePath>,
     /// path of the cell currently in text-input edit mode
     #[allow(dead_code)]
@@ -74,13 +74,11 @@ pub struct EditorState {
     pub line_indicator: LineIndicator,
     /// whether the gutter line numbers cycle through the rainbow palette
     pub gutter_rainbow: bool,
-    /// minimap on/off master switch
     pub minimap_enabled: bool,
-    /// minimap fades in only on hover (and only when no mouse button is held)
+    /// hover-only fade gate.
     pub minimap_hover_only: bool,
-    /// last frame any pointer button was held — suppresses the hover reveal
+    /// suppresses the hover reveal during a pointer drag.
     pub minimap_drag_suppress: bool,
-    /// pointer is currently inside the minimap region
     pub minimap_hovered: bool,
 
     /// pending clipboard text, drained by the shell each frame
@@ -106,6 +104,11 @@ pub struct EditorState {
     pub active_free: Option<FreeNodeId>,
     pub layout_mode: LayoutMode,
     pub snapping: bool,
+
+    /// cached document-wide identifier rainbow map, recomputed on text change only.
+    pub(super) cached_user_idents: HashMap<String, u8>,
+    /// cached minimap line data, recomputed on text change only.
+    pub(super) cached_minimap_lines: Vec<crate::minimap::MinimapLine>,
 }
 
 impl EditorState {
@@ -122,7 +125,7 @@ impl EditorState {
             preview: false,
             render_mode: RenderMode::Live,
             parsed: Vec::new(),
-            lang: Some("rust".into()),
+            lang: None,
             scroll_offset: 0.0,
             eval_dirty: false,
             last_edit: Instant::now(),
@@ -170,7 +173,16 @@ impl EditorState {
             active_free: None,
             layout_mode: LayoutMode::Free,
             snapping: false,
+            cached_user_idents: HashMap::new(),
+            cached_minimap_lines: Vec::new(),
         }
+    }
+
+    /// recomputes cached syntax idents and minimap lines from current document text.
+    pub(super) fn refresh_text_caches(&mut self) {
+        let text = self.full_text();
+        self.cached_user_idents = crate::syntax::scan_user_idents_in(&text);
+        self.cached_minimap_lines = crate::minimap::classify_text(&text);
     }
 
     /// returns the queued shell action and clears it

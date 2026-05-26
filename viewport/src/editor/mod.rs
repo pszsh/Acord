@@ -113,12 +113,10 @@ impl EditorState {
         .width(Length::Fill)
         .padding(Padding { top: 3.0, right: 10.0, bottom: 3.0, left: 10.0 })
         .style(move |_theme: &Theme| {
-            let p = palette::current();
-            let darken = |c: Color| Color { r: c.r * 0.45, g: c.g * 0.45, b: c.b * 0.45, a: c.a };
             let bg = match render_mode {
-                RenderMode::Live => darken(p.mauve),
-                RenderMode::Editor => darken(p.blue),
-                RenderMode::View => darken(p.pink),
+                RenderMode::Live => Color::from_rgb(0.643, 0.184, 0.996),
+                RenderMode::Editor => Color::from_rgb(0.278, 0.745, 0.988),
+                RenderMode::View => Color::from_rgb(0.996, 0.306, 0.910),
             };
             container::Style {
                 background: Some(Background::Color(bg)),
@@ -247,6 +245,7 @@ impl EditorState {
                     let settings = SyntaxSettings {
                         lang: lang_for_block.clone(),
                         source: tb.content.text(),
+                        user_idents: self.cached_user_idents.clone(),
                     };
                     let editor_el: Element<'_, Message, Theme, iced_wgpu::Renderer> = editor
                         .highlight_with::<SyntaxHighlighter>(
@@ -386,12 +385,9 @@ impl EditorState {
     fn minimap_overlay(&self) -> Option<Element<'_, Message, Theme, iced_wgpu::Renderer>> {
         if !self.minimap_enabled { return None; }
         if self.render_mode != RenderMode::Editor { return None; }
+        if self.cached_minimap_lines.is_empty() { return None; }
 
-        let text = self.full_text();
-        if text.is_empty() { return None; }
-
-        let lines = crate::minimap::classify_text(&text);
-        if lines.is_empty() { return None; }
+        let lines = self.cached_minimap_lines.clone();
 
         let scroll = self.content().scroll_line();
         let line_h = self.line_height().max(1.0);
@@ -422,7 +418,7 @@ impl EditorState {
         Some(aligned.into())
     }
 
-    /// renders the spillover popup of the first table that has one open
+    /// renders the spillover popup for the first table with an open spillover cell.
     fn spillover_view(&self) -> Option<Element<'_, Message, Theme, iced_wgpu::Renderer>> {
         let p = palette::current();
         let cell_text = self.layout.iter()
@@ -724,6 +720,7 @@ impl EditorState {
         let settings = SyntaxSettings {
             lang: lang_for_block,
             source: tb.content.text(),
+            user_idents: syntax::scan_user_idents_in(&self.full_text()),
         };
         editor
             .highlight_with::<SyntaxHighlighter>(
@@ -935,7 +932,7 @@ impl EditorState {
             .into()
     }
 
-    /// returns the dropdown panel for the open category, anchored under its strip button
+    /// returns the dropdown panel for the open category, anchored under the strip button.
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     fn menu_dropdown(&self, cat: MenuCategory) -> Element<'_, Message, Theme, iced_wgpu::Renderer> {
         let p = palette::current();
@@ -1272,7 +1269,10 @@ impl EditorState {
             .width(Length::FillPortion(3))
             .style(find_input_style);
 
-        let match_label = if self.find.matches.is_empty() {
+        let match_label = if let Some(ref err) = self.find.regex_error {
+            let short = if err.len() > 20 { format!("{}...", &err[..20]) } else { err.clone() };
+            short
+        } else if self.find.matches.is_empty() {
             if self.find.query.is_empty() {
                 String::new()
             } else {
@@ -1299,7 +1299,10 @@ impl EditorState {
             .into()
         };
 
+        let regex_label = if self.find.regex_mode { ".*" } else { "Aa" };
+
         let row = iced_widget::row![
+            btn(regex_label.into(), Message::ToggleRegex),
             search_input,
             label,
             btn("Prev".into(), Message::FindPrev),
@@ -1402,7 +1405,7 @@ fn block_editor_id(block_id: u64) -> WidgetId {
 }
 
 
-/// finds the first empty `[]` (whitespace allowed inside) and replaces it with `[<addr>]`.
+/// finds the first empty [] slot and replaces the contents with the given address.
 fn splice_first_empty_slot(text: &str, addr: &str) -> Option<String> {
     let bytes = text.as_bytes();
     let mut i = 0;
@@ -1526,27 +1529,10 @@ fn lang_from_extension(ext: &str) -> Option<String> {
         "zig" => "zig",
         "sql" => "sql",
         "mk" => "make",
-        "cord" | "cordial" => "rust",
+        // cordial uses a dedicated line-classifier, no tree-sitter binding.
+        "cord" | "cordial" => return None,
         _ => return None,
     };
     Some(lang.to_string())
 }
-
-fn detect_lang_from_content(text: &str) -> Option<String> {
-    let keywords = ["fn ", "let ", "if ", "else ", "while ", "for ", "/="];
-    let mut hits = 0;
-    for line in text.lines().take(50) {
-        let trimmed = line.trim();
-        for kw in &keywords {
-            if trimmed.starts_with(kw) || trimmed.contains(&format!(" {kw}")) {
-                hits += 1;
-            }
-        }
-        if hits >= 2 {
-            return Some("rust".into());
-        }
-    }
-    None
-}
-
 

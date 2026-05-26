@@ -9,9 +9,7 @@ struct AcordApp: App {
         dlog("AcordApp.init")
     }
 
-    /// Pipes Rust staticlib stderr into both NSLog (for Console.app) and the
-    /// real stdout (for `xcrun devicectl --console`, which only forwards
-    /// stdout/stderr). Without this, `eprintln!()` from Rust is silently dropped.
+    /// redirects Rust staticlib stderr into NSLog and real stdout.
     private static func captureStderr() {
         let realStdout = dup(fileno(stdout))
         guard realStdout != -1 else { return }

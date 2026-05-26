@@ -1,7 +1,4 @@
-//! Modal dialog scaffolding — matches Acord's settings panel.
-//!
-//! [`overlay`] dims the underlying view and centers a panel; [`segmented_row`]
-//! is the labeled multi-button row used for theme/line-indicator toggles.
+//! modal dialog scaffolding matching Acord's settings panel.
 
 use iced_wgpu::Renderer;
 use iced_wgpu::core::{Background, Border, Color, Element, Length, Padding, Shadow, Theme};
@@ -10,10 +7,7 @@ use iced_widget::{button, container, row, text};
 use crate::palette;
 use crate::syntax;
 
-/// Wraps `panel` content in a centered card over a translucent dim backdrop.
-/// `panel` is rendered as-is — the caller controls its content, padding, and
-/// width. Set `width` to a fixed value (e.g. `Length::Fixed(font_size * 28.0)`)
-/// for a stable layout.
+/// centers a panel card over a translucent dim backdrop.
 pub fn overlay<'a, Message>(
     panel: Element<'a, Message, Theme, Renderer>,
     width: Length,
@@ -56,9 +50,7 @@ where
         .into()
 }
 
-/// A "label … [Option1] [Option2] [Option3]" row with the current option
-/// highlighted. `options` is `(display_label, value)`; `current` is the
-/// active value; `on_select(value)` fires when one is clicked.
+/// labeled row of toggle buttons with the active option highlighted.
 pub fn segmented_row<'a, Message>(
     label: &str,
     options: &[(&'a str, &'a str)],

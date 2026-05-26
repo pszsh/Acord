@@ -10,8 +10,7 @@ if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
 $exe = Join-Path $root "target\release\acord.exe"
 if (-not (Test-Path $exe)) { throw "binary not found at $exe" }
 
-# Rasterize the SVG icon next to the exe so load_window_icon picks it up.
-# Falls back silently if rsvg-convert isn't installed.
+# rasterize the SVG icon next to the exe
 $svg = Join-Path $root "assets\Acord.svg"
 $png = Join-Path (Split-Path -Parent $exe) "icon.png"
 if (Test-Path $svg) {

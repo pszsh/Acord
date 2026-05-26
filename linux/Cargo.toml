@@ -7,10 +7,7 @@ edition = "2024"
 name = "acord"
 path = "src/main.rs"
 
-# x11 and wayland are independent winit backends. Default builds enable both
-# so a single binary runs on either display server. The build script can pass
-# `--no-default-features --features x11` (or `wayland`) to force one — useful
-# for flatpak builds or stripped-down distros.
+# default enables both x11 and wayland; pass --no-default-features --features x11 (or wayland) to force one.
 [features]
 default = ["x11", "wayland"]
 x11 = ["winit/x11"]

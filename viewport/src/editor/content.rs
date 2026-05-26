@@ -50,7 +50,7 @@ impl super::EditorState {
         }
     }
 
-    /// escapes the table at `table_idx` upward into the previous text block
+    /// escapes the table upward into the previous text block
     pub(super) fn escape_table_up(&mut self, table_idx: usize) {
         if table_idx > 0 {
             if let Some(tb) = self.text_block_at(table_idx - 1) {
@@ -82,7 +82,7 @@ impl super::EditorState {
         self.reparse();
     }
 
-    /// escapes the table at `table_idx` downward into the next text block
+    /// escapes the table downward into the next text block
     pub(super) fn escape_table_down(&mut self, table_idx: usize) {
         let next_idx = table_idx + 1;
         if next_idx < self.block_count() {
@@ -109,7 +109,7 @@ impl super::EditorState {
         self.reparse();
     }
 
-    /// fills the first empty `[]` slot in the editing cell's formula with the clicked cell's address; returns true when the click was consumed.
+    /// fills the first empty [] slot in the editing cell's formula with the clicked cell's address.
     pub(super) fn try_fill_formula_slot(
         &mut self,
         click_block_idx: usize,
@@ -202,7 +202,7 @@ impl super::EditorState {
         parts.join("\n")
     }
 
-    /// moves the focused content's cursor to `target`, clamping line and column
+    /// moves the focused content's cursor to the target position, clamping line and column
     pub(super) fn safe_move_to(&mut self, mut cursor: Cursor) {
         {
             let content = self.content();
@@ -332,12 +332,12 @@ impl super::EditorState {
         }
     }
 
-    /// returns true when a non-eval table has a selected cell
+    /// index of the focused non-eval table with a selected cell, or None.
     pub(crate) fn active_table_index(&self) -> Option<usize> {
         self.focused_table_index()
     }
 
-    /// returns true when the focused block is a non-eval table
+    /// focused block non-eval table check.
     pub(crate) fn table_is_focused_block(&self) -> bool {
         if let Some(block) = self.block_at(self.focused_block) {
             if let Some(tb) = block.as_any().downcast_ref::<TableBlock>() {
@@ -347,7 +347,7 @@ impl super::EditorState {
         false
     }
 
-    /// returns true when the focused block is a table in whole-table-select mode
+    /// focused table whole-selection-mode check.
     pub(crate) fn focused_table_is_select_all(&self) -> bool {
         if let Some(block) = self.block_at(self.focused_block) {
             if let Some(tb) = block.as_any().downcast_ref::<TableBlock>() {
@@ -365,7 +365,7 @@ impl super::EditorState {
         Some((idx, r, tb.rows.len()))
     }
 
-    /// returns the focused block index when it's a table
+    /// returns the focused block index for a non-eval table with a focused cell.
     pub(crate) fn focused_table_index(&self) -> Option<usize> {
         let block = self.block_at(self.focused_block)?;
         let tb = block.as_any().downcast_ref::<TableBlock>()?;
@@ -376,7 +376,7 @@ impl super::EditorState {
         }
     }
 
-    /// returns true when the focused block is a table with a focused cell
+    /// focused-table selected-cell check, excluding edit mode.
     pub(crate) fn has_selected_cell_not_editing(&self) -> bool {
         if self.editing.is_some() {
             return false;
@@ -390,7 +390,7 @@ impl super::EditorState {
         !tb.is_eval_result && tb.focused_cell.is_some()
     }
 
-    /// returns true when Cmd+C should copy the table selection instead of cell text
+    /// table-selection copy intercept check for Cmd+C.
     pub(crate) fn should_intercept_table_copy(&self) -> bool {
         if self.editing.is_some() { return false; }
         let Some(block) = self.block_at(self.focused_block) else { return false; };

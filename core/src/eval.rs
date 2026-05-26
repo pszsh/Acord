@@ -103,7 +103,7 @@ pub fn evaluate_line(text: &str) -> Result<String, String> {
     match interp.eval_expr_str(text) {
         Ok(v) => Ok(v.display()),
         Err(_) => {
-            // fall back to cord-expr/cord-trig for trig and CORDIC expressions
+            // cord-expr/cord-trig fallback path
             let graph = cord_expr::parse_expr(text)?;
             let val = cord_trig::eval::evaluate(&graph, 0.0, 0.0, 0.0);
             Ok(format_value(val))
@@ -124,45 +124,35 @@ fn format_value(val: f64) -> String {
 
 // --- Module evaluation pipeline ---
 
-/// Source material for a single module (block).
+/// source material for a single module (block).
 pub struct ModuleSource {
-    /// Module name (from heading text, normalized).
     pub name: String,
-    /// Raw text content of all text blocks in this module, joined.
     pub text: String,
-    /// True for the root module (H1 section). Its exports are auto-imported
-    /// into every other module.
     pub is_root: bool,
 }
 
-/// Per-module evaluation result.
+/// per-module evaluation result.
 pub struct ModuleResult {
     pub name: String,
     pub doc_result: DocumentResult,
     pub exports: interp::ModuleExports,
 }
 
-/// Evaluate modules in dependency order. Root module is evaluated first
-/// and its exports are auto-imported into every other module. `use`
-/// declarations are resolved via topological sort. Failed `use` (module
-/// name doesn't match any source) is silently dropped.
+/// evaluates modules in topological dependency order, auto-importing root exports.
 pub fn evaluate_modules(sources: &[ModuleSource]) -> Vec<ModuleResult> {
     use std::collections::HashMap;
 
-    // Index modules by name
     let name_to_idx: HashMap<&str, usize> = sources.iter().enumerate()
         .map(|(i, s)| (s.name.as_str(), i))
         .collect();
 
-    // Extract use declarations from each module
     let use_decls: Vec<Vec<interp::UseDecl>> = sources.iter()
         .map(|s| interp::extract_use_declarations(&s.text))
         .collect();
 
-    // Build adjacency list for topo sort (dependency edges: module -> modules it depends on)
     let n = sources.len();
     let mut in_degree = vec![0usize; n];
-    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); n]; // dep -> modules that depend on it
+    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); n]; // dep -> dependent module indices
 
     for (i, decls) in use_decls.iter().enumerate() {
         for decl in decls {
@@ -172,12 +162,10 @@ pub fn evaluate_modules(sources: &[ModuleSource]) -> Vec<ModuleResult> {
                     in_degree[i] += 1;
                 }
             }
-            // Unknown module names are silently ignored (failed use = prose)
         }
     }
 
-    // Kahn's algorithm for topological sort. Root modules get priority
-    // (pushed to front of queue).
+    // Kahn's algorithm; root modules get queue priority.
     let mut queue: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
     for (i, s) in sources.iter().enumerate() {
         if in_degree[i] == 0 {
@@ -200,17 +188,13 @@ pub fn evaluate_modules(sources: &[ModuleSource]) -> Vec<ModuleResult> {
         }
     }
 
-    // Any modules not in `order` are part of a cycle. Append them at
-    // the end — they'll evaluate without their cyclic dependencies
-    // (which means their `use`d bindings won't be available, producing
-    // natural "undefined variable" errors downstream).
+    // cyclic modules appended at the end; unresolved deps produce undefined-variable errors.
     for i in 0..n {
         if !order.contains(&i) {
             order.push(i);
         }
     }
 
-    // Evaluate in topological order
     let mut exports_by_name: HashMap<String, interp::ModuleExports> = HashMap::new();
     let mut root_exports: Option<interp::ModuleExports> = None;
     let mut results: Vec<Option<ModuleResult>> = (0..n).map(|_| None).collect();
@@ -218,17 +202,14 @@ pub fn evaluate_modules(sources: &[ModuleSource]) -> Vec<ModuleResult> {
     for &idx in &order {
         let source = &sources[idx];
 
-        // Create interpreter with imported scope
         let mut interp = interp::Interpreter::new();
 
-        // Auto-import root module exports (unless this IS the root)
         if !source.is_root {
             if let Some(ref root_exp) = root_exports {
                 interp.import_all(root_exp);
             }
         }
 
-        // Import use'd modules' exports
         for decl in &use_decls[idx] {
             if let Some(module_exports) = exports_by_name.get(&decl.module) {
                 match &decl.item {
@@ -245,7 +226,6 @@ pub fn evaluate_modules(sources: &[ModuleSource]) -> Vec<ModuleResult> {
             }
         }
 
-        // Evaluate this module's text
         let doc_result = evaluate_document_with_interp(&mut interp, &source.text);
         let module_exports = interp.exports();
 
@@ -264,7 +244,7 @@ pub fn evaluate_modules(sources: &[ModuleSource]) -> Vec<ModuleResult> {
     results.into_iter().flatten().collect()
 }
 
-/// Evaluate a document's text using an existing (pre-populated) interpreter.
+/// evaluates a document's text using a pre-populated interpreter.
 pub fn evaluate_document_with_interp(interp: &mut interp::Interpreter, text: &str) -> DocumentResult {
     let classified = classify_document(text);
     let mut results = Vec::new();
@@ -411,7 +391,6 @@ mod tests {
 
     #[test]
     fn eval_type_annotation_int_lossy_rejected() {
-        // Round-trip rule: lossy coercion is rejected.
         let doc = "let x: int = 3.7\n/= x";
         let result = evaluate_document(doc);
         assert!(result.errors.len() >= 1, "should error on lossy int");
@@ -548,7 +527,6 @@ mod tests {
         ];
         let results = evaluate_modules(&sources);
         assert_eq!(results.len(), 3);
-        // "main" should see both root's `pi` (auto-import) and math's `double` (via use)
         let main_result = results.iter().find(|r| r.name == "main").unwrap();
         assert_eq!(main_result.doc_result.results.len(), 1);
         assert_eq!(main_result.doc_result.results[0].result, "6.28");
@@ -611,7 +589,6 @@ mod tests {
             ModuleSource { name: "a".into(), text: "use b\nlet x = 1".into(), is_root: false },
             ModuleSource { name: "b".into(), text: "use a\nlet y = 2".into(), is_root: false },
         ];
-        // Shouldn't panic. One of them evaluates without the other's exports.
         let results = evaluate_modules(&sources);
         assert_eq!(results.len(), 3);
     }

@@ -5,9 +5,7 @@ class IcedViewportView: NSView {
     private(set) var viewportHandle: OpaquePointer?
     private var displayLink: CVDisplayLink?
     private var isTornDown = false
-    // Last text pulled out of Rust. Refreshed on every edit tick via the
-    // render loop, so terminate/save paths can read a current-enough value
-    // without touching the viewport once teardown has begun.
+    // latest text snapshot from Rust, read each render tick
     private var cachedText: String = ""
 
     override init(frame frameRect: NSRect) {
@@ -51,10 +49,7 @@ class IcedViewportView: NSView {
         viewport_destroy(handle)
     }
 
-    /// Ordered shutdown: stop the display link first (joins in-flight CV
-    /// callbacks), then snapshot the text into `cachedText`, then drop the
-    /// Rust handle. Idempotent — safe to call from both the terminate hook
-    /// and `deinit`.
+    /// stops display link, snapshots text, drops the Rust handle. idempotent.
     func teardown() {
         if isTornDown { return }
         isTornDown = true
@@ -146,9 +141,7 @@ class IcedViewportView: NSView {
     override func mouseDragged(with event: NSEvent) {
         guard let h = viewportHandle else { return }
         let pt = convert(event.locationInWindow, from: nil)
-        // Use the 255 sentinel — pointer move only, no button event. mouseDown
-        // already fired ButtonPressed; sending another one per drag tick would
-        // restart iced's selection on every frame and make click+drag twitch.
+        // 255 sentinel = pointer move only, no button state change
         viewport_mouse_event(h, Float(pt.x), Float(pt.y), 255, false)
     }
 
@@ -241,7 +234,7 @@ class IcedViewportView: NSView {
         return result
     }
 
-    /// drains the document's archive zip bytes for embed-on-save.
+    /// drains the document's archive zip bytes.
     func takeSidecarBytes() -> Data? {
         if isTornDown { return nil }
         guard let h = viewportHandle else { return nil }
@@ -272,6 +265,14 @@ class IcedViewportView: NSView {
         guard let h = viewportHandle else { return }
         name.withCString { cstr in
             viewport_set_theme(h, cstr)
+        }
+    }
+
+    /// configures the syntax highlighter to a file extension or clears when empty.
+    func setLang(_ ext: String) {
+        guard let h = viewportHandle else { return }
+        ext.withCString { cstr in
+            viewport_set_lang(h, cstr)
         }
     }
 

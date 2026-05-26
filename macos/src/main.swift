@@ -1,9 +1,6 @@
 import Cocoa
 
-// The delegate is stored in a static so it outlives `app.run()`. NSApplication
-// holds its delegate weakly; if the compiler decides the local `delegate`
-// binding isn't needed past `app.delegate = ...` it can be released early,
-// tearing down state mid-run. A static keeps a concrete strong reference.
+// static strong ref prevents the weakly-held delegate from early release
 enum AcordAppMain {
     static let delegate = AppDelegate()
 }

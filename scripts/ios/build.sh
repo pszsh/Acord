@@ -10,7 +10,7 @@ case "$(uname -s)" in
     *) echo "wrong platform: $(uname -s) — iOS build requires macOS" >&2; exit 1;;
 esac
 
-# Default to simulator; override with `bash scripts/ios/build.sh device`.
+# defaults to simulator, pass "device" for physical hardware
 TARGET="${1:-sim}"
 
 case "$TARGET" in
@@ -30,8 +30,7 @@ case "$TARGET" in
         ;;
 esac
 
-# debug.sh sets ACORD_IOS_CONFIG=debug to flip cargo to the dev profile and
-# pass -D DEBUG / -Onone / -g to swiftc. install.sh leaves it unset → release.
+# ACORD_IOS_CONFIG=debug flips to dev profile + debug swiftc flags
 CONFIG="${ACORD_IOS_CONFIG:-release}"
 case "$CONFIG" in
     release)
@@ -56,7 +55,7 @@ RUST_LIB="$CARGO_TARGET_DIR/$RUST_TARGET/$CARGO_PROFILE_DIR"
 
 SDK="$(xcrun --sdk "$SDK_NAME" --show-sdk-path)"
 
-# the user has esp-clang on PATH; fall through to apple's so cc-rs picks the right one.
+# force apple clang over esp-clang on PATH
 export CC=/usr/bin/clang
 export CXX=/usr/bin/clang++
 export IPHONEOS_DEPLOYMENT_TARGET=17.0
@@ -69,14 +68,12 @@ if [ ! -f "$RUST_LIB/libacord_viewport.a" ]; then
     exit 1
 fi
 
-# build app bundle (iOS bundles are flat — Info.plist, executable and resources live at the root)
+# build flat app bundle
 rm -rf "$APP"
 mkdir -p "$APP"
 cp "$ROOT/ios/Info.plist" "$APP/Info.plist"
 
-# asset catalog → compiled Assets.car + partial Info.plist via actool.
-# regenerate the source PNGs from the SVG so a fresh checkout doesn't need
-# a manual icon-rebuild step.
+# regenerate icon PNGs from SVG, compile asset catalog via actool
 bash "$ROOT/scripts/ios/generate-icons.sh"
 
 ACTOOL_PARTIAL="$BUILD/ios/actool-partial-info.plist"
@@ -135,9 +132,7 @@ else
         | plutil -extract Entitlements xml1 -o "$ENT" - \
         || { echo "ERROR: could not extract entitlements from profile" >&2; exit 1; }
 
-    # find a codesigning identity that's in the profile's DeveloperCertificates list.
-    # we pull each cert's SHA1 out of the profile, then pick whichever one find-identity
-    # also lists as valid in the keychain. fail loudly if none match.
+    # match a keychain identity against the profile's DeveloperCertificates
     TMPDIR_PROF="$(mktemp -d)"
     PROFILE_PLIST="$TMPDIR_PROF/profile.plist"
     security cms -D -i "$PROFILE" > "$PROFILE_PLIST" 2>/dev/null

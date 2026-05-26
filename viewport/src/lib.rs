@@ -1,28 +1,8 @@
-//! Acord viewport — the iced+wgpu editor surface and its supporting widgets.
-//!
-//! ## Reusing pieces in other apps
-//!
-//! - [`text_widget`] — the per-line `fill_paragraph` compositor. Can host any
-//!   iced `Element` inline with text.
-//! - [`widgets::menu`] — generic-Message menu strip + dropdown panel.
-//! - [`widgets::dialog`] — modal overlay + segmented-row patterns.
-//! - [`widgets::style`] — iced style functions matching Acord's chrome.
-//! - [`browser`] — the file-grid document browser.
-//! - [`palette`] — the global theme palette ([`set_palette_theme`] swaps it).
-//! - [`syntax`] — tree-sitter highlighter producing iced `Span` colors.
-//! - [`oklab`] — OKLab colour-space utilities used for tone math.
-//! - [`bridge`] — FFI helpers translating native key/mouse codes to iced events.
-//!
-//! The full editor lives in [`editor::EditorState`]; lower-level block kinds
-//! (text, table, heading, tree, hr) live in their own modules and implement
-//! the [`block::Block`] trait.
+//! iced+wgpu editor surface, supporting widgets, and C-FFI entry points.
 
 use std::ffi::{c_char, c_void, CStr, CString};
 
-/// Gated diagnostic logging — `eprintln!` to stderr, prefixed with the
-/// callsite. Compiles to nothing outside debug builds on iOS.
-/// AcordApp.swift's captureStderr() pumps stderr → stdout + NSLog so output
-/// shows up under `cargo xtask debug-ios --console`.
+/// prefixed eprintln on iOS debug builds; compiles away otherwise.
 #[macro_export]
 macro_rules! ios_dlog {
     ($($arg:tt)*) => {{
@@ -86,17 +66,11 @@ pub struct ViewportHandle {
     pub state: EditorState,
     pub events: Vec<Event>,
     cursor: iced_wgpu::core::mouse::Cursor,
-    /// Set true on any FFI input or state-change call. handle::render() early-returns
-    /// when this is false AND no pending eval debounce, so the vsync display link
-    /// becomes a microsecond no-op while the editor is idle.
+    /// dirty flag gating vsync frame presentation
     pub needs_redraw: bool,
 }
 
-/// Install a panic hook that flushes a full backtrace to stderr AND to
-/// `~/.acord/crash.log` before the process aborts. Called once on first
-/// viewport_create. Without the file fallback, the Windows release build
-/// (`#![windows_subsystem = "windows"]`) detaches the console and stderr
-/// goes nowhere — users get a silent crash with no diagnostic surface.
+/// writes panics to stderr and ~/.acord/crash.log with full backtraces.
 fn install_panic_hook() {
     use std::sync::Once;
     static ONCE: Once = Once::new();
@@ -133,8 +107,7 @@ fn install_panic_hook() {
     });
 }
 
-/// Best-effort timestamp for the crash log header. Avoids pulling chrono
-/// for one line — uses SystemTime::now() epoch seconds as a stable suffix.
+/// epoch-seconds timestamp for the crash log header.
 fn chrono_now() -> String {
     use std::time::{SystemTime, UNIX_EPOCH};
     SystemTime::now()
@@ -267,8 +240,6 @@ pub extern "C" fn viewport_set_text(handle: *mut ViewportHandle, text: *const c_
     } else {
         unsafe { CStr::from_ptr(text) }.to_str().unwrap_or("")
     };
-    // Goes through `load_doc` so any embedded sidecar archive comment is
-    // pulled out before the markdown body reaches the parser.
     h.state.load_doc(s);
     h.needs_redraw = true;
 }
@@ -304,7 +275,7 @@ pub extern "C" fn viewport_free_string(s: *mut c_char) {
     unsafe { drop(CString::from_raw(s)); }
 }
 
-/// returns the archive zip bytes (or null when empty); writes the length to len_out.
+/// returns the archive zip bytes or null; writes the length to len_out.
 #[unsafe(no_mangle)]
 pub extern "C" fn viewport_take_sidecar_bytes(
     handle: *mut ViewportHandle,
@@ -355,7 +326,7 @@ pub extern "C" fn viewport_free_bytes(ptr: *mut u8, len: usize) {
     unsafe { drop(Box::from_raw(std::slice::from_raw_parts_mut(ptr, len))); }
 }
 
-/// renders the current document as a printable PDF; returns owned bytes the shell must free with `viewport_free_bytes`.
+/// renders the document to PDF bytes; free with viewport_free_bytes.
 #[unsafe(no_mangle)]
 pub extern "C" fn viewport_render_pdf(
     handle: *mut ViewportHandle,
@@ -512,10 +483,7 @@ pub extern "C" fn viewport_take_shell_action(handle: *mut ViewportHandle) -> *mu
     CString::new(s).map(|c| c.into_raw()).unwrap_or(std::ptr::null_mut())
 }
 
-/// Export the note as a standalone Rust crate at `out_dir/name/`. Returns
-/// a heap-allocated C string on success (the absolute path of the created
-/// folder), or null on failure. Free the returned string with
-/// `viewport_free_string`.
+/// exports the note as a Rust crate at out_dir/name/; returns the path or null.
 #[unsafe(no_mangle)]
 pub extern "C" fn viewport_export_crate(
     handle: *mut ViewportHandle,
@@ -639,7 +607,7 @@ pub extern "C" fn browser_refresh(handle: *mut BrowserHandle) {
     browser::handle::refresh(h);
 }
 
-/// dispatches a numeric zoom command into the browser's scale state.
+/// dispatches a zoom command into the browser scale state.
 #[unsafe(no_mangle)]
 pub extern "C" fn browser_send_command(handle: *mut BrowserHandle, command: u32) {
     let h = match unsafe { handle.as_mut() } { Some(h) => h, None => return };

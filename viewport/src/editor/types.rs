@@ -66,9 +66,9 @@ pub enum Message {
     ToggleBlockquote,
     /// wraps the selection in matching delimiters, or unwraps an existing pair
     WrapWith(&'static str, &'static str),
-    /// inserts paired `[]` or `{}` and places the cursor between them
+    /// inserts paired brackets and places the cursor between them
     AutoPair(&'static str, &'static str),
-    /// incremental scope exit, then newline-sandwich placement
+    /// incremental scope exit with newline-sandwich placement
     FixUp,
     Evaluate,
     /// evaluates every module in document order
@@ -87,6 +87,7 @@ pub enum Message {
     ReplaceQueryChanged(String),
     ReplaceOne,
     ReplaceAll,
+    ToggleRegex,
     TableMsg(usize, TableMessage),
     DeleteCurrentTable,
     FocusedTableOp(TableMessage),
@@ -156,9 +157,9 @@ pub enum Message {
     ToggleMinimap(bool),
     /// toggles between hover-only fade and always-on visibility.
     ToggleMinimapHoverOnly(bool),
-    /// pointer entered or left the minimap region.
+    /// reports pointer hover state over the minimap.
     MinimapHover(bool),
-    /// click on the minimap, value is the y-fraction in 0.0..1.0.
+    /// minimap click at y-fraction 0.0..1.0.
     MinimapJump(f32),
 }
 
@@ -289,7 +290,7 @@ pub(super) const IMAGE_MAX_H: f32 = 600.0;
 pub(super) const IMAGE_PADDING: f32 = 48.0;
 pub(super) const IMAGE_VPAD: f32 = 4.0;
 
-/// reference to a computed layer item for interleaved rendering
+/// reference to a computed layer item in the interleaved stream
 pub(super) enum LayerItem<'a> {
     Inline(&'a InlineResult),
     Table(&'a ComputedTable),
@@ -315,7 +316,7 @@ pub struct FreePlacement {
     pub h: f32,
 }
 
-/// pending drag state for promoting a block onto a free layer.
+/// pending drag state during block-to-free-layer promotion.
 #[derive(Debug, Clone)]
 pub struct PromoteDragState {
     pub node_id: FreeNodeId,
@@ -327,7 +328,7 @@ pub struct PromoteDragState {
     pub fallback_table_idx: Option<usize>,
 }
 
-/// pending drag state for resizing a free-layer object from an edge band.
+/// pending drag state during edge-band resize of a free-layer object.
 #[derive(Debug, Clone)]
 pub struct ResizeDragState {
     pub node_id: FreeNodeId,
@@ -377,8 +378,19 @@ pub struct FindState {
     pub visible: bool,
     pub query: String,
     pub replacement: String,
-    pub matches: Vec<(usize, usize)>,
+    pub matches: Vec<FindMatch>,
     pub current: usize,
+    pub regex_mode: bool,
+    pub regex_error: Option<String>,
+}
+
+/// byte-range match with the line/col of the start position.
+#[derive(Clone, Debug)]
+pub struct FindMatch {
+    pub line: usize,
+    pub col: usize,
+    pub byte_start: usize,
+    pub byte_end: usize,
 }
 
 impl FindState {
@@ -389,6 +401,8 @@ impl FindState {
             replacement: String::new(),
             matches: Vec::new(),
             current: 0,
+            regex_mode: false,
+            regex_error: None,
         }
     }
 }

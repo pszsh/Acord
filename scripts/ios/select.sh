@@ -1,10 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Interactive picker for the iOS deploy target. Lists every paired physical
-# device and every available iPad simulator, lets the user pick one, then
-# stores the choice at $HOME/.acord/ios-target so install.sh / debug.sh can
-# read it back without prompting again.
+# pick an iOS deploy target and persist the selection to $HOME/.acord/ios-target.
 
 CONFIG_DIR="$HOME/.acord"
 CONFIG_FILE="$CONFIG_DIR/ios-target"
@@ -14,7 +11,7 @@ ALL_FILE="$(mktemp)"
 trap 'rm -f "$ALL_FILE"' EXIT
 
 echo "Scanning paired devices..."
-# devicectl columns are aligned with 2+ spaces. fields: name | host | uuid | state | model
+# devicectl columns aligned with 2+ spaces: name | host | uuid | state | model
 xcrun devicectl list devices 2>/dev/null \
     | awk -F'  +' '/available \(paired\)/ {
         gsub(/^[[:space:]]+|[[:space:]]+$/, "", $1)
@@ -24,8 +21,7 @@ xcrun devicectl list devices 2>/dev/null \
     }' >> "$ALL_FILE" || true
 
 echo "Scanning iPad simulators..."
-# simctl line: "    iPad Pro 11-inch (M4) (UUID) (Shutdown)"
-# strip whitespace, peel off "(state)" then "(uuid)" from the right.
+# simctl line format: "    iPad Pro 11-inch (M4) (UUID) (Shutdown)"
 xcrun simctl list devices available 2>/dev/null \
     | awk '/iPad/ {
         line=$0

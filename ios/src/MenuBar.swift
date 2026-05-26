@@ -1,8 +1,6 @@
 import SwiftUI
 
-/// Top toolbar with File / Edit / Render / View menus, mirroring the
-/// editor's MenuCategory layout. Uses SwiftUI Menu so each label opens a
-/// dropdown of buttons; each button dispatches through ViewportController.
+/// top toolbar with File / Edit / Render / View menus dispatching through ViewportController.
 struct MenuBar: View {
     @ObservedObject var controller: ViewportController
 
@@ -72,7 +70,7 @@ struct MenuBar: View {
 }
 
 private extension View {
-    /// Consistent Menu chrome — slightly padded, light hit target.
+    /// applies consistent menu label padding and hit target.
     var menuLabel: some View {
         self
             .padding(.horizontal, 10)

@@ -108,7 +108,7 @@ impl App {
             MenuAction::NewNote => self.new_note(),
             MenuAction::Settings => {
                 let cfg = config_path();
-                // Prefer xdg-open; fall back to $EDITOR or nano.
+                // opens config with xdg-open, falling back to $EDITOR or nano.
                 let opened = std::process::Command::new("xdg-open").arg(&cfg).spawn().is_ok();
                 if !opened {
                     let editor = std::env::var("EDITOR").unwrap_or_else(|_| "nano".into());
@@ -243,7 +243,7 @@ impl App {
         self.last_autosaved_hash = None;
     }
 
-    /// true when path is an .md inside the configured notes library (recursive).
+    /// checks whether path resolves to an .md inside the configured notes library.
     fn is_acord_note(&self, path: &std::path::Path) -> bool {
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
         if !ext.eq_ignore_ascii_case("md") {
@@ -255,7 +255,7 @@ impl App {
         canon_path.starts_with(&canon_dir)
     }
 
-    /// path under <notes_dir>/.external/ for storing an external file's archive companion.
+    /// computes the <notes_dir>/.external/ path hosting an external file's archive companion.
     fn external_sidecar_path(&self, original: &std::path::Path) -> PathBuf {
         let canon = std::fs::canonicalize(original).unwrap_or_else(|_| original.to_path_buf());
         let s = canon.to_string_lossy();
@@ -524,7 +524,7 @@ impl App {
         let hash = text_hash(&text);
         if Some(hash) == self.last_autosaved_hash { return; }
 
-        // skip the launch stub so it can't overwrite last session's Untitled.md.
+        // skip the empty launch stub to preserve last session's Untitled.md.
         if self.current_file.is_none() && is_effectively_blank(&text) {
             return;
         }
@@ -665,9 +665,7 @@ impl ApplicationHandler for App {
             WindowEvent::KeyboardInput { event, .. } => {
                 let pressed = event.state == ElementState::Pressed;
 
-                // App-level shortcut? Fire on press only and short-circuit so the
-                // viewport's text_editor doesn't also see the keystroke (otherwise
-                // Ctrl+S would type 's' as well as save).
+                // app-level shortcuts consume the press event before the viewport's text editor.
                 if pressed {
                     if let Some(action) = match_shortcut(self.modifiers, &event.logical_key) {
                         self.dispatch_menu(action, event_loop);
@@ -722,9 +720,7 @@ impl ApplicationHandler for App {
         if let Some(w) = &self.browser_window {
             w.request_redraw();
         }
-        // request_redraw alone doesn't reliably wake the loop on Wayland
-        // when idle; pin a hard wake-up so the autosave check actually
-        // runs even with no input or compositor frame callback arriving.
+        // hard wake-up at 500ms keeps the autosave check running on idle Wayland sessions.
         event_loop.set_control_flow(ControlFlow::WaitUntil(
             Instant::now() + Duration::from_millis(500),
         ));
@@ -738,7 +734,7 @@ fn text_hash(s: &str) -> u64 {
     h.finish()
 }
 
-/// true when the buffer is empty or just leading heading markers.
+/// detects buffers containing only whitespace or bare heading markers.
 fn is_effectively_blank(text: &str) -> bool {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -747,9 +743,7 @@ fn is_effectively_blank(text: &str) -> bool {
     trimmed.trim_start_matches('#').trim().is_empty()
 }
 
-/// Translates winit logical keys into iced keyboard keys for direct iced
-/// event push (used by the second browser window, which speaks iced
-/// directly rather than through the C bridge).
+/// translates winit logical keys into iced keyboard keys for direct event push.
 fn winit_key_to_iced(key: &Key) -> iced_wgpu::core::keyboard::Key {
     use iced_wgpu::core::keyboard::{key as ikey, Key as IKey};
     match key {
@@ -775,8 +769,7 @@ fn winit_key_to_iced(key: &Key) -> iced_wgpu::core::keyboard::Key {
     }
 }
 
-/// Maps winit logical keys to the macOS-style virtual keycodes the bridge
-/// expects. Character keys go through `text` instead, so 0 is fine for those.
+/// maps winit logical keys to macOS-style virtual keycodes for the bridge.
 fn winit_key_to_code(key: &Key) -> u32 {
     match key {
         Key::Named(n) => match n {
@@ -817,9 +810,7 @@ fn encode_modifiers(state: ModifiersState) -> u32 {
     if state.control_key() { flags |= 1 << 18; }
     if state.alt_key() { flags |= 1 << 19; }
     if state.super_key() { flags |= 1 << 20; }
-    // Mirror Ctrl→LOGO so iced text_editor's Cmd+C/V/X/Z/A bindings fire on
-    // Ctrl. Same trick the Windows shell uses; both action-modifier-on-Ctrl
-    // platforms need it.
+    // alias Ctrl as LOGO so iced text_editor Cmd+C/V/X/Z/A bindings fire on Ctrl.
     if state.control_key() { flags |= 1 << 20; }
     flags
 }
@@ -848,8 +839,7 @@ fn config_path() -> std::path::PathBuf {
         .join("config.json")
 }
 
-/// Loads `icon.png` next to the exe. Returns None on any failure — winit
-/// silently uses the WM default in that case.
+/// loads icon.png from the executable directory, returning None on failure.
 fn load_window_icon() -> Option<winit::window::Icon> {
     let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
     let png_path = exe_dir.join("icon.png");

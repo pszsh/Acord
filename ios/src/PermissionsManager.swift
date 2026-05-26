@@ -2,16 +2,9 @@ import UIKit
 import Photos
 import AVFoundation
 
-/// Drives the iOS permission dialogs that fire on first launch.
-/// Photos / Camera / Microphone trigger native system prompts when their
-/// `requestAuthorization` is called, the Info.plist usage strings exist,
-/// and the corresponding framework is linked.
-/// File-system access on iOS isn't a global permission — DocumentPicker's
-/// per-file picker IS the consent moment for that, and asCopy:true means
-/// no entitlements beyond the picker itself are required.
+/// sequences Photos / Camera / Microphone permission prompts on first launch.
 enum PermissionsManager {
-    /// Sequentially asks for Photos → Camera → Microphone access.
-    /// Each call shows the system prompt only when status is .notDetermined.
+    /// requests Photos, Camera, Microphone access in order, skipping already-determined ones.
     static func requestSystemPermissions() {
         dlog("requestSystemPermissions called")
         let photosStatus = PHPhotoLibrary.authorizationStatus(for: .readWrite)

@@ -1,7 +1,4 @@
-//! iced style functions matching Acord's look.
-//!
-//! Each reads from the global Acord palette ([`crate::palette::current`]) at
-//! call time, so they automatically follow theme switches.
+//! iced style functions matching Acord's palette.
 
 use iced_wgpu::core::{Background, Border, Color, Shadow, Theme};
 use iced_widget::{button, text_input};
@@ -25,7 +22,7 @@ pub fn menu_item(_theme: &Theme, status: button::Status) -> button::Style {
     }
 }
 
-/// solid surface-1 button with a 1px outline; used by Acord's find bar.
+/// solid surface-1 button with a 1px outline.
 pub fn outlined_button(_theme: &Theme, _status: button::Status) -> button::Style {
     let p = palette::current();
     button::Style {

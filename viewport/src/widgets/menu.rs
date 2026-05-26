@@ -1,9 +1,4 @@
-//! Menu strip + dropdown panel, generic over the host's `Message` type.
-//!
-//! `strip()` builds the horizontal category bar; `dropdown()` builds an
-//! anchored panel of label+shortcut rows. Hosts handle "is this category
-//! open?" themselves and stack the dropdown over their content with
-//! `iced_widget::stack!` after picking the click position.
+//! menu strip and dropdown panel, generic over the host's message type.
 
 use iced_wgpu::Renderer;
 use iced_wgpu::core::{Background, Border, Element, Length, Padding, Shadow, Theme};
@@ -13,7 +8,7 @@ use crate::palette;
 use crate::syntax;
 use crate::widgets::style;
 
-/// One row in a dropdown — either a clickable item or a horizontal separator.
+/// one row in a dropdown: clickable item or horizontal separator.
 #[derive(Clone)]
 pub enum Row<Message: Clone + 'static> {
     Item {
@@ -47,16 +42,14 @@ impl<K: Clone> Category<K> {
     }
 }
 
-/// Approximate button width for a category label, useful when computing
-/// horizontal anchor offsets for dropdowns.
+/// approximate button width for a category label given a font size.
 pub fn category_button_width(label: &str, font_size: f32) -> f32 {
     let char_w = font_size * 0.6;
     let pad_x = font_size * 0.85;
     label.len() as f32 * char_w + pad_x * 2.0
 }
 
-/// Renders the horizontal category bar. `is_active` tells whether the dropdown
-/// for that category is currently open (renders a highlighted background).
+/// renders the horizontal category bar with active-state highlighting.
 pub fn strip<'a, K, Message, F>(
     categories: &'a [Category<K>],
     is_active: impl Fn(&K) -> bool,
@@ -111,9 +104,7 @@ where
         .into()
 }
 
-/// Renders a dropdown panel of rows. Caller positions the panel over the
-/// strip via `iced_widget::stack!` (typically with a `column!` of [empty
-/// padding, dropdown]).
+/// renders a dropdown panel of label+shortcut rows.
 pub fn dropdown<'a, Message>(
     rows: Vec<Row<Message>>,
     font_size: f32,

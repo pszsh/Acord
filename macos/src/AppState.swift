@@ -132,16 +132,13 @@ class AppState: ObservableObject {
     private var autoSaveDirty = false
     private var autoSaveCoolingDown = false
     private let autoSaveQueue = DispatchQueue(label: "com.acord.autosave")
-    /// fires synchronously after a load/new note swap so the host shell can push the new text into the viewport before the autosave timer reads stale viewport state.
+    /// fires synchronously after a load/new-note swap, delivering text before the autosave timer polls.
     var onLoadedTextChanged: ((String) -> Void)?
-    /// drains the document's archive zip from the viewport for embed-on-save.
+    /// drains the document's archive zip from the viewport.
     var takeArchiveBytesFromViewport: (() -> Data?)?
     /// applies an archive zip's metadata back into the viewport.
     var applyArchiveBytesToViewport: ((Data) -> Void)?
-    /// Per-note autosave file path, established on the first write and never
-    /// changed for the rest of the session. Stops the title-derived filename
-    /// from re-deriving on every keystroke and littering the notes directory
-    /// with `u.md`, `us.md`, `use.md`, ...
+    /// per-note autosave file path, locked on the first write to prevent keystroke-driven renames.
     private var autoSavePaths: [UUID: URL] = [:]
 
     init() {
@@ -202,23 +199,11 @@ class AppState: ObservableObject {
     }
 
     private func shouldAutoSave() -> Bool {
-        // Autosave only when the note has real user content. A freshly-
-        // created doc that picked up the default `Header 1 | Header 2 |
-        // Header 3` table from Cmd+T without the user typing anything
-        // still reads as "blank" by this check — that's what stops the
-        // ~/.acord/notes directory from accumulating `{uuid}.md` phantoms.
-        //
-        // Explicit saves (Cmd+S → `saveNote`) skip this gate, so a user
-        // who genuinely wants to keep a note with only an empty table
-        // can still force it.
+        // gates on non-blank content to prevent phantom .md files from empty tables.
         !AppState.isEffectivelyBlank(documentText)
     }
 
-    /// Shared blank-detection used by both the autosave gate and (via its
-    /// `static` form) the browser's `(empty note)` preview label. A note
-    /// is "blank" when, after the `<!-- acord-archive … -->` sidecar is
-    /// stripped, nothing remains except whitespace or default empty-table
-    /// scaffolding (all-empty cells or the `Header N` placeholder row).
+    /// returns true for notes containing only whitespace or default empty-table scaffolding.
     static func isEffectivelyBlank(_ text: String) -> Bool {
         let body = stripSidecarArchive(text)
         let trimmed = body.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -267,11 +252,7 @@ class AppState: ObservableObject {
         return cleaned.isEmpty ? UUID().uuidString : cleaned
     }
 
-    /// Resolve the autosave file URL for `noteID`. First call for a noteID
-    /// derives a filename from the title (or the UUID when there's no title);
-    /// the resulting path is then locked in for the rest of the session, so
-    /// later keystrokes can't spawn a fresh file each time the title grows.
-    /// Must be called on the main thread (mutates `autoSavePaths`).
+    /// resolves the autosave file URL, locking the derived filename on first call per noteID.
     private func resolveAutoSaveURL(noteID: UUID, text: String) -> URL {
         if let url = autoSavePaths[noteID] {
             return url
@@ -297,14 +278,12 @@ class AppState: ObservableObject {
         currentFileFormat = .markdown
     }
 
-    /// Background-safe atomic write. No path resolution here — the URL was
-    /// resolved on the main thread before dispatch.
+    /// atomically writes text to a pre-resolved URL from a background queue.
     private static func writeAutoSaveFile(at url: URL, text: String) {
         try? text.write(to: url, atomically: true, encoding: .utf8)
     }
 
-    /// magic separating the markdown body from the appended raw zip; surrounding
-    /// NULs trip text editors into binary mode so the archive shows as garbage.
+    /// byte sequence separating the markdown body from the appended raw zip.
     static let binarySentinel: Data = {
         var d = Data()
         d.append(0x0A) // \n
@@ -338,7 +317,7 @@ class AppState: ObservableObject {
         return out
     }
 
-    /// true when url is an .md inside the configured notes library (recursive).
+    /// checks whether url resolves to an .md inside the configured notes library.
     func isAcordNote(_ url: URL) -> Bool {
         let format = FileFormat.from(filename: url.lastPathComponent)
         guard format.isMarkdown else { return false }
@@ -349,7 +328,21 @@ class AppState: ObservableObject {
             || standardized.path == dir.path
     }
 
-    /// path under <notes_dir>/.external/ for an external file's archive companion.
+    /// computes the <notes_dir>/.external/ autosave shadow path of an external file.
+    func externalAutosaveShadowURL(for original: URL) -> URL {
+        let trimmed = original.standardizedFileURL.path
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let encoded = trimmed.map { ch -> Character in
+            (ch == "/" || ch == "\\" || ch == ":") ? "." : ch
+        }
+        let name = String(encoded) + ".md"
+        let dir = URL(fileURLWithPath: ConfigManager.shared.autoSaveDirectory)
+            .appendingPathComponent(".external", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent(name)
+    }
+
+    /// computes the <notes_dir>/.external/ archive companion path of an external file.
     func externalSidecarPath(for original: URL) -> URL {
         let trimmed = original.standardizedFileURL.path
             .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
@@ -362,12 +355,12 @@ class AppState: ObservableObject {
             .appendingPathComponent(name)
     }
 
-    /// reads the companion archive zip for an external file, if it exists.
+    /// reads the companion archive zip of an external file, returning nil when absent.
     func readExternalSidecar(for original: URL) -> Data? {
         try? Data(contentsOf: externalSidecarPath(for: original))
     }
 
-    /// writes (or clears) the companion archive for an external file.
+    /// writes or clears the companion archive of an external file.
     func writeExternalSidecar(for original: URL, archive: Data?) {
         let path = externalSidecarPath(for: original)
         if let archive = archive, !archive.isEmpty {
@@ -379,14 +372,10 @@ class AppState: ObservableObject {
         }
     }
 
-    /// Strip the `<!-- acord-archive ... -->` sidecar comment from `text`.
-    /// The markdown body before the comment is the user's actual content;
-    /// non-markdown destinations (.rs, .json, .csv-source, etc.) must not
-    /// inherit the comment because it isn't valid syntax in those formats.
+    /// strips the sidecar archive comment from text, leaving only the markdown body.
     private static func stripArchiveForExternalSave(_ text: String) -> String {
         var body = stripSidecarArchive(text)
-        // `stripSidecarArchive` keeps trailing whitespace — trim so we don't
-        // leave a flapping blank line where the comment used to be.
+        // trim trailing blank lines left behind by the stripped comment.
         while body.hasSuffix("\n\n") {
             body.removeLast()
         }
@@ -466,17 +455,16 @@ class AppState: ObservableObject {
         writeNoteFile(text: textToSave, to: url)
         currentFileURL = url
         currentFileFormat = format
-        // An explicit save-to-disk locks the autosave path to the same file
-        // for the rest of the session — keystrokes after Save As shouldn't
-        // start a fresh autosave file under the old name.
+        // pins the autosave target, routing external destinations to a local shadow.
         if format.isMarkdown {
-            autoSavePaths[currentNoteID] = url
+            autoSavePaths[currentNoteID] = isAcordNote(url)
+                ? url
+                : externalAutosaveShadowURL(for: url)
         }
         modified = false
     }
 
-    /// embeds the binary archive into in-library .md files; for everything else
-    /// writes plain text and stashes the archive at <notes_dir>/.external/.
+    /// writes note content to url, embedding the archive inline or stashing it externally.
     private func writeNoteFile(text: String, to url: URL) {
         let archive = takeArchiveBytesFromViewport?()
         let inLibrary = isAcordNote(url)
@@ -493,10 +481,7 @@ class AppState: ObservableObject {
         }
     }
 
-    /// Project the in-memory `documentText` onto the right shape for an
-    /// external file format. CSV gets converted from the markdown table,
-    /// non-markdown formats get the sidecar archive comment stripped (the
-    /// HTML comment isn't valid in .rs/.json/etc.), markdown passes through.
+    /// projects documentText into the target format, converting CSV or stripping the archive comment.
     private func textForExternalSave(format: FileFormat) -> String {
         if format.isCSV { return markdownTableToCSV(documentText) }
         if format.isMarkdown { return documentText }
@@ -516,8 +501,9 @@ class AppState: ObservableObject {
 
         guard let id = bridge.installDocument(text: text) else { return }
 
+        // routes external files to a local shadow under .external/.
         if format.isMarkdown {
-            autoSavePaths[id] = url
+            autoSavePaths[id] = inLibrary ? url : externalAutosaveShadowURL(for: url)
         }
         currentNoteID = id
         currentFileURL = url
@@ -680,12 +666,7 @@ class AppState: ObservableObject {
         evalResults = bridge.evaluate(currentNoteID)
     }
 
-    /// Write a caller-provided text snapshot to the notes directory,
-    /// bypassing the `documentText` pipeline entirely. Used by the
-    /// AppDelegate's 100ms autosave timer, which reads text directly
-    /// from the viewport — routing through `documentText.didSet` would
-    /// trip the Combine → `vp.setText` round-trip and wipe viewport
-    /// state (including visible eval results).
+    /// writes a caller-provided text snapshot to disk, bypassing the documentText pipeline.
     func writeAutosavedCopy(text: String) {
         let noteID = currentNoteID
         let url = resolveAutoSaveURL(noteID: noteID, text: text)

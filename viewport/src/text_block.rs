@@ -1,7 +1,4 @@
-//! `TextBlock` — the trait-implementing wrapper around `text_widget::Content`.
-//!
-//! Owns the editor content and language hint for syntax highlighting. Lives in
-//! `EditorState::blocks` as a `Box<dyn Block>`.
+//! TextBlock: trait-implementing wrapper around text_widget::Content.
 
 use iced_wgpu::core::text::Wrapping;
 use iced_wgpu::core::text::highlighter::Format;
@@ -91,9 +88,11 @@ impl<Message: Clone + 'static> Block<Message> for TextBlock {
                 }
             });
 
+        let source = self.content.text();
         let settings = SyntaxSettings {
             lang: self.lang.clone(),
-            source: self.content.text(),
+            user_idents: syntax::scan_user_idents_in(&source),
+            source,
         };
         let editor_el: Element<'a, Message, Theme, iced_wgpu::Renderer> = editor
             .highlight_with::<SyntaxHighlighter>(
@@ -117,9 +116,6 @@ impl<Message: Clone + 'static> Block<Message> for TextBlock {
     }
 
     fn apply(&mut self, _cmd: BlockCommand) {
-        // Text mutations go through `text_editor::Action` routed via
-        // `Message::BlockAction` in the editor's update loop. BlockCommand
-        // on a text block is a no-op.
     }
 
     fn selectable_paths(&self) -> Box<dyn Iterator<Item = InnerPath> + '_> {

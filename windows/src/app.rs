@@ -412,10 +412,7 @@ impl App {
         self.last_autosaved_hash = None;
     }
 
-    /// Hash-gated autosave. Mirrors the macOS Swift `persistViewportToNotesDir`:
-    /// fires on a poll cadence, skips the disk write when the buffer hash
-    /// matches the last saved value. Without the hash gate this would rewrite
-    /// the note every poll tick (~MB/s on a busy doc).
+    /// hash-gated autosave, skipping the disk write when the buffer hash matches.
     fn try_autosave(&mut self) {
         if self.handle.is_null() { return; }
         let text_ptr = viewport_get_text(self.handle);
@@ -428,7 +425,7 @@ impl App {
         let hash = text_hash(&text);
         if Some(hash) == self.last_autosaved_hash { return; }
 
-        // skip the launch stub so it can't overwrite last session's Untitled.md.
+        // skip the launch stub when no meaningful content exists yet.
         if self.current_file.is_none() && is_effectively_blank(&text) {
             return;
         }
@@ -574,8 +571,7 @@ impl ApplicationHandler for App {
             .with_title("Acord")
             .with_inner_size(LogicalSize::new(1100.0, 750.0));
 
-        // Load window icon from the bundled PNG (rasterized from SVG at build
-        // time or shipped alongside the exe). Falls back to no icon silently.
+        // load window icon from the bundled PNG, falling back to none.
         if let Some(icon) = load_window_icon() {
             attrs = attrs.with_window_icon(Some(icon));
         }
@@ -587,7 +583,7 @@ impl ApplicationHandler for App {
         let w = size.width as f32 / self.scale;
         let h = size.height as f32 / self.scale;
 
-        // Get raw HWND and pass to viewport.
+        // extract raw HWND.
         use raw_window_handle::HasWindowHandle;
         let wh = window.window_handle().expect("window handle");
         let raw = wh.as_raw();
@@ -742,7 +738,7 @@ fn text_hash(s: &str) -> u64 {
     h.finish()
 }
 
-/// true when the buffer is empty or just leading heading markers.
+/// true for empty buffers or buffers containing only heading markers.
 fn is_effectively_blank(text: &str) -> bool {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -751,7 +747,7 @@ fn is_effectively_blank(text: &str) -> bool {
     trimmed.trim_start_matches('#').trim().is_empty()
 }
 
-/// Map winit logical keys to iced keyboard keys for direct iced event push.
+/// maps winit logical keys to iced keyboard keys.
 fn winit_key_to_iced(key: &Key) -> iced_wgpu::core::keyboard::Key {
     use iced_wgpu::core::keyboard::{key as ikey, Key as IKey};
     match key {
@@ -777,10 +773,7 @@ fn winit_key_to_iced(key: &Key) -> iced_wgpu::core::keyboard::Key {
     }
 }
 
-/// Map winit logical keys to the macOS-style keycodes the bridge expects.
-/// For Named keys, return the matching keycode. For character keys, the
-/// bridge ignores the keycode and uses the text parameter directly, so
-/// we return 0 (unmapped).
+/// maps winit logical keys to macOS-style keycodes for the bridge.
 fn winit_key_to_code(key: &Key) -> u32 {
     match key {
         Key::Named(n) => match n {
@@ -821,9 +814,7 @@ fn encode_modifiers(state: ModifiersState) -> u32 {
     if state.control_key() { flags |= 1 << 18; }
     if state.alt_key() { flags |= 1 << 19; }
     if state.super_key() { flags |= 1 << 20; }
-    // Mirror Ctrl→LOGO so the viewport's `modifiers.logo()` shortcut arms fire.
-    // Matches `decode_winit_modifiers` below; without this, only menu-accelerated
-    // shortcuts (B/I/T) reach the viewport on Windows.
+    // mirror Ctrl to LOGO for viewport shortcut matching.
     if state.control_key() { flags |= 1 << 20; }
     flags
 }
@@ -833,31 +824,27 @@ fn decode_winit_modifiers(state: ModifiersState) -> iced_wgpu::core::keyboard::M
     if state.shift_key() { m |= iced_wgpu::core::keyboard::Modifiers::SHIFT; }
     if state.control_key() { m |= iced_wgpu::core::keyboard::Modifiers::CTRL; }
     if state.alt_key() { m |= iced_wgpu::core::keyboard::Modifiers::ALT; }
-    // On Windows, Ctrl is the action modifier (not Logo/Super).
-    // Map Ctrl to LOGO so iced's Cmd+C/V/X bindings work via Ctrl on Windows.
+    // map Ctrl to LOGO as the primary action modifier.
     if state.control_key() { m |= iced_wgpu::core::keyboard::Modifiers::LOGO; }
     m
 }
 
-/// Load the app icon from `assets/Acord.svg` (relative to exe) or a
-/// pre-rasterized PNG next to the exe. Returns None on any failure.
+/// loads the app icon from a PNG or SVG near the exe.
 fn load_window_icon() -> Option<winit::window::Icon> {
-    // Try loading a PNG icon next to the exe first.
     let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
 
-    // Try pre-rasterized icon.png next to exe.
     let png_path = exe_dir.join("icon.png");
     let bytes = if png_path.exists() {
         std::fs::read(&png_path).ok()?
     } else {
-        // Fall back to the SVG in the assets dir (repo layout).
+        // fall back to the SVG in the assets dir.
         let svg_path = exe_dir.join("../assets/Acord.svg")
             .canonicalize().ok()
             .or_else(|| {
                 // Running from repo root via cargo run.
                 std::path::PathBuf::from("assets/Acord.svg").canonicalize().ok()
             })?;
-        // Use rsvg-convert at runtime as a fallback.
+        // rasterize with rsvg-convert.
         let output = std::process::Command::new("rsvg-convert")
             .args(["--width", "256", "--height", "256"])
             .arg(&svg_path)

@@ -1,8 +1,6 @@
 use crate::selection::BlockId;
 
-/// A module groups consecutive blocks that share a scope.
-/// H2 headings start named modules; HRs close the current module
-/// and start an unnamed one; H1 marks the root module.
+/// consecutive blocks sharing a scope, bounded by H2/HR headings.
 #[derive(Debug, Clone)]
 pub struct Module {
     pub name: String,
@@ -11,33 +9,19 @@ pub struct Module {
     pub is_root: bool,
 }
 
-/// Lightweight descriptor used by compute_modules so it doesn't need
-/// access to the full Block trait (which is generic over Message).
+/// lightweight descriptor decoupled from the generic Block trait.
 pub struct BlockInfo {
     pub id: BlockId,
     pub kind_tag: &'static str,
-    /// For heading blocks: the level (1, 2, 3). Zero for non-headings.
+    /// heading level (1, 2, 3) or zero for non-headings.
     pub heading_level: u8,
-    /// For heading blocks: the heading text. Empty for non-headings.
+    /// heading text, empty for non-headings.
     pub heading_text: String,
-    /// For text blocks: the raw markdown content (used to auto-name
-    /// unnamed modules from first `fn`/`let`). Empty for non-text blocks.
+    /// raw markdown content, empty for non-text blocks.
     pub text_content: String,
 }
 
-/// Walk blocks in layout order and group them into modules based on
-/// heading/HR boundaries.
-///
-/// Rules:
-/// - H1 -> root module (is_root = true)
-/// - H2 -> close current, start named module
-/// - HR -> close current, start unnamed module
-/// - HR immediately followed by H1/H2 -> absorbed into the heading module
-///   so the divider counts as decoration, not its own dangling block.
-/// - Everything else -> append to current module
-///
-/// Unnamed modules are auto-named from their first `fn` or `let`
-/// declaration, falling back to `_unnamed_N`.
+/// groups blocks into modules by walking heading/HR boundaries in layout order.
 pub fn compute_modules(infos: &[BlockInfo]) -> Vec<Module> {
     let mut modules: Vec<Module> = Vec::new();
     let mut current = Module {
@@ -96,9 +80,7 @@ pub fn compute_modules(infos: &[BlockInfo]) -> Vec<Module> {
     modules
 }
 
-/// Returns the HR block id if `current` is a freshly-opened HR-only module
-/// (one block, no heading) — meaning the HR immediately precedes the caller's
-/// heading and should be folded into it. None otherwise.
+/// extracts the lone HR id from a fresh HR-only module, folding it into the next heading.
 fn take_dangling_hr(current: &Module, infos: &[BlockInfo]) -> Option<BlockId> {
     if current.block_ids.len() != 1 || current.heading_block.is_some() {
         return None;
@@ -109,7 +91,7 @@ fn take_dangling_hr(current: &Module, infos: &[BlockInfo]) -> Option<BlockId> {
         .map(|i| i.id)
 }
 
-/// If a module has no name, derive one from its first `fn`/`let` declaration.
+/// derives a name from the first fn/let declaration, falling back to _unnamed_N.
 fn finalize_unnamed(module: &mut Module, counter: &mut usize, infos: &[BlockInfo]) {
     if !module.name.is_empty() {
         return;
@@ -147,16 +129,16 @@ fn extract_ident(s: &str) -> Option<String> {
     if ident.is_empty() { None } else { Some(ident) }
 }
 
-/// Scope of a table name assigned by a heading above it.
+/// scope of a heading-assigned table name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TableNameScope {
-    /// H3 heading — name is globally visible across all modules.
+    /// H3: globally visible across all modules.
     Global,
-    /// H4 heading — name is only visible within the owning module.
+    /// H4: visible only within the owning module.
     BlockScoped,
 }
 
-/// Result of scanning for heading-named tables.
+/// heading-to-table name assignment.
 #[derive(Debug, Clone)]
 pub struct TableNameAssignment {
     pub table_id: BlockId,
@@ -164,8 +146,7 @@ pub struct TableNameAssignment {
     pub scope: TableNameScope,
 }
 
-/// Scan the layout for H3/H4 headings directly above a table (only
-/// whitespace/empty blocks between) and return name assignments.
+/// scans for H3/H4 headings directly above a table, skipping whitespace blocks between.
 pub fn detect_table_names(infos: &[BlockInfo]) -> Vec<TableNameAssignment> {
     let mut assignments = Vec::new();
     let len = infos.len();
@@ -175,8 +156,6 @@ pub fn detect_table_names(infos: &[BlockInfo]) -> Vec<TableNameAssignment> {
         if infos[i].kind_tag != "heading" || (level != 3 && level != 4) {
             continue;
         }
-        // Look ahead for the next non-heading block. Skip whitespace-only
-        // text blocks between the heading and the table.
         for j in (i + 1)..len {
             match infos[j].kind_tag {
                 "table" => {
@@ -203,7 +182,7 @@ pub fn detect_table_names(infos: &[BlockInfo]) -> Vec<TableNameAssignment> {
     assignments
 }
 
-/// Lowercase, spaces to underscores, strip non-ident characters.
+/// lowercases, spaces to underscores, strips non-ident characters.
 pub fn normalize_name(heading_text: &str) -> String {
     heading_text
         .trim()
@@ -214,12 +193,7 @@ pub fn normalize_name(heading_text: &str) -> String {
         .collect()
 }
 
-/// Positional fallback names for every block and table in the document,
-/// assigned globally in layout order (1-indexed: `block_1`, `table_1`, …).
-/// Headings and HRs count as blocks; tables also get their own sequence.
-/// Cross-block refs use `block_N::table_N`. Heading-derived names from
-/// `detect_table_names` take precedence — positional names are always
-/// available as an additional lookup key.
+/// assigns 1-indexed positional names (block_N, table_N) in layout order.
 pub fn compute_positional_ids(infos: &[BlockInfo]) -> PositionalIds {
     let mut blocks = Vec::new();
     let mut tables = Vec::new();
@@ -236,9 +210,7 @@ pub fn compute_positional_ids(infos: &[BlockInfo]) -> PositionalIds {
     PositionalIds { blocks, tables }
 }
 
-/// Output of `compute_positional_ids`. `tables` entries also carry the
-/// 1-indexed block position the table appears in, so the caller can build
-/// the cross-block alias `block_N::table_M`.
+/// positional block and table IDs with their 1-indexed positions.
 pub struct PositionalIds {
     pub blocks: Vec<(BlockId, String)>,
     pub tables: Vec<(BlockId, String, usize)>,

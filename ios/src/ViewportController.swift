@@ -1,8 +1,6 @@
 import SwiftUI
 
-/// Bridges SwiftUI menu buttons to the Rust viewport handle.
-/// Holds a weak reference to the IcedViewportView so the menu can dispatch
-/// commands without owning the rendering surface.
+/// bridges SwiftUI menu buttons to the Rust viewport handle.
 final class ViewportController: ObservableObject {
     weak var view: IcedViewportView?
 
@@ -15,7 +13,7 @@ final class ViewportController: ObservableObject {
         viewport_send_command(h, code)
     }
 
-    /// Editor commands (mirror viewport/src/lib.rs::viewport_send_command codes).
+    /// editor commands matching viewport_send_command codes.
     func toggleBold()        { send(1) }
     func toggleItalic()      { send(2) }
     func insertTable()       { send(3) }
@@ -28,8 +26,7 @@ final class ViewportController: ObservableObject {
     func setViewMode()       { send(13) }
     func toggleSettings()    { send(16) }
 
-    /// Hand-rolled key events for shortcuts that flow through iced's text bindings
-    /// rather than the cmd dispatcher (Find, Undo, Redo, etc.).
+    /// sends raw key events for shortcuts handled by iced text bindings (Find, Undo, Redo).
     private func sendKey(keyCode: UInt32, modifiers: UInt32, character: String) {
         guard let h = view?.viewportHandle else {
             dlog("sendKey: no handle (key=\(character.debugDescription) mods=\(modifiers))")
@@ -42,20 +39,16 @@ final class ViewportController: ObservableObject {
         }
     }
 
-    /// `f` / cmd. The viewport reads .super_key as cmd via iced's modifier mapping.
-    /// keycode 3 is the macOS keycode for `f`; iced doesn't actually use the
-    /// platform keycode on macOS — it pulls the Key from the characters string.
-    /// So we pass 0 and let the character drive it.
+    /// cmd+character shortcuts; keycode 0 defers key resolution to the characters string.
     func toggleFind() { sendKey(keyCode: 0, modifiers: cmdMask, character: "f") }
     func undo()       { sendKey(keyCode: 0, modifiers: cmdMask, character: "z") }
     func redo()       { sendKey(keyCode: 0, modifiers: cmdMask | shiftMask, character: "Z") }
 
-    // UIKeyModifierFlags bits; copied here so the controller doesn't import UIKit.
+    // UIKeyModifierFlags bit positions.
     private var cmdMask: UInt32   { 1 << 20 }
     private var shiftMask: UInt32 { 1 << 17 }
 
-    /// File operations — Open and Save go through UIDocumentPicker so iOS
-    /// prompts the user to grant per-file access.
+    /// file operations routed through UIDocumentPicker for per-file access grants.
     func newNote() {
         guard let h = view?.viewportHandle else {
             dlog("newNote: no handle")

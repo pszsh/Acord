@@ -30,7 +30,7 @@ lipo -create \
   "$CARGO_TARGET_DIR/x86_64-apple-darwin/release/libacord_viewport.a" \
   -output "$CARGO_TARGET_DIR/universal/libacord_viewport.a"
 
-# TODO: regenerate AppIcon.icns from assets/Acord.svg here (see build.sh).
+# TODO(icon): regenerate AppIcon.icns from assets/Acord.svg here.
 
 mkdir -p "$MACOS" "$RESOURCES"
 cp "$ROOT/macos/Info.plist" "$CONTENTS/Info.plist"

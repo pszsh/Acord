@@ -1,9 +1,7 @@
 import UIKit
 import QuartzCore
 
-/// CAMetalLayer-backed UIView that owns the Rust viewport handle and pumps
-/// CADisplayLink ticks into `viewport_render`. UIKeyInput conformance is what
-/// makes the soft keyboard appear when the view becomes first responder.
+/// CAMetalLayer-backed UIView owning the Rust viewport handle and driving the render loop.
 class IcedViewportView: UIView, UIKeyInput {
     override class var layerClass: AnyClass { CAMetalLayer.self }
 
@@ -42,10 +40,7 @@ class IcedViewportView: UIView, UIKeyInput {
         if window != nil && viewportHandle == nil && !isTornDown {
             createViewport()
             startDisplayLink()
-            // intentionally NOT becoming first responder here — claiming it on
-            // appear conflicts with SwiftUI Menu popovers (see the
-            // _UIReparentingView warning when clicking the menu strip).
-            // touchesBegan claims it instead, which is the natural moment.
+            // touchesBegan claims first responder to avoid SwiftUI Menu popover conflicts.
         } else if window == nil {
             teardown()
         }
@@ -140,7 +135,7 @@ class IcedViewportView: UIView, UIKeyInput {
         guard let handle = viewportHandle else { return }
         viewport_render(handle)
         renderCount += 1
-        // first frame, then 60th (~1s), then every 600 (~10s) to confirm the loop is alive.
+        // logs at frame 1, 60, and every 600th frame.
         if renderCount == 1 || renderCount == 60 || renderCount % 600 == 0 {
             let ml = layer as? CAMetalLayer
             dlog("renderFrame #\(renderCount) bounds=\(bounds.width)x\(bounds.height) drawable=\(ml?.drawableSize ?? .zero) scale=\(ml?.contentsScale ?? 0)")

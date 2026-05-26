@@ -26,6 +26,7 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 base64 = "0.22"
 ureq = "3"
 filetime = "0.2"
+regex = "1"
 printpdf = { version = "0.9", default-features = false }
 
 [target.'cfg(not(target_os = "ios"))'.dependencies]

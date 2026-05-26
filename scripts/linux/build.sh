@@ -10,17 +10,12 @@ case "$(uname -s)" in
     *) echo "wrong platform: $(uname -s) — use cargo xtask build" >&2; exit 1;;
 esac
 
-# Pick the winit backend(s). Default builds enable both x11 and wayland so a
-# single binary works on either; ACORD_FEATURES overrides for cases where
-# only one backend is available (flatpak, stripped distros, debugging one
-# backend in isolation).
+# pick winit backend(s), defaulting to both x11 and wayland unless ACORD_FEATURES overrides.
 detect_features() {
     if [ -n "${ACORD_FEATURES:-}" ]; then
         echo "$ACORD_FEATURES"
         return
     fi
-    # No detection — both backends are linked by default. Override only when
-    # you need to force one.
     echo ""
 }
 
@@ -41,7 +36,7 @@ mkdir -p "$STAGE"
 cp "$CARGO_TARGET_DIR/release/acord" "$STAGE/Acord"
 chmod +x "$STAGE/Acord"
 
-# Rasterize the SVG icon next to the binary so load_window_icon picks it up.
+# rasterize the SVG icon next to the binary.
 if command -v rsvg-convert >/dev/null 2>&1 && [ -f "$ROOT/assets/Acord.svg" ]; then
     rsvg-convert --width 256 --height 256 "$ROOT/assets/Acord.svg" -o "$STAGE/icon.png"
 else

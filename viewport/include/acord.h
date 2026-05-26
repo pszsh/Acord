@@ -40,7 +40,7 @@
 #define USER_IDENT_HOP 3
 
 /**
- * Owns the browser window's wgpu surface, iced renderer, and BrowserState.
+ * wgpu surface, iced renderer, and state for one browser window.
  */
 typedef struct BrowserHandle BrowserHandle;
 
@@ -85,7 +85,7 @@ char *viewport_get_text(struct ViewportHandle *handle);
 void viewport_free_string(char *s);
 
 /**
- * returns the archive zip bytes (or null when empty); writes the length to len_out.
+ * returns the archive zip bytes or null; writes the length to len_out.
  */
 uint8_t *viewport_take_sidecar_bytes(struct ViewportHandle *handle, uintptr_t *len_out);
 
@@ -102,11 +102,9 @@ void viewport_apply_sidecar_bytes(struct ViewportHandle *handle,
 void viewport_free_bytes(uint8_t *ptr, uintptr_t len);
 
 /**
- * renders the current document as a printable PDF; returns owned bytes the shell must free with `viewport_free_bytes`.
+ * renders the document to PDF bytes; free with viewport_free_bytes.
  */
-uint8_t *viewport_render_pdf(struct ViewportHandle *handle,
-                             const char *title,
-                             uintptr_t *out_len);
+uint8_t *viewport_render_pdf(struct ViewportHandle *handle, const char *title, uintptr_t *out_len);
 
 void viewport_set_theme(struct ViewportHandle *handle, const char *name);
 
@@ -129,10 +127,7 @@ void viewport_set_settings_view(struct ViewportHandle *handle,
 char *viewport_take_shell_action(struct ViewportHandle *handle);
 
 /**
- * Export the note as a standalone Rust crate at `out_dir/name/`. Returns
- * a heap-allocated C string on success (the absolute path of the created
- * folder), or null on failure. Free the returned string with
- * `viewport_free_string`.
+ * exports the note as a Rust crate at out_dir/name/; returns the path or null.
  */
 char *viewport_export_crate(struct ViewportHandle *handle, const char *out_dir, const char *name);
 
@@ -167,7 +162,7 @@ char *browser_take_pending_open(struct BrowserHandle *handle);
 void browser_refresh(struct BrowserHandle *handle);
 
 /**
- * dispatches a numeric zoom command into the browser's scale state.
+ * dispatches a zoom command into the browser scale state.
  */
 void browser_send_command(struct BrowserHandle *handle, uint32_t command);
 

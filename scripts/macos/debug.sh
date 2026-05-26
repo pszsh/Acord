@@ -1,9 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Debug build — same wiring as build.sh but unoptimised, with -g, and
-# launched in the foreground so Rust panics print straight to this terminal
-# (the panic hook in viewport/src/lib.rs flushes stderr before SIGABRT).
+# unoptimised build with -g, launched in the foreground.
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 source "$ROOT/scripts/_build-dirs.sh"

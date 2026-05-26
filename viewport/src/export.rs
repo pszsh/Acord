@@ -1,12 +1,4 @@
-//! Export a note as a standalone Rust crate. The crate mirrors the sidecar
-//! ZIP's structure (src/blocks/*.cord + config.toml) but is written to a
-//! user-chosen folder on disk with the full Cargo scaffolding (Cargo.toml,
-//! build.sh, install.sh, README.md, src/main.rs, src/lib.rs).
-//!
-//! The main module (src/main.rs) runs a REPL using acord-core's interpreter.
-//! Each `.cord` block is a submodule loaded into the REPL's scope at startup.
-//! AOT codegen (Cordial → Rust source) is planned separately — build.sh is a
-//! stub that currently just does `cargo build --release` of the REPL binary.
+//! Exports a note as a standalone Rust crate with Cargo scaffolding and REPL binary.
 
 use std::fs;
 use std::io::Write;
@@ -16,8 +8,7 @@ use crate::editor::EditorState;
 use crate::heading_block::HeadingBlock;
 use crate::text_block::TextBlock;
 
-/// Convert a free-form string to hyphen-form for use as a crate/folder name.
-/// Lowercase, spaces and underscores become `-`, non-alphanumeric stripped.
+/// converts a free-form string to lowercase hyphen-form crate name.
 pub fn to_hyphen_name(s: &str) -> String {
     s.trim()
         .to_lowercase()
@@ -29,9 +20,7 @@ pub fn to_hyphen_name(s: &str) -> String {
         .to_string()
 }
 
-/// Export the current note as a standalone Rust crate at `out_dir`. The
-/// folder name is the crate name; spaces/underscores in the user-supplied
-/// name get converted to hyphens. Returns Ok(path) on success.
+/// writes a standalone Rust crate to out_dir/hyphenated-name/.
 pub fn export_crate(state: &EditorState, out_dir: &Path, name: &str) -> Result<PathBuf, String> {
     let crate_name = to_hyphen_name(name);
     if crate_name.is_empty() {
@@ -44,19 +33,16 @@ pub fn export_crate(state: &EditorState, out_dir: &Path, name: &str) -> Result<P
     fs::create_dir_all(&blocks_dir)
         .map_err(|e| format!("create {}: {}", blocks_dir.display(), e))?;
 
-    // Write per-block .cord files (reuses the same format as the sidecar)
     let block_files = state.build_block_files();
     for file in &block_files {
         let path = blocks_dir.join(&file.filename);
         write_file(&path, &file.content)?;
     }
 
-    // Write the three scaffolding files: Cargo.toml, main.rs, lib.rs
     write_file(&crate_dir.join("Cargo.toml"), &cargo_toml(&crate_name))?;
     write_file(&src_dir.join("main.rs"), &main_rs(&crate_name, &block_files))?;
     write_file(&src_dir.join("lib.rs"), &lib_rs(&block_files))?;
 
-    // Scripts + README + gitignore
     let build_path = crate_dir.join("build.sh");
     write_file(&build_path, &build_sh(&crate_name))?;
     make_executable(&build_path)?;

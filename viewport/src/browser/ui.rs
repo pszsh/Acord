@@ -28,9 +28,7 @@ pub fn view(state: &BrowserState) -> Element<'_, BrowserMessage, Theme, iced_wgp
         responsive(|size| scrollable(grid(state, size)).height(Length::Fill).into()).into()
     };
 
-    // Captures right-clicks between cards plus drag motion/release that
-    // happens off-card. Cards have their own on_right_press / on_press, so
-    // this body-level mouse_area only sees the gaps for those.
+    // body-level mouse_area catches inter-card right-clicks and drag motion/release.
     let body: Element<_, _, _> = mouse_area(body_inner)
         .on_right_press(BrowserMessage::ShowEmptyContextMenu)
         .on_move(BrowserMessage::DragMove)
@@ -134,7 +132,7 @@ fn empty_state() -> Element<'static, BrowserMessage, Theme, iced_wgpu::Renderer>
     .into()
 }
 
-/// picks the column count whose card-width sits closest to the scale-adjusted target.
+/// picks the column count with card-width closest to the scale-adjusted target.
 fn columns_for_width(avail_w: f32, scale: f32) -> usize {
     let target = TARGET_CARD_W * scale;
     let min_w = MIN_CARD_W * scale;
@@ -451,8 +449,7 @@ fn positioned_menu<'a>(
     .into()
 }
 
-/// renders the unified menu used by both the context menu and the menu bar.
-/// `full` decides whether to show selection-dependent items beyond New Folder.
+/// renders the context/menu-bar menu, optionally including selection-dependent items.
 fn menu_column<'a>(
     state: &'a BrowserState,
     full: bool,

@@ -16,8 +16,7 @@ settings:
     TARGETED_DEVICE_FAMILY: "2,1"
     IPHONEOS_DEPLOYMENT_TARGET: "17.0"
     SWIFT_OBJC_BRIDGING_HEADER: ../viewport/include/acord.h
-    # Cargo writes to /tmp/acord/target by default (see scripts/_build-dirs.sh).
-    # xcodeproj.sh runs cargo with both targets and copies their output here.
+    # xcodeproj.sh builds both targets into /tmp/acord/target and copies output here.
     "LIBRARY_SEARCH_PATHS[sdk=iphoneos*]": /tmp/acord/target/aarch64-apple-ios/release
     "LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*]": /tmp/acord/target/aarch64-apple-ios-sim/release
     OTHER_LDFLAGS:

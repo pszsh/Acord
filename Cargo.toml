@@ -1,8 +1,6 @@
 [workspace]
-members = ["core", "viewport", "windows", "linux", "xtask"]
-# Excludes `linux` (deps don't build on macOS/Windows) and `xtask` (build-tool,
-# not part of the app). The Linux script invokes `cargo build -p acord-linux`
-# directly when running on a Linux host.
+members = ["core", "viewport", "windows", "linux", "xtask", "compile"]
+# linux and xtask excluded from default; linux built explicitly on linux hosts.
 default-members = ["core", "viewport", "windows"]
 resolver = "2"
 

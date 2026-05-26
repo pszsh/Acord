@@ -1,4 +1,6 @@
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
+use std::rc::Rc;
 
 // --- Values ---
 
@@ -8,8 +10,83 @@ pub enum Value {
     Bool(bool),
     Str(String),
     Array(Vec<Value>),
+    Struct(Rc<RefCell<BTreeMap<String, Value>>>),
+    Ring(Rc<RefCell<RingBuf>>),
+    Extern(ExternHandle),
     Void,
     Error(String),
+}
+
+/// opaque handle for an embedder-owned object, addressed by kind and id.
+#[derive(Clone, Debug)]
+pub struct ExternHandle {
+    pub kind: String,
+    pub id: u64,
+}
+
+/// shared mutable ring buffer, enabled by use ring.
+#[derive(Debug)]
+pub struct RingBuf {
+    pub volume: usize,
+    pub shape: Option<(usize, usize)>,
+    /// fixed-capacity backing storage, logical order starting from head.
+    pub slots: Vec<Option<Value>>,
+    /// next write position modulo volume.
+    pub head: usize,
+    /// filled slot count, capped at volume.
+    pub len: usize,
+}
+
+impl RingBuf {
+    pub fn flat(volume: usize) -> Self {
+        RingBuf { volume, shape: None, slots: vec![None; volume], head: 0, len: 0 }
+    }
+
+    pub fn rect(length: usize, width: usize) -> Self {
+        let v = length.saturating_mul(width);
+        RingBuf { volume: v, shape: Some((length, width)), slots: vec![None; v], head: 0, len: 0 }
+    }
+
+    /// writes incoming values at head and advances, evicting oldest when full.
+    pub fn push_run(&mut self, incoming: &[Value]) -> Result<(), String> {
+        let n = incoming.len();
+        if n > self.volume {
+            return Err(format!(
+                "ring buffer push of {} items exceeds volume {}, pick a wider buffer or split the run",
+                n, self.volume
+            ));
+        }
+        if self.volume == 0 || n == 0 {
+            return Ok(());
+        }
+        for v in incoming {
+            self.slots[self.head] = Some(v.clone());
+            self.head = (self.head + 1) % self.volume;
+            if self.len < self.volume { self.len += 1; }
+        }
+        Ok(())
+    }
+
+    /// returns filled slots oldest-to-newest, cloned.
+    pub fn snapshot(&self) -> Vec<Value> {
+        if self.len == 0 { return Vec::new(); }
+        let start = (self.head + self.volume - self.len) % self.volume;
+        (0..self.len).map(|i| self.slots[(start + i) % self.volume].clone().unwrap()).collect()
+    }
+
+    /// renders the logical sequence as an array-style display string.
+    pub fn display(&self) -> String {
+        let parts: Vec<String> = self.snapshot().into_iter().map(|v| match v {
+            Value::Str(s) => format!("\"{}\"", s),
+            Value::Void => "null".to_string(),
+            other => other.display(),
+        }).collect();
+        let shape = match self.shape {
+            Some((l, w)) => format!(" [{}x{}]", l, w),
+            None => String::new(),
+        };
+        format!("ring{}({})", shape, parts.join(", "))
+    }
 }
 
 impl Value {
@@ -26,9 +103,24 @@ impl Value {
                 }
                 let inner: Vec<String> = items.iter().map(|v| match v {
                     Value::Str(s) => format!("\"{}\"", s),
+                    Value::Void => "null".to_string(),
                     other => other.display(),
                 }).collect();
                 format!("[{}]", inner.join(", "))
+            }
+            Value::Ring(r) => r.borrow().display(),
+            Value::Extern(h) => format!("<{} #{}>", h.kind, h.id),
+            Value::Struct(s) => {
+                let map = s.borrow();
+                let parts: Vec<String> = map.iter().map(|(k, v)| {
+                    let rendered = match v {
+                        Value::Str(s) => format!("\"{}\"", s),
+                        Value::Void => "null".to_string(),
+                        other => other.display(),
+                    };
+                    format!("{}: {}", k, rendered)
+                }).collect();
+                format!("{{{}}}", parts.join(", "))
             }
             Value::Void => String::new(),
             Value::Error(e) => format!("error: {}", e),
@@ -45,6 +137,9 @@ impl Value {
             Value::Number(n) => *n != 0.0,
             Value::Str(s) => !s.is_empty(),
             Value::Array(a) => !a.is_empty(),
+            Value::Ring(r) => r.borrow().len > 0,
+            Value::Struct(s) => !s.borrow().is_empty(),
+            Value::Extern(_) => true,
             Value::Void => false,
             Value::Error(_) => false,
         }
@@ -62,7 +157,7 @@ fn format_number(n: f64) -> String {
     }
 }
 
-/// renders a scalar+unit value in SPICE notation.
+/// formats a scalar+unit pair in SPICE notation.
 fn format_spice(n: f64, unit: &str) -> String {
     if n == 0.0 {
         return format!("0{}", unit);
@@ -96,7 +191,7 @@ fn format_spice(n: f64, unit: &str) -> String {
     format!("{}{}{}{}", trimmed, prefix, sep, unit)
 }
 
-/// peels a spice-shaped value down to (scalar, unit).
+/// extracts (scalar, unit) from a spice-shaped value.
 fn unwrap_spice(v: &Value) -> (Value, Option<String>) {
     if let Value::Array(a) = v {
         if a.len() == 2 {
@@ -108,7 +203,7 @@ fn unwrap_spice(v: &Value) -> (Value, Option<String>) {
     (v.clone(), None)
 }
 
-/// re-wraps a numeric result with a carried unit, or drops the tag for non-numbers.
+/// re-wraps a numeric result with a carried unit, dropping the tag on non-numbers.
 fn retag_spice(v: Value, unit: Option<String>) -> Value {
     match (&v, unit) {
         (Value::Number(_), Some(u)) => Value::Array(vec![v, Value::Str(u)]),
@@ -159,7 +254,7 @@ fn combine_unit_additive(a: &str, b: &str) -> Option<String> {
     }
 }
 
-/// parses a cell address like `A1` into 0-based `(col, row)`.
+/// parses a cell address like A1 into 0-based (col, row).
 pub fn parse_cell_address(s: &str) -> Option<(u32, u32)> {
     let s = s.trim();
     if s.is_empty() {
@@ -202,7 +297,7 @@ fn col_letters_to_index(s: &str) -> Option<u32> {
     Some(result - 1)
 }
 
-/// renders a 0-based (col, row) as a spreadsheet-style address.
+/// formats a 0-based (col, row) as a spreadsheet-style address.
 pub fn display_addr(col: u32, row: u32) -> String {
     let mut letters = String::new();
     let mut c = col as i64;
@@ -217,7 +312,7 @@ pub fn display_addr(col: u32, row: u32) -> String {
     format!("{}{}", letters, row + 1)
 }
 
-/// coerces a raw cell string into a Value.
+/// coerces a raw cell string into a typed Value.
 fn coerce_cell_value(s: &str) -> Value {
     let trimmed = s.trim();
     if trimmed.is_empty() {
@@ -272,6 +367,7 @@ enum Token {
     Tilde,
     Colon,
     DotDot,
+    Dot,
     Arrow,
     At,
     Let,
@@ -289,12 +385,25 @@ enum Token {
     Eof,
 }
 
-/// returns true if the source declares `use spice` or a `use spice::…` import.
+/// checks the source for a use spice or use spice::item declaration.
 fn source_enables_spice(src: &str) -> bool {
     src.lines().any(|l| {
         let t = l.trim();
         if t == "use spice" { return true; }
         if let Some(rest) = t.strip_prefix("use spice::") {
+            !rest.is_empty() && rest.chars().all(|c| c.is_alphanumeric() || c == '_')
+        } else {
+            false
+        }
+    })
+}
+
+/// checks the source for a use ring or use ring::name declaration.
+fn source_enables_ring(src: &str) -> bool {
+    src.lines().any(|l| {
+        let t = l.trim();
+        if t == "use ring" { return true; }
+        if let Some(rest) = t.strip_prefix("use ring::") {
             !rest.is_empty() && rest.chars().all(|c| c.is_alphanumeric() || c == '_')
         } else {
             false
@@ -314,7 +423,7 @@ fn spice_prefix_scale(c: char) -> Option<f64> {
     }
 }
 
-/// parses a post-number alpha run as `(scale, unit_uppercase)`.
+/// parses a post-number alpha run as (scale, unit_uppercase).
 fn parse_spice_suffix(alpha: &str) -> Option<(f64, String)> {
     if alpha.is_empty() {
         return None;
@@ -343,7 +452,7 @@ fn parse_spice_suffix(alpha: &str) -> Option<(f64, String)> {
     None
 }
 
-/// consumes an optional `e[+-]?DIGITS` and returns the multiplier.
+/// consumes an optional e[+-]?DIGITS exponent suffix and returns the multiplier.
 fn try_consume_exponent(chars: &[char], i: &mut usize) -> f64 {
     let len = chars.len();
     if *i >= len { return 1.0; }
@@ -358,7 +467,7 @@ fn try_consume_exponent(chars: &[char], i: &mut usize) -> f64 {
     10f64.powi(exp)
 }
 
-/// pushes a Number or Spice token plus any implicit-multiplication `Star`.
+/// pushes a Number or Spice token plus any implicit-multiplication Star.
 fn finalize_number(
     tokens: &mut Vec<Token>,
     mut value: f64,
@@ -379,6 +488,15 @@ fn finalize_number(
         let run: String = chars[run_start..run_end].iter().collect();
         if let Some((scale, unit)) = parse_spice_suffix(&run) {
             tokens.push(Token::Spice(value * scale, unit));
+            *i = run_end;
+            return;
+        }
+    }
+    // bare f/F suffix consumed silently; all numbers already f64.
+    if !spice && run_end - run_start == 1 {
+        let c = chars[run_start];
+        if c == 'f' || c == 'F' {
+            tokens.push(Token::Number(value));
             *i = run_end;
             return;
         }
@@ -468,6 +586,9 @@ fn tokenize(input: &str, spice: bool) -> Result<Vec<Token>, String> {
             }
             '.' if i + 1 < len && chars[i + 1] == '.' => {
                 tokens.push(Token::DotDot); i += 2;
+            }
+            '.' if !(i + 1 < len && chars[i + 1].is_ascii_digit()) => {
+                tokens.push(Token::Dot); i += 1;
             }
             '!' => {
                 if i + 1 < len && chars[i + 1] == '=' {
@@ -583,7 +704,7 @@ fn tokenize(input: &str, spice: bool) -> Result<Vec<Token>, String> {
 // --- AST ---
 
 #[derive(Debug, Clone)]
-enum Op {
+pub enum Op {
     Add, Sub, Mul, Div, Mod, Pow,
     Eq, Neq, Lt, Gt, Lte, Gte,
     And, Or, Not, Neg,
@@ -591,9 +712,10 @@ enum Op {
 }
 
 #[derive(Debug, Clone)]
-enum Stmt {
+pub enum Stmt {
     Let(String, Option<String>, Expr),
     Assign(String, Expr),
+    PathAssign(Expr, Expr),
     While(Expr, Vec<Stmt>),
     IfElse(Expr, Vec<Stmt>, Option<Vec<Stmt>>),
     ForLoop(String, Expr, Vec<Stmt>),
@@ -630,7 +752,7 @@ pub enum CellRefTarget {
 }
 
 #[derive(Debug, Clone)]
-enum Expr {
+pub enum Expr {
     Num(f64),
     Str(String),
     Bool(bool),
@@ -651,6 +773,8 @@ enum Expr {
         var: String,
         source_fn: String,
     },
+    Struct(Vec<(String, Expr)>),
+    Field(Box<Expr>, String),
 }
 
 // --- Parser ---
@@ -799,6 +923,15 @@ impl Parser {
                 }
                 self.pos = saved;
                 let expr = self.parse_expr()?;
+                if self.peek() == &Token::Eq && is_lvalue(&expr) {
+                    self.advance();
+                    let rhs = self.parse_expr()?;
+                    self.skip_newlines();
+                    if let Expr::Ident(name) = expr {
+                        return Ok(Stmt::Assign(name, rhs));
+                    }
+                    return Ok(Stmt::PathAssign(expr, rhs));
+                }
                 self.skip_newlines();
                 Ok(Stmt::ExprStmt(expr))
             }
@@ -1280,11 +1413,24 @@ impl Parser {
                 expr = Expr::Call(name.clone(), args);
             }
         }
-        while self.peek() == &Token::LBracket {
-            self.advance();
-            let index = self.parse_expr()?;
-            self.expect(&Token::RBracket)?;
-            expr = Expr::Index(Box::new(expr), Box::new(index));
+        while matches!(self.peek(), Token::LBracket | Token::Dot) {
+            match self.peek() {
+                Token::LBracket => {
+                    self.advance();
+                    let index = self.parse_expr()?;
+                    self.expect(&Token::RBracket)?;
+                    expr = Expr::Index(Box::new(expr), Box::new(index));
+                }
+                Token::Dot => {
+                    self.advance();
+                    let field = match self.advance() {
+                        Token::Ident(name) => name,
+                        other => return Err(format!("expected field name after '.', got {:?}", other)),
+                    };
+                    expr = Expr::Field(Box::new(expr), field);
+                }
+                _ => unreachable!(),
+            }
         }
         Ok(expr)
     }
@@ -1305,6 +1451,14 @@ impl Parser {
                     && self.tokens.get(self.pos + 2) == Some(&Token::LParen)
                 {
                     return self.parse_solve_macro();
+                }
+                // name!(...) desugars to name(...); bang consumed and discarded.
+                if self.tokens.get(self.pos + 1) == Some(&Token::Bang)
+                    && self.tokens.get(self.pos + 2) == Some(&Token::LParen)
+                {
+                    self.advance();
+                    self.advance();
+                    return Ok(Expr::Ident(name));
                 }
                 self.advance();
                 Ok(Expr::Ident(name))
@@ -1327,6 +1481,24 @@ impl Parser {
                 }
                 self.expect(&Token::RBracket)?;
                 Ok(Expr::Array(items))
+            }
+            Token::LBrace => {
+                self.advance();
+                let mut fields: Vec<(String, Expr)> = Vec::new();
+                while self.peek() != &Token::RBrace {
+                    let key = match self.advance() {
+                        Token::Ident(name) => name,
+                        Token::Str(s) => s,
+                        other => return Err(format!("expected field name in struct literal, got {:?}", other)),
+                    };
+                    self.expect(&Token::Colon)?;
+                    let val = self.parse_expr()?;
+                    fields.push((key, val));
+                    if self.peek() == &Token::Comma { self.advance(); }
+                    else { break; }
+                }
+                self.expect(&Token::RBrace)?;
+                Ok(Expr::Struct(fields))
             }
             t => Err(format!("unexpected token: {:?}", t)),
         }
@@ -1355,6 +1527,9 @@ pub struct Interpreter {
     fns: HashMap<String, FnDef>,
     solved_fns: HashMap<String, SolvedFnDef>,
     spice_enabled: bool,
+    ring_enabled: bool,
+    return_slot: Option<Value>,
+    custom_builtins: HashMap<String, Rc<dyn Fn(&mut Interpreter, &[Value]) -> Result<Value, String>>>,
     tables: HashMap<String, Vec<Vec<String>>>,
     current_table: Option<String>,
     current_block: Option<String>,
@@ -1379,6 +1554,9 @@ impl Interpreter {
             fns: HashMap::new(),
             solved_fns: HashMap::new(),
             spice_enabled: false,
+            ring_enabled: false,
+            return_slot: None,
+            custom_builtins: HashMap::new(),
             tables: HashMap::new(),
             current_table: None,
             current_block: None,
@@ -1386,27 +1564,27 @@ impl Interpreter {
         }
     }
 
-    /// registers a table's contents under `name` (lowercased).
+    /// registers a table's contents under name (lowercased).
     pub fn register_table(&mut self, name: &str, rows: Vec<Vec<String>>) {
         self.tables.insert(name.to_lowercase(), rows);
     }
 
-    /// sets the table anchor for bare cell refs.
+    /// sets the default table anchor for bare cell refs.
     pub fn set_current_table(&mut self, name: Option<&str>) {
         self.current_table = name.map(|s| s.to_lowercase());
     }
 
-    /// sets the block anchor for unqualified block-scoped table names.
+    /// sets the default block anchor for unqualified table names.
     pub fn set_current_block(&mut self, name: Option<&str>) {
         self.current_block = name.map(|s| s.to_lowercase());
     }
 
-    /// drains cell writes accumulated during the last eval.
+    /// drains cell writes accumulated during the last evaluation pass.
     pub fn drain_table_writes(&mut self) -> Vec<TableWrite> {
         std::mem::take(&mut self.table_writes)
     }
 
-    /// overwrites a cell's raw string in the registered table without logging a write.
+    /// overwrites a cell's raw string in the registered table, bypassing the write log.
     pub fn write_cell_raw(&mut self, name: &str, col: u32, row: u32, value: &str) {
         let key = name.to_lowercase();
         if let Some(rows) = self.tables.get_mut(&key) {
@@ -1418,7 +1596,7 @@ impl Interpreter {
         }
     }
 
-    /// resolves a (block, table) pair to a registered HashMap key.
+    /// resolves a (block, table) pair to a registered table key.
     fn resolve_table_key(&self, block: Option<&str>, table: Option<&str>) -> Option<String> {
         match (block, table) {
             (Some(b), Some(t)) => {
@@ -1441,7 +1619,7 @@ impl Interpreter {
         }
     }
 
-    /// resolves a (block, table) pair, returning a synthesized key when unregistered.
+    /// resolves a (block, table) pair, synthesizing a key when unregistered.
     fn resolve_table_key_lenient(&self, block: Option<&str>, table: Option<&str>) -> Option<String> {
         match (block, table) {
             (Some(b), Some(t)) => Some(format!("{}::{}", b.to_lowercase(), t.to_lowercase())),
@@ -1504,6 +1682,9 @@ impl Interpreter {
         if !self.spice_enabled && source_enables_spice(trimmed) {
             self.spice_enabled = true;
         }
+        if !self.ring_enabled && source_enables_ring(trimmed) {
+            self.ring_enabled = true;
+        }
         let tokens = tokenize(trimmed, self.spice_enabled)?;
         let mut parser = Parser::new(tokens);
         let stmts = parser.parse_program()?;
@@ -1517,7 +1698,7 @@ impl Interpreter {
         }
     }
 
-    /// evaluates a pre-parsed cell formula.
+    /// evaluates a pre-parsed cell formula against the current scope.
     pub fn eval_formula(&mut self, f: &ParsedFormula) -> Result<Value, String> {
         self.eval_expr(&f.ast, 0)
     }
@@ -1539,6 +1720,54 @@ impl Interpreter {
 
     pub fn spice_enabled(&self) -> bool {
         self.spice_enabled
+    }
+
+    pub fn set_ring_enabled(&mut self, on: bool) {
+        self.ring_enabled = on;
+    }
+
+    pub fn ring_enabled(&self) -> bool {
+        self.ring_enabled
+    }
+
+    /// installs an embedder-side builtin under the given name, overriding hardcoded builtins.
+    pub fn register_builtin<F>(&mut self, name: &str, handler: F)
+    where
+        F: Fn(&mut Interpreter, &[Value]) -> Result<Value, String> + 'static,
+    {
+        self.custom_builtins.insert(name.to_string(), Rc::new(handler));
+    }
+
+    /// removes a registered builtin, silent on unknown names.
+    pub fn unregister_builtin(&mut self, name: &str) {
+        self.custom_builtins.remove(name);
+    }
+
+    /// stores a value under the given name, replacing any existing binding.
+    pub fn set_var(&mut self, name: &str, value: Value) {
+        self.vars.insert(name.to_string(), value);
+    }
+
+    /// returns a clone of the value bound to the given name, or None.
+    pub fn get_var(&self, name: &str) -> Option<Value> {
+        self.vars.get(name).cloned()
+    }
+
+    /// invokes a function by name with pre-evaluated Values.
+    pub fn call(&mut self, fn_name: &str, args: &[Value]) -> Result<Value, String> {
+        let tmps: Vec<String> = (0..args.len()).map(|i| format!("__call_arg_{}", i)).collect();
+        let saved: Vec<Option<Value>> = tmps.iter().zip(args.iter())
+            .map(|(t, v)| self.vars.insert(t.clone(), v.clone()))
+            .collect();
+        let arg_exprs: Vec<Expr> = tmps.iter().map(|t| Expr::Ident(t.clone())).collect();
+        let result = self.eval_call(fn_name, &arg_exprs, 0);
+        for (tmp, prev) in tmps.into_iter().zip(saved.into_iter()).rev() {
+            match prev {
+                Some(v) => { self.vars.insert(tmp, v); }
+                None => { self.vars.remove(&tmp); }
+            }
+        }
+        result
     }
 
     fn exec_stmt(&mut self, stmt: &Stmt, depth: u32) -> Result<Value, String> {
@@ -1612,6 +1841,11 @@ impl Interpreter {
                 }
                 Ok(Value::Void)
             }
+            Stmt::PathAssign(lhs, expr) => {
+                let val = self.eval_expr(expr, depth)?;
+                self.assign_path(lhs, val, depth)?;
+                Ok(Value::Void)
+            }
             Stmt::While(cond, body) => {
                 let mut iterations = 0;
                 loop {
@@ -1671,7 +1905,8 @@ impl Interpreter {
             }
             Stmt::Return(expr) => {
                 let val = self.eval_expr(expr, depth)?;
-                Err(format!("\x00return:{}", encode_return(&val)))
+                self.return_slot = Some(val);
+                Err("\x00return".to_string())
             }
             Stmt::Use(_, _) => {
                 Ok(Value::Void)
@@ -1794,6 +2029,23 @@ impl Interpreter {
                 let v = self.eval_expr(inner, depth)?;
                 Ok(Value::Bool(value_is_kind(&v, target)))
             }
+            Expr::Struct(fields) => {
+                let mut map: BTreeMap<String, Value> = BTreeMap::new();
+                for (k, expr) in fields {
+                    let v = self.eval_expr(expr, depth)?;
+                    map.insert(k.clone(), v);
+                }
+                Ok(Value::Struct(Rc::new(RefCell::new(map))))
+            }
+            Expr::Field(target, name) => {
+                let target_val = self.eval_expr(target, depth)?;
+                match target_val {
+                    Value::Struct(s) => s.borrow().get(name).cloned().ok_or_else(||
+                        format!("struct has no field '{}'", name)
+                    ),
+                    other => Err(format!("cannot read field '{}' on {}", name, type_name(&other))),
+                }
+            }
             Expr::Range(start, end) => {
                 let sv = self.eval_expr(start, depth)?;
                 let ev = self.eval_expr(end, depth)?;
@@ -1894,6 +2146,14 @@ impl Interpreter {
             return Err("maximum call depth exceeded".into());
         }
 
+        if let Some(handler) = self.custom_builtins.get(name).cloned() {
+            let mut arg_vals = Vec::with_capacity(args.len());
+            for a in args {
+                arg_vals.push(self.eval_expr(a, depth)?);
+            }
+            return handler(self, &arg_vals);
+        }
+
         if self.fns.contains_key(name) {
             return self.call_user_fn(name, args, depth);
         }
@@ -1901,7 +2161,7 @@ impl Interpreter {
             return self.call_solved_fn(name, args, depth);
         }
 
-        // builtins are case-insensitive (spreadsheet convention: SUM, Sum, sum all work).
+        // case-insensitive builtin lookup
         let canon = name.to_ascii_lowercase();
         let name = canon.as_str();
         match name {
@@ -2009,10 +2269,641 @@ impl Interpreter {
                     _ => Err("push() expects an array as first argument".into()),
                 };
             }
+            "map" => {
+                if args.len() != 2 {
+                    return Err("map() expects 2 arguments (array, fn)".into());
+                }
+                let arr_val = self.eval_expr(&args[0], depth)?;
+                let fn_name = ident_arg(&args[1], "map", "second")?;
+                let items = match arr_val {
+                    Value::Array(a) => a,
+                    _ => return Err("map() first argument must be an array".into()),
+                };
+                let mut out = Vec::with_capacity(items.len());
+                for v in items {
+                    out.push(self.apply_unary_fn(&fn_name, v, depth)?);
+                }
+                return Ok(Value::Array(out));
+            }
+            "each" => {
+                if args.len() != 2 {
+                    return Err("each() expects 2 arguments (array, fn)".into());
+                }
+                let arr_val = self.eval_expr(&args[0], depth)?;
+                let fn_name = ident_arg(&args[1], "each", "second")?;
+                let items = match arr_val {
+                    Value::Array(a) => a,
+                    _ => return Err("each() first argument must be an array".into()),
+                };
+                for v in items {
+                    self.apply_unary_fn(&fn_name, v, depth)?;
+                }
+                return Ok(Value::Void);
+            }
+            "fold" => {
+                if args.len() != 3 {
+                    return Err("fold() expects 3 arguments (array, seed, fn)".into());
+                }
+                let arr_val = self.eval_expr(&args[0], depth)?;
+                let seed = self.eval_expr(&args[1], depth)?;
+                let fn_name = ident_arg(&args[2], "fold", "third")?;
+                let items = match arr_val {
+                    Value::Array(a) => a,
+                    _ => return Err("fold() first argument must be an array".into()),
+                };
+                let mut acc = seed;
+                for v in items {
+                    acc = self.apply_binary_fn(&fn_name, acc, v, depth)?;
+                }
+                return Ok(acc);
+            }
+            "ring" => {
+                if !self.ring_enabled {
+                    return Err("ring(): enable with `use ring`".into());
+                }
+                return match args.len() {
+                    1 => {
+                        let v = self.eval_expr(&args[0], depth)?;
+                        match v {
+                            Value::Number(n) if n >= 0.0 && n.is_finite() && n == n.trunc() => {
+                                Ok(Value::Ring(Rc::new(RefCell::new(RingBuf::flat(n as usize)))))
+                            }
+                            Value::Array(items) if items.len() == 2 => {
+                                let l = expect_usize(&items[0], "ring(): length")?;
+                                let w = expect_usize(&items[1], "ring(): width")?;
+                                Ok(Value::Ring(Rc::new(RefCell::new(RingBuf::rect(l, w)))))
+                            }
+                            _ => Err("ring(): single argument must be a volume integer or [length, width]".into()),
+                        }
+                    }
+                    2 => {
+                        let head = self.eval_expr(&args[0], depth)?;
+                        let vol_val = self.eval_expr(&args[1], depth)?;
+                        match (&head, &vol_val) {
+                            (Value::Bool(false), Value::Number(n)) if *n >= 0.0 && n.is_finite() && *n == n.trunc() => {
+                                Ok(Value::Ring(Rc::new(RefCell::new(RingBuf::flat(*n as usize)))))
+                            }
+                            _ => Err("ring(): two-argument form is `ring(false, volume)`".into()),
+                        }
+                    }
+                    _ => Err("ring() expects 1 or 2 arguments".into()),
+                };
+            }
+            "peek" => {
+                if !self.ring_enabled {
+                    return Err("peek(): enable with `use ring`".into());
+                }
+                if args.is_empty() || args.len() > 2 {
+                    return Err("peek() expects 1 or 2 arguments (ring [, count])".into());
+                }
+                let ring_val = self.eval_expr(&args[0], depth)?;
+                let ring = match ring_val {
+                    Value::Ring(r) => r,
+                    _ => return Err("peek() first argument must be a ring buffer".into()),
+                };
+                let snapshot: Vec<Value> = ring.borrow().snapshot();
+                let limited = if args.len() == 2 {
+                    let n_val = self.eval_expr(&args[1], depth)?;
+                    let n = expect_usize(&n_val, "peek(): count")?;
+                    let take = n.min(snapshot.len());
+                    snapshot[snapshot.len() - take..].to_vec()
+                } else {
+                    snapshot
+                };
+                return Ok(Value::Array(limited));
+            }
+            "iter" => {
+                if !self.ring_enabled {
+                    return Err("iter(): enable with `use ring`".into());
+                }
+                if args.len() != 3 {
+                    return Err("iter() expects 3 arguments (array, fn, ring)".into());
+                }
+                let arr_val = self.eval_expr(&args[0], depth)?;
+                let fn_name = ident_arg(&args[1], "iter", "second")?;
+                let ring_val = self.eval_expr(&args[2], depth)?;
+                let ring = match ring_val {
+                    Value::Ring(r) => r,
+                    _ => return Err("iter(): third argument must be a ring buffer".into()),
+                };
+                let items = match arr_val {
+                    Value::Array(a) => a,
+                    _ => return Err("iter(): first argument must be an array".into()),
+                };
+                for v in items {
+                    let result = self.apply_unary_fn(&fn_name, v, depth)?;
+                    let pushed: Vec<Value> = match result {
+                        Value::Array(a) => a,
+                        Value::Void => Vec::new(),
+                        other => vec![other],
+                    };
+                    ring.borrow_mut().push_run(&pushed)?;
+                }
+                return Ok(Value::Ring(ring));
+            }
+            "all" => {
+                if args.len() != 2 {
+                    return Err("all() expects 2 arguments (array, fn)".into());
+                }
+                let arr_val = self.eval_expr(&args[0], depth)?;
+                let fn_name = ident_arg(&args[1], "all", "second")?;
+                let items = match arr_val {
+                    Value::Array(a) => a,
+                    _ => return Err("all() first argument must be an array".into()),
+                };
+                for v in items {
+                    let r = self.apply_unary_fn(&fn_name, v, depth)?;
+                    if !r.truthy() {
+                        return Ok(Value::Bool(false));
+                    }
+                }
+                return Ok(Value::Bool(true));
+            }
+            "any" => {
+                if args.len() != 2 {
+                    return Err("any() expects 2 arguments (array, fn)".into());
+                }
+                let arr_val = self.eval_expr(&args[0], depth)?;
+                let fn_name = ident_arg(&args[1], "any", "second")?;
+                let items = match arr_val {
+                    Value::Array(a) => a,
+                    _ => return Err("any() first argument must be an array".into()),
+                };
+                for v in items {
+                    let r = self.apply_unary_fn(&fn_name, v, depth)?;
+                    if r.truthy() {
+                        return Ok(Value::Bool(true));
+                    }
+                }
+                return Ok(Value::Bool(false));
+            }
+            "reduce" => {
+                if args.len() != 2 {
+                    return Err("reduce() expects 2 arguments (array, fn)".into());
+                }
+                let arr_val = self.eval_expr(&args[0], depth)?;
+                let fn_name = ident_arg(&args[1], "reduce", "second")?;
+                let items = match arr_val {
+                    Value::Array(a) => a,
+                    _ => return Err("reduce() first argument must be an array".into()),
+                };
+                let mut iter = items.into_iter();
+                let mut acc = iter.next().ok_or_else(||
+                    "reduce() on empty array; use fold() with a seed".to_string()
+                )?;
+                for v in iter {
+                    acc = self.apply_binary_fn(&fn_name, acc, v, depth)?;
+                }
+                return Ok(acc);
+            }
+            "filter" => {
+                if args.len() != 2 {
+                    return Err("filter() expects 2 arguments (array, fn)".into());
+                }
+                let arr_val = self.eval_expr(&args[0], depth)?;
+                let fn_name = ident_arg(&args[1], "filter", "second")?;
+                let items = match arr_val {
+                    Value::Array(a) => a,
+                    _ => return Err("filter() first argument must be an array".into()),
+                };
+                let mut out = Vec::new();
+                for v in items {
+                    let keep = self.apply_unary_fn(&fn_name, v.clone(), depth)?.truthy();
+                    if keep { out.push(v); }
+                }
+                return Ok(Value::Array(out));
+            }
+            "find" => {
+                if args.len() != 2 {
+                    return Err("find() expects 2 arguments (array, fn)".into());
+                }
+                let arr_val = self.eval_expr(&args[0], depth)?;
+                let fn_name = ident_arg(&args[1], "find", "second")?;
+                let items = match arr_val {
+                    Value::Array(a) => a,
+                    _ => return Err("find() first argument must be an array".into()),
+                };
+                for v in items {
+                    let hit = self.apply_unary_fn(&fn_name, v.clone(), depth)?.truthy();
+                    if hit { return Ok(v); }
+                }
+                return Ok(Value::Void);
+            }
+            "take_while" => {
+                if args.len() != 2 {
+                    return Err("take_while() expects 2 arguments (array, fn)".into());
+                }
+                let arr_val = self.eval_expr(&args[0], depth)?;
+                let fn_name = ident_arg(&args[1], "take_while", "second")?;
+                let items = match arr_val {
+                    Value::Array(a) => a,
+                    _ => return Err("take_while() first argument must be an array".into()),
+                };
+                let mut out = Vec::new();
+                for v in items {
+                    let keep = self.apply_unary_fn(&fn_name, v.clone(), depth)?.truthy();
+                    if !keep { break; }
+                    out.push(v);
+                }
+                return Ok(Value::Array(out));
+            }
+            "skip_while" => {
+                if args.len() != 2 {
+                    return Err("skip_while() expects 2 arguments (array, fn)".into());
+                }
+                let arr_val = self.eval_expr(&args[0], depth)?;
+                let fn_name = ident_arg(&args[1], "skip_while", "second")?;
+                let items = match arr_val {
+                    Value::Array(a) => a,
+                    _ => return Err("skip_while() first argument must be an array".into()),
+                };
+                let mut out = Vec::new();
+                let mut dropping = true;
+                for v in items {
+                    if dropping {
+                        let drop = self.apply_unary_fn(&fn_name, v.clone(), depth)?.truthy();
+                        if drop { continue; }
+                        dropping = false;
+                    }
+                    out.push(v);
+                }
+                return Ok(Value::Array(out));
+            }
+            "inspect" | "tap" => {
+                if args.len() != 2 {
+                    return Err(format!("{}() expects 2 arguments (array, fn)", name));
+                }
+                let arr_val = self.eval_expr(&args[0], depth)?;
+                let fn_name = ident_arg(&args[1], name, "second")?;
+                let items = match arr_val {
+                    Value::Array(a) => a,
+                    _ => return Err(format!("{}() first argument must be an array", name)),
+                };
+                for v in &items {
+                    self.apply_unary_fn(&fn_name, v.clone(), depth)?;
+                }
+                return Ok(Value::Array(items));
+            }
+            "take" => {
+                if args.len() != 2 {
+                    return Err("take() expects 2 arguments (array, n)".into());
+                }
+                let arr_val = self.eval_expr(&args[0], depth)?;
+                let n_val = self.eval_expr(&args[1], depth)?;
+                let n = expect_usize(&n_val, "take(): n")?;
+                let items = match arr_val {
+                    Value::Array(a) => a,
+                    _ => return Err("take() first argument must be an array".into()),
+                };
+                return Ok(Value::Array(items.into_iter().take(n).collect()));
+            }
+            "skip" | "drop" => {
+                if args.len() != 2 {
+                    return Err(format!("{}() expects 2 arguments (array, n)", name));
+                }
+                let arr_val = self.eval_expr(&args[0], depth)?;
+                let n_val = self.eval_expr(&args[1], depth)?;
+                let n = expect_usize(&n_val, &format!("{}(): n", name))?;
+                let items = match arr_val {
+                    Value::Array(a) => a,
+                    _ => return Err(format!("{}() first argument must be an array", name)),
+                };
+                return Ok(Value::Array(items.into_iter().skip(n).collect()));
+            }
+            "chunk" => {
+                if args.len() != 2 {
+                    return Err("chunk() expects 2 arguments (array, n)".into());
+                }
+                let arr_val = self.eval_expr(&args[0], depth)?;
+                let n_val = self.eval_expr(&args[1], depth)?;
+                let n = expect_usize(&n_val, "chunk(): n")?;
+                if n == 0 { return Err("chunk(): n must be > 0".into()); }
+                let items = match arr_val {
+                    Value::Array(a) => a,
+                    _ => return Err("chunk() first argument must be an array".into()),
+                };
+                let chunks: Vec<Value> = items.chunks(n)
+                    .map(|c| Value::Array(c.to_vec()))
+                    .collect();
+                return Ok(Value::Array(chunks));
+            }
+            "window" => {
+                if args.len() != 2 {
+                    return Err("window() expects 2 arguments (array, n)".into());
+                }
+                let arr_val = self.eval_expr(&args[0], depth)?;
+                let n_val = self.eval_expr(&args[1], depth)?;
+                let n = expect_usize(&n_val, "window(): n")?;
+                if n == 0 { return Err("window(): n must be > 0".into()); }
+                let items = match arr_val {
+                    Value::Array(a) => a,
+                    _ => return Err("window() first argument must be an array".into()),
+                };
+                if items.len() < n {
+                    return Ok(Value::Array(Vec::new()));
+                }
+                let windows: Vec<Value> = (0..=items.len() - n)
+                    .map(|i| Value::Array(items[i..i + n].to_vec()))
+                    .collect();
+                return Ok(Value::Array(windows));
+            }
+            "zip" => {
+                if args.len() != 2 {
+                    return Err("zip() expects 2 arguments (array, array)".into());
+                }
+                let a = self.eval_expr(&args[0], depth)?;
+                let b = self.eval_expr(&args[1], depth)?;
+                let (left, right) = match (a, b) {
+                    (Value::Array(l), Value::Array(r)) => (l, r),
+                    _ => return Err("zip() expects two arrays".into()),
+                };
+                let pairs: Vec<Value> = left.into_iter().enumerate()
+                    .map(|(i, l)| {
+                        let r = right.get(i).cloned().unwrap_or(Value::Void);
+                        Value::Array(vec![l, r])
+                    })
+                    .collect();
+                return Ok(Value::Array(pairs));
+            }
+            "flatten" => {
+                if args.len() != 1 {
+                    return Err("flatten() expects 1 argument".into());
+                }
+                let arr_val = self.eval_expr(&args[0], depth)?;
+                let items = match arr_val {
+                    Value::Array(a) => a,
+                    _ => return Err("flatten() expects an array".into()),
+                };
+                let mut out = Vec::new();
+                for v in items {
+                    match v {
+                        Value::Array(inner) => out.extend(inner),
+                        other => out.push(other),
+                    }
+                }
+                return Ok(Value::Array(out));
+            }
+            "flat_map" => {
+                if args.len() != 2 {
+                    return Err("flat_map() expects 2 arguments (array, fn)".into());
+                }
+                let arr_val = self.eval_expr(&args[0], depth)?;
+                let fn_name = ident_arg(&args[1], "flat_map", "second")?;
+                let items = match arr_val {
+                    Value::Array(a) => a,
+                    _ => return Err("flat_map() first argument must be an array".into()),
+                };
+                let mut out = Vec::new();
+                for v in items {
+                    let r = self.apply_unary_fn(&fn_name, v, depth)?;
+                    match r {
+                        Value::Array(inner) => out.extend(inner),
+                        Value::Void => {},
+                        other => out.push(other),
+                    }
+                }
+                return Ok(Value::Array(out));
+            }
+            "sort" => {
+                if args.len() != 1 {
+                    return Err("sort() expects 1 argument".into());
+                }
+                let arr_val = self.eval_expr(&args[0], depth)?;
+                let mut items = match arr_val {
+                    Value::Array(a) => a,
+                    _ => return Err("sort() expects an array".into()),
+                };
+                sort_values(&mut items)?;
+                return Ok(Value::Array(items));
+            }
+            "sort_by" => {
+                if args.len() != 2 {
+                    return Err("sort_by() expects 2 arguments (array, fn)".into());
+                }
+                let arr_val = self.eval_expr(&args[0], depth)?;
+                let fn_name = ident_arg(&args[1], "sort_by", "second")?;
+                let items = match arr_val {
+                    Value::Array(a) => a,
+                    _ => return Err("sort_by() first argument must be an array".into()),
+                };
+                let mut keyed: Vec<(Value, Value)> = Vec::with_capacity(items.len());
+                for v in items {
+                    let key = self.apply_unary_fn(&fn_name, v.clone(), depth)?;
+                    keyed.push((key, v));
+                }
+                let mut keys: Vec<Value> = keyed.iter().map(|(k, _)| k.clone()).collect();
+                sort_values(&mut keys)?;
+                let mut out: Vec<Value> = Vec::with_capacity(keyed.len());
+                for k in keys {
+                    let pos = keyed.iter().position(|(kk, _)| values_equal(kk, &k));
+                    if let Some(p) = pos {
+                        let (_, v) = keyed.remove(p);
+                        out.push(v);
+                    }
+                }
+                return Ok(Value::Array(out));
+            }
+            "distinct" | "unique" => {
+                if args.len() != 1 {
+                    return Err(format!("{}() expects 1 argument", name));
+                }
+                let arr_val = self.eval_expr(&args[0], depth)?;
+                let items = match arr_val {
+                    Value::Array(a) => a,
+                    _ => return Err(format!("{}() expects an array", name)),
+                };
+                let mut out: Vec<Value> = Vec::new();
+                for v in items {
+                    if !out.iter().any(|seen| values_equal(seen, &v)) {
+                        out.push(v);
+                    }
+                }
+                return Ok(Value::Array(out));
+            }
+            "delta" => {
+                if args.len() != 1 {
+                    return Err("delta() expects 1 argument".into());
+                }
+                let arr_val = self.eval_expr(&args[0], depth)?;
+                let items = match arr_val {
+                    Value::Array(a) => a,
+                    _ => return Err("delta() expects an array".into()),
+                };
+                let nums: Vec<f64> = items.iter().map(|v| match v {
+                    Value::Number(n) => Ok(*n),
+                    Value::Array(a) if a.len() == 2 => match &a[0] {
+                        Value::Number(n) => Ok(*n),
+                        _ => Err("delta(): non-numeric element"),
+                    },
+                    _ => Err("delta(): non-numeric element"),
+                }).collect::<Result<_, _>>()?;
+                let diffs: Vec<Value> = nums.windows(2)
+                    .map(|w| Value::Number(w[1] - w[0]))
+                    .collect();
+                return Ok(Value::Array(diffs));
+            }
+            "scan" => {
+                if args.len() != 3 {
+                    return Err("scan() expects 3 arguments (array, seed, fn)".into());
+                }
+                let arr_val = self.eval_expr(&args[0], depth)?;
+                let seed = self.eval_expr(&args[1], depth)?;
+                let fn_name = ident_arg(&args[2], "scan", "third")?;
+                let items = match arr_val {
+                    Value::Array(a) => a,
+                    _ => return Err("scan() first argument must be an array".into()),
+                };
+                let mut acc = seed;
+                let mut out = Vec::with_capacity(items.len());
+                for v in items {
+                    acc = self.apply_binary_fn(&fn_name, acc, v, depth)?;
+                    out.push(acc.clone());
+                }
+                return Ok(Value::Array(out));
+            }
+            "history" => {
+                if !self.ring_enabled {
+                    return Err("history(): enable with `use ring`".into());
+                }
+                if args.is_empty() || args.len() > 2 {
+                    return Err("history() expects 1 or 2 arguments (ring [, count])".into());
+                }
+                let ring_val = self.eval_expr(&args[0], depth)?;
+                let ring = match ring_val {
+                    Value::Ring(r) => r,
+                    _ => return Err("history() first argument must be a ring buffer".into()),
+                };
+                let snapshot = ring.borrow().snapshot();
+                let limited = if args.len() == 2 {
+                    let n_val = self.eval_expr(&args[1], depth)?;
+                    let n = expect_usize(&n_val, "history(): count")?;
+                    let take = n.min(snapshot.len());
+                    snapshot[snapshot.len() - take..].to_vec()
+                } else {
+                    snapshot
+                };
+                return Ok(Value::Array(limited));
+            }
             _ => {}
         }
 
         Err(format!("undefined function '{}'", name))
+    }
+
+    /// writes a value to the place named by an lvalue chain.
+    fn assign_path(&mut self, lhs: &Expr, value: Value, depth: u32) -> Result<(), String> {
+        match lhs {
+            Expr::Ident(name) => {
+                self.vars.insert(name.clone(), value);
+                Ok(())
+            }
+            Expr::Field(inner, field) => {
+                let target = self.eval_expr(inner, depth)?;
+                match target {
+                    Value::Struct(s) => {
+                        s.borrow_mut().insert(field.clone(), value);
+                        Ok(())
+                    }
+                    other => Err(format!(
+                        "cannot assign field '{}' on {}",
+                        field, type_name(&other)
+                    )),
+                }
+            }
+            Expr::Index(inner, idx_expr) => {
+                let idx_val = self.eval_expr(idx_expr, depth)?;
+                let idx = match idx_val {
+                    Value::Number(n) => n as usize,
+                    other => return Err(format!(
+                        "index must be a number, got {}",
+                        type_name(&other)
+                    )),
+                };
+                self.assign_index_slot(inner, idx, value, depth)
+            }
+            _ => Err("invalid assignment target".into()),
+        }
+    }
+
+    /// resolves an indexed lvalue chain and writes to the target array slot.
+    fn assign_index_slot(&mut self, inner: &Expr, idx: usize, value: Value, depth: u32) -> Result<(), String> {
+        let mut indices: Vec<usize> = vec![idx];
+        let mut cur = inner;
+        loop {
+            match cur {
+                Expr::Index(parent, parent_idx) => {
+                    let v = self.eval_expr(parent_idx, depth)?;
+                    let i = match v {
+                        Value::Number(n) => n as usize,
+                        other => return Err(format!(
+                            "index must be a number, got {}",
+                            type_name(&other)
+                        )),
+                    };
+                    indices.push(i);
+                    cur = parent;
+                }
+                _ => break,
+            }
+        }
+        let root_name = match cur {
+            Expr::Ident(name) => name.clone(),
+            _ => return Err("indexed assignment must root at a variable".into()),
+        };
+        indices.reverse();
+        let root = self.vars.get_mut(&root_name)
+            .ok_or_else(|| format!("variable '{}' not defined", root_name))?;
+        let mut target: &mut Value = root;
+        for (step, i) in indices.iter().enumerate() {
+            let last = step == indices.len() - 1;
+            match target {
+                Value::Array(vec) => {
+                    if *i >= vec.len() {
+                        return Err(format!("index {} out of bounds (len {})", i, vec.len()));
+                    }
+                    if last {
+                        vec[*i] = value;
+                        return Ok(());
+                    }
+                    target = &mut vec[*i];
+                }
+                other => return Err(format!("cannot index into {}", type_name(other))),
+            }
+        }
+        Err("empty index chain".into())
+    }
+
+    fn apply_unary_fn(&mut self, fn_name: &str, value: Value, depth: u32) -> Result<Value, String> {
+        let tmp = format!("__hof_arg_{}", depth);
+        let saved = self.vars.insert(tmp.clone(), value);
+        let result = self.eval_call(fn_name, &[Expr::Ident(tmp.clone())], depth + 1);
+        match saved {
+            Some(prev) => { self.vars.insert(tmp, prev); }
+            None => { self.vars.remove(&tmp); }
+        }
+        result
+    }
+
+    /// invokes a named function with two argument values.
+    fn apply_binary_fn(&mut self, fn_name: &str, a: Value, b: Value, depth: u32) -> Result<Value, String> {
+        let tmp_a = format!("__hof_a_{}", depth);
+        let tmp_b = format!("__hof_b_{}", depth);
+        let saved_a = self.vars.insert(tmp_a.clone(), a);
+        let saved_b = self.vars.insert(tmp_b.clone(), b);
+        let result = self.eval_call(
+            fn_name,
+            &[Expr::Ident(tmp_a.clone()), Expr::Ident(tmp_b.clone())],
+            depth + 1,
+        );
+        match saved_b {
+            Some(prev) => { self.vars.insert(tmp_b.clone(), prev); }
+            None => { self.vars.remove(&tmp_b); }
+        }
+        match saved_a {
+            Some(prev) => { self.vars.insert(tmp_a, prev); }
+            None => { self.vars.remove(&tmp_a); }
+        }
+        result
     }
 
     fn call_user_fn(&mut self, name: &str, args: &[Expr], depth: u32) -> Result<Value, String> {
@@ -2051,7 +2942,7 @@ impl Interpreter {
                 Err(e) if e.starts_with('\x00') => {
                     self.vars = saved_vars;
                     self.var_types = saved_types;
-                    let raw = decode_return(&e);
+                    let raw = self.return_slot.take().unwrap_or(Value::Void);
                     return Ok(apply_fn_return_type(&fdef.return_type, raw, name)?);
                 }
                 Err(e) => {
@@ -2170,7 +3061,7 @@ impl Interpreter {
         Ok(Value::Number(result))
     }
 
-    /// runs damped Newton's method with a secant-approximated derivative.
+    /// damped Newton's method with secant-approximated derivative.
     fn numerical_solve(
         &mut self,
         def: &SolvedFnDef,
@@ -2288,49 +3179,15 @@ impl Interpreter {
     }
 }
 
-const RETURN_PREFIX: &str = "\x00return:";
-
-fn encode_return(val: &Value) -> String {
-    match val {
-        Value::Number(n) => format!("n:{}", n),
-        Value::Bool(b) => format!("b:{}", b),
-        Value::Str(s) => format!("s:{}", s),
-        Value::Void => "v:".into(),
-        Value::Array(a) if a.len() == 2 => {
-            if let (Value::Number(n), Value::Str(u)) = (&a[0], &a[1]) {
-                return format!("q:{}|{}", n, u);
-            }
-            format!("s:{}", val.display())
-        }
-        _ => format!("s:{}", val.display()),
-    }
-}
-
-fn decode_return(encoded: &str) -> Value {
-    let payload = &encoded[RETURN_PREFIX.len()..];
-    if let Some(rest) = payload.strip_prefix("n:") {
-        rest.parse::<f64>().map(Value::Number).unwrap_or(Value::Void)
-    } else if let Some(rest) = payload.strip_prefix("b:") {
-        Value::Bool(rest == "true")
-    } else if let Some(rest) = payload.strip_prefix("s:") {
-        Value::Str(rest.to_string())
-    } else if let Some(rest) = payload.strip_prefix("q:") {
-        let (n_str, u) = rest.split_once('|').unwrap_or((rest, ""));
-        match n_str.parse::<f64>() {
-            Ok(n) => Value::Array(vec![Value::Number(n), Value::Str(u.to_string())]),
-            Err(_) => Value::Void,
-        }
-    } else {
-        Value::Void
-    }
-}
-
 fn type_name(v: &Value) -> &'static str {
     match v {
         Value::Number(_) => "number",
         Value::Bool(_) => "bool",
         Value::Str(_) => "str",
         Value::Array(_) => "array",
+        Value::Ring(_) => "ring",
+        Value::Struct(_) => "struct",
+        Value::Extern(_) => "extern",
         Value::Void => "void",
         Value::Error(_) => "error",
     }
@@ -2491,7 +3348,7 @@ fn apply_fn_return_type(ret_ty: &Option<String>, val: Value, fn_name: &str) -> R
     }
 }
 
-// --- Public API for eval.rs integration ---
+// --- Public eval API ---
 
 pub struct InterpResult {
     pub line: usize,
@@ -2530,6 +3387,18 @@ pub struct FormulaRef {
 
 pub struct ParsedFormula {
     ast: Expr,
+}
+
+/// parses a cordial source string into a statement list.
+pub fn parse_program(source: &str) -> Result<Vec<Stmt>, String> {
+    let trimmed = source.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let spice = source_enables_spice(trimmed);
+    let tokens = tokenize(trimmed, spice)?;
+    let mut parser = Parser::new(tokens);
+    parser.parse_program()
 }
 
 pub fn parse_formula(text: &str) -> Result<ParsedFormula, String> {
@@ -2619,6 +3488,12 @@ fn collect_formula_refs(expr: &Expr, current_table: &str, out: &mut Vec<FormulaR
             collect_formula_refs(e, current_table, out);
         }
         Expr::IsCheck(inner, _) => collect_formula_refs(inner, current_table, out),
+        Expr::Field(inner, _) => collect_formula_refs(inner, current_table, out),
+        Expr::Struct(fields) => {
+            for (_, expr) in fields {
+                collect_formula_refs(expr, current_table, out);
+            }
+        }
         Expr::Num(_) | Expr::Str(_) | Expr::Bool(_) | Expr::SolveMacro { .. } => {}
     }
 }
@@ -2632,7 +3507,7 @@ impl Interpreter {
         }
     }
 
-    /// imports every binding from `exports` into the current scope.
+    /// imports every binding from exports into the current scope.
     pub fn import_all(&mut self, exports: &ModuleExports) {
         for (name, val) in &exports.vars {
             self.vars.insert(name.clone(), val.clone());
@@ -2749,6 +3624,66 @@ pub fn interpret_document_with(interp: &mut Interpreter, lines: &[(usize, &str, 
     }
 
     results
+}
+
+/// sorts a Value array in-place; numeric ordering when all elements are numbers, otherwise lexicographic.
+fn sort_values(items: &mut Vec<Value>) -> Result<(), String> {
+    let all_numeric = items.iter().all(|v| match v {
+        Value::Number(_) => true,
+        Value::Array(a) if a.len() == 2 => matches!(&a[0], Value::Number(_)),
+        _ => false,
+    });
+    if all_numeric {
+        items.sort_by(|a, b| {
+            let na = scalar_of(a);
+            let nb = scalar_of(b);
+            na.partial_cmp(&nb).unwrap_or(std::cmp::Ordering::Equal)
+        });
+    } else {
+        items.sort_by(|a, b| a.display().cmp(&b.display()));
+    }
+    Ok(())
+}
+
+/// extracts the numeric scalar from a plain Number or spice-tagged 2-tuple.
+fn scalar_of(v: &Value) -> f64 {
+    match v {
+        Value::Number(n) => *n,
+        Value::Array(a) if a.len() == 2 => match &a[0] {
+            Value::Number(n) => *n,
+            _ => 0.0,
+        },
+        _ => 0.0,
+    }
+}
+
+/// checks whether an expression names a writable lvalue.
+fn is_lvalue(expr: &Expr) -> bool {
+    match expr {
+        Expr::Ident(_) => true,
+        Expr::Field(inner, _) => is_lvalue(inner),
+        Expr::Index(inner, _) => is_lvalue(inner),
+        _ => false,
+    }
+}
+
+/// extracts a non-negative integer from a Value.
+fn expect_usize(v: &Value, label: &str) -> Result<usize, String> {
+    match v {
+        Value::Number(n) if *n >= 0.0 && n.is_finite() && *n == n.trunc() => Ok(*n as usize),
+        _ => Err(format!("{} must be a non-negative integer", label)),
+    }
+}
+
+/// extracts a function-name identifier from a higher-order builtin argument.
+fn ident_arg(expr: &Expr, fn_name: &str, slot_label: &str) -> Result<String, String> {
+    match expr {
+        Expr::Ident(name) => Ok(name.clone()),
+        _ => Err(format!(
+            "{}() {} argument must be a function name",
+            fn_name, slot_label
+        )),
+    }
 }
 
 fn flatten_numbers(v: &Value) -> Vec<f64> {
@@ -4158,6 +5093,551 @@ fn find(arr, target) {
         let pi = std::f64::consts::PI;
         let want = 1.0 / (4.0 * pi * pi * 2600.0 * 2600.0 * 1e-9);
         assert!((n - want).abs() / want < 1e-6, "got {}, want {}", n, want);
+    }
+
+    #[test]
+    fn map_user_fn_doubles() {
+        let mut i = Interpreter::new();
+        i.exec_line("fn double(x) {\n    return x * 2\n}").unwrap();
+        let v = i.eval_expr_str("map([1, 2, 3], double)").unwrap();
+        assert_eq!(v.display(), "[2, 4, 6]");
+    }
+
+    #[test]
+    fn map_builtin_passthrough() {
+        let mut i = Interpreter::new();
+        let v = i.eval_expr_str("map([-1, -4, 9], abs)").unwrap();
+        assert_eq!(v.display(), "[1, 4, 9]");
+    }
+
+    #[test]
+    fn each_returns_void() {
+        let mut i = Interpreter::new();
+        i.exec_line("fn noop(x) {\n    return x\n}").unwrap();
+        let r = i.exec_line("each([1, 2, 3], noop)").unwrap();
+        assert!(r.is_none());
+    }
+
+    #[test]
+    fn fold_with_seed() {
+        let mut i = Interpreter::new();
+        i.exec_line("fn add(a, b) {\n    return a + b\n}").unwrap();
+        let v = i.eval_expr_str("fold([1, 2, 3, 4], 10, add)").unwrap();
+        assert_eq!(v.display(), "20");
+    }
+
+    #[test]
+    fn fold_empty_returns_seed() {
+        let mut i = Interpreter::new();
+        i.exec_line("fn add(a, b) {\n    return a + b\n}").unwrap();
+        let v = i.eval_expr_str("fold([], 42, add)").unwrap();
+        assert_eq!(v.display(), "42");
+    }
+
+    #[test]
+    fn reduce_left() {
+        let mut i = Interpreter::new();
+        i.exec_line("fn add(a, b) {\n    return a + b\n}").unwrap();
+        let v = i.eval_expr_str("reduce([1, 2, 3, 4], add)").unwrap();
+        assert_eq!(v.display(), "10");
+    }
+
+    #[test]
+    fn reduce_empty_errors() {
+        let mut i = Interpreter::new();
+        i.exec_line("fn add(a, b) {\n    return a + b\n}").unwrap();
+        assert!(i.eval_expr_str("reduce([], add)").is_err());
+    }
+
+    #[test]
+    fn all_true_when_every_passes() {
+        let mut i = Interpreter::new();
+        i.exec_line("fn pos(x) {\n    return x > 0\n}").unwrap();
+        let v = i.eval_expr_str("all([1, 2, 3], pos)").unwrap();
+        assert_eq!(v.display(), "true");
+    }
+
+    #[test]
+    fn all_false_short_circuits() {
+        let mut i = Interpreter::new();
+        i.exec_line("fn pos(x) {\n    return x > 0\n}").unwrap();
+        let v = i.eval_expr_str("all([1, -2, 3], pos)").unwrap();
+        assert_eq!(v.display(), "false");
+    }
+
+    #[test]
+    fn all_empty_is_true() {
+        let mut i = Interpreter::new();
+        i.exec_line("fn pos(x) {\n    return x > 0\n}").unwrap();
+        let v = i.eval_expr_str("all([], pos)").unwrap();
+        assert_eq!(v.display(), "true");
+    }
+
+    #[test]
+    fn any_true_short_circuits() {
+        let mut i = Interpreter::new();
+        i.exec_line("fn pos(x) {\n    return x > 0\n}").unwrap();
+        let v = i.eval_expr_str("any([-1, -2, 3], pos)").unwrap();
+        assert_eq!(v.display(), "true");
+    }
+
+    #[test]
+    fn any_empty_is_false() {
+        let mut i = Interpreter::new();
+        i.exec_line("fn pos(x) {\n    return x > 0\n}").unwrap();
+        let v = i.eval_expr_str("any([], pos)").unwrap();
+        assert_eq!(v.display(), "false");
+    }
+
+    #[test]
+    fn ring_requires_use_ring() {
+        let mut i = Interpreter::new();
+        assert!(i.eval_expr_str("ring(4)").is_err());
+    }
+
+    #[test]
+    fn ring_flat_single_arg() {
+        let mut i = Interpreter::new();
+        i.exec_line("use ring").unwrap();
+        let r = i.eval_expr_str("ring(4)").unwrap();
+        match r {
+            Value::Ring(buf) => {
+                let b = buf.borrow();
+                assert_eq!(b.volume, 4);
+                assert!(b.shape.is_none());
+                assert_eq!(b.slots.len(), 4);
+            }
+            _ => panic!("expected ring"),
+        }
+    }
+
+    #[test]
+    fn ring_rect_from_pair() {
+        let mut i = Interpreter::new();
+        i.exec_line("use ring").unwrap();
+        let r = i.eval_expr_str("ring([3, 4])").unwrap();
+        match r {
+            Value::Ring(buf) => {
+                let b = buf.borrow();
+                assert_eq!(b.volume, 12);
+                assert_eq!(b.shape, Some((3, 4)));
+            }
+            _ => panic!("expected ring"),
+        }
+    }
+
+    #[test]
+    fn ring_bang_sugar_parses() {
+        let mut i = Interpreter::new();
+        i.exec_line("use ring").unwrap();
+        let r = i.eval_expr_str("ring!(4)").unwrap();
+        match r {
+            Value::Ring(buf) => assert_eq!(buf.borrow().volume, 4),
+            _ => panic!("expected ring"),
+        }
+    }
+
+    #[test]
+    fn ring_false_volume_form() {
+        let mut i = Interpreter::new();
+        i.exec_line("use ring").unwrap();
+        let r = i.eval_expr_str("ring(false, 5)").unwrap();
+        match r {
+            Value::Ring(buf) => {
+                let b = buf.borrow();
+                assert_eq!(b.volume, 5);
+                assert!(b.shape.is_none());
+            }
+            _ => panic!("expected ring"),
+        }
+    }
+
+    #[test]
+    fn iter_fills_ring_in_order() {
+        let mut i = Interpreter::new();
+        i.exec_line("use ring").unwrap();
+        i.exec_line("fn double(x) {\n    return x * 2\n}").unwrap();
+        i.exec_line("let buf = ring!(3)").unwrap();
+        i.exec_line("iter([1, 2, 3], double, buf)").unwrap();
+        let v = i.eval_expr_str("buf").unwrap();
+        assert!(v.display().contains("2") && v.display().contains("4") && v.display().contains("6"));
+    }
+
+    #[test]
+    fn iter_overwrites_oldest_when_full() {
+        let mut i = Interpreter::new();
+        i.exec_line("use ring").unwrap();
+        i.exec_line("fn id(x) {\n    return x\n}").unwrap();
+        i.exec_line("let buf = ring!(3)").unwrap();
+        i.exec_line("iter([1, 2, 3, 4, 5], id, buf)").unwrap();
+        let v = i.eval_expr_str("buf").unwrap();
+        let s = v.display();
+        // expect [3, 4, 5]
+        assert!(s.contains("3") && s.contains("4") && s.contains("5"));
+        assert!(!s.contains("1, 2"));
+    }
+
+    #[test]
+    fn iter_rejects_push_into_zero_volume() {
+        let mut i = Interpreter::new();
+        i.exec_line("use ring").unwrap();
+        i.exec_line("fn id(x) {\n    return x\n}").unwrap();
+        i.exec_line("let buf = ring!(0)").unwrap();
+        assert!(i.exec_line("iter([1], id, buf)").is_err());
+    }
+
+    #[test]
+    fn peek_requires_use_ring() {
+        let mut i = Interpreter::new();
+        i.exec_line("let buf = 1").unwrap();
+        assert!(i.eval_expr_str("peek(buf)").is_err());
+    }
+
+    #[test]
+    fn peek_clones_full_ring() {
+        let mut i = Interpreter::new();
+        i.exec_line("use ring").unwrap();
+        i.exec_line("fn id(x) {\n    return x\n}").unwrap();
+        i.exec_line("let buf = ring!(5)").unwrap();
+        i.exec_line("iter([1, 2, 3], id, buf)").unwrap();
+        assert_eq!(i.eval_expr_str("peek(buf)").unwrap().display(), "[1, 2, 3]");
+        assert_eq!(i.eval_expr_str("peek(buf)").unwrap().display(), "[1, 2, 3]");
+    }
+
+    #[test]
+    fn peek_with_count_returns_tail() {
+        let mut i = Interpreter::new();
+        i.exec_line("use ring").unwrap();
+        i.exec_line("fn id(x) {\n    return x\n}").unwrap();
+        i.exec_line("let buf = ring!(5)").unwrap();
+        i.exec_line("iter([1, 2, 3, 4, 5], id, buf)").unwrap();
+        assert_eq!(i.eval_expr_str("peek(buf, 3)").unwrap().display(), "[3, 4, 5]");
+        assert_eq!(i.eval_expr_str("peek(buf, 99)").unwrap().display(), "[1, 2, 3, 4, 5]");
+        assert_eq!(i.eval_expr_str("peek(buf, 0)").unwrap().display(), "[]");
+    }
+
+    #[test]
+    fn peek_does_not_consume_during_iter() {
+        let mut i = Interpreter::new();
+        i.exec_line("use ring").unwrap();
+        i.exec_line("fn step(x) {\n    return x * 10\n}").unwrap();
+        i.exec_line("let buf = ring!(3)").unwrap();
+        i.exec_line("iter([1, 2, 3], step, buf)").unwrap();
+        i.eval_expr_str("peek(buf)").unwrap();
+        i.exec_line("iter([4], step, buf)").unwrap();
+        assert_eq!(i.eval_expr_str("peek(buf)").unwrap().display(), "[20, 30, 40]");
+    }
+
+    #[test]
+    fn filter_keeps_predicate_passes() {
+        let mut i = Interpreter::new();
+        i.exec_line("fn pos(x) {\n    return x > 0\n}").unwrap();
+        assert_eq!(i.eval_expr_str("filter([-1, 2, -3, 4], pos)").unwrap().display(), "[2, 4]");
+    }
+
+    #[test]
+    fn find_returns_first_match_or_void() {
+        let mut i = Interpreter::new();
+        i.exec_line("fn big(x) {\n    return x > 5\n}").unwrap();
+        assert_eq!(i.eval_expr_str("find([1, 6, 9], big)").unwrap().display(), "6");
+        assert!(matches!(i.eval_expr_str("find([1, 2, 3], big)").unwrap(), Value::Void));
+    }
+
+    #[test]
+    fn take_while_stops_at_first_false() {
+        let mut i = Interpreter::new();
+        i.exec_line("fn pos(x) {\n    return x > 0\n}").unwrap();
+        assert_eq!(i.eval_expr_str("take_while([1, 2, -3, 4], pos)").unwrap().display(), "[1, 2]");
+    }
+
+    #[test]
+    fn skip_while_drops_leading_passes() {
+        let mut i = Interpreter::new();
+        i.exec_line("fn pos(x) {\n    return x > 0\n}").unwrap();
+        assert_eq!(i.eval_expr_str("skip_while([1, 2, -3, 4], pos)").unwrap().display(), "[-3, 4]");
+    }
+
+    #[test]
+    fn inspect_returns_input_unchanged() {
+        let mut i = Interpreter::new();
+        i.exec_line("fn noop(x) {\n    return x\n}").unwrap();
+        assert_eq!(i.eval_expr_str("inspect([1, 2, 3], noop)").unwrap().display(), "[1, 2, 3]");
+    }
+
+    #[test]
+    fn take_caps_at_length() {
+        let mut i = Interpreter::new();
+        assert_eq!(i.eval_expr_str("take([1, 2, 3], 2)").unwrap().display(), "[1, 2]");
+        assert_eq!(i.eval_expr_str("take([1, 2, 3], 10)").unwrap().display(), "[1, 2, 3]");
+    }
+
+    #[test]
+    fn skip_drops_n() {
+        let mut i = Interpreter::new();
+        assert_eq!(i.eval_expr_str("skip([1, 2, 3, 4], 2)").unwrap().display(), "[3, 4]");
+        assert_eq!(i.eval_expr_str("drop([1, 2, 3, 4], 1)").unwrap().display(), "[2, 3, 4]");
+    }
+
+    #[test]
+    fn chunk_partitions_remainder_in_tail() {
+        let mut i = Interpreter::new();
+        assert_eq!(i.eval_expr_str("chunk([1, 2, 3, 4, 5], 2)").unwrap().display(),
+                   "[[1, 2], [3, 4], [5]]");
+    }
+
+    #[test]
+    fn window_slides_one_at_a_time() {
+        let mut i = Interpreter::new();
+        assert_eq!(i.eval_expr_str("window([1, 2, 3, 4], 2)").unwrap().display(),
+                   "[[1, 2], [2, 3], [3, 4]]");
+        assert_eq!(i.eval_expr_str("window([1, 2], 5)").unwrap().display(), "[]");
+    }
+
+    #[test]
+    fn zip_anchors_on_left_and_pads_right() {
+        let mut i = Interpreter::new();
+        assert_eq!(i.eval_expr_str("zip([1, 2, 3], [10, 20, 30])").unwrap().display(),
+                   "[[1, 10], [2, 20], [3, 30]]");
+        assert_eq!(i.eval_expr_str("zip([1, 2, 3], [10])").unwrap().display(),
+                   "[[1, 10], [2, null], [3, null]]");
+
+        assert_eq!(i.eval_expr_str("zip([1], [10, 20, 30])").unwrap().display(),
+                   "[[1, 10]]");
+    }
+
+    #[test]
+    fn flatten_one_level() {
+        let mut i = Interpreter::new();
+        assert_eq!(i.eval_expr_str("flatten([[1, 2], [3], [4, 5]])").unwrap().display(),
+                   "[1, 2, 3, 4, 5]");
+    }
+
+    #[test]
+    fn flat_map_splats_array_results() {
+        let mut i = Interpreter::new();
+        i.exec_line("fn pair(x) {\n    return [x, x * 10]\n}").unwrap();
+        assert_eq!(i.eval_expr_str("flat_map([1, 2, 3], pair)").unwrap().display(),
+                   "[1, 10, 2, 20, 3, 30]");
+    }
+
+    #[test]
+    fn sort_numeric_ascending() {
+        let mut i = Interpreter::new();
+        assert_eq!(i.eval_expr_str("sort([3, 1, 4, 1, 5, 9, 2, 6])").unwrap().display(),
+                   "[1, 1, 2, 3, 4, 5, 6, 9]");
+    }
+
+    #[test]
+    fn sort_by_user_key() {
+        let mut i = Interpreter::new();
+        i.exec_line("fn neg(x) {\n    return 0 - x\n}").unwrap();
+        assert_eq!(i.eval_expr_str("sort_by([1, 2, 3], neg)").unwrap().display(),
+                   "[3, 2, 1]");
+    }
+
+    #[test]
+    fn distinct_preserves_first_occurrence() {
+        let mut i = Interpreter::new();
+        assert_eq!(i.eval_expr_str("distinct([3, 1, 4, 1, 5, 9, 2, 6, 5])").unwrap().display(),
+                   "[3, 1, 4, 5, 9, 2, 6]");
+    }
+
+    #[test]
+    fn delta_pairwise_differences() {
+        let mut i = Interpreter::new();
+        assert_eq!(i.eval_expr_str("delta([1, 3, 6, 10])").unwrap().display(), "[2, 3, 4]");
+        assert_eq!(i.eval_expr_str("delta([5])").unwrap().display(), "[]");
+    }
+
+    #[test]
+    fn scan_emits_running_accumulator() {
+        let mut i = Interpreter::new();
+        i.exec_line("fn add(a, b) {\n    return a + b\n}").unwrap();
+        assert_eq!(i.eval_expr_str("scan([1, 2, 3, 4], 0, add)").unwrap().display(),
+                   "[1, 3, 6, 10]");
+    }
+
+    #[test]
+    fn history_matches_peek_semantics() {
+        let mut i = Interpreter::new();
+        i.exec_line("use ring").unwrap();
+        i.exec_line("fn id(x) {\n    return x\n}").unwrap();
+        i.exec_line("let buf = ring!(5)").unwrap();
+        i.exec_line("iter([1, 2, 3], id, buf)").unwrap();
+        assert_eq!(i.eval_expr_str("history(buf)").unwrap().display(), "[1, 2, 3]");
+        assert_eq!(i.eval_expr_str("history(buf, 2)").unwrap().display(), "[2, 3]");
+    }
+
+    #[test]
+    fn fn_returning_array_round_trips() {
+        let mut i = Interpreter::new();
+        i.exec_line("fn dup(x) {\n    return [x, x]\n}").unwrap();
+        assert_eq!(i.eval_expr_str("dup(7)").unwrap().display(), "[7, 7]");
+    }
+
+    #[test]
+    fn float_suffix_literal() {
+        let mut i = Interpreter::new();
+        assert_eq!(i.eval_expr_str("0.1f").unwrap().display(), "0.1");
+        assert_eq!(i.eval_expr_str("1f + 2f").unwrap().display(), "3");
+        assert_eq!(i.eval_expr_str("0.5F * 4F").unwrap().display(), "2");
+    }
+
+    #[test]
+    fn float_annotation_accepts_decimal() {
+        let mut i = Interpreter::new();
+        i.exec_line("let x: float = 0.25f").unwrap();
+        assert_eq!(i.eval_expr_str("x").unwrap().display(), "0.25");
+    }
+
+    #[test]
+    fn struct_literal_and_field_read() {
+        let mut i = Interpreter::new();
+        i.exec_line("let p = {x: 1, y: 2}").unwrap();
+        assert_eq!(i.eval_expr_str("p.x").unwrap().display(), "1");
+        assert_eq!(i.eval_expr_str("p.y").unwrap().display(), "2");
+    }
+
+    #[test]
+    fn struct_field_write() {
+        let mut i = Interpreter::new();
+        i.exec_line("let p = {x: 1, y: 2}").unwrap();
+        i.exec_line("p.x = 99").unwrap();
+        assert_eq!(i.eval_expr_str("p.x").unwrap().display(), "99");
+    }
+
+    #[test]
+    fn struct_nested_field_write() {
+        let mut i = Interpreter::new();
+        i.exec_line("let n = {pos: {x: 1, y: 2}, r: 5}").unwrap();
+        i.exec_line("n.pos.x = 42").unwrap();
+        assert_eq!(i.eval_expr_str("n.pos.x").unwrap().display(), "42");
+        assert_eq!(i.eval_expr_str("n.r").unwrap().display(), "5");
+    }
+
+    #[test]
+    fn struct_in_array_field_mutates_through_index() {
+        let mut i = Interpreter::new();
+        i.exec_line("let nodes = [{x: 1, r: 10}, {x: 2, r: 20}]").unwrap();
+        i.exec_line("nodes[1].r = 99").unwrap();
+        assert_eq!(i.eval_expr_str("nodes[1].r").unwrap().display(), "99");
+        assert_eq!(i.eval_expr_str("nodes[0].r").unwrap().display(), "10");
+    }
+
+    #[test]
+    fn array_slot_assignment() {
+        let mut i = Interpreter::new();
+        i.exec_line("let arr = [1, 2, 3]").unwrap();
+        i.exec_line("arr[1] = 42").unwrap();
+        assert_eq!(i.eval_expr_str("arr").unwrap().display(), "[1, 42, 3]");
+    }
+
+    #[test]
+    fn struct_field_unknown_errors() {
+        let mut i = Interpreter::new();
+        i.exec_line("let p = {x: 1}").unwrap();
+        assert!(i.eval_expr_str("p.missing").is_err());
+    }
+
+    #[test]
+    fn struct_display_formats_in_order() {
+        let mut i = Interpreter::new();
+        let v = i.eval_expr_str("{name: \"a\", value: 5}").unwrap();
+        assert_eq!(v.display(), "{name: \"a\", value: 5}");
+    }
+
+    #[test]
+    fn extern_handle_round_trips() {
+        let mut i = Interpreter::new();
+        let h = Value::Extern(ExternHandle { kind: "toroid".into(), id: 42 });
+        i.set_var("t", h);
+        let back = i.eval_expr_str("t").unwrap();
+        match back {
+            Value::Extern(h) => {
+                assert_eq!(h.kind, "toroid");
+                assert_eq!(h.id, 42);
+            }
+            _ => panic!("expected Extern"),
+        }
+    }
+
+    #[test]
+    fn custom_builtin_invoked_from_cordial() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+        let calls = Rc::new(Cell::new(0));
+        let calls_h = Rc::clone(&calls);
+        let mut i = Interpreter::new();
+        i.register_builtin("scene_update", move |_interp, args| {
+            calls_h.set(calls_h.get() + 1);
+            match args {
+                [Value::Extern(h)] => Ok(Value::Str(format!("updated {}#{}", h.kind, h.id))),
+                _ => Err("scene_update(extern)".into()),
+            }
+        });
+        i.set_var("t1", Value::Extern(ExternHandle { kind: "node".into(), id: 7 }));
+        let r = i.eval_expr_str("scene_update(t1)").unwrap();
+        assert_eq!(r.display(), "updated node#7");
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn custom_builtin_overrides_hardcoded() {
+        let mut i = Interpreter::new();
+        i.register_builtin("sin", |_interp, _args| Ok(Value::Number(42.0)));
+        assert_eq!(i.eval_expr_str("sin(0)").unwrap().display(), "42");
+    }
+
+    #[test]
+    fn unregister_restores_hardcoded() {
+        let mut i = Interpreter::new();
+        i.register_builtin("sin", |_interp, _args| Ok(Value::Number(42.0)));
+        i.unregister_builtin("sin");
+        let r = i.eval_expr_str("sin(0)").unwrap();
+        assert!(matches!(r, Value::Number(n) if n.abs() < 1e-9));
+    }
+
+    #[test]
+    fn call_invokes_user_fn_by_name_with_values() {
+        let mut i = Interpreter::new();
+        i.exec_line("fn add(a, b) {\n    return a + b\n}").unwrap();
+        let r = i.call("add", &[Value::Number(3.0), Value::Number(4.0)]).unwrap();
+        assert_eq!(r.display(), "7");
+    }
+
+    #[test]
+    fn call_passes_extern_through_user_fn() {
+        let mut i = Interpreter::new();
+        i.exec_line("fn pass(x) {\n    return x\n}").unwrap();
+        let h = Value::Extern(ExternHandle { kind: "anchor".into(), id: 9 });
+        let r = i.call("pass", &[h]).unwrap();
+        match r {
+            Value::Extern(h) => { assert_eq!(h.kind, "anchor"); assert_eq!(h.id, 9); }
+            _ => panic!("expected Extern back"),
+        }
+    }
+
+    #[test]
+    fn host_driven_loop_round_trip() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        let scene_log: Rc<RefCell<Vec<u64>>> = Rc::new(RefCell::new(Vec::new()));
+        let log_h = Rc::clone(&scene_log);
+        let mut i = Interpreter::new();
+        i.register_builtin("emit", move |_interp, args| {
+            if let [Value::Extern(h)] = args {
+                log_h.borrow_mut().push(h.id);
+                Ok(Value::Void)
+            } else {
+                Err("emit(extern)".into())
+            }
+        });
+        i.exec_line("fn step(handle) {\n    emit(handle)\n    return handle\n}").unwrap();
+        for id in 0..3u64 {
+            let h = Value::Extern(ExternHandle { kind: "node".into(), id });
+            i.call("step", &[h]).unwrap();
+        }
+        assert_eq!(*scene_log.borrow(), vec![0, 1, 2]);
     }
 
     #[test]

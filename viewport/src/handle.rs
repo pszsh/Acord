@@ -28,20 +28,14 @@ struct AcordClipboard {
 #[cfg(not(target_os = "ios"))]
 impl clipboard::Clipboard for AcordClipboard {
     fn read(&self, _kind: clipboard::Kind) -> Option<String> {
-        // arboard uses NSPasteboard on macOS, Win32 on Windows — no subprocess.
-        // Image-first: if the pasteboard holds a bitmap, encode it to PNG in
-        // the on-disk image cache and yield a markdown reference. Wrapping
-        // newlines guarantee the `![](…)` lands as the only thing on its line
-        // so `parse_image_ref` will pick it up.
         let mut board = self.board.borrow_mut();
+        // encode pasteboard bitmap to PNG and yield a markdown image reference
         if let Ok(img) = board.get_image() {
             if let Some(path) = crate::editor::write_clipboard_image_to_cache(&img) {
                 return Some(format!("\n![]({})\n", path));
             }
         }
-        // Line-ending normalisation: web pages and cross-platform apps keep
-        // `\r\n` in the pasteboard; collapse to `\n` so iced's buffer and
-        // our gutter line counter agree.
+        // normalize \r\n to \n
         board.get_text()
             .ok()
             .map(|s| s.replace("\r\n", "\n").replace('\r', "\n"))
@@ -52,8 +46,7 @@ impl clipboard::Clipboard for AcordClipboard {
     }
 }
 
-/// iOS stub — UIPasteboard wiring lives on the Swift side, fed through the
-/// FFI shell-action bus when the user explicitly copies/pastes.
+/// iOS stub; UIPasteboard access handled on the Swift side via shell-action bus.
 #[cfg(target_os = "ios")]
 struct AcordClipboard;
 
@@ -63,10 +56,7 @@ impl clipboard::Clipboard for AcordClipboard {
     fn write(&mut self, _kind: clipboard::Kind, _contents: String) {}
 }
 
-/// Mac/Windows entry point used by the C FFI. Synthesizes the platform's
-/// display handle from the window pointer the Swift bridge provides.
-/// Returns None on platforms that need both display and window — those
-/// shells should call `create_native` directly.
+/// synthesizes platform display+window handles from a single native pointer.
 pub fn create(
     native_handle: *mut c_void,
     width: f32,
@@ -103,9 +93,7 @@ pub fn create(
     create_native(raw_display, raw_window, width, height, scale)
 }
 
-/// Rust-native entry point. Takes typed handles directly so shells that own
-/// a winit Window (Linux, future Windows refactor) can build a surface
-/// without going through the C FFI's single-pointer compromise.
+/// creates the wgpu surface, device, queue, renderer, and viewport from typed handles.
 pub fn create_native(
     raw_display: RawDisplayHandle,
     raw_window: RawWindowHandle,
@@ -177,10 +165,7 @@ pub fn create_native(
         Shell::headless(),
     );
 
-    // NOTE: `Font::DEFAULT` is cosmic-text's hardcoded "Noto Sans Mono" which
-    // iOS doesn't ship — we override per-span with EDITOR_FONT, but anything
-    // unstyled falls back to this missing font. If iOS shows invisible text
-    // while spans render, this is the suspect.
+    // Font::DEFAULT = cosmic-text "Noto Sans Mono", absent on iOS; EDITOR_FONT overrides per-span
     crate::ios_dlog!("renderer init font=Font::DEFAULT (= cosmic 'Noto Sans Mono', iOS likely missing) editor_font={:?}", crate::syntax::EDITOR_FONT);
     let renderer = iced_wgpu::Renderer::new(engine, Font::DEFAULT, Pixels(16.0));
 
@@ -208,17 +193,12 @@ pub fn create_native(
         state: EditorState::new(),
         events: initial_events,
         cursor: mouse::Cursor::Available(focus_point),
-        // First frame must paint.
         needs_redraw: true,
     })
 }
 
 pub fn render(handle: &mut ViewportHandle) {
-    // Idle-frame short circuit. The Swift CVDisplayLink ticks viewport_render() at
-    // vsync regardless of activity. Without this gate we'd rebuild the entire widget
-    // tree, run update + draw, and present a frame ~60 times per second forever.
-    // We still wake up while `eval_dirty` is set so the eval debounce in
-    // EditorState::tick() can fire after typing stops.
+    // skip frame entirely when idle and no eval debounce pending
     let pending_events = !handle.events.is_empty();
     if !handle.needs_redraw && !handle.state.has_pending_eval() && !pending_events {
         return;
@@ -252,20 +232,10 @@ pub fn render(handle: &mut ViewportHandle) {
     let mut clipboard = AcordClipboard;
     let mut messages: Vec<Message> = Vec::new();
     let mut consumed: Vec<usize> = Vec::new();
-    // Captured during the event scan, applied to `handle.state.mods` AFTER
-    // `ui` is released — the UI build above borrows `&handle.state` so we
-    // can't mutate any field of state while it's alive.
     let mut latest_mods: Option<keyboard::Modifiers> = None;
-    // Cmd+A escalation: armed by the first press, escalates on the second.
-    // Some(true) = arm for next press, Some(false) = disarm. None = unchanged.
-    // Events are scanned in order so the LAST write wins — a Cmd+A followed
-    // by a mouse click in the same frame correctly disarms.
     let mut new_cmd_a_armed: Option<bool> = None;
 
     for (ev_idx, event) in handle.events.iter().enumerate() {
-        // Default-disarm Cmd+A for any user input. The Cmd+A arm below
-        // overwrites with Some(true) when it actually wants to arm. Events
-        // are scanned in order so the LAST write wins for the frame.
         let is_user_input = matches!(
             event,
             Event::Keyboard(keyboard::Event::KeyPressed { .. })
@@ -275,11 +245,6 @@ pub fn render(handle: &mut ViewportHandle) {
             new_cmd_a_armed = Some(false);
         }
 
-        // View mode: drop the keys that would write to the document so
-        // the iced widget never sees them. `i` and `/` (mode-switch)
-        // fall through to their own match arms below; mouse events,
-        // scroll, navigation/selection keys, and modifier-prefixed
-        // shortcuts also pass through and get message-layer gated.
         if handle.state.render_mode == RenderMode::View {
             let is_typing_char = match event {
                 Event::Keyboard(keyboard::Event::KeyPressed {
@@ -322,32 +287,21 @@ pub fn render(handle: &mut ViewportHandle) {
                         messages.push(Message::InsertTable);
                         consumed.push(ev_idx);
                     }
-                    // Cmd+A — first press lets the focused block do its
-                    // local select-all (text_editor selects its text;
-                    // table cells in select mode upgrade to whole-table
-                    // selection). Second press while still armed escalates
-                    // to whole-document selection.
                     "a" => {
                         if handle.state.cmd_a_armed {
                             messages.push(Message::SelectAllBlocks);
                             new_cmd_a_armed = Some(false);
                             consumed.push(ev_idx);
                         } else {
-                            // First press path. Decide what "local select all"
-                            // means for the focused block.
                             if handle.state.table_is_focused_block()
                                 && !handle.state.focused_table_is_select_all()
                                 && handle.state.editing.is_none()
                             {
-                                // Cell-selected table → escalate to whole-table.
                                 messages.push(Message::FocusedTableOp(
                                     TableMessage::SelectAll,
                                 ));
                                 consumed.push(ev_idx);
                             }
-                            // For text blocks (and table cells in edit mode),
-                            // do NOT consume — let iced's text_editor /
-                            // text_input handle Cmd+A natively.
                             new_cmd_a_armed = Some(true);
                         }
                     }
@@ -364,29 +318,23 @@ pub fn render(handle: &mut ViewportHandle) {
                         consumed.push(ev_idx);
                     }
                     "x" if modifiers.shift() => {
-                        // Cmd+Shift+X: strikethrough (Cmd+S is reserved for save)
                         messages.push(Message::ToggleStrike);
                         consumed.push(ev_idx);
                     }
                     "." if modifiers.shift() => {
-                        // Cmd+> : blockquote prefix
                         messages.push(Message::ToggleBlockquote);
                         consumed.push(ev_idx);
                     }
                     "\"" | "'" => {
-                        // Cmd+" / Cmd+' wrap selection in matching quotes.
                         let q: &'static str = if c.as_str() == "\"" { "\"" } else { "'" };
                         messages.push(Message::WrapWith(q, q));
                         consumed.push(ev_idx);
                     }
                     "9" | "(" => {
-                        // Cmd+9 (or Cmd+Shift+9 = Cmd+( ) wraps in parens.
                         messages.push(Message::WrapWith("(", ")"));
                         consumed.push(ev_idx);
                     }
                     "0" if modifiers.shift() => {
-                        // Cmd+Shift+0: reset zoom (moved off Cmd+0 to make
-                        // room for the FixUp catch-all).
                         messages.push(Message::ZoomReset);
                         consumed.push(ev_idx);
                     }
@@ -395,11 +343,6 @@ pub fn render(handle: &mut ViewportHandle) {
                         consumed.push(ev_idx);
                     }
                     "c" => {
-                        // Table cell copy: when the focused block is a table
-                        // with a selection (or an open spillover popup), Cmd+C
-                        // copies the cell payload before iced's text widget
-                        // sees the event. Otherwise let it fall through so
-                        // text-block / cell-edit copy keep working.
                         if handle.state.should_intercept_table_copy() {
                             messages.push(Message::CopyFocusedTableSelection);
                             consumed.push(ev_idx);
@@ -436,7 +379,6 @@ pub fn render(handle: &mut ViewportHandle) {
                     _ => {}
                 }
             }
-            // Ctrl+I → Editor mode, Ctrl+/ → Live mode
             Event::Keyboard(keyboard::Event::KeyPressed {
                 key: keyboard::Key::Character(c),
                 modifiers,
@@ -454,7 +396,6 @@ pub fn render(handle: &mut ViewportHandle) {
                     _ => {}
                 }
             }
-            // Ctrl+Escape → View mode
             Event::Keyboard(keyboard::Event::KeyPressed {
                 key: keyboard::Key::Named(keyboard::key::Named::Escape),
                 modifiers,
@@ -463,7 +404,6 @@ pub fn render(handle: &mut ViewportHandle) {
                 messages.push(Message::SetRenderMode(RenderMode::View));
                 consumed.push(ev_idx);
             }
-            // View mode: `i` → Editor, `/` → Live
             Event::Keyboard(keyboard::Event::KeyPressed {
                 key: keyboard::Key::Character(c),
                 modifiers,
@@ -523,9 +463,6 @@ pub fn render(handle: &mut ViewportHandle) {
                         messages.push(Message::TableEnter);
                         consumed.push(ev_idx);
                     }
-                    // Up arrow inside a table cell. If we're on a non-top row,
-                    // move the cell focus up. If we're on row 0, escape upward
-                    // into the previous text block (synthesize one if none).
                     Named::ArrowUp => {
                         if let Some((block_idx, row, _)) =
                             handle.state.active_table_focused_row()
@@ -538,7 +475,6 @@ pub fn render(handle: &mut ViewportHandle) {
                             consumed.push(ev_idx);
                         }
                     }
-                    // Mirror of Up — row navigation with edge-escape.
                     Named::ArrowDown => {
                         if let Some((block_idx, row, total)) =
                             handle.state.active_table_focused_row()
@@ -551,8 +487,6 @@ pub fn render(handle: &mut ViewportHandle) {
                             consumed.push(ev_idx);
                         }
                     }
-                    // Left/Right walk the row. No edge-escape — at column 0 or
-                    // the last column the move just no-ops; cell stays put.
                     Named::ArrowLeft => {
                         messages.push(Message::TableMoveLeft);
                         consumed.push(ev_idx);
@@ -561,10 +495,6 @@ pub fn render(handle: &mut ViewportHandle) {
                         messages.push(Message::TableMoveRight);
                         consumed.push(ev_idx);
                     }
-                    // Backspace/Delete behavior depends on selection scope:
-                    //   - whole table selected → clear every cell's content
-                    //   - single cell selected (not editing) → clear that cell
-                    // Edit mode is handled by text_input's own backspace.
                     Named::Backspace | Named::Delete
                         if handle.state.focused_table_is_select_all() =>
                     {
@@ -580,8 +510,6 @@ pub fn render(handle: &mut ViewportHandle) {
                     _ => {}
                 }
             }
-            // Cmd+Backspace with the whole document selected → wipe all
-            // blocks down to one empty text block.
             Event::Keyboard(keyboard::Event::KeyPressed {
                 key: keyboard::Key::Named(keyboard::key::Named::Backspace),
                 modifiers,
@@ -592,10 +520,6 @@ pub fn render(handle: &mut ViewportHandle) {
                 messages.push(Message::DeleteAllBlocks);
                 consumed.push(ev_idx);
             }
-            // Cmd+Backspace with the whole table selected → delete the table.
-            // Mirrors the user's "Cmd+Delete deletes whatever's selected" rule
-            // applied at table scope. Single-cell selection has its own
-            // Cmd+Alt+Backspace = delete row binding below.
             Event::Keyboard(keyboard::Event::KeyPressed {
                 key: keyboard::Key::Named(keyboard::key::Named::Backspace),
                 modifiers,
@@ -606,8 +530,6 @@ pub fn render(handle: &mut ViewportHandle) {
                 messages.push(Message::DeleteCurrentTable);
                 consumed.push(ev_idx);
             }
-            // Plain Backspace/Delete with whole document selected → clear all
-            // block content but keep structure.
             Event::Keyboard(keyboard::Event::KeyPressed {
                 key: keyboard::Key::Named(named),
                 modifiers,
@@ -634,8 +556,6 @@ pub fn render(handle: &mut ViewportHandle) {
                     messages.push(Message::ExitCellEdit);
                     consumed.push(ev_idx);
                 } else {
-                    // Nothing to dismiss — cycle modes:
-                    // Live → Editor → View → Live.
                     match handle.state.render_mode {
                         RenderMode::Live => {
                             messages.push(Message::SetRenderMode(RenderMode::Editor));
@@ -652,10 +572,6 @@ pub fn render(handle: &mut ViewportHandle) {
                     }
                 }
             }
-            // Printable-key entry into a selected cell. When a table cell is
-            // selected (highlighted) but not yet in edit mode, hitting any
-            // printable character should overwrite the cell with that
-            // character and enter edit mode in one step.
             Event::Keyboard(keyboard::Event::KeyPressed {
                 key: keyboard::Key::Character(c),
                 modifiers,
@@ -677,8 +593,7 @@ pub fn render(handle: &mut ViewportHandle) {
         }
     }
 
-    // Strip keyboard events we've already routed into Messages, so iced's
-    // text_input/text_editor doesn't also process them and corrupt cell content.
+    // remove consumed events before passing the remainder to iced
     if !consumed.is_empty() {
         let consumed_set: std::collections::HashSet<usize> = consumed.into_iter().collect();
         let mut filtered: Vec<Event> = Vec::with_capacity(handle.events.len());
@@ -699,9 +614,6 @@ pub fn render(handle: &mut ViewportHandle) {
     );
     handle.events.clear();
 
-    // Snapshot which cell (if any) is currently focused in any table, so that
-    // subsequent structural edit shortcuts (insert row, delete col, ...) can
-    // target the right block without a separate focus-tracking field.
     let focused_id = {
         use iced_wgpu::core::widget::operation::{Focusable, Operation};
         use iced_wgpu::core::widget::Id as CoreId;
@@ -746,8 +658,6 @@ pub fn render(handle: &mut ViewportHandle) {
     if let Some(armed) = new_cmd_a_armed {
         handle.state.cmd_a_armed = armed;
     }
-    // Update cursor pos BEFORE draining messages so right-click handlers can
-    // anchor the context menu at the current position in the same frame.
     if let Some(pt) = handle.cursor.position() {
         handle.state.cursor_pos = pt;
         if handle.state.tick_promote_drag() {
@@ -763,7 +673,6 @@ pub fn render(handle: &mut ViewportHandle) {
         handle.state.update(msg);
     }
 
-    // Drain any clipboard write the editor queued during update/tick.
     #[cfg(not(target_os = "ios"))]
     if let Some(text) = handle.state.pending_clipboard.take() {
         if let Ok(mut board) = arboard::Clipboard::new() {
@@ -775,8 +684,6 @@ pub fn render(handle: &mut ViewportHandle) {
 
     handle.state.tick();
     let pending_focus = handle.state.take_pending_focus();
-    // Drain BEFORE the second `ui` is built — `view()` re-borrows state and
-    // would block any subsequent mutable take.
     let pending_scroll = handle.state.take_pending_scroll();
 
     let theme = Theme::Dark;
@@ -784,9 +691,6 @@ pub fn render(handle: &mut ViewportHandle) {
         text_color: Color::WHITE,
     };
 
-    // First-frame palette/theme dump so we can spot a "white text on white
-    // background" misconfiguration. Then a periodic re-log so palette swaps
-    // mid-session show up too.
     {
         use std::sync::atomic::{AtomicU64, Ordering};
         static FRAME: AtomicU64 = AtomicU64::new(0);
@@ -817,11 +721,7 @@ pub fn render(handle: &mut ViewportHandle) {
         ui.operate(&handle.renderer, &mut op);
     }
 
-    // Forward any wheel-scroll delta that an inner text_editor swallowed
-    // (Action::Scroll) to the outer document scrollable. text_editor captures
-    // WheelScrolled when the cursor is over its bounds, which would otherwise
-    // leave the page stuck. The editor.rs Action::Scroll handler accumulates
-    // pixel deltas into pending_scroll; here we drain and apply them.
+    // forward accumulated wheel-scroll delta to the document scrollable
     if let Some(delta_y) = pending_scroll {
         use iced_wgpu::core::widget::operation::scrollable::{scroll_by, AbsoluteOffset};
         use iced_wgpu::core::widget::Id as CoreId;
@@ -841,8 +741,6 @@ pub fn render(handle: &mut ViewportHandle) {
 
     frame.present();
 
-    // Frame is on screen. Clear dirty so the next vsync tick is a free no-op
-    // unless something genuinely changed (input event, eval debounce, etc.).
     handle.needs_redraw = false;
 }
 

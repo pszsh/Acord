@@ -224,10 +224,7 @@ impl<Message: Clone> canvas::Program<Message, Theme, iced_wgpu::Renderer> for Tr
     }
 }
 
-/// Builds the framed canvas Element for a tree block. Returns `'static`
-/// because `TreeProgram::from_json` clones the labels into an owned `Vec<TreeNode>` —
-/// nothing in the returned widget tree borrows from `data`.
-/// Total rendered height of a tree element including padding and border.
+/// total rendered height of a tree element including padding and border.
 pub fn element_height(data: &serde_json::Value, font_size: f32) -> f32 {
     let program = TreeProgram::from_json_scaled(data, font_size);
     program.height()
@@ -278,9 +275,7 @@ pub fn build<Message: Clone + 'static>(
         .into()
 }
 
-/// Trait-implementing struct for a tree block. Owns the JSON value; the
-/// canvas program is rebuilt fresh on each `view` call (cheap — flatten_tree
-/// is O(nodes) and the JSON is already parsed).
+/// tree block backed by an owned JSON value.
 pub struct TreeBlock {
     pub id: BlockId,
     pub data: serde_json::Value,
@@ -327,8 +322,6 @@ impl<Message: Clone + 'static> Block<Message> for TreeBlock {
     }
 
     fn to_md(&self) -> String {
-        // Trees aren't currently round-tripped through markdown — they only
-        // appear as eval results.
         String::new()
     }
 
@@ -337,7 +330,6 @@ impl<Message: Clone + 'static> Block<Message> for TreeBlock {
     }
 
     fn apply(&mut self, _cmd: BlockCommand) {
-        // Trees are read-only.
     }
 
     fn selectable_paths(&self) -> Box<dyn Iterator<Item = InnerPath> + '_> {

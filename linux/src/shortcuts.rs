@@ -2,9 +2,7 @@ use winit::keyboard::{Key, ModifiersState, SmolStr};
 
 #[derive(Clone, Copy)]
 #[allow(dead_code)]
-// LiveMode/EditorMode/ViewMode are dispatched but not yet bound to a shortcut
-// — Linux has no menu bar to expose them via, so they wait for either a key
-// binding decision or an iced-rendered menu inside the viewport.
+// LiveMode/EditorMode/ViewMode dispatched but not yet bound to a shortcut key.
 pub enum MenuAction {
     NewNote,
     Open,
@@ -28,13 +26,9 @@ pub enum MenuAction {
     ToggleBrowser,
 }
 
-/// Matches an app-level shortcut. Returns Some(action) for combos that should
-/// fire a MenuAction; None for combos that should fall through to the
-/// viewport (cut/copy/paste/undo/redo/select-all are handled inside iced via
-/// the Ctrl→LOGO modifier alias, plain typing, navigation, etc.).
+/// matches Ctrl-chord shortcuts to MenuAction, returning None for combos handled by iced.
 pub fn match_shortcut(modifiers: ModifiersState, key: &Key) -> Option<MenuAction> {
-    // Alt+B mirrors macOS Ctrl+B for the document browser. Mac-Cmd maps to
-    // Ctrl on Linux/Windows, so Mac-Ctrl gets bumped to Alt to avoid collision.
+    // Alt+B opens the document browser (mirrors macOS Ctrl+B).
     if modifiers.alt_key() && !modifiers.control_key() && !modifiers.super_key() {
         if let Key::Character(s) = key {
             if ascii_lower(s) == 'b' {

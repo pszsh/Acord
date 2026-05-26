@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -83,6 +84,7 @@ impl super::EditorState {
         let text = self.get_clean_text();
         self.parsed = markdown::parse(&text).collect();
         self.rebuild_modules();
+        self.refresh_text_caches();
     }
 
     pub(super) fn build_block_infos(&self) -> Vec<crate::module::BlockInfo> {
@@ -352,7 +354,7 @@ impl super::EditorState {
         }
     }
 
-    /// returns true when an edit changed the block structure
+    /// reparses the full text and reconciles block structure changes.
     pub(super) fn check_block_structure(&mut self) {
         let cursor = self.content().cursor();
         let full = self.full_text();
@@ -372,6 +374,7 @@ impl super::EditorState {
             }
         }
         self.rebuild_modules();
+        self.refresh_text_caches();
     }
 
     /// returns the concatenated text of all text blocks in a module
@@ -387,7 +390,7 @@ impl super::EditorState {
         parts.join("\n")
     }
 
-    /// builds an interpreter pre-populated with root and `use`'d module exports
+    /// builds an interpreter pre-populated with root and use-declared module exports.
     pub(super) fn build_eval_interpreter(&self, block_idx: usize) -> acord_core::interp::Interpreter {
         use acord_core::interp;
 
@@ -418,18 +421,11 @@ impl super::EditorState {
                     let text = tb.content.text();
                     let use_decls = interp::extract_use_declarations(&text);
                     for decl in &use_decls {
-                        if let Some(dep_module) = self.modules.iter().find(|m| m.name == decl.module) {
-                            let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
-                            if !my_module_name.is_empty() {
-                                visited.insert(my_module_name.clone());
-                            }
-                            let dep_exports = self.resolve_module_exports(dep_module, &mut visited);
-                            match &decl.item {
-                                None => eval_interp.import_all(&dep_exports),
-                                Some(s) if s == "*" => eval_interp.import_all(&dep_exports),
-                                Some(item) => { eval_interp.import_item(&dep_exports, item); }
-                            }
+                        let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
+                        if !my_module_name.is_empty() {
+                            visited.insert(my_module_name.clone());
                         }
+                        self.apply_use_decl(decl, &mut visited, &mut eval_interp);
                     }
                 }
             }
@@ -438,7 +434,7 @@ impl super::EditorState {
         eval_interp
     }
 
-    /// recursively evaluates a module with its `use` declarations resolved
+    /// recursively evaluates a module with use declarations resolved.
     pub(super) fn resolve_module_exports(
         &self,
         module: &crate::module::Module,
@@ -464,18 +460,112 @@ impl super::EditorState {
         let module_text = self.module_source_text(module);
         let use_decls = interp::extract_use_declarations(&module_text);
         for decl in &use_decls {
-            if let Some(dep) = self.modules.iter().find(|m| m.name == decl.module) {
-                let dep_exports = self.resolve_module_exports(dep, visited);
-                match &decl.item {
-                    None => interp.import_all(&dep_exports),
-                    Some(s) if s == "*" => interp.import_all(&dep_exports),
-                    Some(item) => { interp.import_item(&dep_exports, item); }
-                }
-            }
+            self.apply_use_decl(decl, visited, &mut interp);
         }
 
         crate::eval::evaluate_document_with_interp(&mut interp, &module_text);
         interp.exports()
+    }
+
+    /// flags use targets the language handles internally.
+    pub(super) fn is_builtin_use(module: &str) -> bool {
+        module == "spice" || module.starts_with("spice::")
+            || module == "ring" || module.starts_with("ring::")
+    }
+
+    /// merges a single use decl's exports into the given interpreter.
+    pub(super) fn apply_use_decl(
+        &self,
+        decl: &acord_core::interp::UseDecl,
+        visited: &mut std::collections::HashSet<String>,
+        target: &mut acord_core::interp::Interpreter,
+    ) {
+        if Self::is_builtin_use(&decl.module) { return; }
+
+        if let Some(local) = self.modules.iter().find(|m| m.name == decl.module) {
+            let exports = self.resolve_module_exports(local, visited);
+            match &decl.item {
+                None => target.import_all(&exports),
+                Some(s) if s == "*" => target.import_all(&exports),
+                Some(item) => { target.import_item(&exports, item); }
+            }
+            return;
+        }
+
+        self.apply_external_use_decl(decl, visited, target);
+    }
+
+    /// resolves a sibling-note use decl against either the whole file or a named H2 submodule.
+    fn apply_external_use_decl(
+        &self,
+        decl: &acord_core::interp::UseDecl,
+        visited: &mut std::collections::HashSet<String>,
+        target: &mut acord_core::interp::Interpreter,
+    ) {
+        use acord_core::interp;
+
+        let cycle_key = format!("__ext__{}", decl.module);
+        if !visited.insert(cycle_key) { return; }
+
+        let dir = self.notes_dir();
+        let path = dir.join(format!("{}.md", decl.module));
+        let Ok(bytes) = std::fs::read(&path) else { return };
+        let (text_bytes, _archive) = crate::sidecar::extract_from_md(&bytes);
+        let Ok(raw) = String::from_utf8(text_bytes) else { return };
+
+        let loaded = crate::sidecar::extract_archive(&raw);
+        let clean = super::strip_result_lines(&loaded.markdown);
+
+        let lang = self.lang_str();
+        let ext_blocks = blocks::parse_blocks(&clean, &lang);
+        let ext_infos = build_block_infos_from(&ext_blocks);
+        let ext_modules = crate::module::compute_modules(&ext_infos);
+
+        let submodule_match = decl.item.as_deref().and_then(|item| {
+            if item == "*" { return None; }
+            ext_modules.iter().find(|m| m.name == item)
+        });
+
+        if let Some(submod) = submodule_match {
+            let mut nested = interp::Interpreter::new();
+            for d in interp::extract_use_declarations(&clean) {
+                self.apply_use_decl(&d, visited, &mut nested);
+            }
+            if !submod.is_root {
+                if let Some(root) = ext_modules.iter().find(|m| m.is_root) {
+                    let root_text = module_text_from_blocks(root, &ext_blocks);
+                    crate::eval::evaluate_document_with_interp(&mut nested, &root_text);
+                }
+            }
+            let submod_text = module_text_from_blocks(submod, &ext_blocks);
+            crate::eval::evaluate_document_with_interp(&mut nested, &submod_text);
+            target.import_all(&nested.exports());
+            return;
+        }
+
+        let mut nested = interp::Interpreter::new();
+        for d in interp::extract_use_declarations(&clean) {
+            self.apply_use_decl(&d, visited, &mut nested);
+        }
+        crate::eval::evaluate_document_with_interp(&mut nested, &clean);
+        let exports = nested.exports();
+        match &decl.item {
+            None => target.import_all(&exports),
+            Some(s) if s == "*" => target.import_all(&exports),
+            Some(item) => { target.import_item(&exports, item); }
+        }
+    }
+
+    /// resolves the directory sibling notes live in.
+    pub(super) fn notes_dir(&self) -> PathBuf {
+        let from_settings = self.settings_view.auto_save_dir.trim();
+        if !from_settings.is_empty() {
+            return PathBuf::from(from_settings);
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home).join(".acord").join("notes");
+        }
+        PathBuf::from(".")
     }
 
     pub(super) fn run_eval(&mut self) {
@@ -619,14 +709,14 @@ impl super::EditorState {
         Some(r.text.trim_start_matches(RESULT_PREFIX).trim().to_string())
     }
 
-    /// reads line `line_idx` from the text block with the given id
+    /// reads one line from the text block with the given id.
     pub(super) fn read_line_at(&self, block_id: crate::selection::BlockId, line_idx: usize) -> Option<String> {
         let block = self.registry.get(&block_id)?;
         let tb = block.as_any().downcast_ref::<TextBlock>()?;
         tb.content.line(line_idx).map(|l| l.text.to_string())
     }
 
-    /// copies `{source}  → {value}` to the clipboard
+    /// copies the source line and result value pair to the clipboard.
     pub(super) fn copy_inline_result(&mut self, block_id: crate::selection::BlockId, after_line: usize) {
         let value = match self.inline_result_value(block_id, after_line) {
             Some(v) => v,
@@ -637,7 +727,7 @@ impl super::EditorState {
         self.pending_clipboard = Some(format!("{trimmed}  {RESULT_PREFIX}{value}"));
     }
 
-    /// copies the result and drops a `let _ = value` line below the source
+    /// copies the result and inserts a let binding below the source line.
     pub(super) fn handle_result_extract(&mut self, block_id: crate::selection::BlockId, after_line: usize) {
         let value = match self.inline_result_value(block_id, after_line) {
             Some(v) => v,
@@ -674,6 +764,35 @@ impl super::EditorState {
         self.eval_dirty = true;
         self.reparse();
     }
+}
+
+/// builds BlockInfos from a free-standing block list.
+fn build_block_infos_from(blocks: &[crate::blocks::BoxedBlock]) -> Vec<crate::module::BlockInfo> {
+    use crate::heading_block::HeadingBlock;
+    use crate::module::BlockInfo;
+    blocks.iter().map(|block| {
+        let tag = block.kind_tag();
+        let (heading_level, heading_text) = if let Some(hb) = block.as_any().downcast_ref::<HeadingBlock>() {
+            (hb.level.as_u8(), hb.text.clone())
+        } else {
+            (0, String::new())
+        };
+        let text_content = if tag == "text" { block.to_md() } else { String::new() };
+        BlockInfo { id: block.id(), kind_tag: tag, heading_level, heading_text, text_content }
+    }).collect()
+}
+
+/// concatenates the text-block sources within a module against an arbitrary block list.
+fn module_text_from_blocks(module: &crate::module::Module, blocks: &[crate::blocks::BoxedBlock]) -> String {
+    let mut parts = Vec::new();
+    for &bid in &module.block_ids {
+        if let Some(block) = blocks.iter().find(|b| b.id() == bid) {
+            if block.kind_tag() == "text" {
+                parts.push(block.to_md());
+            }
+        }
+    }
+    parts.join("\n")
 }
 
 pub(super) fn parse_let_binding(line: &str) -> Option<String> {

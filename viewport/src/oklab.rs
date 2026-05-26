@@ -1,10 +1,4 @@
-//! Perceptually uniform color operations.
-//!
-//! Wraps Björn Ottosson's OKLab. Used to compensate for the apparent dimming
-//! of small glyphs and thin strokes that arises from antialiased coverage
-//! blending against a near-black background. The compensation is calibrated
-//! by rendered pixel size: smaller -> bigger boost, with a knee at
-//! `THRESHOLD_PX`. Hue and chroma are preserved; only L is adjusted.
+//! Perceptually uniform color operations via OKLab.
 
 use crate::palette;
 use iced_wgpu::core::Color;
@@ -62,14 +56,12 @@ fn from_oklab(lab: [f32; 3], alpha: f32) -> Color {
     }
 }
 
-/// Linear-with-knee curve: full boost at `size_px = 0`, zero at and above
-/// `THRESHOLD_PX`. Returns the unsigned magnitude — the caller decides the
-/// sign (positive = lighten on dark bg, negative = darken on light bg).
+/// unsigned L boost magnitude, full at 0 px tapering to zero at THRESHOLD_PX.
 pub fn size_boost(size_px: f32) -> f32 {
     (BASE_BOOST * (1.0 - size_px / THRESHOLD_PX)).max(0.0)
 }
 
-/// Add `l_delta` to OKLab L while preserving chroma.
+/// adds l_delta to OKLab L, preserving chroma.
 pub fn lighten(color: Color, l_delta: f32) -> Color {
     if l_delta == 0.0 {
         return color;
@@ -79,9 +71,7 @@ pub fn lighten(color: Color, l_delta: f32) -> Color {
     from_oklab(lab, color.a)
 }
 
-/// Compensate for AA coverage blending: brighten on dark backgrounds
-/// (where AA dims), darken on light backgrounds (where AA washes out).
-/// Identity when `size_px >= THRESHOLD_PX`.
+/// compensates for AA coverage blending per glyph size and theme polarity.
 pub fn lighten_for_size(color: Color, size_px: f32) -> Color {
     let mag = size_boost(size_px);
     if mag == 0.0 {
@@ -91,10 +81,7 @@ pub fn lighten_for_size(color: Color, size_px: f32) -> Color {
     lighten(color, delta)
 }
 
-/// Hue-rotate a color by 180° in OKLab while preserving lightness and
-/// chroma magnitude — produces the perceptual complement (red→cyan,
-/// blue→amber, yellow→indigo, green→magenta). Used by the gutter to render
-/// "lines above the cursor" as the inverse of the rainbow used below.
+/// rotates hue 180 degrees in OKLab, producing the perceptual complement.
 pub fn invert_hue(color: Color) -> Color {
     let mut lab = to_oklab(color);
     lab[1] = -lab[1];
@@ -102,10 +89,7 @@ pub fn invert_hue(color: Color) -> Color {
     from_oklab(lab, color.a)
 }
 
-/// Drain chroma toward zero by `t` (0.0 = identity, 1.0 = grey at the same
-/// L). Lightness is preserved, so a "faded red" stays as bright as the red
-/// it came from — it just stops being red. Used by the gutter rainbow to
-/// dissolve into neutral without dimming.
+/// drains chroma toward zero by t (0.0 = identity, 1.0 = neutral grey at same L).
 pub fn desaturate(color: Color, t: f32) -> Color {
     let k = 1.0 - t.clamp(0.0, 1.0);
     if k == 1.0 { return color; }
@@ -115,8 +99,16 @@ pub fn desaturate(color: Color, t: f32) -> Color {
     from_oklab(lab, color.a)
 }
 
-/// Perceptual interpolation between two colors. `t = 0` returns `a`,
-/// `t = 1` returns `b`.
+/// scales chroma outward by the given factor, preserving lightness.
+pub fn saturate(color: Color, factor: f32) -> Color {
+    if factor == 1.0 { return color; }
+    let mut lab = to_oklab(color);
+    lab[1] *= factor;
+    lab[2] *= factor;
+    from_oklab(lab, color.a)
+}
+
+/// perceptual interpolation between two colors in OKLab.
 pub fn mix(a: Color, b: Color, t: f32) -> Color {
     let la = to_oklab(a);
     let lb = to_oklab(b);

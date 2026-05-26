@@ -51,12 +51,7 @@ fn is_cordial(line: &str) -> bool {
             let after_eq = rest.as_bytes().get(eq_pos + 1);
             if after_eq != Some(&b'=') {
                 let name = rest[..eq_pos].trim();
-                // Plain binding: `let x = …`. Covers every RHS — plain
-                // expressions, struct/macro-looking constructions like
-                // `let lfreq = solve!(l, f0)`, and the function-inversion
-                // math form `let f(a, b) = expr where …` (where the LHS
-                // is a function-def-shaped name+params, same as Cordial's
-                // existing top-level `f(x) = …` short form).
+                // accepts plain bindings, solve macros, and function-def short forms.
                 if is_ident(name) || is_assignment_target(name) {
                     return true;
                 }
@@ -96,21 +91,16 @@ fn is_cordial(line: &str) -> bool {
 }
 
 fn is_assignment_target(s: &str) -> bool {
-    // simple variable: `x`
     if is_ident(s) {
         return true;
     }
-    // function def: `f(x)` or `f(x, y)`
     if let Some(paren) = s.find('(') {
         let name = &s[..paren];
         if is_ident(name) && s.ends_with(')') {
             return true;
         }
     }
-    // cell-ref target: `@Table:A1`, `@Block::Table:A1`, or even bare
-    // `@Table` / `@Table:A1:B2`. The interpreter's parser surfaces
-    // whole-table / range mis-assignments as errors, so the classifier
-    // only needs to recognize the `@name…` shape here.
+    // @-prefixed cell-ref targets; validity checked downstream by the parser.
     if let Some(rest) = s.strip_prefix('@') {
         if let Some(first) = rest.chars().next() {
             if first.is_alphabetic() || first == '_' {

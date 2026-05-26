@@ -1,10 +1,7 @@
 import UIKit
 import UniformTypeIdentifiers
 
-/// Bridges UIDocumentPickerViewController into the Rust viewport.
-/// Open and Save flows rely on iOS's per-file permission grant — a
-/// security-scoped URL is what the picker hands back, and we copy bytes in
-/// or out under `startAccessingSecurityScopedResource` while it's in scope.
+/// bridges UIDocumentPickerViewController into the Rust viewport for Open and Save flows.
 enum DocumentPicker {
     private static var openDelegate: OpenDelegate?
     private static var saveDelegate: SaveDelegate?
@@ -15,10 +12,7 @@ enum DocumentPicker {
             dlog("presentOpen: topViewController returned nil — picker NOT shown")
             return
         }
-        // .item is the broadest "any file" UTI — without this, files whose UTI
-        // doesn't exactly match get rendered grey/unselectable in the picker.
-        // asCopy:true sidesteps the security-scoped-resource entitlement dance:
-        // iOS hands us a copy in our sandbox tmp dir we can just read.
+        // .item catches files with non-exact UTI matches; asCopy gives a sandbox-local copy.
         var types: [UTType] = [.plainText, .utf8PlainText, .text, .sourceCode, .data, .item]
         if let md = UTType(filenameExtension: "md") { types.insert(md, at: 0) }
         if let md = UTType("net.daringfireball.markdown") { types.insert(md, at: 0) }
@@ -92,7 +86,7 @@ private final class OpenDelegate: NSObject, UIDocumentPickerDelegate {
             return
         }
         dlog("open: url=\(url.path)")
-        // asCopy:true means url is already in our sandbox tmp dir — no scoped access needed.
+        // asCopy url lives in sandbox tmp, no scoped access needed.
         do {
             let data = try Data(contentsOf: url)
             guard let text = String(data: data, encoding: .utf8) else {

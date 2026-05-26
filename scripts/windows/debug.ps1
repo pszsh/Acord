@@ -11,7 +11,7 @@ if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
 $exe = Join-Path $root "target\debug\acord.exe"
 if (-not (Test-Path $exe)) { throw "binary not found at $exe" }
 
-# Same icon rasterization as build.ps1 — debug builds want the icon too.
+# rasterize the SVG icon next to the exe
 $svg = Join-Path $root "assets\Acord.svg"
 $png = Join-Path (Split-Path -Parent $exe) "icon.png"
 if (Test-Path $svg) {
@@ -20,8 +20,6 @@ if (Test-Path $svg) {
     }
 }
 
-# Foreground exec so panic output (RUST_BACKTRACE=1) lands in this terminal
-# rather than vanishing on a detached console. Debug builds use the
-# `console` subsystem by default so stderr is wired up automatically.
+# foreground exec, panic output stays in the terminal
 Write-Host "Launching $exe ..."
 & $exe

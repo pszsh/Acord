@@ -11,17 +11,17 @@ if ! command -v xcodegen >/dev/null 2>&1; then
     exit 1
 fi
 
-# the user has esp-clang on PATH; make sure cc-rs picks apple's.
+# force apple clang over esp-clang on PATH.
 export CC=/usr/bin/clang
 export CXX=/usr/bin/clang++
 export IPHONEOS_DEPLOYMENT_TARGET=17.0
 
-# build the staticlibs xcode will link against — both arches so xcode can target either.
+# build staticlibs for both iOS targets (device + sim).
 echo "Building Rust staticlibs for both iOS targets (release)..."
 cargo build --release --target aarch64-apple-ios -p acord-viewport
 cargo build --release --target aarch64-apple-ios-sim -p acord-viewport
 
-# regenerate the asset catalog so xcode picks up the latest svg.
+# regenerate the asset catalog from the latest svg.
 bash "$ROOT/scripts/ios/generate-icons.sh"
 
 cd "$ROOT/ios"

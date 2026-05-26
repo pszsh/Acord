@@ -7,10 +7,7 @@ cd "$ROOT"
 
 CONFIG_FILE="$HOME/.acord/ios-target"
 
-# resolve target. priority:
-#   1. explicit cli arg ("sim" / "device")
-#   2. saved selection from `cargo xtask select-ios`
-#   3. auto-detect (paired physical device wins)
+# resolve target from cli arg, saved config, or auto-detect.
 TARGET=""
 SELECTED_ID=""
 SELECTED_LABEL=""
@@ -60,7 +57,7 @@ case "$TARGET" in
             fi
         fi
 
-        # boot it if it isn't already.
+        # boot the simulator if not already running.
         STATE="$(xcrun simctl list devices | awk -v id="$DEV" '$0 ~ id { for (i=1; i<=NF; i++) if ($i ~ /^\(/) state=$i } END { gsub(/[()]/, "", state); print state }')"
         if [ "$STATE" != "Booted" ]; then
             xcrun simctl boot "$DEV" 2>/dev/null || true

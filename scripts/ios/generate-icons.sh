@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
-# Generates ios/Assets.xcassets/AppIcon.appiconset/ from assets/Acord.svg.
-# Used by both the CLI build (build.sh) and the Xcode project path
-# (xcodeproj.sh). Idempotent — re-running just overwrites.
+# generates ios app icon assets from assets/Acord.svg at all required sizes.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -21,8 +19,7 @@ fi
 
 mkdir -p "$APPICON"
 
-# (filename, pixel size) pairs covering iPhone + iPad icon slots through iOS 17.
-# 1024 is the marketing icon; the rest are point-size@scale variants.
+# filename and pixel size pairs for iPhone + iPad icon slots through iOS 17.
 SIZES=(
     "Icon-20.png 20"
     "Icon-20@2x.png 40"
@@ -47,7 +44,7 @@ for entry in "${SIZES[@]}"; do
     rsvg-convert --width="$size" --height="$size" "$SVG" -o "$APPICON/$name"
 done
 
-# Top-level Assets.xcassets/Contents.json (xcode requires it even if empty-ish).
+# top-level Assets.xcassets/Contents.json required by xcode.
 cat > "$ASSETS/Contents.json" <<'EOF'
 {
   "info" : {
@@ -57,7 +54,7 @@ cat > "$ASSETS/Contents.json" <<'EOF'
 }
 EOF
 
-# AppIcon.appiconset/Contents.json — maps every Icon-*.png to its slot.
+# AppIcon.appiconset/Contents.json mapping each Icon-*.png to a slot.
 cat > "$APPICON/Contents.json" <<'EOF'
 {
   "images" : [

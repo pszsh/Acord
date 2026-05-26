@@ -1,9 +1,7 @@
 import SwiftUI
 import UIKit
 
-/// SwiftUI wrapper around the UIView that hosts the Rust viewport.
-/// Stashes the underlying view into the shared ViewportController so the
-/// menu bar can dispatch commands against the same handle.
+/// wraps the Rust viewport UIView and shares it with ViewportController.
 struct IcedViewportRepresentable: UIViewRepresentable {
     let controller: ViewportController
 

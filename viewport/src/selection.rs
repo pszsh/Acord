@@ -1,12 +1,4 @@
-//! Central selection model.
-//!
-//! Every selectable element in the document — a cell, a row, a column, a line,
-//! a character range, or a whole block — is addressed by a `NodePath`. The
-//! `Selection` enum holds whatever the user has currently selected and is the
-//! single source of truth (no per-block selection state).
-//!
-//! Cursorline highlight, table cell selection, multi-line picks, and cross-block
-//! ranges are all the same primitive at different scopes.
+//! Central selection model addressing every selectable element via NodePath.
 
 pub type BlockId = u64;
 
@@ -20,24 +12,15 @@ impl TextPos {
     pub const ZERO: Self = TextPos { line: 0, col: 0 };
 }
 
-/// Address of any selectable element inside a block. Which variants are valid
-/// depends on the block kind: a heading only meaningfully has `Whole`; a table
-/// has `Cell`/`CellRect`/`Row`/`Col`; a text block has `Line`/`LineRange`.
+/// address of a selectable element inside a block, variant set depends on block kind.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum InnerPath {
-    /// The whole block (heading, HR, tree, or "this entire table/text block").
     Whole,
-    /// A specific line in a text-bearing block (cursorline target).
     Line(usize),
-    /// A character range within a text-bearing block.
     LineRange { start: TextPos, end: TextPos },
-    /// A cell at (row, col) in a table.
     Cell { row: usize, col: usize },
-    /// A rectangular range of cells.
     CellRect { r0: usize, c0: usize, r1: usize, c1: usize },
-    /// An entire row of a table.
     Row(usize),
-    /// An entire column of a table.
     Col(usize),
 }
 
@@ -61,17 +44,13 @@ impl NodePath {
     }
 }
 
-/// The single selection state for the entire document.
+/// single selection state for the entire document.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum Selection {
-    /// Nothing selected.
     #[default]
     None,
-    /// Cursor anchor at a single path. No range. Cursorline target.
     Caret(NodePath),
-    /// A range from anchor to head. The two paths can live in different blocks.
     Range { anchor: NodePath, head: NodePath },
-    /// An independent set (Cmd-click multi-cell, multi-line picks).
     Set(Vec<NodePath>),
 }
 
@@ -80,10 +59,7 @@ impl Selection {
         matches!(self, Selection::None)
     }
 
-    /// True if the given path is a member of this selection. Iterative — no
-    /// recursion. Range membership beyond exact endpoints (e.g. "is cell
-    /// (2,3) inside the rect from (1,1) to (3,5)?") is the consumer block's
-    /// responsibility; this only does point-equality.
+    /// point-equality membership check against the selection endpoints.
     pub fn contains_path(&self, path: &NodePath) -> bool {
         match self {
             Selection::None => false,
@@ -93,7 +69,7 @@ impl Selection {
         }
     }
 
-    /// True if any path in the selection lives in the given block.
+    /// true when any path in the selection belongs to the given block.
     pub fn touches_block(&self, block_id: BlockId) -> bool {
         match self {
             Selection::None => false,

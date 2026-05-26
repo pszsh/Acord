@@ -5,10 +5,12 @@ class DocumentBrowserController {
 
     let window: NSWindow
     private let view: IcedBrowserView
-    private let appState: AppState
 
-    init(appState: AppState) {
-        self.appState = appState
+    /// forwards the picked note path to the caller.
+    private let onOpenPath: (String) -> Void
+
+    init(onOpenPath: @escaping (String) -> Void) {
+        self.onOpenPath = onOpenPath
         let dir = ConfigManager.shared.autoSaveDirectory
         let frame = NSRect(x: 0, y: 0, width: 900, height: 650)
         view = IcedBrowserView(frame: frame, notesDir: dir)
@@ -29,9 +31,8 @@ class DocumentBrowserController {
 
         view.onOpenPath = { [weak self] path in
             guard let self = self else { return }
-            let url = URL(fileURLWithPath: path)
             DispatchQueue.main.async {
-                self.appState.loadNoteFromFile(url)
+                self.onOpenPath(path)
                 self.window.orderOut(nil)
             }
         }
@@ -46,7 +47,6 @@ class DocumentBrowserController {
         }
     }
 
-    /// true while the browser window is the focused window.
     var isKeyWindow: Bool { window.isKeyWindow }
 
     /// forwards a numeric command to the embedded browser view.

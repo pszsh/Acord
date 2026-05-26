@@ -22,7 +22,7 @@ pub struct BrowserItem {
     pub preview_lines: Vec<PreviewLine>,
 }
 
-/// Folders first, then files; both in date-modified descending order.
+/// sorts folders above files, both in date-modified descending order.
 pub fn scan_directory(dir: &Path) -> Vec<BrowserItem> {
     let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
 
@@ -81,7 +81,6 @@ pub fn scan_directory(dir: &Path) -> Vec<BrowserItem> {
 }
 
 pub fn file_preview(path: &Path) -> String {
-    // bytes-first so the binary archive trailer doesn't trip the utf-8 decode.
     let Ok(bytes) = std::fs::read(path) else { return String::new() };
     let (text_bytes, _) = crate::sidecar::extract_from_md(&bytes);
     let text = String::from_utf8_lossy(&text_bytes);
@@ -130,7 +129,7 @@ fn strip_sidecar_archive(text: &str) -> &str {
     }
 }
 
-/// True when the body has nothing but whitespace, separator rows, or default-header tables.
+/// detects bodies containing only whitespace, separator rows, or default-header tables.
 fn body_looks_blank(body: &str) -> bool {
     let trimmed = body.trim();
     if trimmed.is_empty() { return true; }
@@ -176,7 +175,7 @@ pub fn rename(item_path: &Path, new_name: &str, is_file: bool) -> std::io::Resul
     Ok(dest)
 }
 
-/// Copies the file to a sibling with a `name N.ext` suffix, picking the lowest free N.
+/// copies the file to a sibling with a name N.ext suffix, picking the lowest free N.
 pub fn duplicate(item_path: &Path) -> std::io::Result<PathBuf> {
     let parent = item_path.parent().unwrap_or_else(|| Path::new(""));
     let stem = item_path.file_stem().and_then(|s| s.to_str()).unwrap_or("copy");
@@ -207,14 +206,10 @@ pub fn move_into(item_path: &Path, folder: &Path) -> std::io::Result<PathBuf> {
     Ok(dest)
 }
 
-/// Bumps each path's mtime so it sorts immediately above `anchor` in date-descending order.
-/// Items keep their relative order: the first path in `items` lands closest above the anchor.
+/// bumps each path's mtime to sort immediately above the anchor in date-descending order.
 pub fn reorder_before(items: &[PathBuf], anchor: &Path) -> std::io::Result<()> {
     let anchor_meta = std::fs::metadata(anchor)?;
     let anchor_mtime = anchor_meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-    // Spread the dragged items across one second of mtime above the anchor.
-    // The earliest in `items` gets the highest mtime so it sorts first under
-    // descending order — matches the user's drag-order expectation.
     let n = items.len();
     if n == 0 { return Ok(()); }
     let step_ms: u64 = (1000 / n.max(1) as u64).max(1);
@@ -227,8 +222,7 @@ pub fn reorder_before(items: &[PathBuf], anchor: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Bumps each path's mtime above every existing item in `parent`, preserving drag order.
-/// Used when dropping items at the very top of the grid.
+/// bumps each path's mtime above every existing item in the parent, preserving drag order.
 pub fn reorder_to_top(items: &[PathBuf], parent: &Path) -> std::io::Result<()> {
     let mut max_mtime = SystemTime::UNIX_EPOCH;
     if let Ok(entries) = std::fs::read_dir(parent) {
@@ -263,8 +257,7 @@ pub fn create_folder(parent: &Path) -> std::io::Result<PathBuf> {
     Ok(dest)
 }
 
-/// Creates a fresh folder next to `items` and moves each one inside.
-/// Items already living in the destination are skipped to avoid same-name self-moves.
+/// creates a fresh folder in parent and moves each item inside, skipping same-directory paths.
 pub fn create_folder_with_items(parent: &Path, items: &[PathBuf]) -> std::io::Result<PathBuf> {
     let folder = create_folder(parent)?;
     for item in items {
@@ -274,7 +267,7 @@ pub fn create_folder_with_items(parent: &Path, items: &[PathBuf]) -> std::io::Re
     Ok(folder)
 }
 
-/// Sends the path to the OS trash; falls back to permanent delete on platforms without trash support.
+/// sends the path to the OS trash, falling back to permanent delete on unsupported platforms.
 pub fn trash(item_path: &Path) -> std::io::Result<()> {
     match trash_crate_remove(item_path) {
         Ok(()) => Ok(()),

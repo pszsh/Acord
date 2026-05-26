@@ -98,7 +98,6 @@ impl<Message: Clone + 'static> Block<Message> for HrBlock {
     }
 
     fn apply(&mut self, _cmd: BlockCommand) {
-        // HRs have no structural state to mutate.
     }
 
     fn selectable_paths(&self) -> Box<dyn Iterator<Item = InnerPath> + '_> {

@@ -1,7 +1,4 @@
 //! Black-and-white PDF print of the open document.
-//!
-//! No styling beyond what print needs: Helvetica body, Helvetica-Bold headings,
-//! Courier code/tables, simple grid borders, page numbers at the bottom.
 
 use printpdf::{
     BuiltinFont, Color, Greyscale, Line, LinePoint, Mm, Op, PdfDocument, PdfFontHandle,
@@ -16,10 +13,9 @@ use crate::table_block::TableBlock;
 use crate::text_block::TextBlock;
 use crate::tree_block::TreeBlock;
 
-/// US Letter with 1-inch margins.
 const PAGE_W_MM: f32 = 215.9;
 const PAGE_H_MM: f32 = 279.4;
-const MARGIN_MM: f32 = 19.05; // 0.75 inch — slightly tighter than 1" so notes fit
+const MARGIN_MM: f32 = 19.05;
 
 const BODY_PT: f32 = 10.5;
 const CODE_PT: f32 = 9.5;
@@ -30,9 +26,7 @@ const BLOCK_GAP_PT: f32 = 8.0;
 const TABLE_PAD_PT: f32 = 4.0;
 const TABLE_LINE_PT: f32 = 0.5;
 
-/// Approximate glyph widths in em-units. Built-in font metrics aren't exposed
-/// when `text_layout` is off; these are conservative averages so wrapping
-/// under-fills slightly rather than overflowing.
+/// approximate glyph widths in em-units per builtin font family.
 fn avg_em(font: BuiltinFont) -> f32 {
     match font {
         BuiltinFont::Courier
@@ -154,7 +148,6 @@ fn wrap_lines(text: &str, font: BuiltinFont, size_pt: f32, max_w_pt: f32) -> Vec
             if approx_text_width_pt(&candidate, font, size_pt) <= max_w_pt {
                 current = candidate;
             } else if current.is_empty() {
-                // single word too long for the line — let it overflow rather than truncate
                 out.push(word.to_string());
                 current = String::new();
             } else {
@@ -174,7 +167,6 @@ fn strip_inline_md(line: &str) -> String {
     while let Some(c) = chars.next() {
         match c {
             '*' | '_' => {
-                // collapse runs of the same marker
                 while chars.peek() == Some(&c) { chars.next(); }
             }
             '`' => {
@@ -192,7 +184,6 @@ struct Layout {
     margin_pt: f32,
     pages: Vec<Vec<Op>>,
     cur: Vec<Op>,
-    /// y-cursor in PDF coordinates (origin at bottom-left, growing upward).
     y_pt: f32,
     page_count: usize,
 }
@@ -304,7 +295,6 @@ impl Layout {
         let font_head = BuiltinFont::HelveticaBold;
         let cell_inner_w = col_w - 2.0 * TABLE_PAD_PT;
 
-        // pre-wrap each cell into lines so we can compute row heights up front.
         let wrapped: Vec<Vec<Vec<String>>> = rows
             .iter()
             .enumerate()

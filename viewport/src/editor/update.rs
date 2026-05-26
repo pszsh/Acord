@@ -12,12 +12,12 @@ use super::types::{
     ContextMenuState, InlinePressState, LayoutMode, Message, RenderMode,
     ResizeDragState, ShellAction, FIND_INPUT_ID,
 };
-use super::{block_editor_id, detect_lang_from_content};
+use super::block_editor_id;
 use super::eval::parse_let_binding;
 use super::text_ops::leading_whitespace;
 
 impl super::EditorState {
-    /// returns true when `message` is safe to dispatch in view mode
+    /// returns true for messages safe to dispatch in view mode
     pub(super) fn message_is_view_safe(message: &Message) -> bool {
         match message {
             Message::SetRenderMode(_) => true,
@@ -28,7 +28,8 @@ impl super::EditorState {
             Message::ToggleFind | Message::HideFind => true,
             Message::FindQueryChanged(_)
             | Message::FindNext
-            | Message::FindPrev => true,
+            | Message::FindPrev
+            | Message::ToggleRegex => true,
             Message::ReplaceQueryChanged(_) => true,
             Message::TableMoveUp
             | Message::TableMoveDown
@@ -165,9 +166,6 @@ impl super::EditorState {
 
         if is_edit {
             self.last_edit = Instant::now();
-            if self.lang.is_none() {
-                self.lang = detect_lang_from_content(&self.content().text());
-            }
             self.reparse();
 
             if self.render_mode == RenderMode::Live {
@@ -187,36 +185,19 @@ impl super::EditorState {
         self.push_undo_snapshot();
         self.redo_stack.clear();
 
-        let (match_line, match_col) = self.find.matches[self.find.current];
         let clean = self.get_clean_text();
-        let query_lower = self.find.query.to_lowercase();
-        let query_char_count = query_lower.chars().count();
-        let mut lines: Vec<String> = clean.lines().map(|l| l.to_string()).collect();
-        if match_line < lines.len() {
-            let line = &lines[match_line];
-            let chars: Vec<(usize, char)> = line.char_indices().collect();
-            if match_col < chars.len() {
-                let window: String = chars[match_col..]
-                    .iter()
-                    .take(query_char_count)
-                    .map(|(_, c)| *c)
-                    .collect::<String>()
-                    .to_lowercase();
-                if window == query_lower {
-                    let byte_start = chars[match_col].0;
-                    let byte_end = if match_col + query_char_count < chars.len() {
-                        chars[match_col + query_char_count].0
-                    } else {
-                        line.len()
-                    };
-                    let before = &line[..byte_start];
-                    let after = &line[byte_end..];
-                    lines[match_line] =
-                        format!("{before}{}{after}", self.find.replacement);
-                }
-            }
+        let m = &self.find.matches[self.find.current];
+        if m.byte_start > clean.len() || m.byte_end > clean.len() {
+            return;
         }
-        let new_text = lines.join("\n");
+
+        let replacement = if self.find.regex_mode {
+            expand_regex_replacement(&self.find.query, &clean[m.byte_start..m.byte_end], &self.find.replacement)
+        } else {
+            self.find.replacement.clone()
+        };
+
+        let new_text = format!("{}{}{}", &clean[..m.byte_start], replacement, &clean[m.byte_end..]);
         self.set_text(&new_text);
         self.run_eval();
         self.update_find_matches();
@@ -235,28 +216,27 @@ impl super::EditorState {
         self.redo_stack.clear();
 
         let clean = self.get_clean_text();
-        let query_lower = self.find.query.to_lowercase();
-        let query_char_count = query_lower.chars().count();
-        let chars: Vec<(usize, char)> = clean.char_indices().collect();
-        let mut result = String::with_capacity(clean.len());
-        let mut ci = 0;
-        while ci < chars.len() {
-            let remaining = chars.len() - ci;
-            if remaining >= query_char_count {
-                let window: String = chars[ci..ci + query_char_count]
-                    .iter()
-                    .map(|(_, c)| *c)
-                    .collect::<String>()
-                    .to_lowercase();
-                if window == query_lower {
-                    result.push_str(&self.find.replacement);
-                    ci += query_char_count;
-                    continue;
-                }
+
+        if self.find.regex_mode {
+            if let Ok(re) = regex::Regex::new(&self.find.query) {
+                let result = re.replace_all(&clean, self.find.replacement.as_str()).into_owned();
+                self.set_text(&result);
+                self.run_eval();
+                self.update_find_matches();
+                return;
             }
-            result.push(chars[ci].1);
-            ci += 1;
         }
+
+        let mut result = String::with_capacity(clean.len());
+        let mut pos = 0;
+        for m in &self.find.matches {
+            if m.byte_start >= pos && m.byte_end <= clean.len() {
+                result.push_str(&clean[pos..m.byte_start]);
+                result.push_str(&self.find.replacement);
+                pos = m.byte_end;
+            }
+        }
+        result.push_str(&clean[pos..]);
         self.set_text(&result);
         self.run_eval();
         self.update_find_matches();
@@ -338,9 +318,6 @@ impl super::EditorState {
             None
         };
 
-        // formula-fill interception: clicking a different cell while
-        // editing a `/=` formula fills its first empty `[]` slot with
-        // the clicked cell's address instead of switching focus.
         if let Some((r, c)) = select_target {
             if self.try_fill_formula_slot(idx, r, c) {
                 return;
@@ -552,6 +529,14 @@ impl super::EditorState {
             }
             Message::ReplaceOne => self.handle_replace_one(),
             Message::ReplaceAll => self.handle_replace_all(),
+            Message::ToggleRegex => {
+                self.find.regex_mode = !self.find.regex_mode;
+                self.update_find_matches();
+                if !self.find.matches.is_empty() {
+                    self.find.current = 0;
+                    self.navigate_to_match();
+                }
+            }
             Message::TableMsg(idx, tmsg) => self.handle_table_msg(idx, tmsg),
             Message::DeleteCurrentTable => {
                 if let Some(target) = self.focused_table_index() {
@@ -949,4 +934,31 @@ impl super::EditorState {
             }
         }
     }
+}
+
+fn expand_regex_replacement(pattern: &str, matched_text: &str, replacement: &str) -> String {
+    let Ok(re) = regex::Regex::new(pattern) else { return replacement.to_string() };
+    let Some(caps) = re.captures(matched_text) else { return replacement.to_string() };
+    let mut result = String::new();
+    let bytes = replacement.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'$' && i + 1 < bytes.len() {
+            if bytes[i + 1] == b'0' {
+                result.push_str(caps.get(0).map(|m| m.as_str()).unwrap_or(""));
+                i += 2;
+            } else if bytes[i + 1].is_ascii_digit() {
+                let idx = (bytes[i + 1] - b'0') as usize;
+                result.push_str(caps.get(idx).map(|m| m.as_str()).unwrap_or(""));
+                i += 2;
+            } else {
+                result.push('$');
+                i += 1;
+            }
+        } else {
+            result.push(bytes[i] as char);
+            i += 1;
+        }
+    }
+    result
 }

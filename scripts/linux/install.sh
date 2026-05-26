@@ -12,15 +12,14 @@ esac
 
 bash "$ROOT/scripts/linux/build.sh"
 
-# XDG-correct install: binary into ~/.local/bin (PATH on most distros), icon
-# + .desktop into ~/.local/share for the launcher menu.
+# XDG-correct install: binary, icon, and .desktop entry into ~/.local/.
 BIN_DIR="${XDG_BIN_HOME:-$HOME/.local/bin}"
 APP_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 ICON_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/256x256/apps"
 
 mkdir -p "$BIN_DIR" "$APP_DIR" "$ICON_DIR"
 
-# Kill running instance before replacing the binary.
+# kill running instance before replacing the binary.
 pkill -x Acord 2>/dev/null || true
 sleep 0.3
 
@@ -42,8 +41,7 @@ Categories=Utility;TextEditor;Office;
 MimeType=text/markdown;text/plain;
 EOF
 
-# Update the desktop database so the launcher picks up the new entry. Quiet
-# fallback if the tool isn't installed.
+# update the desktop database, skipping quietly if the tool isn't installed.
 if command -v update-desktop-database >/dev/null 2>&1; then
     update-desktop-database "$APP_DIR" >/dev/null 2>&1 || true
 fi

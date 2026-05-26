@@ -1,21 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Cross-compile + zip distributables from a single macOS host.
-#
-# Six targets:
-#   macos-aarch64    macos-x86_64
-#   windows-aarch64  windows-x86_64
-#   linux-aarch64    linux-x86_64
-#
-# Output: dist/acord-<target>.zip per target.
-#
-# Tooling:
-#   - rustup, swiftc, zip, codesign — assumed present on a dev mac
-#   - rsvg-convert — brew install librsvg (for the macOS app icon)
-#   - zig + cargo-zigbuild — used for windows/linux cross-compile
-#       brew install zig
-#       cargo install cargo-zigbuild
+# cross-compile + zip distributables for all six platform targets from a macOS host
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 source "$ROOT/scripts/_build-dirs.sh"
@@ -26,7 +12,7 @@ case "$(uname -s)" in
     *) echo "package.sh: macOS host only (need swiftc + codesign)" >&2; exit 1;;
 esac
 
-# raises the per-process file descriptor limit for the linker
+# raise per-process file descriptor limit
 ulimit -n 65536 2>/dev/null || ulimit -n 8192 2>/dev/null || true
 
 ALL_TARGETS=(
@@ -78,8 +64,7 @@ PKG="$ROOT/build/package"
 DIST="$ROOT/dist"
 mkdir -p "$PKG" "$DIST"
 
-# Generate a 256px PNG once, reused by Windows + Linux. macOS uses a separate
-# .icns set generated below.
+# generate a 256px PNG for Windows + Linux icons
 ICON_PNG="$ROOT/build/icon.png"
 if [ ! -f "$ICON_PNG" ] || [ "$ROOT/assets/Acord.svg" -nt "$ICON_PNG" ]; then
     if command -v rsvg-convert >/dev/null 2>&1 && [ -f "$ROOT/assets/Acord.svg" ]; then
@@ -207,8 +192,7 @@ build_linux() {
 
     echo "==> Linux $arch  (${rust_target}.2.17 via cargo-zigbuild — both x11+wayland linked)"
 
-    # The .2.17 suffix targets glibc 2.17 (CentOS 7 baseline) for max distro
-    # compatibility. zigbuild handles the symbol versioning via zig cc.
+    # .2.17 suffix pins glibc 2.17 (CentOS 7 baseline)
     cargo zigbuild --release -p acord-linux --target "${rust_target}.2.17"
 
     local stage="$PKG/linux-${arch}/acord"
@@ -221,9 +205,7 @@ build_linux() {
     [ -f "$ROOT/LICENCE" ] && cp "$ROOT/LICENCE" "$stage/LICENCE"
     [ -f "$ROOT/README.md" ] && cp "$ROOT/README.md" "$stage/README.md"
 
-    # Self-contained installer the user runs after unzipping. Outer EOF is
-    # single-quoted so $BIN_DIR / $HERE / etc. survive into the install
-    # script verbatim and expand only when the user runs it.
+    # single-quoted heredoc preserves $ expansions for the generated install script
     cat > "$stage/install.sh" <<'INSTALLER_EOF'
 #!/usr/bin/env bash
 set -euo pipefail

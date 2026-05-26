@@ -25,6 +25,7 @@ impl super::EditorState {
             self.push_block(Box::new(TextBlock::new(blocks::next_id(), text, 0, lang)));
             self.recount_block_lines();
             self.set_focused_block(0);
+            self.refresh_text_caches();
             return;
         }
         let lang = self.lang_str();
@@ -110,7 +111,7 @@ impl super::EditorState {
         self.reparse();
     }
 
-    /// replaces a byte range in the current content with `replacement`
+    /// replaces a byte range in the current content with the given string
     pub(super) fn replace_range(&mut self, start: usize, end: usize, replacement: &str) {
         let text = self.content().text();
         if start > end || end > text.len() { return; }
@@ -162,7 +163,7 @@ impl super::EditorState {
         }
     }
 
-    /// toggles the `> ` blockquote prefix on the current line
+    /// toggles the blockquote prefix on the current line
     pub(super) fn toggle_blockquote(&mut self) {
         let text = self.content().text();
         let cursor = self.content().cursor();
@@ -190,14 +191,12 @@ impl super::EditorState {
         let text = self.content().text();
         let cursor = self.content().cursor();
         let pos = byte_offset_for_cursor(&text, &cursor.position);
-        // 1. Innermost unclosed delimiter? Close it.
         if let Some(close) = innermost_unclosed_delim(&text[..pos]) {
             self.content_mut().perform(text_widget::Action::Edit(
                 text_widget::Edit::Paste(Arc::new(close.to_string())),
             ));
             return;
         }
-        // 2. Forward to the next outer scope's closing delimiter and step past it.
         if let Some(jump_to) = next_closing_delim_after(&text, pos) {
             let target = line_col_for_byte(&text, jump_to + 1);
             self.content_mut().perform(text_widget::Action::Move(Motion::DocumentStart));
@@ -210,11 +209,10 @@ impl super::EditorState {
             }
             return;
         }
-        // 3. At block scope: ensure newline sandwich.
         self.ensure_newline_sandwich();
     }
 
-    /// places the cursor on its own line with one blank line of padding above and below
+    /// places the cursor on a blank line with one line of padding above and below
     pub(super) fn ensure_newline_sandwich(&mut self) {
         let text = self.content().text();
         let cursor = self.content().cursor();
@@ -258,17 +256,17 @@ pub(super) fn leading_whitespace(line: &str) -> &str {
     &line[..end]
 }
 
-/// counts consecutive trailing occurrences of `c` in `s`
+/// counts consecutive trailing occurrences of a char in the string
 pub(super) fn count_trailing_char(s: &str, c: char) -> usize {
     s.chars().rev().take_while(|&x| x == c).count()
 }
 
-/// counts consecutive leading occurrences of `c` in `s`
+/// counts consecutive leading occurrences of a char in the string
 pub(super) fn count_leading_char(s: &str, c: char) -> usize {
     s.chars().take_while(|&x| x == c).count()
 }
 
-/// converts a line/column position to a byte offset in `text`
+/// converts a line/column position to a byte offset
 pub(super) fn byte_offset_for_cursor(text: &str, pos: &text_widget::Position) -> usize {
     let mut byte = 0usize;
     for (line_idx, line) in text.split_inclusive('\n').enumerate() {
@@ -283,7 +281,7 @@ pub(super) fn byte_offset_for_cursor(text: &str, pos: &text_widget::Position) ->
     text.len()
 }
 
-/// inverse of `byte_offset_for_cursor`
+/// converts a byte offset to a line/column position
 pub(super) fn line_col_for_byte(text: &str, byte: usize) -> (usize, usize) {
     let mut acc = 0usize;
     let mut line_idx = 0usize;
@@ -299,7 +297,7 @@ pub(super) fn line_col_for_byte(text: &str, byte: usize) -> (usize, usize) {
     (last_line, text.lines().last().map(|l| l.chars().count()).unwrap_or(0))
 }
 
-/// walks `text` left-to-right tracking a delimiter stack
+/// returns the innermost unclosed delimiter from a left-to-right stack walk
 pub(super) fn innermost_unclosed_delim(text: &str) -> Option<char> {
     let mut stack: Vec<char> = Vec::new();
     for c in text.chars() {
