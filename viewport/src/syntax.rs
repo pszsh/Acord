@@ -626,7 +626,7 @@ fn is_operator_byte(b: u8) -> bool {
 fn is_cordial_keyword(w: &str) -> bool {
     matches!(w, "let" | "fn" | "if" | "else" | "while" | "for" | "in"
         | "return" | "use" | "is" | "true" | "false" | "and" | "or" | "not"
-        | "solve" | "where" | "from")
+        | "solve" | "where" | "from" | "impl" | "trait")
 }
 
 fn is_cordial_builtin(w: &str) -> bool {

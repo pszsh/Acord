@@ -183,6 +183,24 @@ fn emit_stmt(out: &mut String, stmt: &Stmt, depth: usize, deps: &mut Vec<Depende
             ));
             indent(out, depth, "}");
         }
+        Stmt::TraitDef { name, methods } => {
+            indent(out, depth, &format!("pub trait {} {{", ident(name)));
+            for m in methods {
+                indent(out, depth + 1, &format!("fn {}(&self) -> V;", ident(m)));
+            }
+            indent(out, depth, "}");
+        }
+        Stmt::ImplBlock { type_name, trait_name, methods } => {
+            let header = match trait_name {
+                Some(t) => format!("impl {} for {} {{", ident(t), ident(type_name)),
+                None => format!("impl {} {{", ident(type_name)),
+            };
+            indent(out, depth, &header);
+            for m in methods {
+                emit_stmt(out, m, depth + 1, deps, hook)?;
+            }
+            indent(out, depth, "}");
+        }
     }
     Ok(())
 }
@@ -286,6 +304,23 @@ fn emit_expr(expr: &Expr, hook: &dyn DecomposeHook) -> Result<String, String> {
         Expr::Field(base, field) => {
             let b = emit_expr(base, hook)?;
             format!("v_field(&{}, {:?})", b, field)
+        }
+        Expr::MethodCall(recv, method, args) => {
+            let r = emit_expr(recv, hook)?;
+            let arg_list: Vec<String> = args.iter()
+                .map(|a| emit_expr(a, hook))
+                .collect::<Result<_, _>>()?;
+            if arg_list.is_empty() {
+                format!("v_method_call(&{}, {:?}, &[])", r, method)
+            } else {
+                format!("v_method_call(&{}, {:?}, &[{}])", r, method, arg_list.join(", "))
+            }
+        }
+        Expr::StaticCall(type_name, method, args) => {
+            let arg_list: Vec<String> = args.iter()
+                .map(|a| emit_expr(a, hook))
+                .collect::<Result<_, _>>()?;
+            format!("{}__{}({})", ident(type_name), ident(method), arg_list.join(", "))
         }
     })
 }
@@ -437,6 +472,7 @@ fn v_cell_table(_table: &str) -> V { V::Array(Vec::new()) }
 fn v_cell_set(_table: &str, _col: u32, _row: u32, _val: &V) {}
 fn v_solve_newton(_target_var: &str, _source_fn: &str) -> V { V::Void }
 fn v_solve_call(_var: &str, _source_fn: &str) -> V { V::Void }
+fn v_method_call(_recv: &V, _method: &str, _args: &[V]) -> V { V::Void }
 
 // --- generated code below ---
 
