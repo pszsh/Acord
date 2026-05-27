@@ -14,7 +14,7 @@ mod types;
 mod undo;
 mod update;
 pub use state::EditorState;
-#[cfg(not(target_os = "ios"))]
+#[cfg(all(not(target_os = "ios"), feature = "native-shell"))]
 pub use sidecar_io::write_clipboard_image_to_cache;
 pub use types::{
     Anchor, ComputedImage, ComputedTable, ComputedTree, ContextMenuState, FindState,

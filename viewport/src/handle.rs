@@ -20,12 +20,12 @@ use crate::palette;
 use crate::table_block::TableMessage;
 use crate::ViewportHandle;
 
-#[cfg(not(target_os = "ios"))]
+#[cfg(all(not(target_os = "ios"), feature = "native-shell"))]
 struct AcordClipboard {
     board: std::cell::RefCell<arboard::Clipboard>,
 }
 
-#[cfg(not(target_os = "ios"))]
+#[cfg(all(not(target_os = "ios"), feature = "native-shell"))]
 impl clipboard::Clipboard for AcordClipboard {
     fn read(&self, _kind: clipboard::Kind) -> Option<String> {
         let mut board = self.board.borrow_mut();
@@ -46,11 +46,11 @@ impl clipboard::Clipboard for AcordClipboard {
     }
 }
 
-/// iOS stub; UIPasteboard access handled on the Swift side via shell-action bus.
-#[cfg(target_os = "ios")]
+/// stub clipboard for iOS and embedded consumers without native-shell.
+#[cfg(any(target_os = "ios", not(feature = "native-shell")))]
 struct AcordClipboard;
 
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", not(feature = "native-shell")))]
 impl clipboard::Clipboard for AcordClipboard {
     fn read(&self, _kind: clipboard::Kind) -> Option<String> { None }
     fn write(&mut self, _kind: clipboard::Kind, _contents: String) {}
@@ -224,11 +224,11 @@ pub fn render(handle: &mut ViewportHandle) {
         &mut handle.renderer,
     );
 
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(all(not(target_os = "ios"), feature = "native-shell"))]
     let mut clipboard = AcordClipboard {
         board: std::cell::RefCell::new(arboard::Clipboard::new().unwrap()),
     };
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", not(feature = "native-shell")))]
     let mut clipboard = AcordClipboard;
     let mut messages: Vec<Message> = Vec::new();
     let mut consumed: Vec<usize> = Vec::new();
@@ -673,13 +673,13 @@ pub fn render(handle: &mut ViewportHandle) {
         handle.state.update(msg);
     }
 
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(all(not(target_os = "ios"), feature = "native-shell"))]
     if let Some(text) = handle.state.pending_clipboard.take() {
         if let Ok(mut board) = arboard::Clipboard::new() {
             let _ = board.set_text(text);
         }
     }
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", not(feature = "native-shell")))]
     let _ = handle.state.pending_clipboard.take();
 
     handle.state.tick();

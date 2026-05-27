@@ -29,9 +29,13 @@ filetime = "0.2"
 regex = "1"
 printpdf = { version = "0.9", default-features = false }
 
+[features]
+default = ["native-shell"]
+native-shell = ["arboard", "trash"]
+
 [target.'cfg(not(target_os = "ios"))'.dependencies]
-arboard = "3"
-trash = "5"
+arboard = { version = "3", optional = true }
+trash = { version = "5", optional = true }
 
 [build-dependencies]
 cbindgen = "0.29"
