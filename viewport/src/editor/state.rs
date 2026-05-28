@@ -111,6 +111,10 @@ pub struct EditorState {
     pub(super) cached_minimap_lines: Vec<crate::minimap::MinimapLine>,
     /// custom keyword/builtin/type table layered on top of Cordial.
     pub syntax_rules: crate::syntax::SyntaxRules,
+    /// tree-sitter rebuild gate, bumped on idle.
+    pub(super) heavy_token: u64,
+    /// deferred-rebuild arm; set on edit, cleared on debounce fire.
+    pub(super) heavy_pending: bool,
 }
 
 impl EditorState {
@@ -178,6 +182,8 @@ impl EditorState {
             cached_user_idents: HashMap::new(),
             cached_minimap_lines: Vec::new(),
             syntax_rules: crate::syntax::SyntaxRules::cordial(),
+            heavy_token: 0,
+            heavy_pending: false,
         }
     }
 

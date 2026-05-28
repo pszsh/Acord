@@ -247,6 +247,7 @@ impl EditorState {
                         source: tb.content.text(),
                         user_idents: self.cached_user_idents.clone(),
                         rules: self.syntax_rules.clone(),
+                        heavy_token: self.heavy_token,
                     };
                     let editor_el: Element<'_, Message, Theme, iced_wgpu::Renderer> = editor
                         .highlight_with::<SyntaxHighlighter>(
@@ -715,6 +716,7 @@ impl EditorState {
             source: tb.content.text(),
             user_idents: self.cached_user_idents.clone(),
             rules: self.syntax_rules.clone(),
+            heavy_token: self.heavy_token,
         };
         editor
             .highlight_with::<SyntaxHighlighter>(

@@ -78,6 +78,8 @@ pub struct SyntaxSettings {
     pub user_idents: HashMap<String, u8>,
     /// optional extra keywords/builtins layered on top of Cordial.
     pub rules: SyntaxRules,
+    /// rebuild gate; tree-sitter re-runs only when this changes.
+    pub heavy_token: u64,
 }
 
 /// extensible token table for languages built on top of Cordial.
@@ -88,6 +90,8 @@ pub struct SyntaxRules {
     pub extra_types: std::collections::BTreeSet<String>,
     /// when true, the hardcoded Cordial keywords/builtins remain active.
     pub include_cordial: bool,
+    /// routes every non-fenced line through the Cordial scanner, bypassing the line classifier.
+    pub assume_cordial: bool,
 }
 
 impl SyntaxRules {
@@ -98,6 +102,7 @@ impl SyntaxRules {
             extra_builtins: Default::default(),
             extra_types: Default::default(),
             include_cordial: true,
+            assume_cordial: false,
         }
     }
 
@@ -108,7 +113,14 @@ impl SyntaxRules {
             extra_builtins: Default::default(),
             extra_types: Default::default(),
             include_cordial: false,
+            assume_cordial: false,
         }
+    }
+
+    /// builder for the assume_cordial flag.
+    pub fn assume_cordial(mut self, on: bool) -> Self {
+        self.assume_cordial = on;
+        self
     }
 
     pub fn keyword(mut self, w: impl Into<String>) -> Self {
@@ -171,11 +183,11 @@ pub struct SyntaxHighlighter {
     /// per-line tree-sitter spans for fenced code body lines, keyed by absolute line index.
     code_block_spans: HashMap<usize, Vec<(Range<usize>, SyntaxHighlight)>>,
     rules: SyntaxRules,
+    last_heavy_token: Option<u64>,
 }
 
 impl SyntaxHighlighter {
-    fn rebuild(&mut self, source: &str) {
-        self.spans = highlight_source(source, &self.lang);
+    fn rebuild(&mut self, source: &str, heavy_token: u64) {
         self.line_offsets.clear();
         let mut offset = 0;
         for line in source.split('\n') {
@@ -212,7 +224,11 @@ impl SyntaxHighlighter {
         self.in_fenced_code = false;
         self.current_line = 0;
 
-        self.scan_fenced_code_blocks(source);
+        if self.last_heavy_token != Some(heavy_token) {
+            self.spans = highlight_source(source, &self.lang);
+            self.scan_fenced_code_blocks(source);
+            self.last_heavy_token = Some(heavy_token);
+        }
     }
 
     /// highlights language-tagged fenced blocks via tree-sitter, stashing per-line spans.
@@ -718,7 +734,17 @@ fn is_cordial_builtin(w: &str) -> bool {
 }
 
 fn is_cordial_type_annotation(w: &str) -> bool {
-    matches!(w, "int" | "float" | "bool" | "str" | "number" | "array" | "vec")
+    matches!(w,
+        "int" | "integer"
+        | "float" | "f64" | "f32"
+        | "number" | "num"
+        | "bool" | "boolean"
+        | "str" | "string"
+        | "array" | "arr" | "vec" | "list"
+        | "struct" | "obj" | "object" | "map" | "dict"
+        | "void" | "null" | "nil" | "none" | "unit"
+        | "ring"
+    )
 }
 
 fn last_token_is_colon(spans: &[(Range<usize>, SyntaxHighlight)]) -> bool {
@@ -969,8 +995,9 @@ impl highlighter::Highlighter for SyntaxHighlighter {
             user_idents: settings.user_idents.clone(),
             code_block_spans: HashMap::new(),
             rules: settings.rules.clone(),
+            last_heavy_token: None,
         };
-        h.rebuild(&settings.source);
+        h.rebuild(&settings.source, settings.heavy_token);
         h
     }
 
@@ -978,7 +1005,7 @@ impl highlighter::Highlighter for SyntaxHighlighter {
         self.lang = new_settings.lang.clone();
         self.user_idents = new_settings.user_idents.clone();
         self.rules = new_settings.rules.clone();
-        self.rebuild(&new_settings.source);
+        self.rebuild(&new_settings.source, new_settings.heavy_token);
     }
 
     fn change_line(&mut self, line: usize) {
@@ -1002,6 +1029,12 @@ impl highlighter::Highlighter for SyntaxHighlighter {
 
         // pure-code mode bypasses cordial and markdown classifiers.
         let is_pure_code = !self.lang.is_empty();
+
+        if !is_pure_code && self.rules.assume_cordial && !self.in_fenced_code {
+            if !trimmed.starts_with("```") {
+                return highlight_cordial(line, &self.user_idents, &self.rules).into_iter();
+            }
+        }
 
         if !is_pure_code
             && ln < self.line_kinds.len()

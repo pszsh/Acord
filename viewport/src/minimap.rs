@@ -1,6 +1,4 @@
-use iced_wgpu::core::{
-    alignment, mouse, Color, Element, Font, Length, Theme,
-};
+use iced_wgpu::core::{Color, Element, Font, Length, Theme};
 use iced_widget::{column, container, mouse_area, text};
 
 use crate::palette;
@@ -143,7 +141,7 @@ fn parse_impl_entry(rest: &str, line: usize) -> MapEntry {
     }
 }
 
-/// strips `pub`, `pub(crate)`, `pub(super)`, `pub(in path)` from the front.
+/// strips a leading Rust visibility modifier.
 fn strip_visibility(s: &str) -> &str {
     if let Some(rest) = s.strip_prefix("pub(") {
         if let Some(end) = rest.find(')') {

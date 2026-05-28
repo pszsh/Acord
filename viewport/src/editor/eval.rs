@@ -40,6 +40,10 @@ impl super::EditorState {
     }
 
     pub fn tick(&mut self) {
+        if self.heavy_pending && self.last_edit.elapsed().as_millis() >= 300 {
+            self.heavy_token = self.heavy_token.wrapping_add(1);
+            self.heavy_pending = false;
+        }
         if self.render_mode != RenderMode::Live { return; }
         if self.eval_dirty && self.last_edit.elapsed().as_millis() >= EVAL_DEBOUNCE_MS {
             self.eval_dirty = false;
@@ -85,6 +89,7 @@ impl super::EditorState {
         self.parsed = markdown::parse(&text).collect();
         self.rebuild_modules();
         self.refresh_text_caches();
+        self.heavy_pending = true;
     }
 
     pub(super) fn build_block_infos(&self) -> Vec<crate::module::BlockInfo> {

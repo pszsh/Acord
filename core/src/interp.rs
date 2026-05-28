@@ -2007,18 +2007,30 @@ impl Interpreter {
                     Value::Array(a) => a,
                     _ => return Err("for loop requires an array or range".into()),
                 };
+                let prev = self.vars.remove(var);
+                let prev_type = self.var_types.remove(var);
                 let mut iterations = 0;
                 let mut last = Value::Void;
+                let mut loop_err: Option<String> = None;
                 for item in &items {
                     iterations += 1;
                     if iterations > MAX_ITERATIONS {
-                        return Err(format!("loop exceeded {} iterations", MAX_ITERATIONS));
+                        loop_err = Some(format!("loop exceeded {} iterations", MAX_ITERATIONS));
+                        break;
                     }
                     self.vars.insert(var.clone(), item.clone());
                     for s in body {
-                        last = self.exec_stmt(s, depth)?;
+                        match self.exec_stmt(s, depth) {
+                            Ok(v) => last = v,
+                            Err(e) => { loop_err = Some(e); break; }
+                        }
                     }
+                    if loop_err.is_some() { break; }
                 }
+                self.vars.remove(var);
+                if let Some(v) = prev { self.vars.insert(var.clone(), v); }
+                if let Some(t) = prev_type { self.var_types.insert(var.clone(), t); }
+                if let Some(e) = loop_err { return Err(e); }
                 Ok(last)
             }
             Stmt::FnDef { name, params, return_type, body } => {
@@ -2213,17 +2225,28 @@ impl Interpreter {
                     }
                     _ => None,
                 };
-                let type_tag = type_tag.ok_or_else(||
-                    format!("cannot call .{}() — receiver has no __type", method)
-                )?;
-                let fndef = self.methods.get(&(type_tag.clone(), method.clone()))
-                    .cloned()
-                    .ok_or_else(|| format!("no method '{}' on type '{}'", method, type_tag))?;
-                let mut eval_args = vec![recv_val];
-                for a in args {
-                    eval_args.push(self.eval_expr(a, depth)?);
+                // typed receiver → look up method on the type
+                if let Some(tag) = type_tag {
+                    if let Some(fndef) = self.methods.get(&(tag.clone(), method.clone())).cloned() {
+                        let mut eval_args = vec![recv_val];
+                        for a in args {
+                            eval_args.push(self.eval_expr(a, depth)?);
+                        }
+                        return self.call_fndef(&fndef, &eval_args, depth);
+                    }
+                    return Err(format!("no method '{}' on type '{}'", method, tag));
                 }
-                self.call_fndef(&fndef, &eval_args, depth)
+                // untyped receiver → desugar to method(receiver, args...)
+                let mut call_args: Vec<Expr> = Vec::with_capacity(args.len() + 1);
+                let placeholder = format!("__method_recv_{}", depth);
+                self.vars.insert(placeholder.clone(), recv_val);
+                call_args.push(Expr::Ident(placeholder.clone()));
+                for a in args {
+                    call_args.push(a.clone());
+                }
+                let result = self.eval_call(method, &call_args, depth);
+                self.vars.remove(&placeholder);
+                result
             }
             Expr::StaticCall(type_name_str, method, args) => {
                 let fndef = self.methods.get(&(type_name_str.clone(), method.clone()))
@@ -3430,25 +3453,33 @@ fn builtin_constant(name: &str) -> Option<Value> {
 }
 
 fn value_is_kind(v: &Value, kind: &str) -> bool {
-    match (kind, v) {
+    match (canonical_type(kind), v) {
         ("int", Value::Number(n)) => *n == n.trunc() && n.is_finite(),
         ("float", Value::Number(_)) => true,
         ("number", Value::Number(_)) => true,
         ("bool", Value::Bool(_)) => true,
         ("str", Value::Str(_)) => true,
         ("array", Value::Array(_)) => true,
+        ("struct", Value::Struct(_)) => true,
+        ("ring", Value::Ring(_)) => true,
+        ("void", Value::Void) => true,
         _ => false,
     }
 }
 
 fn try_cast(v: &Value, target: &str) -> Option<Value> {
-    match (target, v) {
+    match (canonical_type(target), v) {
         ("int", Value::Number(n)) if *n == n.trunc() && n.is_finite() => {
             Some(Value::Number(*n))
         }
         ("float", Value::Number(_)) => Some(v.clone()),
+        ("number", Value::Number(_)) => Some(v.clone()),
         ("bool", Value::Bool(_)) => Some(v.clone()),
         ("str", Value::Str(_)) => Some(v.clone()),
+        ("array", Value::Array(_)) => Some(v.clone()),
+        ("struct", Value::Struct(_)) => Some(v.clone()),
+        ("ring", Value::Ring(_)) => Some(v.clone()),
+        ("void", Value::Void) => Some(Value::Void),
 
         ("bool", Value::Number(n)) => {
             if *n == 0.0 {
@@ -3476,6 +3507,7 @@ fn try_cast(v: &Value, target: &str) -> Option<Value> {
             .filter(|n| *n == n.trunc() && n.is_finite())
             .map(Value::Number),
         ("float", Value::Str(s)) => s.parse::<f64>().ok().map(Value::Number),
+        ("str", Value::Array(_)) => Some(Value::Str(v.display())),
 
         _ => None,
     }
@@ -3486,7 +3518,13 @@ fn coerce_to(val: &Value, target: &str) -> Result<Value, String> {
         return Err(format!("unknown type annotation: {}", target));
     }
 
-    let t1 = match try_cast(val, target) {
+    let canon = canonical_type(target);
+
+    if value_is_kind(val, canon) {
+        return Ok(val.clone());
+    }
+
+    let t1 = match try_cast(val, canon) {
         Some(v) => v,
         None => {
             return Err(format!(
@@ -3497,6 +3535,10 @@ fn coerce_to(val: &Value, target: &str) -> Result<Value, String> {
             ));
         }
     };
+
+    if matches!(canon, "array" | "struct" | "ring" | "void") {
+        return Ok(t1);
+    }
 
     if values_equal(&t1, val) {
         return Ok(t1);
@@ -3536,7 +3578,25 @@ fn coerce_to(val: &Value, target: &str) -> Result<Value, String> {
 }
 
 fn is_known_type(t: &str) -> bool {
-    matches!(t, "int" | "float" | "bool" | "str")
+    matches!(canonical_type(t),
+        "int" | "float" | "bool" | "str" | "number"
+        | "array" | "struct" | "void" | "ring")
+}
+
+/// folds aliases onto a canonical type name.
+fn canonical_type(t: &str) -> &str {
+    match t {
+        "arr" | "array" | "vec" | "[]" | "list" => "array",
+        "int" | "integer" => "int",
+        "float" | "f64" | "f32" => "float",
+        "bool" | "boolean" => "bool",
+        "str" | "string" | "String" => "str",
+        "number" | "num" => "number",
+        "void" | "null" | "nil" | "none" | "unit" | "()" => "void",
+        "struct" | "obj" | "object" | "map" | "dict" => "struct",
+        "ring" => "ring",
+        other => other,
+    }
 }
 
 fn values_equal(a: &Value, b: &Value) -> bool {
@@ -5960,6 +6020,97 @@ fn find(arr, target) {
         let result = i.exec_line("impl Drawable for Box {\n    fn draw(self) {\n        return 0\n    }\n}");
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("missing required method 'bounds'"));
+    }
+
+    #[test]
+    fn fn_return_type_arr_accepts_array() {
+        let mut i = Interpreter::new();
+        i.exec_line("fn which(degree) -> arr {\n    return [0, 0]\n}").unwrap();
+        let v = i.eval_expr_str("which(5)").unwrap();
+        match v {
+            Value::Array(a) => assert_eq!(a.len(), 2),
+            other => panic!("expected array, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn fn_return_type_array_aliases() {
+        let mut i = Interpreter::new();
+        for ty in ["arr", "array", "vec", "list"] {
+            i.exec_line(&format!("fn f_{}() -> {} {{ return [1, 2, 3] }}", ty, ty)).unwrap();
+            let v = i.eval_expr_str(&format!("f_{}()", ty)).unwrap();
+            assert!(matches!(v, Value::Array(_)), "{} return type rejected", ty);
+        }
+    }
+
+    #[test]
+    fn fn_return_type_null_accepts_void() {
+        let mut i = Interpreter::new();
+        i.exec_line("fn noop() -> null { }").unwrap();
+        let v = i.eval_expr_str("noop()").unwrap();
+        assert!(matches!(v, Value::Void));
+    }
+
+    #[test]
+    fn let_with_array_type_annotation() {
+        let mut i = Interpreter::new();
+        i.exec_line("let pos: arr = [1, 2, 3, 4]").unwrap();
+        let v = i.get_var("pos").unwrap();
+        assert!(matches!(v, Value::Array(_)));
+    }
+
+    #[test]
+    fn let_array_type_aliases() {
+        for ty in ["arr", "array", "vec", "list"] {
+            let mut i = Interpreter::new();
+            i.exec_line(&format!("let x: {} = [1, 2]", ty)).unwrap();
+            assert!(matches!(i.get_var("x").unwrap(), Value::Array(_)),
+                "alias {} failed", ty);
+        }
+    }
+
+    #[test]
+    fn method_len_on_array() {
+        let mut i = Interpreter::new();
+        i.exec_line("let pos = [1, 2, 3, 4]").unwrap();
+        let v = i.eval_expr_str("pos.len()").unwrap();
+        assert!(matches!(v, Value::Number(n) if n == 4.0));
+    }
+
+    #[test]
+    fn method_call_on_array_literal() {
+        let mut i = Interpreter::new();
+        let v = i.eval_expr_str("[1, 2, 3].len()").unwrap();
+        assert!(matches!(v, Value::Number(n) if n == 3.0));
+    }
+
+    #[test]
+    fn for_loop_does_not_leak_var() {
+        let mut i = Interpreter::new();
+        i.exec_line("let x = [1, 2, 3]").unwrap();
+        i.exec_line("for x in 0..3 { let _ = x }").unwrap();
+        let after = i.get_var("x").unwrap();
+        assert!(matches!(after, Value::Array(_)), "for loop leaked: x is now {:?}", after);
+    }
+
+    #[test]
+    fn for_loop_in_while_with_shadowing() {
+        let mut i = Interpreter::new();
+        i.exec_line("let pos = [10, 20, 30, 40]").unwrap();
+        i.exec_line("let count = 0").unwrap();
+        i.exec_line("let iters = 0").unwrap();
+        i.exec_line("while iters < 2 {\n    for pos in 0..len(pos) {\n        count = count + 1\n    }\n    iters = iters + 1\n}").unwrap();
+        let count = i.get_var("count").unwrap();
+        assert!(matches!(count, Value::Number(n) if n == 8.0),
+            "expected 8 inner iterations, got {:?}", count);
+    }
+
+    #[test]
+    fn fn_return_type_struct_accepts_struct() {
+        let mut i = Interpreter::new();
+        i.exec_line("fn make() -> struct {\n    return {x: 1, y: 2}\n}").unwrap();
+        let v = i.eval_expr_str("make()").unwrap();
+        assert!(matches!(v, Value::Struct(_)));
     }
 
     #[test]

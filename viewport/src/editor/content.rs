@@ -398,14 +398,6 @@ impl super::EditorState {
         !tb.selection.is_empty() || tb.spillover.is_some()
     }
 
-    /// jumps the focused text block's internal scroll to the given fraction (0.0..1.0).
-    pub(super) fn jump_to_fraction(&mut self, frac: f32) {
-        let frac = frac.clamp(0.0, 1.0);
-        let line_count = self.content().line_count().max(1);
-        let target = ((line_count as f32 * frac) as usize).min(line_count.saturating_sub(1));
-        self.content_mut().jump_to_line(target);
-    }
-
     /// scrolls the viewport and places the cursor at the given line.
     pub(super) fn jump_to_line(&mut self, line: usize) {
         let clamped = line.min(self.content().line_count().saturating_sub(1));

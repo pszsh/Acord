@@ -94,6 +94,7 @@ impl<Message: Clone + 'static> Block<Message> for TextBlock {
             user_idents: syntax::scan_user_idents_in(&source),
             rules: syntax::SyntaxRules::cordial(),
             source,
+            heavy_token: 0,
         };
         let editor_el: Element<'a, Message, Theme, iced_wgpu::Renderer> = editor
             .highlight_with::<SyntaxHighlighter>(
