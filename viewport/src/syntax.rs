@@ -728,6 +728,8 @@ fn is_cordial_builtin(w: &str) -> bool {
         | "ring" | "iter" | "peek" | "history"
         // aggregates
         | "sum" | "avg" | "min" | "max" | "count" | "std_devp" | "std_devs"
+        // random
+        | "rand" | "seed"
         // constants
         | "pi"
     )
