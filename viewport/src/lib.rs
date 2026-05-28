@@ -35,6 +35,7 @@ pub mod text_block;
 pub mod text_widget;
 pub mod tree_block;
 pub mod widgets;
+pub mod embed;
 
 pub use acord_core::*;
 
@@ -43,7 +44,7 @@ pub use crate::block::{Block, BlockCommand, LayeredView, ViewCtx};
 pub use crate::editor::{EditorState, Message, RenderMode, ShellAction};
 pub use crate::palette::{Palette, current as current_palette, set_theme as set_palette_theme};
 pub use crate::selection::{BlockId, InnerPath, NodePath, Selection, TextPos};
-pub use crate::syntax::{SyntaxHighlight, SyntaxHighlighter, SyntaxSettings, EDITOR_FONT};
+pub use crate::syntax::{SyntaxHighlight, SyntaxHighlighter, SyntaxRules, SyntaxSettings, EDITOR_FONT};
 pub use crate::text_widget::{Content, TextEditor};
 
 use iced_graphics::Viewport;

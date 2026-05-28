@@ -160,7 +160,7 @@ pub enum Message {
     /// reports pointer hover state over the minimap.
     MinimapHover(bool),
     /// minimap click at y-fraction 0.0..1.0.
-    MinimapJump(f32),
+    MinimapJump(usize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

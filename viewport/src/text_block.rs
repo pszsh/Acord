@@ -92,6 +92,7 @@ impl<Message: Clone + 'static> Block<Message> for TextBlock {
         let settings = SyntaxSettings {
             lang: self.lang.clone(),
             user_idents: syntax::scan_user_idents_in(&source),
+            rules: syntax::SyntaxRules::cordial(),
             source,
         };
         let editor_el: Element<'a, Message, Theme, iced_wgpu::Renderer> = editor

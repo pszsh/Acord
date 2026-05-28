@@ -109,6 +109,8 @@ pub struct EditorState {
     pub(super) cached_user_idents: HashMap<String, u8>,
     /// cached minimap line data, recomputed on text change only.
     pub(super) cached_minimap_lines: Vec<crate::minimap::MinimapLine>,
+    /// custom keyword/builtin/type table layered on top of Cordial.
+    pub syntax_rules: crate::syntax::SyntaxRules,
 }
 
 impl EditorState {
@@ -175,7 +177,13 @@ impl EditorState {
             snapping: false,
             cached_user_idents: HashMap::new(),
             cached_minimap_lines: Vec::new(),
+            syntax_rules: crate::syntax::SyntaxRules::cordial(),
         }
+    }
+
+    /// replaces the active syntax rule set.
+    pub fn set_syntax_rules(&mut self, rules: crate::syntax::SyntaxRules) {
+        self.syntax_rules = rules;
     }
 
     /// recomputes cached syntax idents and minimap lines from current document text.

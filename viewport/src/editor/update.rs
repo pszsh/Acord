@@ -929,8 +929,8 @@ impl super::EditorState {
             Message::MinimapHover(over) => {
                 self.minimap_hovered = over;
             }
-            Message::MinimapJump(frac) => {
-                self.jump_to_fraction(frac);
+            Message::MinimapJump(line) => {
+                self.jump_to_line(line);
             }
         }
     }

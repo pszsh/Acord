@@ -18,6 +18,7 @@ pub fn highlight_preview(source: &str) -> Vec<PreviewLine> {
         lang: "rust".to_string(),
         source: source.to_string(),
         user_idents: crate::syntax::scan_user_idents_in(source),
+        rules: crate::syntax::SyntaxRules::cordial(),
     };
     let mut highlighter = SyntaxHighlighter::new(&settings);
 

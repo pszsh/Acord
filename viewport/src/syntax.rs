@@ -76,6 +76,73 @@ pub struct SyntaxSettings {
     pub source: String,
     /// doc-wide user-ident to rainbow-slot map, computed across all text blocks.
     pub user_idents: HashMap<String, u8>,
+    /// optional extra keywords/builtins layered on top of Cordial.
+    pub rules: SyntaxRules,
+}
+
+/// extensible token table for languages built on top of Cordial.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SyntaxRules {
+    pub extra_keywords: std::collections::BTreeSet<String>,
+    pub extra_builtins: std::collections::BTreeSet<String>,
+    pub extra_types: std::collections::BTreeSet<String>,
+    /// when true, the hardcoded Cordial keywords/builtins remain active.
+    pub include_cordial: bool,
+}
+
+impl SyntaxRules {
+    /// fresh table with the Cordial defaults active.
+    pub fn cordial() -> Self {
+        Self {
+            extra_keywords: Default::default(),
+            extra_builtins: Default::default(),
+            extra_types: Default::default(),
+            include_cordial: true,
+        }
+    }
+
+    /// fresh table with no defaults at all.
+    pub fn empty() -> Self {
+        Self {
+            extra_keywords: Default::default(),
+            extra_builtins: Default::default(),
+            extra_types: Default::default(),
+            include_cordial: false,
+        }
+    }
+
+    pub fn keyword(mut self, w: impl Into<String>) -> Self {
+        self.extra_keywords.insert(w.into());
+        self
+    }
+
+    pub fn builtin(mut self, w: impl Into<String>) -> Self {
+        self.extra_builtins.insert(w.into());
+        self
+    }
+
+    pub fn ty(mut self, w: impl Into<String>) -> Self {
+        self.extra_types.insert(w.into());
+        self
+    }
+
+    pub fn keywords<I, S>(mut self, items: I) -> Self
+    where I: IntoIterator<Item = S>, S: Into<String>
+    {
+        self.extra_keywords.extend(items.into_iter().map(Into::into));
+        self
+    }
+
+    pub fn builtins<I, S>(mut self, items: I) -> Self
+    where I: IntoIterator<Item = S>, S: Into<String>
+    {
+        self.extra_builtins.extend(items.into_iter().map(Into::into));
+        self
+    }
+}
+
+impl Default for SyntaxRules {
+    fn default() -> Self { Self::cordial() }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -103,57 +170,49 @@ pub struct SyntaxHighlighter {
     user_idents: HashMap<String, u8>,
     /// per-line tree-sitter spans for fenced code body lines, keyed by absolute line index.
     code_block_spans: HashMap<usize, Vec<(Range<usize>, SyntaxHighlight)>>,
-    /// line count at last full rebuild, drives incremental skip.
-    prev_line_count: usize,
+    rules: SyntaxRules,
 }
 
 impl SyntaxHighlighter {
     fn rebuild(&mut self, source: &str) {
-        let new_line_count = source.split('\n').count();
-        let structure_changed = new_line_count != self.prev_line_count;
-
+        self.spans = highlight_source(source, &self.lang);
         self.line_offsets.clear();
         let mut offset = 0;
         for line in source.split('\n') {
             self.line_offsets.push(offset);
             offset += line.len() + 1;
         }
+        let classified = classify_document(source);
+        self.line_kinds = classified.into_iter().map(|cl| cl.kind).collect();
 
-        if structure_changed {
-            self.spans = highlight_source(source, &self.lang);
-            let classified = classify_document(source);
-            self.line_kinds = classified.into_iter().map(|cl| cl.kind).collect();
-
-            self.line_decors.clear();
-            let mut in_fence = false;
-            for (i, raw_line) in source.split('\n').enumerate() {
-                let is_md = i < self.line_kinds.len() && self.line_kinds[i] == LineKind::Markdown;
-                if is_md {
-                    let trimmed = raw_line.trim_start();
-                    if trimmed.starts_with("```") {
-                        in_fence = !in_fence;
-                        self.line_decors.push(LineDecor::FenceMarker);
-                    } else if in_fence {
-                        self.line_decors.push(LineDecor::CodeBlock);
-                    } else if is_horizontal_rule(trimmed) {
-                        self.line_decors.push(LineDecor::HorizontalRule);
-                    } else if trimmed.starts_with("> ") || trimmed == ">" {
-                        self.line_decors.push(LineDecor::Blockquote);
-                    } else {
-                        self.line_decors.push(LineDecor::None);
-                    }
+        self.line_decors.clear();
+        let mut in_fence = false;
+        for (i, raw_line) in source.split('\n').enumerate() {
+            let is_md = i < self.line_kinds.len() && self.line_kinds[i] == LineKind::Markdown;
+            if is_md {
+                let trimmed = raw_line.trim_start();
+                if trimmed.starts_with("```") {
+                    in_fence = !in_fence;
+                    self.line_decors.push(LineDecor::FenceMarker);
+                } else if in_fence {
+                    self.line_decors.push(LineDecor::CodeBlock);
+                } else if is_horizontal_rule(trimmed) {
+                    self.line_decors.push(LineDecor::HorizontalRule);
+                } else if trimmed.starts_with("> ") || trimmed == ">" {
+                    self.line_decors.push(LineDecor::Blockquote);
                 } else {
-                    if in_fence { in_fence = false; }
                     self.line_decors.push(LineDecor::None);
                 }
+            } else {
+                if in_fence { in_fence = false; }
+                self.line_decors.push(LineDecor::None);
             }
-
-            self.scan_fenced_code_blocks(source);
-            self.prev_line_count = new_line_count;
         }
 
         self.in_fenced_code = false;
         self.current_line = 0;
+
+        self.scan_fenced_code_blocks(source);
     }
 
     /// highlights language-tagged fenced blocks via tree-sitter, stashing per-line spans.
@@ -437,7 +496,7 @@ fn extract_paren_idents(s: &str, map: &mut HashMap<String, u8>, slot: &mut u32) 
     }
 }
 
-fn highlight_cordial(line: &str, user_idents: &HashMap<String, u8>) -> Vec<(Range<usize>, SyntaxHighlight)> {
+fn highlight_cordial(line: &str, user_idents: &HashMap<String, u8>, rules: &SyntaxRules) -> Vec<(Range<usize>, SyntaxHighlight)> {
     let bytes = line.as_bytes();
     let len = bytes.len();
     let mut spans: Vec<(Range<usize>, SyntaxHighlight)> = Vec::new();
@@ -552,11 +611,17 @@ fn highlight_cordial(line: &str, user_idents: &HashMap<String, u8>) -> Vec<(Rang
             let start = i;
             while i < len && is_ident_byte(bytes[i]) { i += 1; }
             let word = &line[start..i];
-            if is_cordial_keyword(word) {
+            let is_kw = (rules.include_cordial && is_cordial_keyword(word))
+                || rules.extra_keywords.contains(word);
+            let is_bi = (rules.include_cordial && is_cordial_builtin(word))
+                || rules.extra_builtins.contains(word);
+            let is_ty = (rules.include_cordial && is_cordial_type_annotation(word))
+                || rules.extra_types.contains(word);
+            if is_kw {
                 spans.push((start..i, SyntaxHighlight { kind: COR_KEYWORD }));
-            } else if is_cordial_builtin(word) {
+            } else if is_bi {
                 spans.push((start..i, SyntaxHighlight { kind: COR_BUILTIN_FN }));
-            } else if is_cordial_type_annotation(word) && last_token_is_colon(&spans) {
+            } else if is_ty && last_token_is_colon(&spans) {
                 spans.push((start..i, SyntaxHighlight { kind: COR_TYPE_ANN }));
             } else if let Some(&slot) = user_idents.get(word) {
                 spans.push((start..i, SyntaxHighlight { kind: USER_IDENT_BASE + slot }));
@@ -903,7 +968,7 @@ impl highlighter::Highlighter for SyntaxHighlighter {
             line_decors: Vec::new(),
             user_idents: settings.user_idents.clone(),
             code_block_spans: HashMap::new(),
-            prev_line_count: 0,
+            rules: settings.rules.clone(),
         };
         h.rebuild(&settings.source);
         h
@@ -912,6 +977,7 @@ impl highlighter::Highlighter for SyntaxHighlighter {
     fn update(&mut self, new_settings: &Self::Settings) {
         self.lang = new_settings.lang.clone();
         self.user_idents = new_settings.user_idents.clone();
+        self.rules = new_settings.rules.clone();
         self.rebuild(&new_settings.source);
     }
 
@@ -942,7 +1008,7 @@ impl highlighter::Highlighter for SyntaxHighlighter {
             && matches!(self.line_kinds[ln], LineKind::Cordial | LineKind::Eval | LineKind::Comment)
         {
             if self.in_fenced_code { self.in_fenced_code = false; }
-            return highlight_cordial(line, &self.user_idents).into_iter();
+            return highlight_cordial(line, &self.user_idents, &self.rules).into_iter();
         }
 
         let is_markdown = !is_pure_code

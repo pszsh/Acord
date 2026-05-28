@@ -246,6 +246,7 @@ impl EditorState {
                         lang: lang_for_block.clone(),
                         source: tb.content.text(),
                         user_idents: self.cached_user_idents.clone(),
+                        rules: self.syntax_rules.clone(),
                     };
                     let editor_el: Element<'_, Message, Theme, iced_wgpu::Renderer> = editor
                         .highlight_with::<SyntaxHighlighter>(
@@ -381,32 +382,24 @@ impl EditorState {
         }
     }
 
-    /// builds the right-edge minimap as a hover-aware overlay.
+    /// builds the right-edge minimap as a clickable AST declaration list.
     fn minimap_overlay(&self) -> Option<Element<'_, Message, Theme, iced_wgpu::Renderer>> {
         if !self.minimap_enabled { return None; }
         if self.render_mode != RenderMode::Editor { return None; }
         if self.cached_minimap_lines.is_empty() { return None; }
 
-        let lines = self.cached_minimap_lines.clone();
-
-        let scroll = self.content().scroll_line();
-        let line_h = self.line_height().max(1.0);
-        let visible_lines = (self.viewport_size.1 / line_h).max(1.0) as usize;
-
         let suppressed = self.minimap_hover_only && !self.minimap_hovered;
 
         let data = crate::minimap::MinimapData {
-            lines,
-            viewport_first: scroll,
-            viewport_last: scroll.saturating_add(visible_lines),
+            entries: self.cached_minimap_lines.clone(),
             hovered: self.minimap_hovered,
             suppressed,
         };
 
-        let strip_w = self.font_size * 6.0;
-        let canvas = crate::minimap::minimap(data, strip_w, Message::MinimapJump);
+        let strip_w = self.font_size * 12.0;
+        let map = crate::minimap::minimap(data, strip_w, self.font_size, Message::MinimapJump);
 
-        let hover_zone = iced_widget::mouse_area(canvas)
+        let hover_zone = iced_widget::mouse_area(map)
             .on_enter(Message::MinimapHover(true))
             .on_exit(Message::MinimapHover(false));
 
@@ -720,7 +713,8 @@ impl EditorState {
         let settings = SyntaxSettings {
             lang: lang_for_block,
             source: tb.content.text(),
-            user_idents: syntax::scan_user_idents_in(&self.full_text()),
+            user_idents: self.cached_user_idents.clone(),
+            rules: self.syntax_rules.clone(),
         };
         editor
             .highlight_with::<SyntaxHighlighter>(
