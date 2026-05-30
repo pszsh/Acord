@@ -1,0 +1,33 @@
+/// formats a scalar+unit pair in SPICE notation.
+pub(crate) fn format_spice(n: f64, unit: &str) -> String {
+    if n == 0.0 {
+        return format!("0{}", unit);
+    }
+    if !n.is_finite() {
+        return format!("{}{}", n, unit);
+    }
+    let abs_n = n.abs();
+    let (prefix, scale): (&str, f64) = if abs_n >= 1.0 {
+        ("", 1.0)
+    } else if abs_n >= 1e-3 {
+        ("M", 1e-3)
+    } else if abs_n >= 1e-6 {
+        ("U", 1e-6)
+    } else if abs_n >= 1e-9 {
+        ("N", 1e-9)
+    } else {
+        ("P", 1e-12)
+    };
+    let mantissa = n / scale;
+    let mag = mantissa.abs().log10().floor() as i32;
+    let decimals = (2 - mag).max(0) as usize;
+    let raw = format!("{:.*}", decimals, mantissa);
+    let trimmed: &str = if raw.contains('.') {
+        raw.trim_end_matches('0').trim_end_matches('.')
+    } else {
+        raw.as_str()
+    };
+    let compound = unit.chars().any(|c| !c.is_ascii_alphabetic());
+    let sep = if compound && !unit.is_empty() { " " } else { "" };
+    format!("{}{}{}{}", trimmed, prefix, sep, unit)
+}

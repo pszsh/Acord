@@ -1,0 +1,145 @@
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
+use super::ring::RingBuf;
+use super::spice::format_spice;
+
+#[derive(Clone, Debug)]
+pub enum Value {
+    Number(f64),
+    Bool(bool),
+    Str(String),
+    Array(Vec<Value>),
+    Struct(Rc<RefCell<BTreeMap<String, Value>>>),
+    Ring(Rc<RefCell<RingBuf>>),
+    Extern(ExternHandle),
+    /// scalar paired with a unit label, produced by SPICE literals like `1nF`.
+    Spice(f64, String),
+    Void,
+    Error(String),
+}
+
+/// opaque handle for an embedder-owned object, addressed by kind and id.
+#[derive(Clone, Debug)]
+pub struct ExternHandle {
+    pub kind: String,
+    pub id: u64,
+}
+
+impl Value {
+    pub fn display(&self) -> String {
+        match self {
+            Value::Number(n) => format_number(*n),
+            Value::Bool(b) => b.to_string(),
+            Value::Str(s) => s.clone(),
+            Value::Array(items) => {
+                let inner: Vec<String> = items.iter().map(|v| match v {
+                    Value::Str(s) => format!("\"{}\"", s),
+                    Value::Void => "null".to_string(),
+                    other => other.display(),
+                }).collect();
+                format!("[{}]", inner.join(", "))
+            }
+            Value::Spice(n, unit) => format_spice(*n, unit),
+            Value::Ring(r) => r.borrow().display(),
+            Value::Extern(h) => format!("<{} #{}>", h.kind, h.id),
+            Value::Struct(s) => {
+                let map = s.borrow();
+                let parts: Vec<String> = map.iter().map(|(k, v)| {
+                    let rendered = match v {
+                        Value::Str(s) => format!("\"{}\"", s),
+                        Value::Void => "null".to_string(),
+                        other => other.display(),
+                    };
+                    format!("{}: {}", k, rendered)
+                }).collect();
+                format!("{{{}}}", parts.join(", "))
+            }
+            Value::Void => String::new(),
+            Value::Error(e) => format!("error: {}", e),
+        }
+    }
+
+    pub fn is_error(&self) -> bool {
+        matches!(self, Value::Error(_))
+    }
+
+    pub(crate) fn truthy(&self) -> bool {
+        match self {
+            Value::Bool(b) => *b,
+            Value::Number(n) => *n != 0.0,
+            Value::Spice(n, _) => *n != 0.0,
+            Value::Str(s) => !s.is_empty(),
+            Value::Array(a) => !a.is_empty(),
+            Value::Ring(r) => r.borrow().len > 0,
+            Value::Struct(s) => !s.borrow().is_empty(),
+            Value::Extern(_) => true,
+            Value::Void => false,
+            Value::Error(_) => false,
+        }
+    }
+}
+
+pub(crate) fn format_number(n: f64) -> String {
+    if n == n.trunc() && n.abs() < 1e15 {
+        format!("{}", n as i64)
+    } else {
+        let s = format!("{:.10}", n);
+        let s = s.trim_end_matches('0');
+        let s = s.trim_end_matches('.');
+        s.to_string()
+    }
+}
+
+/// names the kind of a Value for error messages and dispatch.
+pub(crate) fn type_name(v: &Value) -> &'static str {
+    match v {
+        Value::Number(_) => "number",
+        Value::Spice(_, _) => "spice",
+        Value::Bool(_) => "bool",
+        Value::Str(_) => "str",
+        Value::Array(_) => "array",
+        Value::Ring(_) => "ring",
+        Value::Struct(_) => "struct",
+        Value::Extern(_) => "extern",
+        Value::Void => "void",
+        Value::Error(_) => "error",
+    }
+}
+
+pub(crate) fn builtin_constant(name: &str) -> Option<Value> {
+    match name {
+        "pi" => Some(Value::Number(std::f64::consts::PI)),
+        _ => None,
+    }
+}
+
+pub(crate) fn values_equal(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => x == y,
+        (Value::Bool(x), Value::Bool(y)) => x == y,
+        (Value::Str(x), Value::Str(y)) => x == y,
+        _ => false,
+    }
+}
+
+/// extracts the numeric scalar from a plain Number or spice-tagged 2-tuple.
+pub(crate) fn scalar_of(v: &Value) -> f64 {
+    match v {
+        Value::Number(n) => *n,
+        Value::Array(a) if a.len() == 2 => match &a[0] {
+            Value::Number(n) => *n,
+            _ => 0.0,
+        },
+        _ => 0.0,
+    }
+}
+
+/// Value rendering with int-annotation override.
+pub fn display_value_with_type(val: &Value, type_ann: Option<&str>) -> String {
+    match (val, type_ann) {
+        (Value::Number(n), Some("int")) => format!("{}", *n as i64),
+        _ => val.display(),
+    }
+}

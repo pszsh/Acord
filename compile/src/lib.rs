@@ -211,6 +211,7 @@ fn emit_expr(expr: &Expr, hook: &dyn DecomposeHook) -> Result<String, String> {
     }
     Ok(match expr {
         Expr::Num(n) => format!("V::Num({})", fmt_num(*n)),
+        Expr::Spice(n, unit) => format!("V::Array(vec![V::Num({}), V::Str({:?}.into())])", fmt_num(*n), unit),
         Expr::Bool(b) => format!("V::Bool({})", b),
         Expr::Str(s) => format!("V::Str({:?}.into())", s),
         Expr::Ident(name) => format!("{}.clone()", ident(name)),
