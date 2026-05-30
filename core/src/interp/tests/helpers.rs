@@ -21,7 +21,7 @@ pub(super) fn eval(input: &str) -> String {
 
 pub(super) fn eval_one(input: &str) -> String {
     let mut interp = Interpreter::new();
-    match interp.eval_expr_str(input) {
+    match interp.eval(input) {
         Ok(v) => v.display(),
         Err(e) => format!("error: {}", e),
     }
@@ -33,6 +33,6 @@ pub(super) fn approx(a: f64, b: f64) -> bool {
 
 pub(super) fn solve_interp() -> Interpreter {
     let mut i = Interpreter::new();
-    i.exec_line("fn square(x) { x * x }").unwrap();
+    i.exec("fn square(x) { x * x }").unwrap();
     i
 }

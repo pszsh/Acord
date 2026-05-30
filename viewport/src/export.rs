@@ -145,7 +145,7 @@ fn main() {{
             list_bindings(&interp);
             continue;
         }}
-        match interp.exec_line(trimmed) {{
+        match interp.exec(trimmed) {{
             Ok(Some(v)) => println!("{{}}", v.display()),
             Ok(None) => {{}}
             Err(e) => eprintln!("error: {{}}", e),
@@ -159,7 +159,7 @@ fn main() {{
 fn load_block(interp: &mut Interpreter, source: &str) {{
     let body = strip_front_matter(source);
     for line in body.lines() {{
-        let _ = interp.exec_line(line);
+        let _ = interp.exec(line);
     }}
 }}
 
@@ -207,7 +207,7 @@ fn lib_rs(block_files: &[crate::sidecar::BlockFile]) -> String {
 //! Example:
 //! ```no_run
 //! let mut interp = my_note::load();
-//! let v = interp.exec_line("my_fn(1, 2, 3)").unwrap();
+//! let v = interp.exec("my_fn(1, 2, 3)").unwrap();
 //! ```
 
 use acord_core::interp::Interpreter;
@@ -223,7 +223,7 @@ pub fn load() -> Interpreter {{
 fn load_block(interp: &mut Interpreter, source: &str) {{
     let body = strip_front_matter(source);
     for line in body.lines() {{
-        let _ = interp.exec_line(line);
+        let _ = interp.exec(line);
     }}
 }}
 
@@ -328,7 +328,7 @@ Add this crate to your `Cargo.toml` as a path dependency, then:
 ```rust
 use {name}::load;
 let mut interp = load();
-let v = interp.exec_line("my_fn(1, 2, 3)").unwrap();
+let v = interp.exec("my_fn(1, 2, 3)").unwrap();
 println!("{{}}", v.unwrap().display());
 ```
 

@@ -87,30 +87,30 @@ use super::helpers::*;
     #[test]
     fn implicit_mul_number_times_ident() {
         let mut i = Interpreter::new();
-        let v = i.eval_expr_str("2pi").unwrap();
+        let v = i.eval("2pi").unwrap();
         match v { Value::Number(n) => assert!(approx(n, 2.0 * std::f64::consts::PI)), _ => panic!() }
     }
 
     #[test]
     fn implicit_mul_number_times_paren() {
         let mut i = Interpreter::new();
-        let v = i.eval_expr_str("2(3 + 4)").unwrap();
+        let v = i.eval("2(3 + 4)").unwrap();
         assert!(matches!(v, Value::Number(n) if n == 14.0));
     }
 
     #[test]
     fn implicit_mul_with_user_var() {
         let mut i = Interpreter::new();
-        i.exec_line("let n = 2").unwrap();
-        let v = i.eval_expr_str("2n").unwrap();
+        i.exec("let n = 2").unwrap();
+        let v = i.eval("2n").unwrap();
         assert!(matches!(v, Value::Number(n) if n == 4.0));
     }
 
     #[test]
     fn implicit_mul_only_fires_adjacent() {
         let mut i = Interpreter::new();
-        let v_adj = i.eval_expr_str("2pi").unwrap();
-        let v_space = i.eval_expr_str("2 pi").unwrap();
+        let v_adj = i.eval("2pi").unwrap();
+        let v_space = i.eval("2 pi").unwrap();
         match (v_adj, v_space) {
             (Value::Number(a), Value::Number(b)) => {
                 assert!(approx(a, 2.0 * std::f64::consts::PI));
@@ -123,28 +123,28 @@ use super::helpers::*;
     #[test]
     fn scientific_notation_lowercase() {
         let mut i = Interpreter::new();
-        let v = i.eval_expr_str("1e-9").unwrap();
+        let v = i.eval("1e-9").unwrap();
         match v { Value::Number(n) => assert!(approx(n, 1e-9)), _ => panic!() }
     }
 
     #[test]
     fn scientific_notation_uppercase_and_plus() {
         let mut i = Interpreter::new();
-        let v = i.eval_expr_str("2E+3").unwrap();
+        let v = i.eval("2E+3").unwrap();
         assert!(matches!(v, Value::Number(n) if n == 2000.0));
     }
 
     #[test]
     fn scientific_notation_negative_literal() {
         let mut i = Interpreter::new();
-        let v = i.eval_expr_str("-1e3").unwrap();
+        let v = i.eval("-1e3").unwrap();
         assert!(matches!(v, Value::Number(n) if n == -1000.0));
     }
 
     #[test]
     fn add_str_plus_array_stringifies() {
         let mut i = Interpreter::new();
-        let v = i.eval_expr_str(r#""Diff: " + [1, 2]"#).unwrap();
+        let v = i.eval(r#""Diff: " + [1, 2]"#).unwrap();
         match v {
             Value::Str(s) => assert_eq!(s, "Diff: [1, 2]"),
             _ => panic!("expected Str, got {:?}", v),
@@ -154,7 +154,7 @@ use super::helpers::*;
     #[test]
     fn add_array_plus_str_stringifies() {
         let mut i = Interpreter::new();
-        let v = i.eval_expr_str(r#"[1, 2] + " items""#).unwrap();
+        let v = i.eval(r#"[1, 2] + " items""#).unwrap();
         match v {
             Value::Str(s) => assert_eq!(s, "[1, 2] items"),
             _ => panic!(),
@@ -164,7 +164,7 @@ use super::helpers::*;
     #[test]
     fn add_array_plus_array_concats() {
         let mut i = Interpreter::new();
-        let v = i.eval_expr_str("[1, 2] + [3, 4]").unwrap();
+        let v = i.eval("[1, 2] + [3, 4]").unwrap();
         match v {
             Value::Array(a) => assert_eq!(a.len(), 4),
             _ => panic!(),
@@ -174,7 +174,7 @@ use super::helpers::*;
     #[test]
     fn add_array_plus_number_appends() {
         let mut i = Interpreter::new();
-        let v = i.eval_expr_str("[1, 2] + 3").unwrap();
+        let v = i.eval("[1, 2] + 3").unwrap();
         match v {
             Value::Array(a) => assert_eq!(a.len(), 3),
             _ => panic!(),
@@ -184,7 +184,7 @@ use super::helpers::*;
     #[test]
     fn add_chains_str_array_str() {
         let mut i = Interpreter::new();
-        let v = i.eval_expr_str(r#""Diff: " + [10, 20] + " + Sum: " + [30, 40]"#).unwrap();
+        let v = i.eval(r#""Diff: " + [10, 20] + " + Sum: " + [30, 40]"#).unwrap();
         match v {
             Value::Str(s) => assert_eq!(s, "Diff: [10, 20] + Sum: [30, 40]"),
             _ => panic!(),
@@ -194,7 +194,7 @@ use super::helpers::*;
     #[test]
     fn float_suffix_literal() {
         let mut i = Interpreter::new();
-        assert_eq!(i.eval_expr_str("0.1f").unwrap().display(), "0.1");
-        assert_eq!(i.eval_expr_str("1f + 2f").unwrap().display(), "3");
-        assert_eq!(i.eval_expr_str("0.5F * 4F").unwrap().display(), "2");
+        assert_eq!(i.eval("0.1f").unwrap().display(), "0.1");
+        assert_eq!(i.eval("1f + 2f").unwrap().display(), "3");
+        assert_eq!(i.eval("0.5F * 4F").unwrap().display(), "2");
     }

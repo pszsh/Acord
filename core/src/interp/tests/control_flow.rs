@@ -89,8 +89,8 @@ if (x > 10) {
     #[test]
     fn for_loop_does_not_leak_var() {
         let mut i = Interpreter::new();
-        i.exec_line("let x = [1, 2, 3]").unwrap();
-        i.exec_line("for x in 0..3 { let _ = x }").unwrap();
+        i.exec("let x = [1, 2, 3]").unwrap();
+        i.exec("for x in 0..3 { let _ = x }").unwrap();
         let after = i.get_var("x").unwrap();
         assert!(matches!(after, Value::Array(_)), "for loop leaked: x is now {:?}", after);
     }
@@ -98,10 +98,10 @@ if (x > 10) {
     #[test]
     fn for_loop_in_while_with_shadowing() {
         let mut i = Interpreter::new();
-        i.exec_line("let pos = [10, 20, 30, 40]").unwrap();
-        i.exec_line("let count = 0").unwrap();
-        i.exec_line("let iters = 0").unwrap();
-        i.exec_line("while iters < 2 {\n    for pos in 0..len(pos) {\n        count = count + 1\n    }\n    iters = iters + 1\n}").unwrap();
+        i.exec("let pos = [10, 20, 30, 40]").unwrap();
+        i.exec("let count = 0").unwrap();
+        i.exec("let iters = 0").unwrap();
+        i.exec("while iters < 2 {\n    for pos in 0..len(pos) {\n        count = count + 1\n    }\n    iters = iters + 1\n}").unwrap();
         let count = i.get_var("count").unwrap();
         assert!(matches!(count, Value::Number(n) if n == 8.0),
             "expected 8 inner iterations, got {:?}", count);
@@ -178,15 +178,15 @@ fn fib(n) {
     #[test]
     fn fn_returning_array_round_trips() {
         let mut i = Interpreter::new();
-        i.exec_line("fn dup(x) {\n    return [x, x]\n}").unwrap();
-        assert_eq!(i.eval_expr_str("dup(7)").unwrap().display(), "[7, 7]");
+        i.exec("fn dup(x) {\n    return [x, x]\n}").unwrap();
+        assert_eq!(i.eval("dup(7)").unwrap().display(), "[7, 7]");
     }
 
     #[test]
     fn let_with_params_is_regular_fn_def() {
         let mut i = Interpreter::new();
-        i.exec_line("let double(x) = x * 2").unwrap();
+        i.exec("let double(x) = x * 2").unwrap();
         assert!(i.fns.contains_key("double"));
-        let v = i.eval_expr_str("double(21)").unwrap();
+        let v = i.eval("double(21)").unwrap();
         assert!(matches!(v, Value::Number(n) if n == 42.0));
     }

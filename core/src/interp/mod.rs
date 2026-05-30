@@ -293,7 +293,7 @@ impl Interpreter {
         Ok(Value::Array(out_rows))
     }
 
-    pub fn exec_line(&mut self, line: &str) -> Result<Option<Value>, String> {
+    pub fn exec(&mut self, line: &str) -> Result<Option<Value>, String> {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             return Ok(None);
@@ -326,7 +326,7 @@ impl Interpreter {
         self.eval_expr(&f.ast, 0)
     }
 
-    pub fn eval_expr_str(&mut self, expr: &str) -> Result<Value, String> {
+    pub fn eval(&mut self, expr: &str) -> Result<Value, String> {
         let trimmed = expr.trim();
         if trimmed.is_empty() {
             return Err("empty expression".into());
@@ -430,7 +430,7 @@ pub fn interpret_document_with(interp: &mut Interpreter, lines: &[(usize, &str, 
                 let block_text = block_acc.join("\n");
                 block_acc.clear();
                 brace_depth = 0;
-                match interp.exec_line(&block_text) {
+                match interp.exec(&block_text) {
                     Ok(_) => {}
                     Err(e) => {
                         results.push(InterpResult { line: idx, value: Some(Value::Error(e)), format: EvalFormat::Inline });
@@ -451,7 +451,7 @@ pub fn interpret_document_with(interp: &mut Interpreter, lines: &[(usize, &str, 
                 results.push(InterpResult { line: idx, value: Some(Value::Error("empty expression".into())), format });
                 continue;
             }
-            match interp.eval_expr_str(expr) {
+            match interp.eval(expr) {
                 Ok(val) => results.push(InterpResult { line: idx, value: Some(val), format }),
                 Err(e) => results.push(InterpResult { line: idx, value: Some(Value::Error(e)), format }),
             }
@@ -467,7 +467,7 @@ pub fn interpret_document_with(interp: &mut Interpreter, lines: &[(usize, &str, 
                     let block_text = block_acc.join("\n");
                     block_acc.clear();
                     brace_depth = 0;
-                    if let Err(e) = interp.exec_line(&block_text) {
+                    if let Err(e) = interp.exec(&block_text) {
                         results.push(InterpResult { line: idx, value: Some(Value::Error(e)), format: EvalFormat::Inline });
                     }
                 }
@@ -475,7 +475,7 @@ pub fn interpret_document_with(interp: &mut Interpreter, lines: &[(usize, &str, 
                 block_acc.push(trimmed.to_string());
                 brace_depth = opens - closes;
             } else {
-                if let Err(e) = interp.exec_line(trimmed) {
+                if let Err(e) = interp.exec(trimmed) {
                     results.push(InterpResult { line: idx, value: Some(Value::Error(e)), format: EvalFormat::Inline });
                 }
             }

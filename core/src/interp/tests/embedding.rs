@@ -8,7 +8,7 @@ use super::helpers::*;
         let mut i = Interpreter::new();
         let h = Value::Extern(ExternHandle { kind: "toroid".into(), id: 42 });
         i.set_var("t", h);
-        let back = i.eval_expr_str("t").unwrap();
+        let back = i.eval("t").unwrap();
         match back {
             Value::Extern(h) => {
                 assert_eq!(h.kind, "toroid");
@@ -33,7 +33,7 @@ use super::helpers::*;
             }
         });
         i.set_var("t1", Value::Extern(ExternHandle { kind: "node".into(), id: 7 }));
-        let r = i.eval_expr_str("scene_update(t1)").unwrap();
+        let r = i.eval("scene_update(t1)").unwrap();
         assert_eq!(r.display(), "updated node#7");
         assert_eq!(calls.get(), 1);
     }
@@ -42,7 +42,7 @@ use super::helpers::*;
     fn custom_builtin_overrides_hardcoded() {
         let mut i = Interpreter::new();
         i.register_builtin("sin", |_interp, _args| Ok(Value::Number(42.0)));
-        assert_eq!(i.eval_expr_str("sin(0)").unwrap().display(), "42");
+        assert_eq!(i.eval("sin(0)").unwrap().display(), "42");
     }
 
     #[test]
@@ -50,14 +50,14 @@ use super::helpers::*;
         let mut i = Interpreter::new();
         i.register_builtin("sin", |_interp, _args| Ok(Value::Number(42.0)));
         i.unregister_builtin("sin");
-        let r = i.eval_expr_str("sin(0)").unwrap();
+        let r = i.eval("sin(0)").unwrap();
         assert!(matches!(r, Value::Number(n) if n.abs() < 1e-9));
     }
 
     #[test]
     fn call_invokes_user_fn_by_name_with_values() {
         let mut i = Interpreter::new();
-        i.exec_line("fn add(a, b) {\n    return a + b\n}").unwrap();
+        i.exec("fn add(a, b) {\n    return a + b\n}").unwrap();
         let r = i.call("add", &[Value::Number(3.0), Value::Number(4.0)]).unwrap();
         assert_eq!(r.display(), "7");
     }
@@ -65,7 +65,7 @@ use super::helpers::*;
     #[test]
     fn call_passes_extern_through_user_fn() {
         let mut i = Interpreter::new();
-        i.exec_line("fn pass(x) {\n    return x\n}").unwrap();
+        i.exec("fn pass(x) {\n    return x\n}").unwrap();
         let h = Value::Extern(ExternHandle { kind: "anchor".into(), id: 9 });
         let r = i.call("pass", &[h]).unwrap();
         match r {
@@ -89,7 +89,7 @@ use super::helpers::*;
                 Err("emit(extern)".into())
             }
         });
-        i.exec_line("fn step(handle) {\n    emit(handle)\n    return handle\n}").unwrap();
+        i.exec("fn step(handle) {\n    emit(handle)\n    return handle\n}").unwrap();
         for id in 0..3u64 {
             let h = Value::Extern(ExternHandle { kind: "node".into(), id });
             i.call("step", &[h]).unwrap();

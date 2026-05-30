@@ -32,7 +32,6 @@ impl Interpreter {
             return self.call_solved_fn(name, args, depth);
         }
 
-        // hooks override hardcoded builtins.
         let hooks_snapshot: Vec<Rc<dyn InterpreterHook>> = self.hooks.hooks.clone();
         for hook in &hooks_snapshot {
             if let Some(result) = hook.try_call(self, name, args, depth) {

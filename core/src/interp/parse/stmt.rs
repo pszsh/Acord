@@ -6,7 +6,6 @@ use super::Parser;
 impl Parser {
     pub fn parse_stmt(&mut self) -> Result<Stmt, String> {
         self.skip_newlines();
-        // hooks claim statement shapes first.
         for hook_idx in 0..self.hooks.len() {
             let hook = self.hooks[hook_idx].clone();
             let saved = self.pos;
@@ -326,8 +325,7 @@ impl Parser {
                     Token::Ident(m) => methods.push(m),
                     other => return Err(format!("expected method name in trait, got {:?}", other)),
                 }
-                // skip signature: consume until newline or {
-                while !matches!(self.peek(), Token::Newline | Token::LBrace | Token::Eof) {
+                while !matches!(self.peek(), Token::Newline | Token::LBrace | Token::RBrace | Token::Eof) {
                     self.advance();
                 }
                 // skip body if present

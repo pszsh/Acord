@@ -60,7 +60,7 @@ impl InterpreterHook for OrderedHook {
 fn hook_try_call_dispatches_before_undefined() {
     let mut i = Interpreter::new();
     i.register_hook(Rc::new(DoubleHook)).unwrap();
-    let v = i.eval_expr_str("double(21)").unwrap();
+    let v = i.eval("double(21)").unwrap();
     assert!(matches!(v, Value::Number(n) if n == 42.0));
 }
 
@@ -68,7 +68,7 @@ fn hook_try_call_dispatches_before_undefined() {
 fn hook_try_call_overrides_hardcoded_builtin() {
     let mut i = Interpreter::new();
     i.register_hook(Rc::new(SinOverrideHook)).unwrap();
-    let v = i.eval_expr_str("sin(0)").unwrap();
+    let v = i.eval("sin(0)").unwrap();
     assert!(matches!(v, Value::Str(ref s) if s == "intercepted"));
 }
 
@@ -76,7 +76,7 @@ fn hook_try_call_overrides_hardcoded_builtin() {
 fn rewrite_tokens_swaps_identifiers_before_parse() {
     let mut i = Interpreter::new();
     i.register_hook(Rc::new(TokenSwapHook)).unwrap();
-    let v = i.eval_expr_str("alpha").unwrap();
+    let v = i.eval("alpha").unwrap();
     assert!(matches!(v, Value::Number(n) if (n - std::f64::consts::PI).abs() < 1e-12));
 }
 
@@ -85,7 +85,7 @@ fn hooks_introspection_lists_registered_hooks() {
     let mut i = Interpreter::new();
     i.register_hook(Rc::new(DoubleHook)).unwrap();
     i.register_hook(Rc::new(SinOverrideHook)).unwrap();
-    let v = i.eval_expr_str("hooks()").unwrap();
+    let v = i.eval("hooks()").unwrap();
     let arr = match v { Value::Array(a) => a, _ => panic!("expected array") };
     assert_eq!(arr.len(), 2);
 }

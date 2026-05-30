@@ -22,4 +22,5 @@ mod structs;
 mod impl_trait;
 mod embedding;
 mod hooks;
+mod loader;
 mod module_paths;

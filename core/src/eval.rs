@@ -100,7 +100,7 @@ fn value_to_tree_json(val: &interp::Value) -> String {
 
 pub fn evaluate_line(text: &str) -> Result<String, String> {
     let mut interp = interp::Interpreter::new();
-    match interp.eval_expr_str(text) {
+    match interp.eval(text) {
         Ok(v) => Ok(v.display()),
         Err(_) => {
             // cord-expr/cord-trig fallback path

@@ -158,12 +158,11 @@ impl Parser {
                 self.advance();
                 if let Token::Ident(method) = self.advance() {
                     let args = self.parse_arg_list()?;
-                    return Ok(Expr::StaticCall(type_name, method, args));
+                    expr = Expr::StaticCall(type_name, method, args);
                 } else {
                     return Err("expected method name after '::'".into());
                 }
-            }
-            if self.peek() == &Token::LParen {
+            } else if self.peek() == &Token::LParen {
                 self.advance();
                 let mut args = Vec::new();
                 if self.peek() != &Token::RParen {

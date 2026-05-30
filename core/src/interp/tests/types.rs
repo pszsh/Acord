@@ -120,7 +120,7 @@ use super::helpers::*;
     #[test]
     fn let_with_array_type_annotation() {
         let mut i = Interpreter::new();
-        i.exec_line("let pos: arr = [1, 2, 3, 4]").unwrap();
+        i.exec("let pos: arr = [1, 2, 3, 4]").unwrap();
         let v = i.get_var("pos").unwrap();
         assert!(matches!(v, Value::Array(_)));
     }
@@ -129,7 +129,7 @@ use super::helpers::*;
     fn let_array_type_aliases() {
         for ty in ["arr", "array", "vec", "list"] {
             let mut i = Interpreter::new();
-            i.exec_line(&format!("let x: {} = [1, 2]", ty)).unwrap();
+            i.exec(&format!("let x: {} = [1, 2]", ty)).unwrap();
             assert!(matches!(i.get_var("x").unwrap(), Value::Array(_)),
                 "alias {} failed", ty);
         }
@@ -138,8 +138,8 @@ use super::helpers::*;
     #[test]
     fn fn_return_type_arr_accepts_array() {
         let mut i = Interpreter::new();
-        i.exec_line("fn which(degree) -> arr {\n    return [0, 0]\n}").unwrap();
-        let v = i.eval_expr_str("which(5)").unwrap();
+        i.exec("fn which(degree) -> arr {\n    return [0, 0]\n}").unwrap();
+        let v = i.eval("which(5)").unwrap();
         match v {
             Value::Array(a) => assert_eq!(a.len(), 2),
             other => panic!("expected array, got {:?}", other),
@@ -150,8 +150,8 @@ use super::helpers::*;
     fn fn_return_type_array_aliases() {
         let mut i = Interpreter::new();
         for ty in ["arr", "array", "vec", "list"] {
-            i.exec_line(&format!("fn f_{}() -> {} {{ return [1, 2, 3] }}", ty, ty)).unwrap();
-            let v = i.eval_expr_str(&format!("f_{}()", ty)).unwrap();
+            i.exec(&format!("fn f_{}() -> {} {{ return [1, 2, 3] }}", ty, ty)).unwrap();
+            let v = i.eval(&format!("f_{}()", ty)).unwrap();
             assert!(matches!(v, Value::Array(_)), "{} return type rejected", ty);
         }
     }
@@ -159,47 +159,47 @@ use super::helpers::*;
     #[test]
     fn fn_return_type_null_accepts_void() {
         let mut i = Interpreter::new();
-        i.exec_line("fn noop() -> null { }").unwrap();
-        let v = i.eval_expr_str("noop()").unwrap();
+        i.exec("fn noop() -> null { }").unwrap();
+        let v = i.eval("noop()").unwrap();
         assert!(matches!(v, Value::Void));
     }
 
     #[test]
     fn fn_return_type_struct_accepts_struct() {
         let mut i = Interpreter::new();
-        i.exec_line("fn make() -> struct {\n    return {x: 1, y: 2}\n}").unwrap();
-        let v = i.eval_expr_str("make()").unwrap();
+        i.exec("fn make() -> struct {\n    return {x: 1, y: 2}\n}").unwrap();
+        let v = i.eval("make()").unwrap();
         assert!(matches!(v, Value::Struct(_)));
     }
 
     #[test]
     fn fn_param_type_wraps_arg_on_entry() {
         let mut i = Interpreter::new();
-        i.exec_line("fn f(c: F) { return c }").unwrap();
-        let v = i.eval_expr_str("f(5)").unwrap();
+        i.exec("fn f(c: F) { return c }").unwrap();
+        let v = i.eval("f(5)").unwrap();
         assert_eq!(v.display(), "5F");
     }
 
     #[test]
     fn fn_return_type_overrides_algebra() {
         let mut i = Interpreter::new();
-        i.exec_line("use spice").unwrap();
-        i.exec_line("fn ry(c: F, l: H) -> ohm { return l * c }").unwrap();
-        let v = i.eval_expr_str("ry(2, 3)").unwrap();
+        i.exec("use spice").unwrap();
+        i.exec("fn ry(c: F, l: H) -> ohm { return l * c }").unwrap();
+        let v = i.eval("ry(2, 3)").unwrap();
         assert_eq!(v.display(), "6ohm");
     }
 
     #[test]
     fn fn_return_type_tags_raw_result() {
         let mut i = Interpreter::new();
-        i.exec_line("fn square(x) -> V { x * x }").unwrap();
-        let v = i.eval_expr_str("square(4)").unwrap();
+        i.exec("fn square(x) -> V { x * x }").unwrap();
+        let v = i.eval("square(4)").unwrap();
         assert_eq!(v.display(), "16V");
     }
 
     #[test]
     fn float_annotation_accepts_decimal() {
         let mut i = Interpreter::new();
-        i.exec_line("let x: float = 0.25f").unwrap();
-        assert_eq!(i.eval_expr_str("x").unwrap().display(), "0.25");
+        i.exec("let x: float = 0.25f").unwrap();
+        assert_eq!(i.eval("x").unwrap().display(), "0.25");
     }

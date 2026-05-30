@@ -6,7 +6,7 @@ use super::helpers::*;
     #[test]
     fn solve_macro_parses_comma() {
         let mut i = solve_interp();
-        i.exec_line("let invsq = solve!(x, square)").unwrap();
+        i.exec("let invsq = solve!(x, square)").unwrap();
         assert!(i.solved_fns.contains_key("invsq"));
         let def = &i.solved_fns["invsq"];
         assert_eq!(def.source_fn, "square");
@@ -17,7 +17,7 @@ use super::helpers::*;
     #[test]
     fn solve_macro_parses_from() {
         let mut i = solve_interp();
-        i.exec_line("let invsq = solve!(x from square)").unwrap();
+        i.exec("let invsq = solve!(x from square)").unwrap();
         let def = &i.solved_fns["invsq"];
         assert_eq!(def.source_fn, "square");
         assert_eq!(def.solve_param_idx, 0);
@@ -26,21 +26,21 @@ use super::helpers::*;
     #[test]
     fn solve_macro_unknown_source_errors() {
         let mut i = Interpreter::new();
-        let err = i.exec_line("let bad = solve!(x, nonexistent)").unwrap_err();
+        let err = i.exec("let bad = solve!(x, nonexistent)").unwrap_err();
         assert!(err.contains("not defined"), "error was: {}", err);
     }
 
     #[test]
     fn solve_macro_unknown_var_errors() {
         let mut i = solve_interp();
-        let err = i.exec_line("let bad = solve!(y, square)").unwrap_err();
+        let err = i.exec("let bad = solve!(y, square)").unwrap_err();
         assert!(err.contains("not a parameter"), "error was: {}", err);
     }
 
     #[test]
     fn math_form_parses() {
         let mut i = solve_interp();
-        i.exec_line("let invsq(out) = x where square(x) = out").unwrap();
+        i.exec("let invsq(out) = x where square(x) = out").unwrap();
         let def = &i.solved_fns["invsq"];
         assert_eq!(def.source_fn, "square");
         assert_eq!(def.solve_param_idx, 0);
@@ -50,24 +50,24 @@ use super::helpers::*;
     #[test]
     fn math_form_result_not_first_errors() {
         let mut i = solve_interp();
-        let err = i.exec_line("let bad(x) = x where square(x) = out").unwrap_err();
+        let err = i.exec("let bad(x) = x where square(x) = out").unwrap_err();
         assert!(err.contains("first parameter"), "error was: {}", err);
     }
 
     #[test]
     fn math_form_mismatched_params_errors() {
         let mut i = Interpreter::new();
-        i.exec_line("fn f(a, b) { a + b }").unwrap();
-        let err = i.exec_line("let bad(out, c) = a where f(a, b) = out").unwrap_err();
+        i.exec("fn f(a, b) { a + b }").unwrap();
+        let err = i.exec("let bad(out, c) = a where f(a, b) = out").unwrap_err();
         assert!(err.contains("parameters"), "error was: {}", err);
     }
 
     #[test]
     fn lc_tank_inversion() {
         let mut i = Interpreter::new();
-        i.exec_line("fn f0(l, c) { 1 / (2 * pi * sqrt(l * c)) }").unwrap();
-        i.exec_line("let lfreq = solve!(l, f0)").unwrap();
-        let v = i.eval_expr_str("lfreq(1000000, 1 / 1000000000)").unwrap();
+        i.exec("fn f0(l, c) { 1 / (2 * pi * sqrt(l * c)) }").unwrap();
+        i.exec("let lfreq = solve!(l, f0)").unwrap();
+        let v = i.eval("lfreq(1000000, 1 / 1000000000)").unwrap();
         let got = match v { Value::Number(n) => n, _ => panic!("not a number") };
         let pi = std::f64::consts::PI;
         let f = 1_000_000.0f64;
@@ -79,11 +79,11 @@ use super::helpers::*;
     #[test]
     fn math_form_and_macro_agree() {
         let mut i = Interpreter::new();
-        i.exec_line("fn f0(l, c) { 1 / (2 * pi * sqrt(l * c)) }").unwrap();
-        i.exec_line("let a = solve!(l, f0)").unwrap();
-        i.exec_line("let b(freq, c) = l where f0(l, c) = freq").unwrap();
-        let av = i.eval_expr_str("a(1000000, 1 / 1000000000)").unwrap();
-        let bv = i.eval_expr_str("b(1000000, 1 / 1000000000)").unwrap();
+        i.exec("fn f0(l, c) { 1 / (2 * pi * sqrt(l * c)) }").unwrap();
+        i.exec("let a = solve!(l, f0)").unwrap();
+        i.exec("let b(freq, c) = l where f0(l, c) = freq").unwrap();
+        let av = i.eval("a(1000000, 1 / 1000000000)").unwrap();
+        let bv = i.eval("b(1000000, 1 / 1000000000)").unwrap();
         let (an, bn) = match (av, bv) {
             (Value::Number(a), Value::Number(b)) => (a, b),
             _ => panic!("not numbers"),
@@ -94,9 +94,9 @@ use super::helpers::*;
     #[test]
     fn non_convergent_errors() {
         let mut i = Interpreter::new();
-        i.exec_line("fn flat(x) { 42 }").unwrap();
-        i.exec_line("let inv = solve!(x, flat)").unwrap();
-        let err = i.eval_expr_str("inv(10)").unwrap_err();
+        i.exec("fn flat(x) { 42 }").unwrap();
+        i.exec("let inv = solve!(x, flat)").unwrap();
+        let err = i.eval("inv(10)").unwrap_err();
         assert!(
             err.contains("flat derivative") || err.contains("did not converge"),
             "unexpected error: {}", err
@@ -106,17 +106,17 @@ use super::helpers::*;
     #[test]
     fn solve_macro_outside_let_errors() {
         let mut i = solve_interp();
-        let err = i.eval_expr_str("solve!(x, square)").unwrap_err();
+        let err = i.eval("solve!(x, square)").unwrap_err();
         assert!(err.contains("right-hand side"), "error was: {}", err);
     }
 
     #[test]
     fn solve_through_typed_source_fn() {
         let mut i = Interpreter::new();
-        i.exec_line("use spice").unwrap();
-        i.exec_line("fn f0(l: H, c: F) -> Hz {\n    return 1 / ((2 * pi) * (sqrt(l * c)))\n}").unwrap();
-        i.exec_line("let L_solved = solve!(l, f0)").unwrap();
-        let v = i.eval_expr_str("L_solved(2600, 1nF)").unwrap();
+        i.exec("use spice").unwrap();
+        i.exec("fn f0(l: H, c: F) -> Hz {\n    return 1 / ((2 * pi) * (sqrt(l * c)))\n}").unwrap();
+        i.exec("let L_solved = solve!(l, f0)").unwrap();
+        let v = i.eval("L_solved(2600, 1nF)").unwrap();
         let n = match v {
             Value::Number(n) => n,
             Value::Array(ref a) if a.len() == 2 => match &a[0] {

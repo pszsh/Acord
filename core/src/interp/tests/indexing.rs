@@ -33,7 +33,7 @@ use super::helpers::*;
     #[test]
     fn array_slot_assignment() {
         let mut i = Interpreter::new();
-        i.exec_line("let arr = [1, 2, 3]").unwrap();
-        i.exec_line("arr[1] = 42").unwrap();
-        assert_eq!(i.eval_expr_str("arr").unwrap().display(), "[1, 42, 3]");
+        i.exec("let arr = [1, 2, 3]").unwrap();
+        i.exec("arr[1] = 42").unwrap();
+        assert_eq!(i.eval("arr").unwrap().display(), "[1, 42, 3]");
     }

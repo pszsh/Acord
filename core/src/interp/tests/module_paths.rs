@@ -117,7 +117,7 @@ fn module_paths_builtin_returns_struct_array() {
     let mut i = Interpreter::new();
     i.add_module_path("spice", "/opt/spice");
     i.add_module_path("ring", "/opt/ring");
-    let v = i.eval_expr_str("module_paths()").unwrap();
+    let v = i.eval("module_paths()").unwrap();
     let arr = match v { Value::Array(a) => a, _ => panic!("expected array") };
     assert_eq!(arr.len(), 2);
 }
@@ -127,7 +127,7 @@ fn module_subpaths_builtin_returns_struct_array() {
     let mut i = Interpreter::new();
     i.add_module_path("work", "/home/x/work");
     i.add_module_subpath("work", "calc", "/elsewhere/calc");
-    let v = i.eval_expr_str("module_subpaths()").unwrap();
+    let v = i.eval("module_subpaths()").unwrap();
     let arr = match v { Value::Array(a) => a, _ => panic!("expected array") };
     assert_eq!(arr.len(), 1);
 }

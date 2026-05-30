@@ -154,7 +154,20 @@ impl Interpreter {
                 self.return_slot = Some(val);
                 Err("\x00return".to_string())
             }
-            Stmt::Use(_, _) => {
+            Stmt::Use(module, item) => {
+                if let Some(name) = item.as_deref().filter(|s| *s != "*") {
+                    let has_sub = self.module_paths.borrow().has_sub(module, name);
+                    if has_sub {
+                        let sub = [module.as_str(), name];
+                        self.load_module(&sub, None)?;
+                        return Ok(Value::Void);
+                    }
+                }
+                let top = [module.as_str()];
+                if self.resolve_module_path(&top).is_some() {
+                    let filter = item.as_deref().filter(|s| *s != "*");
+                    self.load_module(&top, filter)?;
+                }
                 Ok(Value::Void)
             }
             Stmt::CellAssign { block, table, cell, value } => {

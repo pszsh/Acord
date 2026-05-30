@@ -42,7 +42,7 @@ use super::helpers::*;
     fn cell_address_case_insensitive_parse() {
         let mut i = Interpreter::new();
         i.register_table("budget", vec![vec!["7".into()]]);
-        let v = i.eval_expr_str("@BUDGET:a1").unwrap();
+        let v = i.eval("@BUDGET:a1").unwrap();
         assert!(matches!(v, Value::Number(n) if n == 7.0));
     }
 
@@ -53,9 +53,9 @@ use super::helpers::*;
             vec!["10".into(), "20".into()],
             vec!["30".into(), "40".into()],
         ]);
-        let v = i.eval_expr_str("@Budget:A1").unwrap();
+        let v = i.eval("@Budget:A1").unwrap();
         assert!(matches!(v, Value::Number(n) if n == 10.0));
-        let v = i.eval_expr_str("@Budget:B2").unwrap();
+        let v = i.eval("@Budget:B2").unwrap();
         assert!(matches!(v, Value::Number(n) if n == 40.0));
     }
 
@@ -63,7 +63,7 @@ use super::helpers::*;
     fn read_cell_str() {
         let mut i = Interpreter::new();
         i.register_table("t", vec![vec!["hello".into(), "world".into()]]);
-        let v = i.eval_expr_str("@t:A1").unwrap();
+        let v = i.eval("@t:A1").unwrap();
         assert!(matches!(v, Value::Str(ref s) if s == "hello"));
     }
 
@@ -71,28 +71,28 @@ use super::helpers::*;
     fn cell_arithmetic() {
         let mut i = Interpreter::new();
         i.register_table("b", vec![vec!["10".into(), "20".into()]]);
-        let v = i.eval_expr_str("@b:A1 + @b:B1").unwrap();
+        let v = i.eval("@b:A1 + @b:B1").unwrap();
         assert!(matches!(v, Value::Number(n) if n == 30.0));
     }
 
     #[test]
     fn cell_ref_unknown_table_errors() {
         let mut i = Interpreter::new();
-        assert!(i.eval_expr_str("@Nope:A1").is_err());
+        assert!(i.eval("@Nope:A1").is_err());
     }
 
     #[test]
     fn cell_ref_out_of_bounds_errors() {
         let mut i = Interpreter::new();
         i.register_table("t", vec![vec!["1".into()]]);
-        assert!(i.eval_expr_str("@t:Z99").is_err());
+        assert!(i.eval("@t:Z99").is_err());
     }
 
     #[test]
     fn whole_table_snapshot() {
         let mut i = Interpreter::new();
         i.register_table("b", vec![vec!["1".into(), "2".into()], vec!["3".into(), "4".into()]]);
-        let v = i.eval_expr_str("@b").unwrap();
+        let v = i.eval("@b").unwrap();
         let outer = match v { Value::Array(a) => a, _ => panic!("not array") };
         assert_eq!(outer.len(), 2);
         let first = match &outer[0] { Value::Array(a) => a, _ => panic!("not array") };
@@ -104,7 +104,7 @@ use super::helpers::*;
     fn cross_block_qualified_ref() {
         let mut i = Interpreter::new();
         i.register_table("second::local", vec![vec!["7".into()]]);
-        let v = i.eval_expr_str("@second::local:A1").unwrap();
+        let v = i.eval("@second::local:A1").unwrap();
         assert!(matches!(v, Value::Number(n) if n == 7.0));
     }
 
@@ -113,7 +113,7 @@ use super::helpers::*;
         let mut i = Interpreter::new();
         i.register_table("second::local", vec![vec!["7".into()]]);
         i.set_current_block(Some("second"));
-        let v = i.eval_expr_str("@local:A1").unwrap();
+        let v = i.eval("@local:A1").unwrap();
         assert!(matches!(v, Value::Number(n) if n == 7.0));
     }
 
@@ -135,7 +135,7 @@ use super::helpers::*;
             vec!["4".into(), "5".into(), "6".into()],
             vec!["7".into(), "8".into(), "9".into()],
         ]);
-        let v = i.eval_expr_str("@b:A1:B2").unwrap();
+        let v = i.eval("@b:A1:B2").unwrap();
         let outer = match v { Value::Array(a) => a, _ => panic!() };
         assert_eq!(outer.len(), 2);
         let row0 = match &outer[0] { Value::Array(a) => a, _ => panic!() };
@@ -153,7 +153,7 @@ use super::helpers::*;
             vec!["1".into(), "2".into()],
             vec!["3".into(), "4".into()],
         ]);
-        let v = i.eval_expr_str("@b[A1:B2]").unwrap();
+        let v = i.eval("@b[A1:B2]").unwrap();
         let outer = match v { Value::Array(a) => a, _ => panic!() };
         assert_eq!(outer.len(), 2);
     }
@@ -162,8 +162,8 @@ use super::helpers::*;
     fn cell_assign_mutates_table() {
         let mut i = Interpreter::new();
         i.register_table("b", vec![vec!["0".into(), "0".into()]]);
-        i.exec_line("@b:A1 = 42").unwrap();
-        let v = i.eval_expr_str("@b:A1").unwrap();
+        i.exec("@b:A1 = 42").unwrap();
+        let v = i.eval("@b:A1").unwrap();
         assert!(matches!(v, Value::Number(n) if n == 42.0));
     }
 
@@ -171,7 +171,7 @@ use super::helpers::*;
     fn cell_assign_logs_write() {
         let mut i = Interpreter::new();
         i.register_table("b", vec![vec!["0".into()]]);
-        i.exec_line("@b:A1 = 99").unwrap();
+        i.exec("@b:A1 = 99").unwrap();
         let writes = i.drain_table_writes();
         assert_eq!(writes.len(), 1);
         assert_eq!(writes[0].table_key, "b");
@@ -183,7 +183,7 @@ use super::helpers::*;
     fn cell_assign_drain_is_idempotent() {
         let mut i = Interpreter::new();
         i.register_table("b", vec![vec!["0".into()]]);
-        i.exec_line("@b:A1 = 1").unwrap();
+        i.exec("@b:A1 = 1").unwrap();
         let first = i.drain_table_writes();
         assert_eq!(first.len(), 1);
         let second = i.drain_table_writes();
@@ -194,12 +194,12 @@ use super::helpers::*;
     fn cell_assign_rejects_whole_table_target() {
         let mut i = Interpreter::new();
         i.register_table("b", vec![vec!["0".into()]]);
-        assert!(i.exec_line("@b = 1").is_err());
+        assert!(i.exec("@b = 1").is_err());
     }
 
     #[test]
     fn cell_assign_rejects_range_target() {
         let mut i = Interpreter::new();
         i.register_table("b", vec![vec!["0".into(), "0".into()]]);
-        assert!(i.exec_line("@b:A1:B1 = 1").is_err());
+        assert!(i.exec("@b:A1:B1 = 1").is_err());
     }

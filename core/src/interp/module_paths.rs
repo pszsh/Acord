@@ -45,6 +45,10 @@ impl ModuleRegistry {
         Some(root)
     }
 
+    pub fn has_sub(&self, parent: &str, name: &str) -> bool {
+        self.sub.contains_key(&(parent.to_string(), name.to_string()))
+    }
+
     pub fn list_top(&self) -> Vec<(String, PathBuf)> {
         let mut out: Vec<(String, PathBuf)> = self.top.iter()
             .map(|(k, v)| (k.clone(), v.clone())).collect();

@@ -14,36 +14,36 @@ use super::helpers::*;
     #[test]
     fn round_with_digits() {
         let mut i = Interpreter::new();
-        let v = i.eval_expr_str("round(3.14159, 2)").unwrap();
+        let v = i.eval("round(3.14159, 2)").unwrap();
         match v { Value::Number(n) => assert!(approx(n, 3.14)), _ => panic!() }
-        let v = i.eval_expr_str("round(3.14159, 4)").unwrap();
+        let v = i.eval("round(3.14159, 4)").unwrap();
         match v { Value::Number(n) => assert!(approx(n, 3.1416)), _ => panic!() }
-        let v = i.eval_expr_str("round(3.7)").unwrap();
+        let v = i.eval("round(3.7)").unwrap();
         assert!(matches!(v, Value::Number(n) if n == 4.0));
     }
 
     #[test]
     fn ceil_with_digits() {
         let mut i = Interpreter::new();
-        let v = i.eval_expr_str("ceil(1.234, 1)").unwrap();
+        let v = i.eval("ceil(1.234, 1)").unwrap();
         match v { Value::Number(n) => assert!(approx(n, 1.3)), _ => panic!() }
-        let v = i.eval_expr_str("ceil(1.01)").unwrap();
+        let v = i.eval("ceil(1.01)").unwrap();
         assert!(matches!(v, Value::Number(n) if n == 2.0));
     }
 
     #[test]
     fn floor_with_digits() {
         let mut i = Interpreter::new();
-        let v = i.eval_expr_str("floor(1.999, 2)").unwrap();
+        let v = i.eval("floor(1.999, 2)").unwrap();
         match v { Value::Number(n) => assert!(approx(n, 1.99)), _ => panic!() }
-        let v = i.eval_expr_str("floor(1.9)").unwrap();
+        let v = i.eval("floor(1.9)").unwrap();
         assert!(matches!(v, Value::Number(n) if n == 1.0));
     }
 
     #[test]
     fn round_digits_must_be_integer() {
         let mut i = Interpreter::new();
-        assert!(i.eval_expr_str("round(3.14, 1.5)").is_err());
+        assert!(i.eval("round(3.14, 1.5)").is_err());
     }
 
     #[test]
