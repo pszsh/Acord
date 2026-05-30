@@ -154,19 +154,36 @@ impl Interpreter {
                 self.return_slot = Some(val);
                 Err("\x00return".to_string())
             }
-            Stmt::Use(module, item) => {
-                if let Some(name) = item.as_deref().filter(|s| *s != "*") {
-                    let has_sub = self.module_paths.borrow().has_sub(module, name);
+            Stmt::Use(segments, wildcard) => {
+                if segments.is_empty() {
+                    return Ok(Value::Void);
+                }
+                let segs: Vec<&str> = segments.iter().map(|s| s.as_str()).collect();
+                if *wildcard {
+                    if self.resolve_module_path(&segs).is_some() {
+                        self.load_module(&segs, None)?;
+                    }
+                    return Ok(Value::Void);
+                }
+                if segments.len() >= 2 {
+                    let (parent, last) = segs.split_at(segs.len() - 1);
+                    let last = last[0];
+                    let has_sub = parent.len() == 1
+                        && self.module_paths.borrow().has_sub(parent[0], last);
                     if has_sub {
-                        let sub = [module.as_str(), name];
-                        self.load_module(&sub, None)?;
+                        self.load_module(&segs, None)?;
                         return Ok(Value::Void);
                     }
+                    if self.try_load_submodule(&segs)? {
+                        return Ok(Value::Void);
+                    }
+                    if self.resolve_module_path(parent).is_some() {
+                        self.load_module(parent, Some(last))?;
+                    }
+                    return Ok(Value::Void);
                 }
-                let top = [module.as_str()];
-                if self.resolve_module_path(&top).is_some() {
-                    let filter = item.as_deref().filter(|s| *s != "*");
-                    self.load_module(&top, filter)?;
+                if self.resolve_module_path(&segs).is_some() {
+                    self.load_module(&segs, None)?;
                 }
                 Ok(Value::Void)
             }

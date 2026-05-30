@@ -18,8 +18,14 @@ pub struct ModuleExports {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct UseDecl {
-    pub module: String,
-    pub item: Option<String>,
+    pub segments: Vec<String>,
+    pub wildcard: bool,
+}
+
+impl UseDecl {
+    pub fn root(&self) -> &str {
+        self.segments.first().map(|s| s.as_str()).unwrap_or("")
+    }
 }
 
 impl Interpreter {
@@ -89,8 +95,8 @@ pub fn extract_use_declarations(text: &str) -> Vec<UseDecl> {
         }
         let Ok(tokens) = tokenize(trimmed, false) else { continue };
         let mut parser = Parser::new(tokens);
-        if let Ok(Stmt::Use(module, item)) = parser.parse_use() {
-            decls.push(UseDecl { module, item });
+        if let Ok(Stmt::Use(segments, wildcard)) = parser.parse_use() {
+            decls.push(UseDecl { segments, wildcard });
         }
     }
     decls
@@ -113,6 +119,20 @@ impl Interpreter {
             }
         }
         Ok(())
+    }
+
+    pub fn try_load_submodule(&mut self, segments: &[&str]) -> Result<bool, String> {
+        let path = match self.resolve_module_path(segments) {
+            Some(p) => p,
+            None => return Ok(false),
+        };
+        let source = match read_module_source(&path) {
+            Ok(s) => s,
+            Err(_) => return Ok(false),
+        };
+        let exports = self.exec_in_subinterp(&source)?;
+        self.import_all(&exports);
+        Ok(true)
     }
 
     fn exec_in_subinterp(&self, source: &str) -> Result<ModuleExports, String> {

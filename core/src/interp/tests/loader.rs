@@ -97,6 +97,41 @@ fn use_wildcard_imports_everything() {
 }
 
 #[test]
+fn use_module_colon_submodule_loads_sibling_cord_file() {
+    let dir = tmp_dir("sibling");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("primitives.cord"), "let standard_outer = 9.8\nfn make_toroid() { 42 }").unwrap();
+    fs::write(dir.join("coils.cord"), "let standard_turns = 100").unwrap();
+
+    let mut i = Interpreter::new();
+    i.add_module_path("sitter", &dir);
+    i.exec("use sitter::primitives").unwrap();
+
+    assert!(matches!(i.get_var("standard_outer"), Some(Value::Number(n)) if (n - 9.8).abs() < 1e-9));
+    let v = i.eval("make_toroid()").unwrap();
+    assert!(matches!(v, Value::Number(n) if n == 42.0));
+    // coils.cord should NOT be loaded by `use sitter::primitives`
+    assert!(i.get_var("standard_turns").is_none());
+
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn use_falls_back_to_item_filter_when_no_submodule_on_disk() {
+    let dir = tmp_dir("itemfilter");
+    fs::write(dir.join("utils.cord"), "let alpha = 1\nlet beta = 2").unwrap();
+
+    let mut i = Interpreter::new();
+    i.add_module_path("utils", dir.join("utils.cord"));
+    i.exec("use utils::beta").unwrap();
+
+    assert!(matches!(i.get_var("beta"), Some(Value::Number(n)) if n == 2.0));
+    assert!(i.get_var("alpha").is_none());
+
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
 fn sub_namespace_override_loads_distinct_source() {
     let dir = tmp_dir("subns");
     fs::write(dir.join("main.cord"), "let from_main = true").unwrap();
@@ -109,6 +144,56 @@ fn sub_namespace_override_loads_distinct_source() {
 
     assert!(matches!(i.get_var("from_sub"), Some(Value::Bool(true))));
     assert!(i.get_var("from_main").is_none());
+
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn use_three_segment_path_loads_nested_submodule() {
+    let dir = tmp_dir("ndepth3");
+    let scene = dir.join("scene");
+    fs::create_dir_all(&scene).unwrap();
+    fs::write(scene.join("primitives.cord"), "let toroid_outer = 12.5").unwrap();
+
+    let mut i = Interpreter::new();
+    i.add_module_path("sitter", &dir);
+    i.exec("use sitter::scene::primitives").unwrap();
+
+    assert!(matches!(i.get_var("toroid_outer"), Some(Value::Number(n)) if (n - 12.5).abs() < 1e-9));
+
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn use_four_segment_path_walks_hierarchy() {
+    let dir = tmp_dir("ndepth4");
+    let nested = dir.join("a").join("b").join("c");
+    fs::create_dir_all(&nested).unwrap();
+    fs::write(nested.join("d.cord"), "let final_value = 7").unwrap();
+
+    let mut i = Interpreter::new();
+    i.add_module_path("a", &dir.join("a"));
+    i.exec("use a::b::c::d").unwrap();
+
+    assert!(matches!(i.get_var("final_value"), Some(Value::Number(n)) if n == 7.0));
+
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn use_wildcard_at_depth_imports_all() {
+    let dir = tmp_dir("wilddepth");
+    let scene = dir.join("scene");
+    fs::create_dir_all(&scene).unwrap();
+    fs::write(scene.join("a.cord"), "let alpha = 1").unwrap();
+    fs::write(scene.join("b.cord"), "let beta = 2").unwrap();
+
+    let mut i = Interpreter::new();
+    i.add_module_path("sitter", &dir);
+    i.exec("use sitter::scene::*").unwrap();
+
+    assert!(matches!(i.get_var("alpha"), Some(Value::Number(n)) if n == 1.0));
+    assert!(matches!(i.get_var("beta"), Some(Value::Number(n)) if n == 2.0));
 
     fs::remove_dir_all(&dir).ok();
 }

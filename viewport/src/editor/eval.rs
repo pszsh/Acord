@@ -485,14 +485,15 @@ impl super::EditorState {
         visited: &mut std::collections::HashSet<String>,
         target: &mut acord_core::interp::Interpreter,
     ) {
-        if Self::is_builtin_use(&decl.module) { return; }
+        let root = decl.root();
+        if Self::is_builtin_use(root) { return; }
 
-        if let Some(local) = self.modules.iter().find(|m| m.name == decl.module) {
+        if let Some(local) = self.modules.iter().find(|m| m.name == root) {
             let exports = self.resolve_module_exports(local, visited);
-            match &decl.item {
-                None => target.import_all(&exports),
-                Some(s) if s == "*" => target.import_all(&exports),
-                Some(item) => { target.import_item(&exports, item); }
+            if decl.wildcard || decl.segments.len() < 2 {
+                target.import_all(&exports);
+            } else if let Some(item) = decl.segments.last() {
+                target.import_item(&exports, item);
             }
             return;
         }
@@ -509,11 +510,12 @@ impl super::EditorState {
     ) {
         use acord_core::interp;
 
-        let cycle_key = format!("__ext__{}", decl.module);
+        let root = decl.root();
+        let cycle_key = format!("__ext__{}", root);
         if !visited.insert(cycle_key) { return; }
 
         let dir = self.notes_dir();
-        let path = dir.join(format!("{}.md", decl.module));
+        let path = dir.join(format!("{}.md", root));
         let Ok(bytes) = std::fs::read(&path) else { return };
         let (text_bytes, _archive) = crate::sidecar::extract_from_md(&bytes);
         let Ok(raw) = String::from_utf8(text_bytes) else { return };
@@ -526,8 +528,15 @@ impl super::EditorState {
         let ext_infos = build_block_infos_from(&ext_blocks);
         let ext_modules = crate::module::compute_modules(&ext_infos);
 
-        let submodule_match = decl.item.as_deref().and_then(|item| {
-            if item == "*" { return None; }
+        let item_name: Option<&str> = if decl.wildcard {
+            None
+        } else if decl.segments.len() >= 2 {
+            Some(decl.segments[1].as_str())
+        } else {
+            None
+        };
+
+        let submodule_match = item_name.and_then(|item| {
             ext_modules.iter().find(|m| m.name == item)
         });
 
@@ -554,10 +563,10 @@ impl super::EditorState {
         }
         crate::eval::evaluate_document_with_interp(&mut nested, &clean);
         let exports = nested.exports();
-        match &decl.item {
-            None => target.import_all(&exports),
-            Some(s) if s == "*" => target.import_all(&exports),
-            Some(item) => { target.import_item(&exports, item); }
+        if decl.wildcard || item_name.is_none() {
+            target.import_all(&exports);
+        } else if let Some(item) = item_name {
+            target.import_item(&exports, item);
         }
     }
 

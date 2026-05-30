@@ -23,10 +23,14 @@ impl DecomposeHook for NoHook {}
 /// external module dependency discovered during decomposition.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Dependency {
-    /// module name (note filename stem, hyphen-form).
-    pub module: String,
-    /// specific item imported, or None / Some("*") for the whole module.
-    pub item: Option<String>,
+    pub segments: Vec<String>,
+    pub wildcard: bool,
+}
+
+impl Dependency {
+    pub fn root(&self) -> &str {
+        self.segments.first().map(|s| s.as_str()).unwrap_or("")
+    }
 }
 
 /// result of decomposing a single cordial source.
@@ -155,13 +159,20 @@ fn emit_stmt(out: &mut String, stmt: &Stmt, depth: usize, deps: &mut Vec<Depende
             }
             indent(out, depth, "}");
         }
-        Stmt::Use(module, item) => {
-            let mod_ident = module.replace('-', "_");
-            deps.push(Dependency { module: module.clone(), item: item.clone() });
+        Stmt::Use(segments, wildcard) => {
+            deps.push(Dependency { segments: segments.clone(), wildcard: *wildcard });
+            let Some(root) = segments.first() else { return Ok(()); };
+            let mod_ident = root.replace('-', "_");
             indent(out, depth, &format!("mod {};", mod_ident));
-            match item.as_deref() {
-                None | Some("*") => indent(out, depth, &format!("use {}::*;", mod_ident)),
-                Some(name) => indent(out, depth, &format!("use {}::{};", mod_ident, ident(name))),
+            let mut path = mod_ident.clone();
+            for seg in segments.iter().skip(1) {
+                path.push_str("::");
+                path.push_str(&ident(seg));
+            }
+            if *wildcard || segments.len() == 1 {
+                indent(out, depth, &format!("use {}::*;", path));
+            } else {
+                indent(out, depth, &format!("use {};", path));
             }
         }
         Stmt::CellAssign { table, cell, value, .. } => {
@@ -578,8 +589,8 @@ mod tests {
         assert!(r.code.contains("mod math;"));
         assert!(r.code.contains("use math::*;"));
         assert_eq!(r.deps.len(), 1);
-        assert_eq!(r.deps[0].module, "math");
-        assert_eq!(r.deps[0].item, None);
+        assert_eq!(r.deps[0].segments, vec!["math".to_string()]);
+        assert!(!r.deps[0].wildcard);
     }
 
     #[test]
@@ -587,7 +598,7 @@ mod tests {
         let r = dec_full("use utils::double");
         assert!(r.code.contains("mod utils;"));
         assert!(r.code.contains("use utils::double;"));
-        assert_eq!(r.deps[0].item.as_deref(), Some("double"));
+        assert_eq!(r.deps[0].segments, vec!["utils".to_string(), "double".to_string()]);
     }
 
     #[test]
@@ -595,6 +606,14 @@ mod tests {
         let r = dec_full("use my_lib");
         assert!(r.code.contains("mod my_lib;"));
         assert!(r.code.contains("use my_lib::*;"));
-        assert_eq!(r.deps[0].module, "my_lib");
+        assert_eq!(r.deps[0].root(), "my_lib");
+    }
+
+    #[test]
+    fn use_n_depth_path_emits_full_chain() {
+        let r = dec_full("use sitter::scene::primitives");
+        assert!(r.code.contains("mod sitter;"));
+        assert!(r.code.contains("use sitter::scene::primitives;"));
+        assert_eq!(r.deps[0].segments, vec!["sitter", "scene", "primitives"]);
     }
 }

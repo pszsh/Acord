@@ -290,22 +290,22 @@ impl Parser {
 
     pub(crate) fn parse_use(&mut self) -> Result<Stmt, String> {
         self.expect(&Token::Use)?;
-        let module = match self.advance() {
-            Token::Ident(name) => name,
+        let mut segments = Vec::new();
+        let mut wildcard = false;
+        match self.advance() {
+            Token::Ident(name) => segments.push(name),
             other => return Err(format!("expected module name after 'use', got {:?}", other)),
-        };
-        let item = if self.peek() == &Token::ColonColon {
+        }
+        while self.peek() == &Token::ColonColon {
             self.advance();
             match self.advance() {
-                Token::Ident(name) => Some(name),
-                Token::Star => Some("*".to_string()),
-                other => return Err(format!("expected item name after '::', got {:?}", other)),
+                Token::Ident(name) => segments.push(name),
+                Token::Star => { wildcard = true; break; }
+                other => return Err(format!("expected name or '*' after '::', got {:?}", other)),
             }
-        } else {
-            None
-        };
+        }
         self.skip_newlines();
-        Ok(Stmt::Use(module, item))
+        Ok(Stmt::Use(segments, wildcard))
     }
 
     fn parse_trait_def(&mut self) -> Result<Stmt, String> {

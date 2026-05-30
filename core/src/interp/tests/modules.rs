@@ -15,10 +15,10 @@ use super::helpers::*;
         let text = "let x = 5\nuse calculations\nSome prose\nuse budget::ramp\n/= x";
         let decls = extract_use_declarations(text);
         assert_eq!(decls.len(), 2);
-        assert_eq!(decls[0].module, "calculations");
-        assert_eq!(decls[0].item, None);
-        assert_eq!(decls[1].module, "budget");
-        assert_eq!(decls[1].item, Some("ramp".to_string()));
+        assert_eq!(decls[0].segments, vec!["calculations"]);
+        assert!(!decls[0].wildcard);
+        assert_eq!(decls[1].segments, vec!["budget", "ramp"]);
+        assert!(!decls[1].wildcard);
     }
 
     #[test]
@@ -26,7 +26,20 @@ use super::helpers::*;
         let text = "use\nuse 123\nuse valid_module";
         let decls = extract_use_declarations(text);
         assert_eq!(decls.len(), 1);
-        assert_eq!(decls[0].module, "valid_module");
+        assert_eq!(decls[0].segments, vec!["valid_module"]);
+    }
+
+    #[test]
+    fn extract_use_supports_n_depth_paths() {
+        let text = "use a::b::c\nuse a::b::*\nuse a::b::c::d";
+        let decls = extract_use_declarations(text);
+        assert_eq!(decls.len(), 3);
+        assert_eq!(decls[0].segments, vec!["a", "b", "c"]);
+        assert!(!decls[0].wildcard);
+        assert_eq!(decls[1].segments, vec!["a", "b"]);
+        assert!(decls[1].wildcard);
+        assert_eq!(decls[2].segments, vec!["a", "b", "c", "d"]);
+        assert!(!decls[2].wildcard);
     }
 
     #[test]

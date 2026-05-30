@@ -21,7 +21,7 @@ pub enum Stmt {
         body: Vec<Stmt>,
     },
     Return(Expr),
-    Use(String, Option<String>),
+    Use(Vec<String>, bool),
     CellAssign {
         block: Option<String>,
         table: String,

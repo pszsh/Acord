@@ -156,7 +156,7 @@ pub fn evaluate_modules(sources: &[ModuleSource]) -> Vec<ModuleResult> {
 
     for (i, decls) in use_decls.iter().enumerate() {
         for decl in decls {
-            if let Some(&dep_idx) = name_to_idx.get(decl.module.as_str()) {
+            if let Some(&dep_idx) = name_to_idx.get(decl.root()) {
                 if dep_idx != i {
                     dependents[dep_idx].push(i);
                     in_degree[i] += 1;
@@ -211,17 +211,11 @@ pub fn evaluate_modules(sources: &[ModuleSource]) -> Vec<ModuleResult> {
         }
 
         for decl in &use_decls[idx] {
-            if let Some(module_exports) = exports_by_name.get(&decl.module) {
-                match &decl.item {
-                    Some(s) if s == "*" => {
-                        interp.import_all(module_exports);
-                    }
-                    None => {
-                        interp.import_all(module_exports);
-                    }
-                    Some(item) => {
-                        interp.import_item(module_exports, item);
-                    }
+            if let Some(module_exports) = exports_by_name.get(decl.root()) {
+                if decl.wildcard || decl.segments.len() < 2 {
+                    interp.import_all(module_exports);
+                } else if let Some(item) = decl.segments.last() {
+                    interp.import_item(module_exports, item);
                 }
             }
         }
