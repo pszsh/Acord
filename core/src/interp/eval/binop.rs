@@ -23,6 +23,11 @@ impl Interpreter {
 
         let l_raw = self.eval_expr(lhs, depth)?;
         let r_raw = self.eval_expr(rhs, depth)?;
+
+        if let Some(res) = self.try_binop_overload(*op, &l_raw, &r_raw, depth) {
+            return res;
+        }
+
         let (l, l_unit) = unwrap_spice(&l_raw);
         let (r, r_unit) = unwrap_spice(&r_raw);
         let had_unit = l_unit.is_some() || r_unit.is_some();
@@ -98,5 +103,57 @@ impl Interpreter {
             _ => Err(format!("type error: cannot apply {:?} to {:?} and {:?}", op, type_name(&l), type_name(&r))),
         };
         Ok(retag_spice(result?, unit_after))
+    }
+
+    /// dispatches a binary operator to a typed operand's impl method or an extern hook.
+    fn try_binop_overload(&mut self, op: Op, left: &Value, right: &Value, depth: u32)
+        -> Option<Result<Value, String>>
+    {
+        if let Value::Struct(s) = left {
+            let tag = s.borrow().get("__type").and_then(|v| match v {
+                Value::Str(s) => Some(s.clone()),
+                _ => None,
+            });
+            if let (Some(tag), Some(method)) = (tag, op.overload_method()) {
+                if let Some(fndef) = self.methods.get(&(tag, method.to_string())).cloned() {
+                    return Some(self.call_fndef(&fndef, &[left.clone(), right.clone()], depth));
+                }
+            }
+        }
+        if matches!(left, Value::Extern(_)) || matches!(right, Value::Extern(_)) {
+            let hooks = self.hooks.hooks.clone();
+            for h in &hooks {
+                if let Some(res) = h.extern_binop(self, op, left, right, depth) {
+                    return Some(res);
+                }
+            }
+        }
+        None
+    }
+
+    /// dispatches a unary operator to a typed operand's impl method or an extern hook.
+    pub(crate) fn try_unop_overload(&mut self, op: Op, operand: &Value, depth: u32)
+        -> Option<Result<Value, String>>
+    {
+        if let Value::Struct(s) = operand {
+            let tag = s.borrow().get("__type").and_then(|v| match v {
+                Value::Str(s) => Some(s.clone()),
+                _ => None,
+            });
+            if let (Some(tag), Some(method)) = (tag, op.overload_method()) {
+                if let Some(fndef) = self.methods.get(&(tag, method.to_string())).cloned() {
+                    return Some(self.call_fndef(&fndef, &[operand.clone()], depth));
+                }
+            }
+        }
+        if matches!(operand, Value::Extern(_)) {
+            let hooks = self.hooks.hooks.clone();
+            for h in &hooks {
+                if let Some(res) = h.extern_unop(self, op, operand, depth) {
+                    return Some(res);
+                }
+            }
+        }
+        None
     }
 }

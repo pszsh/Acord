@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use super::ast::{Expr, Stmt};
+use super::ast::{Expr, Op, Stmt};
 use super::parse::Parser;
 use super::token::Token;
 use super::value::{ExternHandle, Value};
@@ -34,6 +34,11 @@ pub trait InterpreterHook {
     fn extern_method_call(&self, _i: &mut Interpreter, _h: &ExternHandle,
         _method: &str, _args: &[Value], _depth: u32) -> Option<Result<Value, String>> { None }
     fn extern_eq(&self, _a: &ExternHandle, _b: &ExternHandle) -> Option<bool> { None }
+
+    fn extern_binop(&self, _i: &mut Interpreter, _op: Op, _left: &Value, _right: &Value, _depth: u32)
+        -> Option<Result<Value, String>> { None }
+    fn extern_unop(&self, _i: &mut Interpreter, _op: Op, _operand: &Value, _depth: u32)
+        -> Option<Result<Value, String>> { None }
 }
 
 pub(crate) struct HookList {

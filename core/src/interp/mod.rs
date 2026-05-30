@@ -28,13 +28,12 @@ pub use modules::{extract_use_declarations, ModuleExports, UseDecl};
 pub use parse::{parse_program, Parser};
 pub use ring::RingBuf;
 pub use tables::{display_addr, parse_cell_address};
-pub use token::Token;
+pub use token::{tokenize, Token};
 pub use value::{display_value_with_type, ExternHandle, Value};
 
 use hooks::HookList;
 use spice::source_enables_spice;
 use tables::{coerce_cell_value, rows_to_value};
-use token::tokenize;
 
 pub(crate) const MAX_ITERATIONS: usize = 10_000;
 pub(crate) const MAX_CALL_DEPTH: u32 = 256;

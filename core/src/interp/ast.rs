@@ -1,9 +1,33 @@
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Op {
     Add, Sub, Mul, Div, Mod, Pow,
     Eq, Neq, Lt, Gt, Lte, Gte,
     And, Or, Not, Neg,
     Strip,
+}
+
+impl Op {
+    /// maps an operator to its overload method name.
+    pub fn overload_method(self) -> Option<&'static str> {
+        Some(match self {
+            Op::Add => "add",
+            Op::Sub => "sub",
+            Op::Mul => "mul",
+            Op::Div => "div",
+            Op::Mod => "rem",
+            Op::Pow => "pow",
+            Op::Eq => "eq",
+            Op::Neq => "ne",
+            Op::Lt => "lt",
+            Op::Gt => "gt",
+            Op::Lte => "le",
+            Op::Gte => "ge",
+            Op::Neg => "neg",
+            Op::Not => "not",
+            Op::Strip => "strip",
+            Op::And | Op::Or => return None,
+        })
+    }
 }
 
 #[derive(Debug, Clone)]

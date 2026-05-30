@@ -111,7 +111,7 @@ fn finalize_number(
     }
 }
 
-pub(crate) fn tokenize(input: &str, spice: bool) -> Result<Vec<Token>, String> {
+pub fn tokenize(input: &str, spice: bool) -> Result<Vec<Token>, String> {
     let mut tokens = Vec::new();
     let chars: Vec<char> = input.chars().collect();
     let len = chars.len();

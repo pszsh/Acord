@@ -58,6 +58,9 @@ impl Interpreter {
             }
             Expr::UnaryOp(Op::Neg, inner) => {
                 let v = self.eval_expr(inner, depth)?;
+                if let Some(res) = self.try_unop_overload(Op::Neg, &v, depth) {
+                    return res;
+                }
                 match v {
                     Value::Number(n) => Ok(Value::Number(-n)),
                     _ => Err("cannot negate non-number".into()),

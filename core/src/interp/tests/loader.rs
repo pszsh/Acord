@@ -110,7 +110,6 @@ fn use_module_colon_submodule_loads_sibling_cord_file() {
     assert!(matches!(i.get_var("standard_outer"), Some(Value::Number(n)) if (n - 9.8).abs() < 1e-9));
     let v = i.eval("make_toroid()").unwrap();
     assert!(matches!(v, Value::Number(n) if n == 42.0));
-    // coils.cord should NOT be loaded by `use sitter::primitives`
     assert!(i.get_var("standard_turns").is_none());
 
     fs::remove_dir_all(&dir).ok();

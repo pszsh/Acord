@@ -24,3 +24,4 @@ mod embedding;
 mod hooks;
 mod loader;
 mod module_paths;
+mod operators;
