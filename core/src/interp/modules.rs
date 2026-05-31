@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::interp::ast::Stmt;
 use crate::interp::parse::Parser;
@@ -147,7 +147,7 @@ impl Interpreter {
 }
 
 /// reads module source from a resolved registry path.
-fn read_module_source(path: &PathBuf) -> std::io::Result<String> {
+pub fn read_module_source(path: &Path) -> std::io::Result<String> {
     // direct .cord file
     if path.is_file() {
         return std::fs::read_to_string(path);

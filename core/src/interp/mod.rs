@@ -24,7 +24,7 @@ pub use builtins::seed_rng;
 pub use formulas::{parse_formula, parse_formula_with_spice, FormulaRef, ParsedFormula};
 pub use hooks::{DisplayFormat, InterpreterHook};
 pub use module_paths::ModuleRegistry;
-pub use modules::{extract_use_declarations, ModuleExports, UseDecl};
+pub use modules::{extract_use_declarations, read_module_source, ModuleExports, UseDecl};
 pub use parse::{parse_program, Parser};
 pub use ring::RingBuf;
 pub use tables::{display_addr, parse_cell_address};
