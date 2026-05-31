@@ -158,6 +158,22 @@ impl Interpreter {
             .collect()
     }
 
+    /// first hook with a line-classification verdict.
+    pub fn hook_classify_line(&self, trimmed: &str) -> Option<bool> {
+        for h in &self.hooks.hooks {
+            if let Some(v) = h.classify_line(trimmed) { return Some(v); }
+        }
+        None
+    }
+
+    /// first hook to name a custom binding line.
+    pub fn hook_eval_binding_name(&self, trimmed: &str) -> Option<String> {
+        for h in &self.hooks.hooks {
+            if let Some(v) = h.eval_binding_name(trimmed) { return Some(v); }
+        }
+        None
+    }
+
     /// hook-aware Value rendering for inline/table/tree formats.
     pub fn display_value(&self, v: &Value, fmt: DisplayFormat) -> String {
         if let Value::Extern(h) = v {

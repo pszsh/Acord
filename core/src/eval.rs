@@ -240,7 +240,10 @@ pub fn evaluate_modules(sources: &[ModuleSource]) -> Vec<ModuleResult> {
 
 /// evaluates a document's text using a pre-populated interpreter.
 pub fn evaluate_document_with_interp(interp: &mut interp::Interpreter, text: &str) -> DocumentResult {
-    let classified = classify_document(text);
+    let classified = {
+        let interp_ref: &interp::Interpreter = interp;
+        crate::doc::classify_document_with(text, |line| interp_ref.hook_classify_line(line))
+    };
     let mut results = Vec::new();
     let mut errors = Vec::new();
 

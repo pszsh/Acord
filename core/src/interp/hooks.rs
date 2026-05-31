@@ -39,6 +39,11 @@ pub trait InterpreterHook {
         -> Option<Result<Value, String>> { None }
     fn extern_unop(&self, _i: &mut Interpreter, _op: Op, _operand: &Value, _depth: u32)
         -> Option<Result<Value, String>> { None }
+
+    /// line-classification override: None defers, true = Cordial, false = Markdown.
+    fn classify_line(&self, _trimmed: &str) -> Option<bool> { None }
+    /// names the binding on a custom assignment line.
+    fn eval_binding_name(&self, _trimmed: &str) -> Option<String> { None }
 }
 
 pub(crate) struct HookList {

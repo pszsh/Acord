@@ -122,6 +122,17 @@ fn is_ident(s: &str) -> bool {
 }
 
 pub fn classify_document(text: &str) -> Vec<ClassifiedLine> {
+    classify_document_with(text, |_| None)
+}
+
+/// classifies a document, letting a caller override the Cordial/Markdown verdict per line.
+/// the override feeds the same decision point as the built-in classifier, so brace tracking
+/// engages for overridden Cordial openers and multi-line blocks follow. the `/=` eval sigil
+/// is never overridable.
+pub fn classify_document_with(
+    text: &str,
+    classify_override: impl Fn(&str) -> Option<bool>,
+) -> Vec<ClassifiedLine> {
     let mut result = Vec::new();
     let mut comment_depth: usize = 0;
     let mut brace_depth: i32 = 0;
@@ -140,7 +151,16 @@ pub fn classify_document(text: &str) -> Vec<ClassifiedLine> {
             if brace_depth < 0 { brace_depth = 0; }
             result.push(ClassifiedLine { index: i, kind: LineKind::Cordial, content: line.to_string() });
         } else {
-            let cl = classify_line(i, line);
+            let base = classify_line(i, line);
+            let cl = if base.kind == LineKind::Eval {
+                base
+            } else {
+                match classify_override(line.trim()) {
+                    Some(true) => ClassifiedLine { index: i, kind: LineKind::Cordial, content: line.to_string() },
+                    Some(false) => ClassifiedLine { index: i, kind: LineKind::Markdown, content: line.to_string() },
+                    None => base,
+                }
+            };
             if cl.kind == LineKind::Cordial {
                 let trimmed = line.trim();
                 let opens = trimmed.matches('{').count() as i32;

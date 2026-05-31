@@ -111,6 +111,8 @@ pub struct EditorState {
     pub(super) cached_minimap_lines: Vec<crate::minimap::MinimapLine>,
     /// custom keyword/builtin/type table layered on top of Cordial.
     pub syntax_rules: crate::syntax::SyntaxRules,
+    /// optional rules for highlighting inline eval output.
+    pub(super) eval_highlight: Option<crate::syntax::SyntaxRules>,
     /// tree-sitter rebuild gate, bumped on idle.
     pub(super) heavy_token: u64,
     /// deferred-rebuild arm; set on edit, cleared on debounce fire.
@@ -187,7 +189,13 @@ impl EditorState {
             heavy_token: 0,
             heavy_pending: false,
             interp_setup: None,
+            eval_highlight: None,
         }
+    }
+
+    /// sets the rules for highlighting inline eval output.
+    pub fn set_eval_highlight(&mut self, rules: Option<crate::syntax::SyntaxRules>) {
+        self.eval_highlight = rules;
     }
 
     /// installs a routine run on each fresh eval interpreter — register hooks,

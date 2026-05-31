@@ -571,15 +571,38 @@ impl EditorState {
                             weight: iced_wgpu::core::font::Weight::Bold,
                             ..syntax::EDITOR_FONT
                         };
+                        let value_mid: Element<'a, Message, Theme, iced_wgpu::Renderer> = match &self.eval_highlight {
+                            Some(rules) => {
+                                let spans = syntax::highlight_eval_spans(&value, rules);
+                                let mut rich: Vec<iced_wgpu::core::text::Span<'a, ()>> = Vec::new();
+                                let mut cursor = 0usize;
+                                for (range, kind) in &spans {
+                                    if range.start > cursor {
+                                        rich.push(iced_widget::span(value[cursor..range.start].to_string()).color(value_color));
+                                    }
+                                    let mut s = iced_widget::span(value[range.start..range.end].to_string())
+                                        .color(syntax::highlight_color(*kind));
+                                    if let Some(f) = syntax::highlight_font(*kind) { s = s.font(f); }
+                                    rich.push(s);
+                                    cursor = range.end;
+                                }
+                                if cursor < value.len() {
+                                    rich.push(iced_widget::span(value[cursor..].to_string()).color(value_color));
+                                }
+                                iced_widget::text::Rich::with_spans(rich).size(self.font_size).into()
+                            }
+                            None => iced_widget::text(value)
+                                .font(bold)
+                                .size(self.font_size)
+                                .color(value_color)
+                                .into(),
+                        };
                         let row = iced_widget::row![
                             iced_widget::text("→ ")
                                 .font(syntax::EDITOR_FONT)
                                 .size(self.font_size)
                                 .color(arrow_color),
-                            iced_widget::text(value)
-                                .font(bold)
-                                .size(self.font_size)
-                                .color(value_color),
+                            value_mid,
                             iced_widget::text(" ←")
                                 .font(syntax::EDITOR_FONT)
                                 .size(self.font_size)

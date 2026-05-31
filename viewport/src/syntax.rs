@@ -512,6 +512,15 @@ fn extract_paren_idents(s: &str, map: &mut HashMap<String, u8>, slot: &mut u32) 
     }
 }
 
+/// highlights a single eval-output line with the given rules into (range, kind) spans.
+pub fn highlight_eval_spans(line: &str, rules: &SyntaxRules) -> Vec<(Range<usize>, u8)> {
+    let idents: HashMap<String, u8> = HashMap::new();
+    highlight_cordial(line, &idents, rules)
+        .into_iter()
+        .map(|(r, SyntaxHighlight { kind })| (r, kind))
+        .collect()
+}
+
 fn highlight_cordial(line: &str, user_idents: &HashMap<String, u8>, rules: &SyntaxRules) -> Vec<(Range<usize>, SyntaxHighlight)> {
     let bytes = line.as_bytes();
     let len = bytes.len();

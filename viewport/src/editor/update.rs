@@ -458,7 +458,10 @@ impl super::EditorState {
                 let line_idx = cursor.position.line;
                 if line_idx < lines.len() {
                     let line = lines[line_idx].trim();
-                    if let Some(varname) = parse_let_binding(line) {
+                    let varname = self.new_eval_interpreter()
+                        .hook_eval_binding_name(line)
+                        .or_else(|| parse_let_binding(line));
+                    if let Some(varname) = varname {
                         let insert = format!("\n/= {varname}");
                         self.content_mut().perform(text_widget::Action::Move(Motion::End));
                         self.content_mut().perform(text_widget::Action::Edit(
