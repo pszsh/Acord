@@ -399,7 +399,7 @@ impl super::EditorState {
     pub(super) fn build_eval_interpreter(&self, block_idx: usize) -> acord_core::interp::Interpreter {
         use acord_core::interp;
 
-        let mut eval_interp = interp::Interpreter::new();
+        let mut eval_interp = self.new_eval_interpreter();
         let block_id = match self.layout.get(block_idx) {
             Some(&id) => id,
             None => return eval_interp,
@@ -451,7 +451,7 @@ impl super::EditorState {
             return interp::ModuleExports::default();
         }
 
-        let mut interp = interp::Interpreter::new();
+        let mut interp = self.new_eval_interpreter();
 
         if !module.is_root {
             if let Some(root) = self.modules.iter().find(|m| m.is_root) {
@@ -541,7 +541,7 @@ impl super::EditorState {
         });
 
         if let Some(submod) = submodule_match {
-            let mut nested = interp::Interpreter::new();
+            let mut nested = self.new_eval_interpreter();
             for d in interp::extract_use_declarations(&clean) {
                 self.apply_use_decl(&d, visited, &mut nested);
             }
@@ -557,7 +557,7 @@ impl super::EditorState {
             return;
         }
 
-        let mut nested = interp::Interpreter::new();
+        let mut nested = self.new_eval_interpreter();
         for d in interp::extract_use_declarations(&clean) {
             self.apply_use_decl(&d, visited, &mut nested);
         }

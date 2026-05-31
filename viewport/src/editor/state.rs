@@ -115,6 +115,8 @@ pub struct EditorState {
     pub(super) heavy_token: u64,
     /// deferred-rebuild arm; set on edit, cleared on debounce fire.
     pub(super) heavy_pending: bool,
+    /// setup applied to every interpreter the editor builds for eval.
+    pub(super) interp_setup: Option<std::rc::Rc<dyn Fn(&mut acord_core::interp::Interpreter)>>,
 }
 
 impl EditorState {
@@ -184,7 +186,26 @@ impl EditorState {
             syntax_rules: crate::syntax::SyntaxRules::cordial(),
             heavy_token: 0,
             heavy_pending: false,
+            interp_setup: None,
         }
+    }
+
+    /// installs a routine run on each fresh eval interpreter — register hooks,
+    /// provide shared state, seed vars, add module paths.
+    pub fn set_interpreter_setup<F>(&mut self, setup: F)
+    where
+        F: Fn(&mut acord_core::interp::Interpreter) + 'static,
+    {
+        self.interp_setup = Some(std::rc::Rc::new(setup));
+    }
+
+    /// fresh interpreter with the registered project setup applied.
+    pub(super) fn new_eval_interpreter(&self) -> acord_core::interp::Interpreter {
+        let mut i = acord_core::interp::Interpreter::new();
+        if let Some(setup) = &self.interp_setup {
+            setup(&mut i);
+        }
+        i
     }
 
     /// replaces the active syntax rule set.
