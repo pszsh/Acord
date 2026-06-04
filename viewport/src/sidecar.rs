@@ -320,7 +320,7 @@ fn wrap_base64(s: &str, width: usize) -> String {
     let mut i = 0;
     while i < bytes.len() {
         let end = (i + width).min(bytes.len());
-        // Base64 is ASCII, slicing by byte == slicing by char.
+        // base64 byte offsets equal char offsets
         out.push_str(&s[i..end]);
         if end < bytes.len() {
             out.push('\n');
@@ -345,7 +345,7 @@ mod tests {
                 formulas: HashMap::new(),
             },
         );
-        Sidecar { version: 1, tables }
+        Sidecar { version: 1, tables, ..Default::default() }
     }
 
     #[test]
@@ -416,7 +416,7 @@ mod tests {
                 formulas,
             },
         );
-        let sc = Sidecar { version: 1, tables };
+        let sc = Sidecar { version: 1, tables, ..Default::default() };
 
         let body = "# Doc\n";
         let embedded = embed_archive(body, &sc, &[]);

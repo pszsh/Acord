@@ -86,7 +86,10 @@ impl EditorState {
         } else {
             let editor = self.view_blocks();
             match self.build_free_overlay() {
-                Some(overlay) => iced_widget::stack![editor, overlay].into(),
+                Some(overlay) => iced_widget::stack![editor, overlay]
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .into(),
                 None => editor,
             }
         };
@@ -146,12 +149,18 @@ impl EditorState {
             .into();
 
         if self.settings_open {
-            return iced_widget::stack![body, self.settings_panel()].into();
+            return iced_widget::stack![body, self.settings_panel()]
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into();
         }
 
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         if let Some(cat) = self.menu_open {
-            return iced_widget::stack![body, self.menu_dropdown(cat)].into();
+            return iced_widget::stack![body, self.menu_dropdown(cat)]
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into();
         }
 
         body
@@ -376,8 +385,12 @@ impl EditorState {
         };
         let spillover_layer = self.spillover_view().unwrap_or_else(empty_layer);
 
-        // the document scrollable stays at stack layer 0, never re-wrapped by an overlay
-        iced_widget::stack![inner, selection_tint, minimap_layer, ctx_layer, spillover_layer].into()
+        // the document scrollable stays at stack layer 0, never re-wrapped by an overlay.
+        // a Fill stack gives the scrollable the viewport height, not the zero intrinsic of a Shrink stack
+        iced_widget::stack![inner, selection_tint, minimap_layer, ctx_layer, spillover_layer]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
     }
 
     /// builds the right-edge minimap as a clickable AST declaration list.
@@ -1443,10 +1456,28 @@ fn splice_first_empty_slot(text: &str, addr: &str) -> Option<String> {
 }
 
 fn macos_key_binding(key_press: KeyPress) -> Option<Binding<Message>> {
-    let KeyPress { key, modifiers, status, .. } = &key_press;
+    let KeyPress { key, modified_key, modifiers, status, .. } = &key_press;
 
     if !matches!(status, Status::Focused { .. }) {
         return None;
+    }
+
+    // auto-pair resolves from the composed key, not the unshifted base key
+    if !modifiers.logo() && !modifiers.alt() && !modifiers.control() {
+        if let keyboard::Key::Character(c) = modified_key.as_ref() {
+            let pair = match c {
+                "[" => auto_pair::enabled(auto_pair::BRACKET).then_some(("[", "]")),
+                "{" => auto_pair::enabled(auto_pair::BRACE).then_some(("{", "}")),
+                "(" => auto_pair::enabled(auto_pair::PAREN).then_some(("(", ")")),
+                "'" => auto_pair::enabled(auto_pair::SINGLE).then_some(("'", "'")),
+                "\"" => auto_pair::enabled(auto_pair::DOUBLE).then_some(("\"", "\"")),
+                "`" => auto_pair::enabled(auto_pair::BACKTICK).then_some(("`", "`")),
+                _ => None,
+            };
+            if let Some((open, close)) = pair {
+                return Some(Binding::Custom(Message::AutoPair(open, close)));
+            }
+        }
     }
 
     match key.as_ref() {
@@ -1461,24 +1492,6 @@ fn macos_key_binding(key_press: KeyPress) -> Option<Binding<Message>> {
         }
         keyboard::Key::Character("-") if modifiers.logo() => {
             Some(Binding::Custom(Message::ZoomOut))
-        }
-        keyboard::Key::Character("[") if !modifiers.logo() && !modifiers.alt() && !modifiers.control() && auto_pair::enabled(auto_pair::BRACKET) => {
-            Some(Binding::Custom(Message::AutoPair("[", "]")))
-        }
-        keyboard::Key::Character("{") if !modifiers.logo() && !modifiers.alt() && !modifiers.control() && auto_pair::enabled(auto_pair::BRACE) => {
-            Some(Binding::Custom(Message::AutoPair("{", "}")))
-        }
-        keyboard::Key::Character("(") if !modifiers.logo() && !modifiers.alt() && !modifiers.control() && auto_pair::enabled(auto_pair::PAREN) => {
-            Some(Binding::Custom(Message::AutoPair("(", ")")))
-        }
-        keyboard::Key::Character("'") if !modifiers.logo() && !modifiers.alt() && !modifiers.control() && auto_pair::enabled(auto_pair::SINGLE) => {
-            Some(Binding::Custom(Message::AutoPair("'", "'")))
-        }
-        keyboard::Key::Character("\"") if !modifiers.logo() && !modifiers.alt() && !modifiers.control() && auto_pair::enabled(auto_pair::DOUBLE) => {
-            Some(Binding::Custom(Message::AutoPair("\"", "\"")))
-        }
-        keyboard::Key::Character("`") if !modifiers.logo() && !modifiers.alt() && !modifiers.control() && auto_pair::enabled(auto_pair::BACKTICK) => {
-            Some(Binding::Custom(Message::AutoPair("`", "`")))
         }
         keyboard::Key::Named(key::Named::Backspace) if modifiers.alt() => {
             Some(Binding::Sequence(vec![
