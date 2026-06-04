@@ -13,6 +13,11 @@ use crate::interp::{Interpreter, MAX_CALL_DEPTH};
 
 impl Interpreter {
     pub(crate) fn eval_call(&mut self, name: &str, args: &[Expr], depth: u32) -> Result<Value, String> {
+        // grow the native stack on demand so deep recursion hits the depth guard, not a segfault.
+        stacker::maybe_grow(64 * 1024, 2 * 1024 * 1024, || self.eval_call_inner(name, args, depth))
+    }
+
+    fn eval_call_inner(&mut self, name: &str, args: &[Expr], depth: u32) -> Result<Value, String> {
         if depth >= MAX_CALL_DEPTH {
             return Err("maximum call depth exceeded".into());
         }

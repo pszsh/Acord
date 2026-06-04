@@ -22,6 +22,29 @@ pub struct Sidecar {
     pub version: u32,
     #[serde(default)]
     pub tables: HashMap<String, TableSidecar>,
+    /// persisted window mode ("live", "editor", "view")
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub render_mode: Option<String>,
+    /// per-object layout mode and absolute placement, keyed by stable id
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub placements: HashMap<String, PlacementSidecar>,
+}
+
+/// one object's persisted mode and absolute box
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct PlacementSidecar {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub w: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub h: Option<f32>,
 }
 
 fn default_version() -> u32 {
@@ -83,6 +106,7 @@ impl SidecarWriter {
             inner: Sidecar {
                 version: 1,
                 tables: HashMap::new(),
+                ..Default::default()
             },
         }
     }
@@ -152,7 +176,11 @@ pub struct BlockFile {
 
 /// builds archive zip bytes from sidecar metadata and block files, None when both empty.
 pub fn build_archive_bytes(sidecar: &Sidecar, block_files: &[BlockFile]) -> Option<Vec<u8>> {
-    if sidecar.tables.is_empty() && block_files.is_empty() {
+    if sidecar.tables.is_empty()
+        && sidecar.placements.is_empty()
+        && sidecar.render_mode.is_none()
+        && block_files.is_empty()
+    {
         return None;
     }
     let toml_text = toml::to_string_pretty(sidecar).ok()?;

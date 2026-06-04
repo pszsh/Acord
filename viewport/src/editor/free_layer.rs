@@ -119,7 +119,15 @@ impl super::EditorState {
                     i.anchor.block_id == *block_id && i.anchor.after_line == *after_line
                 );
                 match img {
-                    Some(img) => (img.display_height * 4.0 / 3.0, img.display_height),
+                    Some(img) => {
+                        // width from the image's real aspect ratio
+                        let aspect = self
+                            .image_cache
+                            .get(&img.src)
+                            .map(|e| e.width as f32 / e.height.max(1) as f32)
+                            .unwrap_or(4.0 / 3.0);
+                        (img.display_height * aspect, img.display_height)
+                    }
                     None => (default_w, 200.0),
                 }
             }
@@ -127,10 +135,41 @@ impl super::EditorState {
         }
     }
 
+    /// an object's layout mode, or the document default when unset.
+    pub fn object_mode(&self, node_id: &FreeNodeId) -> LayoutMode {
+        self.object_modes.get(node_id).copied().unwrap_or(self.default_object_mode)
+    }
+
+    /// ensures an object has an absolute placement, creating one at the cursor.
+    pub(super) fn ensure_placement_at_cursor(&mut self, node_id: FreeNodeId) {
+        if self.free_placements.contains_key(&node_id) {
+            self.active_free = Some(node_id);
+            return;
+        }
+        self.push_undo_snapshot();
+        self.redo_stack.clear();
+        let (w, h) = self.natural_size_for_node(&node_id);
+        let placement = FreePlacement {
+            layer: 1,
+            x: self.snap_to_grid(self.cursor_pos.x),
+            y: self.snap_to_grid(self.cursor_pos.y),
+            w,
+            h,
+        };
+        self.free_placements.insert(node_id.clone(), placement);
+        if self.frozen_doc_size.is_none() && self.viewport_size != (0.0, 0.0) {
+            self.frozen_doc_size = Some(self.viewport_size);
+        }
+        self.active_free = Some(node_id);
+    }
+
     /// arms a drag promotion for any free-layer node in live mode.
     pub(super) fn start_promote(&mut self, node_id: FreeNodeId, fallback_table_idx: Option<usize>) {
         if !matches!(self.render_mode, RenderMode::Live) { return; }
-        if !matches!(self.layout_mode, LayoutMode::Free) { return; }
+        // a freshly-dragged object takes the current default mode
+        if !self.object_modes.contains_key(&node_id) {
+            self.object_modes.insert(node_id.clone(), self.default_object_mode);
+        }
         let existing = self.free_placements.get(&node_id).copied();
         let (origin, size, layer) = match existing {
             Some(p) => ((p.x, p.y), (p.w, p.h), p.layer),
@@ -180,6 +219,7 @@ impl super::EditorState {
         MouseArea::new(elem)
             .on_press(Message::BlockPromotePress(block_id))
             .on_release(Message::PromoteRelease)
+            .on_right_release(Message::ShowObjectContextMenu { node_id: FreeNodeId::Block(block_id) })
             .into()
     }
 
@@ -194,9 +234,11 @@ impl super::EditorState {
         if !matches!(self.render_mode, RenderMode::Live) {
             return elem;
         }
+        let node_id = FreeNodeId::Image(block_id, after_line, src.clone());
         MouseArea::new(elem)
             .on_press(Message::ImagePromotePress { block_id, after_line, src })
             .on_release(Message::PromoteRelease)
+            .on_right_release(Message::ShowObjectContextMenu { node_id })
             .into()
     }
 

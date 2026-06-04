@@ -190,3 +190,19 @@ fn fib(n) {
         let v = i.eval("double(21)").unwrap();
         assert!(matches!(v, Value::Number(n) if n == 42.0));
     }
+
+    #[test]
+    fn deep_recursion_grows_stack_without_overflow() {
+        let mut i = Interpreter::new();
+        i.exec("fn rec(n) { if n <= 0 { return 0 } return n + rec(n - 1) }").unwrap();
+        let v = i.eval("rec(800)").unwrap();
+        assert!(matches!(v, Value::Number(n) if n == 320400.0));
+    }
+
+    #[test]
+    fn runaway_recursion_hits_depth_guard() {
+        let mut i = Interpreter::new();
+        i.exec("fn loop_rec(n) { return loop_rec(n + 1) }").unwrap();
+        let err = i.eval("loop_rec(0)").unwrap_err();
+        assert!(err.contains("call depth"));
+    }

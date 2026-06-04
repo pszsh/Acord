@@ -96,13 +96,18 @@ pub struct EditorState {
     pub settings_view: SettingsView,
 
     pub free_placements: HashMap<FreeNodeId, FreePlacement>,
+    /// per-object layout mode, falling back to default_object_mode when absent
+    pub object_modes: HashMap<FreeNodeId, LayoutMode>,
+    /// placements and modes parked by stable key during Editor mode
+    pub parked_objects: Vec<(String, Option<FreePlacement>, Option<LayoutMode>)>,
     pub frozen_doc_size: Option<(f32, f32)>,
     pub viewport_size: (f32, f32),
     pub promote_drag: Option<PromoteDragState>,
     pub promote_snapshot_pushed: bool,
     pub resize_drag: Option<ResizeDragState>,
     pub active_free: Option<FreeNodeId>,
-    pub layout_mode: LayoutMode,
+    /// the layout mode a freshly-dragged object starts as
+    pub default_object_mode: LayoutMode,
     pub snapping: bool,
 
     /// cached document-wide identifier rainbow map, recomputed on text change only.
@@ -175,13 +180,15 @@ impl EditorState {
             settings_open: false,
             settings_view: SettingsView::default(),
             free_placements: HashMap::new(),
+            object_modes: HashMap::new(),
+            parked_objects: Vec::new(),
             frozen_doc_size: None,
             viewport_size: (0.0, 0.0),
             promote_drag: None,
             promote_snapshot_pushed: false,
             resize_drag: None,
             active_free: None,
-            layout_mode: LayoutMode::Free,
+            default_object_mode: LayoutMode::Free,
             snapping: false,
             cached_user_idents: HashMap::new(),
             cached_minimap_lines: Vec::new(),

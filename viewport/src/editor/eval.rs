@@ -15,7 +15,7 @@ use super::types::{
     EVAL_DEBOUNCE_MS, LONG_PRESS_MS,
 };
 use super::types::{resolve_ref_key, ERROR_PREFIX, RESULT_PREFIX};
-use super::RenderMode;
+use super::{block_editor_id, RenderMode};
 
 impl super::EditorState {
     /// maps a line number in concatenated module source back to a per-block anchor
@@ -380,6 +380,12 @@ impl super::EditorState {
         }
         self.rebuild_modules();
         self.refresh_text_caches();
+        // re-targets focus to the focused block after the id-minting rebuild
+        if let Some(&id) = self.layout.get(self.focused_block) {
+            if self.registry.get(&id).map(|b| b.kind_tag() == "text").unwrap_or(false) {
+                self.pending_focus = Some(block_editor_id(id));
+            }
+        }
     }
 
     /// returns the concatenated text of all text blocks in a module

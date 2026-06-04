@@ -1,21 +1,95 @@
 use crate::heading_block::HeadingBlock;
-use crate::sidecar::{self, Sidecar, TableSidecar};
+use crate::sidecar::{self, PlacementSidecar, Sidecar, TableSidecar};
 use crate::table_block::TableBlock;
 use crate::text_block::TextBlock;
 
-use super::types::{Anchor, ComputedImage, ImageCacheEntry, IMAGE_MAX_H, IMAGE_PADDING, IMAGE_PLACEHOLDER_H};
+use super::types::{
+    Anchor, ComputedImage, FreeNodeId, FreePlacement, ImageCacheEntry, LayoutMode,
+    IMAGE_MAX_H, IMAGE_PADDING, IMAGE_PLACEHOLDER_H,
+};
 use super::{strip_result_lines, RenderMode};
+
+/// serializes a layout mode to a config string.
+fn mode_to_str(m: LayoutMode) -> &'static str {
+    match m {
+        LayoutMode::Free => "free",
+        LayoutMode::Relative => "relative",
+        LayoutMode::Anchored => "anchored",
+    }
+}
+
+fn mode_from_str(s: &str) -> Option<LayoutMode> {
+    match s {
+        "free" => Some(LayoutMode::Free),
+        "relative" => Some(LayoutMode::Relative),
+        "anchored" => Some(LayoutMode::Anchored),
+        _ => None,
+    }
+}
+
+fn render_to_str(m: RenderMode) -> &'static str {
+    match m {
+        RenderMode::Live => "live",
+        RenderMode::Editor => "editor",
+        RenderMode::View => "view",
+    }
+}
+
+fn render_from_str(s: &str) -> Option<RenderMode> {
+    match s {
+        "live" => Some(RenderMode::Live),
+        "editor" => Some(RenderMode::Editor),
+        "view" => Some(RenderMode::View),
+        _ => None,
+    }
+}
+
+/// turns persisted placement rows into the parked (stable-key, placement, mode) form.
+fn sidecar_placements_to_parked(
+    sc: &Sidecar,
+) -> Vec<(String, Option<FreePlacement>, Option<LayoutMode>)> {
+    sc.placements
+        .iter()
+        .filter_map(|(key, e)| {
+            let placement = match (e.x, e.y, e.w, e.h) {
+                (Some(x), Some(y), Some(w), Some(h)) => {
+                    Some(FreePlacement { layer: e.layer.unwrap_or(1), x, y, w, h })
+                }
+                _ => None,
+            };
+            let mode = e.mode.as_deref().and_then(mode_from_str);
+            if placement.is_none() && mode.is_none() {
+                return None;
+            }
+            Some((key.clone(), placement, mode))
+        })
+        .collect()
+}
 
 impl super::EditorState {
     pub fn load_doc(&mut self, text: &str) {
+        // drops placements carried from the previously loaded note
+        self.free_placements.clear();
+        self.object_modes.clear();
+        self.parked_objects.clear();
+        let loaded = sidecar::extract_archive(text);
+        // restores the saved window mode before the load path branches on it
+        if let Some(sc) = &loaded.sidecar {
+            if let Some(m) = sc.render_mode.as_deref().and_then(render_from_str) {
+                self.render_mode = m;
+            }
+        }
+        let clean = strip_result_lines(&loaded.markdown);
         if self.render_mode == RenderMode::Editor {
-            let loaded = sidecar::extract_archive(text);
-            let clean = strip_result_lines(&loaded.markdown);
             self.set_text(&clean);
+            // parks placements while editor mode has no block layout
+            self.parked_objects = loaded
+                .sidecar
+                .as_ref()
+                .map(|sc| sidecar_placements_to_parked(sc))
+                .unwrap_or_default();
             return;
         }
-        let loaded = sidecar::extract_archive(text);
-        let clean = strip_result_lines(&loaded.markdown);
         self.set_text(&clean);
         self.eval_results.clear();
         self.computed_tables.clear();
@@ -167,6 +241,28 @@ impl super::EditorState {
             }
             position += 1;
         }
+
+        // per-object modes and placements, keyed by stable id
+        use std::collections::HashSet;
+        let mut nodes: HashSet<&FreeNodeId> = HashSet::new();
+        nodes.extend(self.free_placements.keys());
+        nodes.extend(self.object_modes.keys());
+        for node in nodes {
+            let Some(key) = self.placement_key(node) else { continue };
+            let mut entry = PlacementSidecar::default();
+            if let Some(m) = self.object_modes.get(node) {
+                entry.mode = Some(mode_to_str(*m).to_string());
+            }
+            if let Some(p) = self.free_placements.get(node) {
+                entry.layer = Some(p.layer);
+                entry.x = Some(p.x);
+                entry.y = Some(p.y);
+                entry.w = Some(p.w);
+                entry.h = Some(p.h);
+            }
+            sc.placements.insert(key, entry);
+        }
+        sc.render_mode = Some(render_to_str(self.render_mode).to_string());
         sc
     }
 
@@ -206,6 +302,101 @@ impl super::EditorState {
                 }
             }
             position += 1;
+        }
+
+        // restores per-object modes and placements by stable key
+        self.free_placements.clear();
+        self.object_modes.clear();
+        for (key, entry) in &sc.placements {
+            let Some(node) = self.resolve_key(key) else { continue };
+            if let Some(m) = entry.mode.as_deref().and_then(mode_from_str) {
+                self.object_modes.insert(node.clone(), m);
+            }
+            if let (Some(x), Some(y), Some(w), Some(h)) = (entry.x, entry.y, entry.w, entry.h) {
+                self.free_placements.insert(
+                    node,
+                    FreePlacement { layer: entry.layer.unwrap_or(1), x, y, w, h },
+                );
+            }
+        }
+    }
+
+    /// stable id for a free-layer object from layout position, type, and anchor fields.
+    pub(super) fn placement_key(&self, node: &FreeNodeId) -> Option<String> {
+        let block_id = match node {
+            FreeNodeId::Block(b)
+            | FreeNodeId::Table(b, _)
+            | FreeNodeId::Tree(b, _)
+            | FreeNodeId::Image(b, _, _) => b,
+        };
+        let idx = self.layout.iter().position(|id| id == block_id)?;
+        Some(match node {
+            FreeNodeId::Block(_) => format!("block:{idx}"),
+            FreeNodeId::Table(_, a) => format!("table:{idx}:{a}"),
+            FreeNodeId::Tree(_, a) => format!("tree:{idx}:{a}"),
+            FreeNodeId::Image(_, a, src) => format!("image:{idx}:{a}:{src}"),
+        })
+    }
+
+    /// maps a stable key back to a current FreeNodeId against the live layout.
+    pub(super) fn resolve_key(&self, key: &str) -> Option<FreeNodeId> {
+        let (kind, rest) = key.split_once(':')?;
+        match kind {
+            "block" => Some(FreeNodeId::Block(*self.layout.get(rest.parse::<usize>().ok()?)?)),
+            "table" | "tree" => {
+                let (i, a) = rest.split_once(':')?;
+                let b = *self.layout.get(i.parse::<usize>().ok()?)?;
+                let a = a.parse::<usize>().ok()?;
+                Some(if kind == "table" { FreeNodeId::Table(b, a) } else { FreeNodeId::Tree(b, a) })
+            }
+            "image" => {
+                // src may contain ':' in urls or paths, kept as the unbounded tail
+                let mut it = rest.splitn(3, ':');
+                let idx = it.next()?.parse::<usize>().ok()?;
+                let a = it.next()?.parse::<usize>().ok()?;
+                let src = it.next()?.to_string();
+                Some(FreeNodeId::Image(*self.layout.get(idx)?, a, src))
+            }
+            _ => None,
+        }
+    }
+
+    /// captures placements and modes by stable key before a rebuild.
+    pub(super) fn snapshot_object_layout(
+        &self,
+    ) -> Vec<(String, Option<FreePlacement>, Option<LayoutMode>)> {
+        use std::collections::HashSet;
+        let mut keys: HashSet<&FreeNodeId> = HashSet::new();
+        keys.extend(self.free_placements.keys());
+        keys.extend(self.object_modes.keys());
+        let mut out = Vec::new();
+        for node in keys {
+            if let Some(key) = self.placement_key(node) {
+                out.push((
+                    key,
+                    self.free_placements.get(node).copied(),
+                    self.object_modes.get(node).copied(),
+                ));
+            }
+        }
+        out
+    }
+
+    /// re-keys placements and modes onto the current BlockIds.
+    pub(super) fn restore_object_layout(
+        &mut self,
+        snap: Vec<(String, Option<FreePlacement>, Option<LayoutMode>)>,
+    ) {
+        self.free_placements.clear();
+        self.object_modes.clear();
+        for (key, pl, mode) in snap {
+            let Some(node) = self.resolve_key(&key) else { continue };
+            if let Some(p) = pl {
+                self.free_placements.insert(node.clone(), p);
+            }
+            if let Some(m) = mode {
+                self.object_modes.insert(node, m);
+            }
         }
     }
 

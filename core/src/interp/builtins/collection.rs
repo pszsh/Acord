@@ -2,7 +2,7 @@ use crate::interp::ast::Expr;
 use crate::interp::value::Value;
 use crate::interp::Interpreter;
 
-const MAX_RANGE: usize = 10_000;
+const MAX_RANGE: usize = 1_000_000;
 
 /// container builtins.
 pub(crate) fn try_call(

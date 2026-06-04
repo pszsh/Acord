@@ -17,7 +17,7 @@ pub use state::EditorState;
 #[cfg(all(not(target_os = "ios"), feature = "native-shell"))]
 pub use sidecar_io::write_clipboard_image_to_cache;
 pub use types::{
-    Anchor, ComputedImage, ComputedTable, ComputedTree, ContextMenuState, FindState,
+    Anchor, ComputedImage, ComputedTable, ComputedTree, ContextMenuState, CtxTarget, FindState,
     FreeNodeId, FreePlacement, ImageCacheEntry, InlinePressState, InlineResult,
     LayoutMode, LineIndicator, MenuCategory, Message, PromoteDragState, RenderMode,
     ResizeDragState, SettingsView, ShellAction, TableIndex,
@@ -345,42 +345,39 @@ impl EditorState {
             .into()
         };
 
-        let inner: Element<'_, Message, Theme, iced_wgpu::Renderer> = if self.all_blocks_selected {
-            let p = palette::current();
-            iced_widget::container(inner)
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .style(move |_theme: &Theme| iced_widget::container::Style {
-                    background: Some(Background::Color(Color { a: 0.18, ..p.blue })),
-                    border: Border::default(),
-                    text_color: None,
-                    shadow: iced_wgpu::core::Shadow::default(),
-                    snap: false,
-                })
-                .into()
-        } else {
-            inner
+        // inactive overlay layers collapse to zero size
+        let empty_layer = || -> Element<'_, Message, Theme, iced_wgpu::Renderer> {
+            iced_widget::Space::new().width(Length::Fixed(0.0)).height(Length::Fixed(0.0)).into()
         };
 
-        let with_minimap: Element<'_, Message, Theme, iced_wgpu::Renderer> =
-            if let Some(overlay) = self.minimap_overlay() {
-                iced_widget::stack![inner, overlay].into()
-            } else {
-                inner
-            };
-
-        let with_ctx: Element<'_, Message, Theme, iced_wgpu::Renderer> =
-            if let Some(menu_state) = &self.context_menu {
-                iced_widget::stack![with_minimap, self.context_menu_view(menu_state)].into()
-            } else {
-                with_minimap
-            };
-
-        if let Some(popup) = self.spillover_view() {
-            iced_widget::stack![with_ctx, popup].into()
+        let selection_tint: Element<'_, Message, Theme, iced_wgpu::Renderer> = if self.all_blocks_selected {
+            let p = palette::current();
+            iced_widget::container(
+                iced_widget::Space::new().width(Length::Fill).height(Length::Fill)
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(move |_theme: &Theme| iced_widget::container::Style {
+                background: Some(Background::Color(Color { a: 0.18, ..p.blue })),
+                border: Border::default(),
+                text_color: None,
+                shadow: iced_wgpu::core::Shadow::default(),
+                snap: false,
+            })
+            .into()
         } else {
-            with_ctx
-        }
+            empty_layer()
+        };
+
+        let minimap_layer = self.minimap_overlay().unwrap_or_else(empty_layer);
+        let ctx_layer = match &self.context_menu {
+            Some(menu_state) => self.context_menu_view(menu_state),
+            None => empty_layer(),
+        };
+        let spillover_layer = self.spillover_view().unwrap_or_else(empty_layer);
+
+        // the document scrollable stays at stack layer 0, never re-wrapped by an overlay
+        iced_widget::stack![inner, selection_tint, minimap_layer, ctx_layer, spillover_layer].into()
     }
 
     /// builds the right-edge minimap as a clickable AST declaration list.
@@ -800,7 +797,6 @@ impl EditorState {
         state: &ContextMenuState,
     ) -> Element<'_, Message, Theme, iced_wgpu::Renderer> {
         let p = palette::current();
-        let block_idx = state.block_idx;
 
         let item = |label: &str, msg: Message| -> Element<'_, Message, Theme, iced_wgpu::Renderer> {
             iced_widget::button(
@@ -815,7 +811,8 @@ impl EditorState {
             .into()
         };
 
-        let separator: Element<'_, Message, Theme, iced_wgpu::Renderer> =
+        // a fresh hairline divider per call
+        let sep = || -> Element<'_, Message, Theme, iced_wgpu::Renderer> {
             iced_widget::container(iced_widget::text(""))
                 .width(Length::Fill)
                 .height(Length::Fixed(1.0))
@@ -826,57 +823,57 @@ impl EditorState {
                     shadow: iced_wgpu::core::Shadow::default(),
                     snap: false,
                 })
-                .into();
+                .into()
+        };
 
-        let menu_items: Vec<Element<'_, Message, Theme, iced_wgpu::Renderer>> = vec![
-            item(
-                "Insert row above",
-                Message::FocusedTableOp(TableMessage::InsertRowAbove),
-            ),
-            item(
-                "Insert row below",
-                Message::FocusedTableOp(TableMessage::InsertRowBelow),
-            ),
-            item("Delete row", Message::FocusedTableOp(TableMessage::DeleteRow)),
-            separator,
-            item(
-                "Insert column left",
-                Message::FocusedTableOp(TableMessage::InsertColLeft),
-            ),
-            item(
-                "Insert column right",
-                Message::FocusedTableOp(TableMessage::InsertColRight),
-            ),
-            item(
-                "Delete column",
-                Message::FocusedTableOp(TableMessage::DeleteCol),
-            ),
-            iced_widget::container(iced_widget::text(""))
-                .width(Length::Fill)
-                .height(Length::Fixed(1.0))
-                .style(move |_theme: &Theme| iced_widget::container::Style {
-                    background: Some(Background::Color(p.surface1)),
-                    border: Border::default(),
-                    text_color: None,
-                    shadow: iced_wgpu::core::Shadow::default(),
-                    snap: false,
-                })
-                .into(),
-            item(
-                "Select all",
-                Message::TableMsg(block_idx, TableMessage::SelectAll),
-            ),
-            {
-                let wrap_on = self.table_block_at(block_idx)
-                    .map(|tb| tb.wrap)
-                    .unwrap_or(true);
-                item(
-                    if wrap_on { "Wrap: on" } else { "Wrap: off" },
-                    Message::TableMsg(block_idx, TableMessage::ToggleWrap),
-                )
-            },
-            item("Delete table", Message::DeleteCurrentTable),
-        ];
+        let menu_items: Vec<Element<'_, Message, Theme, iced_wgpu::Renderer>> = match &state.target {
+            CtxTarget::TableCell { block_idx } => {
+                let block_idx = *block_idx;
+                vec![
+                    item("Insert row above", Message::FocusedTableOp(TableMessage::InsertRowAbove)),
+                    item("Insert row below", Message::FocusedTableOp(TableMessage::InsertRowBelow)),
+                    item("Delete row", Message::FocusedTableOp(TableMessage::DeleteRow)),
+                    sep(),
+                    item("Insert column left", Message::FocusedTableOp(TableMessage::InsertColLeft)),
+                    item("Insert column right", Message::FocusedTableOp(TableMessage::InsertColRight)),
+                    item("Delete column", Message::FocusedTableOp(TableMessage::DeleteCol)),
+                    sep(),
+                    item("Select all", Message::TableMsg(block_idx, TableMessage::SelectAll)),
+                    {
+                        let wrap_on = self.table_block_at(block_idx)
+                            .map(|tb| tb.wrap)
+                            .unwrap_or(true);
+                        item(
+                            if wrap_on { "Wrap: on" } else { "Wrap: off" },
+                            Message::TableMsg(block_idx, TableMessage::ToggleWrap),
+                        )
+                    },
+                    item("Delete table", Message::DeleteCurrentTable),
+                ]
+            }
+            CtxTarget::Object(node_id) => {
+                let placed = self.free_placements.contains_key(node_id);
+                let mode = self.object_mode(node_id);
+                // a bulleted radio row that sets this object's mode
+                let mode_item = |label: &str, m: LayoutMode| -> Element<'_, Message, Theme, iced_wgpu::Renderer> {
+                    item(
+                        &format!("{} {}", if mode == m { "•" } else { " " }, label),
+                        Message::SetObjectMode { node_id: node_id.clone(), mode: m },
+                    )
+                };
+                vec![
+                    if placed {
+                        item("Return to flow", Message::UnpinObject(node_id.clone()))
+                    } else {
+                        item("Pin here", Message::PinObject(node_id.clone()))
+                    },
+                    sep(),
+                    mode_item("Free", LayoutMode::Free),
+                    mode_item("Relative", LayoutMode::Relative),
+                    mode_item("Anchored", LayoutMode::Anchored),
+                ]
+            }
+        };
 
         let menu = iced_widget::container(
             iced_widget::column(menu_items).spacing(0.0).width(Length::Fixed(180.0))
@@ -1035,9 +1032,9 @@ impl EditorState {
                 item("Evaluate",                "Ctrl+E",       Message::SmartEval),
             ],
             MenuCategory::Mode => vec![
-                item("Free",     if matches!(self.layout_mode, LayoutMode::Free)     { "•" } else { "" }, Message::SetLayoutMode(LayoutMode::Free)),
-                item("Relative", if matches!(self.layout_mode, LayoutMode::Relative) { "•" } else { "" }, Message::SetLayoutMode(LayoutMode::Relative)),
-                item("Anchored", if matches!(self.layout_mode, LayoutMode::Anchored) { "•" } else { "" }, Message::SetLayoutMode(LayoutMode::Anchored)),
+                item("Free",     if matches!(self.default_object_mode, LayoutMode::Free)     { "•" } else { "" }, Message::SetLayoutMode(LayoutMode::Free)),
+                item("Relative", if matches!(self.default_object_mode, LayoutMode::Relative) { "•" } else { "" }, Message::SetLayoutMode(LayoutMode::Relative)),
+                item("Anchored", if matches!(self.default_object_mode, LayoutMode::Anchored) { "•" } else { "" }, Message::SetLayoutMode(LayoutMode::Anchored)),
                 sep(),
                 item("Snapping", if self.snapping { "✓" } else { "" }, Message::ToggleSnapping),
             ],

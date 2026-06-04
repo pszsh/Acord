@@ -35,8 +35,8 @@ use hooks::HookList;
 use spice::source_enables_spice;
 use tables::{coerce_cell_value, rows_to_value};
 
-pub(crate) const MAX_ITERATIONS: usize = 10_000;
-pub(crate) const MAX_CALL_DEPTH: u32 = 256;
+pub(crate) const MAX_ITERATIONS: usize = 1_000_000;
+pub(crate) const MAX_CALL_DEPTH: u32 = 1_000;
 
 #[derive(Clone, Debug)]
 pub struct FnDef {

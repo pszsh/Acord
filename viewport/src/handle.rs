@@ -552,6 +552,10 @@ pub fn render(handle: &mut ViewportHandle) {
                 } else if handle.state.find.visible {
                     messages.push(Message::HideFind);
                     consumed.push(ev_idx);
+                } else if handle.state.active_free.is_some() || handle.state.all_blocks_selected {
+                    // Esc drops a selection before falling through to the window-mode switch
+                    messages.push(Message::DeselectFree);
+                    consumed.push(ev_idx);
                 } else if handle.state.editing.is_some() {
                     messages.push(Message::ExitCellEdit);
                     consumed.push(ev_idx);
@@ -588,6 +592,17 @@ pub fn render(handle: &mut ViewportHandle) {
             }
             Event::Keyboard(keyboard::Event::ModifiersChanged(mods)) => {
                 latest_mods = Some(*mods);
+            }
+            // clears the active free selection on any left press
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
+                if handle.state.active_free.is_some() =>
+            {
+                messages.push(Message::DeselectFree);
+            }
+            // ends any drag on release, even with the cursor off the resize band
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+                messages.push(Message::ResizeRelease);
+                messages.push(Message::PromoteRelease);
             }
             _ => {}
         }

@@ -116,6 +116,12 @@ pub enum Message {
     DeleteAllBlocks,
     /// right-click on a table cell
     ShowContextMenu { block_idx: usize },
+    /// right-click on a block or image
+    ShowObjectContextMenu { node_id: FreeNodeId },
+    /// detaches an object to an absolute spot at the cursor
+    PinObject(FreeNodeId),
+    /// returns an object to inline flow
+    UnpinObject(FreeNodeId),
     /// explicitly closes the context menu
     HideContextMenu,
     /// pushes a literal string into the clipboard out-channel
@@ -146,8 +152,12 @@ pub enum Message {
     ResizePress { node_id: FreeNodeId, horiz: bool, vert: bool },
     /// mouse released after a resize press.
     ResizeRelease,
-    /// switches between free, relative, and anchored layout modes.
+    /// drops the active free-layer selection.
+    DeselectFree,
+    /// sets the default mode new dragged-out objects start as.
     SetLayoutMode(LayoutMode),
+    /// sets the layout mode of one existing object.
+    SetObjectMode { node_id: FreeNodeId, mode: LayoutMode },
     /// toggles 0.25-line snap on drags and resizes.
     ToggleSnapping,
     ToggleMenu(MenuCategory),
@@ -448,10 +458,19 @@ pub(super) fn resolve_ref_key(
     }
 }
 
+/// the target a context menu acts on
+#[derive(Debug, Clone)]
+pub enum CtxTarget {
+    /// right-clicked table cell with row and column ops
+    TableCell { block_idx: usize },
+    /// right-clicked block or image with pin and mode ops
+    Object(FreeNodeId),
+}
+
 /// on-screen context menu state anchored at viewport coordinates
 #[derive(Debug, Clone)]
 pub struct ContextMenuState {
-    pub block_idx: usize,
+    pub target: CtxTarget,
     pub x: f32,
     pub y: f32,
 }

@@ -646,6 +646,8 @@ impl TableBlock {
                 if self.read_only || col >= self.col_widths.len() {
                     return;
                 }
+                // cancels the resize drag armed by the double-click's first press
+                self.resize_drag = None;
                 self.auto_fit_col(col, font_size);
             }
             TableMessage::ToggleWrap => {
@@ -851,6 +853,22 @@ impl TableBlock {
     }
 
     /// true when non-default widths, explicit row heights, or cell formulas need sidecar persistence.
+    /// copies in-memory column and row sizing onto a table rebuilt from text.
+    pub fn adopt_layout_from(&mut self, old: &TableBlock) {
+        for (i, w) in old.col_widths.iter().enumerate() {
+            if i < self.col_widths.len() {
+                self.col_widths[i] = *w;
+            }
+        }
+        for (i, h) in old.row_heights.iter().enumerate() {
+            if i < self.row_heights.len() {
+                self.row_heights[i] = *h;
+            }
+        }
+        self.wrap = old.wrap;
+        self.sort_priority = old.sort_priority.clone();
+    }
+
     pub fn has_persistent_metadata(&self) -> bool {
         if self.col_widths.iter().any(|w| (*w - DEFAULT_COL_WIDTH).abs() > f32::EPSILON) {
             return true;
@@ -1041,7 +1059,7 @@ fn header_cell_style_for(is_eval: bool) -> text_input::Style {
     }
 }
 
-const RESIZE_HANDLE_WIDTH: f32 = 4.0;
+const RESIZE_HANDLE_WIDTH: f32 = 8.0;
 
 pub fn table_view<'a, Message, F>(
     block: &'a TableBlock,
@@ -1328,7 +1346,7 @@ where
                     MouseArea::new(
                         container(text(" "))
                             .width(Length::Fixed(RESIZE_HANDLE_WIDTH))
-                            .height(Length::Shrink)
+                            .height(Length::Fill)
                     )
                     .interaction(Interaction::ResizingHorizontally)
                     .on_press(on_msg(TableMessage::BeginColResize(handle_col)))

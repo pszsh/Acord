@@ -22,6 +22,8 @@ impl super::EditorState {
     }
 
     pub(super) fn replace_blocks(&mut self, blocks: Vec<BoxedBlock>) {
+        // re-keys placements by stable position across the id-minting rebuild
+        let snap = self.snapshot_object_layout();
         self.registry.clear();
         self.layout.clear();
         for block in blocks {
@@ -29,6 +31,7 @@ impl super::EditorState {
             self.layout.push(id);
             self.registry.insert(id, block);
         }
+        self.restore_object_layout(snap);
     }
 
     pub(super) fn block_at(&self, idx: usize) -> Option<&BoxedBlock> {

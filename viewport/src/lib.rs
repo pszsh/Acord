@@ -642,7 +642,7 @@ pub extern "C" fn viewport_layout_mode(handle: *mut ViewportHandle) -> u32 {
         Some(h) => h,
         None => return 0,
     };
-    match h.state.layout_mode {
+    match h.state.default_object_mode {
         editor::LayoutMode::Free => 0,
         editor::LayoutMode::Relative => 1,
         editor::LayoutMode::Anchored => 2,

@@ -240,7 +240,7 @@ impl Interpreter {
         fixed: &[f64],
         depth: u32,
     ) -> Result<f64, String> {
-        const MAX_ITERS: u32 = 100;
+        const MAX_ITERS: u32 = 10_000;
         const EPSILON: f64 = 1e-10;
         const DERIV_EPSILON: f64 = 1e-14;
         const MIN_DAMP: f64 = 1e-10;

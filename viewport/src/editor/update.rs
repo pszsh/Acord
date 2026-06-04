@@ -9,7 +9,7 @@ use crate::text_block::TextBlock;
 use crate::text_widget::{self, Action, Cursor, Motion, Position};
 
 use super::types::{
-    ContextMenuState, InlinePressState, LayoutMode, Message, RenderMode,
+    ContextMenuState, CtxTarget, InlinePressState, LayoutMode, Message, RenderMode,
     ResizeDragState, ShellAction, FIND_INPUT_ID,
 };
 use super::block_editor_id;
@@ -37,6 +37,10 @@ impl super::EditorState {
             | Message::TableMoveRight => true,
             Message::SelectAllBlocks => true,
             Message::ShowContextMenu { .. } | Message::HideContextMenu => true,
+            Message::ShowObjectContextMenu { .. }
+            | Message::PinObject(_)
+            | Message::UnpinObject(_)
+            | Message::SetObjectMode { .. } => true,
             Message::ToggleMenu(_) | Message::CloseMenu | Message::Shell(_) => true,
             Message::CopyLiteral(_) | Message::CopyFocusedTableSelection => true,
             Message::InlineResultPress { .. } | Message::InlineResultRelease => true,
@@ -399,6 +403,7 @@ impl super::EditorState {
         let preserve_context_menu = matches!(
             &message,
             Message::ShowContextMenu { .. }
+            | Message::ShowObjectContextMenu { .. }
             | Message::FocusedTableOp(..)
             | Message::TableMsg(_, TableMessage::CursorMove(_,_))
             | Message::TableMsg(_, TableMessage::CellEnter(_,_))
@@ -766,10 +771,28 @@ impl super::EditorState {
             }
             Message::ShowContextMenu { block_idx } => {
                 self.context_menu = Some(ContextMenuState {
-                    block_idx,
+                    target: CtxTarget::TableCell { block_idx },
                     x: self.cursor_pos.x,
                     y: self.cursor_pos.y,
                 });
+            }
+            Message::ShowObjectContextMenu { node_id } => {
+                self.context_menu = Some(ContextMenuState {
+                    target: CtxTarget::Object(node_id),
+                    x: self.cursor_pos.x,
+                    y: self.cursor_pos.y,
+                });
+            }
+            Message::PinObject(node_id) => {
+                self.object_modes.insert(node_id.clone(), LayoutMode::Free);
+                self.ensure_placement_at_cursor(node_id);
+            }
+            Message::UnpinObject(node_id) => {
+                self.free_placements.remove(&node_id);
+                self.object_modes.remove(&node_id);
+                if self.active_free.as_ref() == Some(&node_id) {
+                    self.active_free = None;
+                }
             }
             Message::HideContextMenu => {
                 self.context_menu = None;
@@ -903,8 +926,9 @@ impl super::EditorState {
             }
             Message::ResizePress { node_id, horiz, vert } => {
                 if !matches!(self.render_mode, RenderMode::Live) { return; }
-                if self.active_free.as_ref() != Some(&node_id) { return; }
                 let Some(p) = self.free_placements.get(&node_id).copied() else { return };
+                // a resize band only renders for the active node
+                self.active_free = Some(node_id.clone());
                 self.resize_drag = Some(ResizeDragState {
                     node_id,
                     start_cursor: self.cursor_pos,
@@ -916,9 +940,32 @@ impl super::EditorState {
             Message::ResizeRelease => {
                 self.resize_drag = None;
             }
+            Message::DeselectFree => {
+                self.active_free = None;
+                self.resize_drag = None;
+                self.promote_drag = None;
+                self.all_blocks_selected = false;
+            }
             Message::SetLayoutMode(mode) => {
-                self.layout_mode = mode;
+                // sets the default mode a newly-dragged object becomes
+                self.default_object_mode = mode;
                 self.snapping = !matches!(mode, LayoutMode::Free);
+            }
+            Message::SetObjectMode { node_id, mode } => {
+                self.object_modes.insert(node_id.clone(), mode);
+                match mode {
+                    // absolute modes place an inline object at the cursor
+                    LayoutMode::Free | LayoutMode::Anchored => {
+                        self.ensure_placement_at_cursor(node_id);
+                    }
+                    // drops the absolute placement for a Relative object
+                    LayoutMode::Relative => {
+                        self.free_placements.remove(&node_id);
+                        if self.active_free.as_ref() == Some(&node_id) {
+                            self.active_free = None;
+                        }
+                    }
+                }
             }
             Message::ToggleSnapping => {
                 self.snapping = !self.snapping;

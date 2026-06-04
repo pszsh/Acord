@@ -227,6 +227,15 @@ pub fn parse_blocks(text: &str, lang: &str) -> Vec<BoxedBlock> {
 }
 
 /// reparses blocks incrementally, reusing existing instances at matching slots.
+/// preserves in-memory table sizing across a rebuild from markdown.
+fn carry_table_layout(old: &BoxedBlock, new: &mut BoxedBlock) {
+    if let Some(old_tb) = old.as_any().downcast_ref::<TableBlock>() {
+        if let Some(new_tb) = new.as_any_mut().downcast_mut::<TableBlock>() {
+            new_tb.adopt_layout_from(old_tb);
+        }
+    }
+}
+
 pub fn reparse_incremental(old_blocks: &mut Vec<BoxedBlock>, text: &str, lang: &str) {
     let lines: Vec<&str> = if text.is_empty() {
         Vec::new()
@@ -258,7 +267,9 @@ pub fn reparse_incremental(old_blocks: &mut Vec<BoxedBlock>, text: &str, lang: &
                     }
                 }
             } else if block.to_md() != block_text {
-                *block = build_block(span, &lines, lang);
+                let mut rebuilt = build_block(span, &lines, lang);
+                carry_table_layout(block, &mut rebuilt);
+                *block = rebuilt;
             }
         }
         return;
@@ -287,7 +298,9 @@ pub fn reparse_incremental(old_blocks: &mut Vec<BoxedBlock>, text: &str, lang: &
                 }
                 new_blocks.push(b);
             } else if b.to_md() != block_text {
-                new_blocks.push(build_block(span, &lines, lang));
+                let mut rebuilt = build_block(span, &lines, lang);
+                carry_table_layout(&b, &mut rebuilt);
+                new_blocks.push(rebuilt);
             } else {
                 new_blocks.push(b);
             }

@@ -34,6 +34,10 @@ impl super::EditorState {
     pub fn enter_editor_mode(&mut self) {
         if self.render_mode == RenderMode::Editor { return; }
         self.push_undo_snapshot();
+        // parks placements by stable key before editor collapses the block layout
+        self.parked_objects = self.snapshot_object_layout();
+        self.free_placements.clear();
+        self.object_modes.clear();
         let full = self.full_text();
         self.clear_blocks();
         let lang = self.lang_str();
@@ -66,6 +70,9 @@ impl super::EditorState {
         }
         self.render_mode = RenderMode::Live;
         self.reparse();
+        // re-keys the parked placements onto the rebuilt blocks
+        let parked = std::mem::take(&mut self.parked_objects);
+        self.restore_object_layout(parked);
     }
 
     /// switches to view mode
@@ -80,6 +87,8 @@ impl super::EditorState {
                 self.set_focused_block(0);
             }
             self.reparse();
+            let parked = std::mem::take(&mut self.parked_objects);
+            self.restore_object_layout(parked);
         }
         self.render_mode = RenderMode::View;
     }
