@@ -1342,11 +1342,12 @@ where
 
             if is_header && !read_only {
                 let handle_col = ci;
+                // fixed-height column-resize grab band
                 let handle: Element<'a, Message, Theme, iced_wgpu::Renderer> =
                     MouseArea::new(
                         container(text(" "))
                             .width(Length::Fixed(RESIZE_HANDLE_WIDTH))
-                            .height(Length::Fill)
+                            .height(Length::Fixed(row_h))
                     )
                     .interaction(Interaction::ResizingHorizontally)
                     .on_press(on_msg(TableMessage::BeginColResize(handle_col)))
