@@ -87,7 +87,28 @@ use super::helpers::*;
         let mut i = Interpreter::new();
         i.exec("use spice").unwrap();
         let v = i.eval("0.5nF").unwrap();
-        assert_eq!(v.display(), "500PF");
+        assert_eq!(v.display(), "500pF");
+    }
+
+    #[test]
+    fn spice_large_prefixes_case_sensitive() {
+        let mut i = Interpreter::new();
+        i.exec("use spice").unwrap();
+        let mut scale = |src: &str| match i.eval(src).unwrap() {
+            Value::Spice(n, _) => n,
+            Value::Number(n) => n,
+            other => panic!("expected scalar, got {:?}", other),
+        };
+        assert!(approx(scale("100kHz"), 1e5));
+        assert!(approx(scale("100KHz"), 1e5));
+        assert!(approx(scale("100Mhz"), 1e8));
+        assert!(approx(scale("100mhz"), 0.1));
+        assert!(approx(scale("2bHz"), 2e9));
+        assert!(approx(scale("2BHz"), 2e9));
+        assert!(approx(scale("3THz"), 3e12));
+        assert!(approx(scale("3tHz"), 3e12));
+        assert!(approx(scale("5PHz"), 5e15));
+        assert!(approx(scale("5pHz"), 5e-12));
     }
 
     #[test]

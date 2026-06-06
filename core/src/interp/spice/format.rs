@@ -10,13 +10,13 @@ pub(crate) fn format_spice(n: f64, unit: &str) -> String {
     let (prefix, scale): (&str, f64) = if abs_n >= 1.0 {
         ("", 1.0)
     } else if abs_n >= 1e-3 {
-        ("M", 1e-3)
+        ("m", 1e-3)
     } else if abs_n >= 1e-6 {
         ("U", 1e-6)
     } else if abs_n >= 1e-9 {
         ("N", 1e-9)
     } else {
-        ("P", 1e-12)
+        ("p", 1e-12)
     };
     let mantissa = n / scale;
     let mag = mantissa.abs().log10().floor() as i32;

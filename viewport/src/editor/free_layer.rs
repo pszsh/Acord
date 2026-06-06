@@ -397,7 +397,7 @@ impl super::EditorState {
             let Some(inner) = inner_opt else { continue };
 
             let is_active = self.active_free.as_ref() == Some(id);
-            let band = (self.font_size * 1.3) * 0.5;
+            let band = (self.font_size * 1.3).max(18.0);
             let body: Element<'_, Message, Theme, iced_wgpu::Renderer> = if is_active {
                 let right = self.build_resize_band(
                     id.clone(),

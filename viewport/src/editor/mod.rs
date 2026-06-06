@@ -85,12 +85,18 @@ impl EditorState {
             .into()
         } else {
             let editor = self.view_blocks();
-            match self.build_free_overlay() {
-                Some(overlay) => iced_widget::stack![editor, overlay]
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .into(),
-                None => editor,
+            let mut layers: Vec<Element<'_, Message, Theme, iced_wgpu::Renderer>> = vec![editor];
+            if let Some(overlay) = self.build_free_overlay() {
+                layers.push(overlay);
+            }
+            // context menu renders above the free overlay
+            if let Some(menu_state) = &self.context_menu {
+                layers.push(self.context_menu_view(menu_state));
+            }
+            if layers.len() == 1 {
+                layers.pop().unwrap()
+            } else {
+                iced_widget::stack(layers).width(Length::Fill).height(Length::Fill).into()
             }
         };
 
@@ -167,12 +173,9 @@ impl EditorState {
     }
 
     fn view_blocks(&self) -> Element<'_, Message, Theme, iced_wgpu::Renderer> {
-        let has_computed_layers = !self.eval_results.is_empty()
-            || !self.computed_tables.is_empty()
-            || !self.computed_trees.is_empty();
+        // a lone text block always renders through the compositor
         let single_text_block = self.block_count() == 1
-            && self.block_at(0).map(|b| b.as_any().is::<TextBlock>()).unwrap_or(false)
-            && !has_computed_layers;
+            && self.block_at(0).map(|b| b.as_any().is::<TextBlock>()).unwrap_or(false);
 
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         let title_bar_h = 0.0_f32;
@@ -379,15 +382,11 @@ impl EditorState {
         };
 
         let minimap_layer = self.minimap_overlay().unwrap_or_else(empty_layer);
-        let ctx_layer = match &self.context_menu {
-            Some(menu_state) => self.context_menu_view(menu_state),
-            None => empty_layer(),
-        };
         let spillover_layer = self.spillover_view().unwrap_or_else(empty_layer);
 
         // the document scrollable stays at stack layer 0, never re-wrapped by an overlay.
         // a Fill stack gives the scrollable the viewport height, not the zero intrinsic of a Shrink stack
-        iced_widget::stack![inner, selection_tint, minimap_layer, ctx_layer, spillover_layer]
+        iced_widget::stack![inner, selection_tint, minimap_layer, spillover_layer]
             .width(Length::Fill)
             .height(Length::Fill)
             .into()
@@ -867,7 +866,7 @@ impl EditorState {
             CtxTarget::Object(node_id) => {
                 let placed = self.free_placements.contains_key(node_id);
                 let mode = self.object_mode(node_id);
-                // a bulleted radio row that sets this object's mode
+                // one object-mode option, bulleted when active
                 let mode_item = |label: &str, m: LayoutMode| -> Element<'_, Message, Theme, iced_wgpu::Renderer> {
                     item(
                         &format!("{} {}", if mode == m { "•" } else { " " }, label),
