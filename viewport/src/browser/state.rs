@@ -21,6 +21,8 @@ pub struct BrowserState {
     pub drag: Option<DragState>,
     pub current_modifiers: Modifiers,
     pub cursor_pos: Point,
+    /// staged clipboard writes the shell drains each frame.
+    pub pending_copy: Vec<String>,
 }
 
 /// pixels the cursor has to move past the press point before a drag activates.
@@ -110,6 +112,7 @@ impl BrowserState {
             drag: None,
             current_modifiers: Modifiers::empty(),
             cursor_pos: Point::ORIGIN,
+            pending_copy: Vec::new(),
         }
     }
 
@@ -385,6 +388,32 @@ impl BrowserState {
         } else {
             None
         }
+    }
+
+    /// reads selected files in row order, returning each note's markdown with the binary sidecar stripped.
+    pub fn selected_documents_in_order(&self) -> Vec<String> {
+        self.items
+            .iter()
+            .filter(|it| matches!(it.kind, BrowserItemKind::File) && self.selected.contains(&it.path))
+            .filter_map(|it| std::fs::read(&it.path).ok())
+            .map(|bytes| {
+                let (text, _archive) = crate::sidecar::extract_from_md(&bytes);
+                String::from_utf8_lossy(&text).into_owned()
+            })
+            .collect()
+    }
+
+    /// stages each selected document, then the joined whole, for the shell to write.
+    pub fn queue_copy(&mut self) {
+        let mut seq = self.selected_documents_in_order();
+        if seq.is_empty() {
+            return;
+        }
+        if seq.len() > 1 {
+            let joined = seq.join("\n\n");
+            seq.push(joined);
+        }
+        self.pending_copy = seq;
     }
 
     /// applies command/shift/plain selection rules to the clicked path.

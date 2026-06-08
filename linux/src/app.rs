@@ -328,6 +328,7 @@ impl App {
             }
             WindowEvent::RedrawRequested => {
                 browser::handle::render(handle);
+                browser::handle::flush_pending_copy(handle);
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.browser_cursor = position;

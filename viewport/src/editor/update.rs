@@ -53,6 +53,14 @@ impl super::EditorState {
     }
 
     /// dispatches a text-widget action through the editor's edit pipeline.
+    /// re-renders all math at the current font size and refreshes the eval layers.
+    fn rescale_math(&mut self) {
+        self.math_cache.clear();
+        if matches!(self.render_mode, RenderMode::Live | RenderMode::View) {
+            self.run_eval_all();
+        }
+    }
+
     pub(super) fn handle_editor_action(&mut self, action: text_widget::Action) {
         let is_edit = action.is_edit();
         let is_enter = matches!(&action, Action::Edit(text_widget::Edit::Enter));
@@ -486,12 +494,15 @@ impl super::EditorState {
             Message::MarkdownLink(_url) => {}
             Message::ZoomIn => {
                 self.font_size = (self.font_size + 1.0).min(48.0);
+                self.rescale_math();
             }
             Message::ZoomOut => {
                 self.font_size = (self.font_size - 1.0).max(8.0);
+                self.rescale_math();
             }
             Message::ZoomReset => {
                 self.font_size = 14.0;
+                self.rescale_math();
             }
             Message::Undo => {
                 self.perform_undo();

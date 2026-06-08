@@ -288,6 +288,20 @@ pub struct ComputedImage {
     pub display_height: f32,
 }
 
+/// rendered LaTeX math, display or inline
+#[derive(Debug, Clone)]
+pub struct ComputedMath {
+    pub anchor: Anchor,
+    pub latex: String,
+    pub display: bool,
+    /// math_cache lookup key
+    pub key: String,
+    /// logical fragment height for layout
+    pub height: f32,
+    /// byte range of the `$...$` span within its line, for inline math
+    pub range: Option<(usize, usize)>,
+}
+
 /// cached image data keyed by source path or URL
 pub struct ImageCacheEntry {
     pub handle: iced_widget::image::Handle,
@@ -306,6 +320,7 @@ pub(super) enum LayerItem<'a> {
     Table(&'a ComputedTable),
     Tree(&'a ComputedTree),
     Image(&'a ComputedImage),
+    Math(&'a ComputedMath),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -355,6 +370,7 @@ impl LayerItem<'_> {
             Self::Table(t) => t.element_height(line_h),
             Self::Tree(t) => t.element_height(font_size),
             Self::Image(img) => img.display_height + IMAGE_VPAD * 2.0,
+            Self::Math(m) => m.height + IMAGE_VPAD * 2.0,
         }
     }
 }

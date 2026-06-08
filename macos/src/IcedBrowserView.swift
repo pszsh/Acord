@@ -83,6 +83,34 @@ class IcedBrowserView: NSView {
             viewport_free_string(cstr)
             onOpenPath?(path)
         }
+        let copyCount = browser_pending_copy_count(h)
+        if copyCount > 0 {
+            var items: [String] = []
+            for i in 0..<copyCount {
+                if let c = browser_pending_copy_item(h, i) {
+                    items.append(String(cString: c))
+                    viewport_free_string(c)
+                }
+            }
+            browser_clear_pending_copy(h)
+            stageClipboardWrites(items)
+        }
+    }
+
+    /// spacing between staged pasteboard writes so a history manager records each.
+    private static let clipStaggerSeconds: TimeInterval = 0.6
+
+    /// schedules each queued document onto the pasteboard at a fixed spacing, the joined whole last.
+    private func stageClipboardWrites(_ items: [String]) {
+        guard !items.isEmpty else { return }
+        let pb = NSPasteboard.general
+        for (i, s) in items.enumerated() {
+            let delay = Double(i) * IcedBrowserView.clipStaggerSeconds
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                pb.clearContents()
+                pb.setString(s, forType: .string)
+            }
+        }
     }
 
     func refresh() {
@@ -144,6 +172,20 @@ class IcedBrowserView: NSView {
     override func scrollWheel(with event: NSEvent) {
         guard let h = browserHandle else { return }
         browser_scroll_event(h, Float(event.scrollingDeltaX), Float(event.scrollingDeltaY))
+    }
+
+    /// claims command+c before the menu's copy item so the browser handles multi-copy.
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        guard let h = browserHandle else { return super.performKeyEquivalent(with: event) }
+        let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if mods == .command, event.charactersIgnoringModifiers?.lowercased() == "c" {
+            let text = event.characters ?? "c"
+            text.withCString { cstr in
+                browser_key_event(h, UInt32(event.keyCode), UInt32(event.modifierFlags.rawValue), true, cstr)
+            }
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
     }
 
     override func keyDown(with event: NSEvent) {

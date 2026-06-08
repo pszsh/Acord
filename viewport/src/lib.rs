@@ -22,6 +22,7 @@ pub mod export;
 pub mod handle;
 pub mod heading_block;
 pub mod hr_block;
+pub mod math;
 pub mod minimap;
 pub mod module;
 pub mod oklab;
@@ -600,6 +601,28 @@ pub extern "C" fn browser_take_pending_open(handle: *mut BrowserHandle) -> *mut 
     let Some(path) = browser::handle::take_pending_open(h) else { return std::ptr::null_mut() };
     let s = path.to_string_lossy().into_owned();
     CString::new(s).map(|c| c.into_raw()).unwrap_or(std::ptr::null_mut())
+}
+
+/// count of staged clipboard writes awaiting the shell.
+#[unsafe(no_mangle)]
+pub extern "C" fn browser_pending_copy_count(handle: *mut BrowserHandle) -> u32 {
+    let h = match unsafe { handle.as_mut() } { Some(h) => h, None => return 0 };
+    h.state.pending_copy.len() as u32
+}
+
+/// returns the staged clipboard write at the index, or null when out of range.
+#[unsafe(no_mangle)]
+pub extern "C" fn browser_pending_copy_item(handle: *mut BrowserHandle, index: u32) -> *mut c_char {
+    let h = match unsafe { handle.as_mut() } { Some(h) => h, None => return std::ptr::null_mut() };
+    let Some(s) = h.state.pending_copy.get(index as usize) else { return std::ptr::null_mut() };
+    CString::new(s.clone()).map(|c| c.into_raw()).unwrap_or(std::ptr::null_mut())
+}
+
+/// drops the staged clipboard writes once the shell has read them.
+#[unsafe(no_mangle)]
+pub extern "C" fn browser_clear_pending_copy(handle: *mut BrowserHandle) {
+    let h = match unsafe { handle.as_mut() } { Some(h) => h, None => return };
+    h.state.pending_copy.clear();
 }
 
 #[unsafe(no_mangle)]

@@ -1,9 +1,16 @@
 //! cordial source decomposer -- produces self-contained Rust from Cordial.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use acord_core::interp::{parse_program, read_module_source, Expr, Op, Stmt};
+
+/// decomposition context threaded through every emit step.
+struct Ctx<'a> {
+    hook: &'a dyn DecomposeHook,
+    /// user-defined function/solve names — these shadow same-named builtins.
+    user_fns: HashSet<String>,
+}
 
 /// extension point for external projects adding custom decomposition rules.
 pub trait DecomposeHook {
@@ -128,27 +135,38 @@ fn emit_program(out: &mut String, stmts: &[Stmt], deps: &mut Vec<Dependency>, ho
         }
     }
 
+    // names that resolve to user code first, so a same-named builtin is suppressed.
+    let mut user_fns = HashSet::new();
+    for s in stmts {
+        match s {
+            Stmt::FnDef { name, .. } => { user_fns.insert(name.clone()); }
+            Stmt::SolveDef { name, .. } => { user_fns.insert(name.clone()); }
+            _ => {}
+        }
+    }
+    let cx = Ctx { hook, user_fns };
+
     for s in &uses {
-        emit_stmt(out, s, 0, deps, hook)?;
+        emit_stmt(out, s, 0, deps, &cx)?;
     }
     if !uses.is_empty() { out.push('\n'); }
 
     for s in &fns {
-        emit_stmt(out, s, 0, deps, hook)?;
+        emit_stmt(out, s, 0, deps, &cx)?;
         out.push('\n');
     }
 
     let mut regs: Vec<MethodReg> = Vec::new();
     for s in &impls {
         if let Stmt::ImplBlock { type_name, methods, .. } = s {
-            emit_impl(out, type_name, methods, &mut regs, deps, hook)?;
+            emit_impl(out, type_name, methods, &mut regs, deps, &cx)?;
             out.push('\n');
         }
     }
 
     indent(out, 0, "pub fn run() -> V {");
     for s in &rest {
-        emit_stmt(out, s, 1, deps, hook)?;
+        emit_stmt(out, s, 1, deps, &cx)?;
     }
     indent(out, 1, "V::Void");
     indent(out, 0, "}");
@@ -165,7 +183,7 @@ fn emit_impl(
     methods: &[Stmt],
     regs: &mut Vec<MethodReg>,
     deps: &mut Vec<Dependency>,
-    hook: &dyn DecomposeHook,
+    cx: &Ctx,
 ) -> Result<(), String> {
     for m in methods {
         let Stmt::FnDef { name, params, body, .. } = m else { continue };
@@ -176,7 +194,7 @@ fn emit_impl(
             .join(", ");
         indent(out, 0, &format!("pub fn {}({}) -> V {{", fn_name, param_list));
         for s in body {
-            emit_stmt(out, s, 1, deps, hook)?;
+            emit_stmt(out, s, 1, deps, cx)?;
         }
         indent(out, 1, "V::Void");
         indent(out, 0, "}");
@@ -208,35 +226,35 @@ fn emit_dispatch(out: &mut String, regs: &[MethodReg]) {
     out.push_str("    }\n}\n");
 }
 
-fn emit_stmt(out: &mut String, stmt: &Stmt, depth: usize, deps: &mut Vec<Dependency>, hook: &dyn DecomposeHook) -> Result<(), String> {
-    if let Some(custom) = hook.stmt(stmt) {
+fn emit_stmt(out: &mut String, stmt: &Stmt, depth: usize, deps: &mut Vec<Dependency>, cx: &Ctx) -> Result<(), String> {
+    if let Some(custom) = cx.hook.stmt(stmt) {
         indent(out, depth, &custom);
         return Ok(());
     }
     match stmt {
         Stmt::Let(name, _ann, expr) => {
-            let rhs = emit_expr(expr, hook)?;
+            let rhs = emit_expr(expr, cx)?;
             indent(out, depth, &format!("let mut {} = {};", ident(name), rhs));
         }
         Stmt::Assign(name, expr) => {
-            let rhs = emit_expr(expr, hook)?;
+            let rhs = emit_expr(expr, cx)?;
             indent(out, depth, &format!("{} = {};", ident(name), rhs));
         }
         Stmt::PathAssign(lhs, expr) => {
             let mut steps = Vec::new();
-            let root = collect_lvalue_path(lhs, &mut steps, hook)?;
-            let rhs = emit_expr(expr, hook)?;
+            let root = collect_lvalue_path(lhs, &mut steps, cx)?;
+            let rhs = emit_expr(expr, cx)?;
             indent(out, depth, &format!(
                 "v_assign_path(&mut {}, &[{}], {});",
                 root, steps.join(", "), rhs
             ));
         }
         Stmt::Return(expr) => {
-            let rhs = emit_expr(expr, hook)?;
+            let rhs = emit_expr(expr, cx)?;
             indent(out, depth, &format!("return {};", rhs));
         }
         Stmt::ExprStmt(expr) => {
-            let rendered = emit_expr(expr, hook)?;
+            let rendered = emit_expr(expr, cx)?;
             indent(out, depth, &format!("let _ = {};", rendered));
         }
         Stmt::FnDef { name, params, body, .. } => {
@@ -246,44 +264,47 @@ fn emit_stmt(out: &mut String, stmt: &Stmt, depth: usize, deps: &mut Vec<Depende
                 .join(", ");
             indent(out, depth, &format!("pub fn {}({}) -> V {{", ident(name), param_list));
             for s in body {
-                emit_stmt(out, s, depth + 1, deps, hook)?;
+                emit_stmt(out, s, depth + 1, deps, cx)?;
             }
             indent(out, depth + 1, "V::Void");
             indent(out, depth, "}");
         }
         Stmt::While(cond, body) => {
-            let c = emit_expr(cond, hook)?;
+            let c = emit_expr(cond, cx)?;
             indent(out, depth, &format!("while v_truthy(&{}) {{", c));
             for s in body {
-                emit_stmt(out, s, depth + 1, deps, hook)?;
+                emit_stmt(out, s, depth + 1, deps, cx)?;
             }
             indent(out, depth, "}");
         }
         Stmt::IfElse(cond, then_body, else_body) => {
-            let c = emit_expr(cond, hook)?;
+            let c = emit_expr(cond, cx)?;
             indent(out, depth, &format!("if v_truthy(&{}) {{", c));
             for s in then_body {
-                emit_stmt(out, s, depth + 1, deps, hook)?;
+                emit_stmt(out, s, depth + 1, deps, cx)?;
             }
             if let Some(els) = else_body {
                 indent(out, depth, "} else {");
                 for s in els {
-                    emit_stmt(out, s, depth + 1, deps, hook)?;
+                    emit_stmt(out, s, depth + 1, deps, cx)?;
                 }
             }
             indent(out, depth, "}");
         }
         Stmt::ForLoop(var, iter_expr, body) => {
-            let iter_s = emit_expr(iter_expr, hook)?;
+            let iter_s = emit_expr(iter_expr, cx)?;
             indent(out, depth, &format!("for {} in v_iter(&{}) {{", ident(var), iter_s));
             for s in body {
-                emit_stmt(out, s, depth + 1, deps, hook)?;
+                emit_stmt(out, s, depth + 1, deps, cx)?;
             }
             indent(out, depth, "}");
         }
         Stmt::Use(segments, wildcard) => {
-            deps.push(Dependency { segments: segments.clone(), wildcard: *wildcard });
             let Some(root) = segments.first() else { return Ok(()); };
+            // `use spice` / `use ring` are language directives, not importable modules —
+            // spice literals and ring values are baked into the runtime, so emit nothing.
+            if is_builtin_use(root) { return Ok(()); }
+            deps.push(Dependency { segments: segments.clone(), wildcard: *wildcard });
             let mod_ident = root.replace('-', "_");
             indent(out, depth, &format!("mod {};", mod_ident));
             let mut path = mod_ident.clone();
@@ -298,7 +319,7 @@ fn emit_stmt(out: &mut String, stmt: &Stmt, depth: usize, deps: &mut Vec<Depende
             }
         }
         Stmt::CellAssign { table, cell, value, .. } => {
-            let v = emit_expr(value, hook)?;
+            let v = emit_expr(value, cx)?;
             indent(out, depth, &format!(
                 "v_cell_set({:?}, {}, {}, &{});",
                 table, cell.0, cell.1, v
@@ -323,17 +344,17 @@ fn emit_stmt(out: &mut String, stmt: &Stmt, depth: usize, deps: &mut Vec<Depende
 }
 
 /// walks a Field/Index lvalue chain into a root identifier plus emitted Step nodes.
-fn collect_lvalue_path(expr: &Expr, steps: &mut Vec<String>, hook: &dyn DecomposeHook) -> Result<String, String> {
+fn collect_lvalue_path(expr: &Expr, steps: &mut Vec<String>, cx: &Ctx) -> Result<String, String> {
     match expr {
         Expr::Ident(name) => Ok(ident(name)),
         Expr::Field(inner, field) => {
-            let root = collect_lvalue_path(inner, steps, hook)?;
+            let root = collect_lvalue_path(inner, steps, cx)?;
             steps.push(format!("Step::Field({:?}.into())", field));
             Ok(root)
         }
         Expr::Index(inner, idx) => {
-            let root = collect_lvalue_path(inner, steps, hook)?;
-            let i = emit_expr(idx, hook)?;
+            let root = collect_lvalue_path(inner, steps, cx)?;
+            let i = emit_expr(idx, cx)?;
             steps.push(format!("Step::Index(v_num(&{}) as i64)", i));
             Ok(root)
         }
@@ -341,8 +362,74 @@ fn collect_lvalue_path(expr: &Expr, steps: &mut Vec<String>, hook: &dyn Decompos
     }
 }
 
-fn emit_expr(expr: &Expr, hook: &dyn DecomposeHook) -> Result<String, String> {
-    if let Some(custom) = hook.expr(expr) {
+/// value builtins routed through the runtime `v_builtin_call` dispatcher.
+const VALUE_BUILTINS: &[&str] = &[
+    "sin", "cos", "tan", "asin", "acos", "atan", "sqrt", "abs", "ln", "log",
+    "floor", "ceil", "round", "rand", "seed",
+    "sum", "avg", "min", "max", "count", "std_devp", "std_devs",
+    "len", "range", "push",
+    "take", "skip", "drop", "chunk", "window", "zip", "flatten", "distinct", "unique", "delta",
+    "sort", "hooks", "module_paths", "module_subpaths",
+];
+
+/// maps a higher-order builtin name to its runtime fn, or None if not a HOF.
+fn hof_vname(lname: &str) -> Option<&'static str> {
+    Some(match lname {
+        "map" => "v_map",
+        "each" => "v_each",
+        "filter" => "v_filter",
+        "find" => "v_find",
+        "all" => "v_all",
+        "any" => "v_any",
+        "take_while" => "v_take_while",
+        "skip_while" => "v_skip_while",
+        "inspect" | "tap" => "v_inspect",
+        "flat_map" => "v_flat_map",
+        "sort_by" => "v_sort_by",
+        "reduce" => "v_reduce",
+        "fold" => "v_fold",
+        "scan" => "v_scan",
+        _ => return None,
+    })
+}
+
+/// emits a HOF call: leading value args (first by ref), trailing function name as a fn pointer.
+fn emit_hof_core(vname: &str, val_args: &[Expr], fn_ident: &str, cx: &Ctx) -> Result<String, String> {
+    let mut parts = Vec::with_capacity(val_args.len() + 1);
+    for (i, a) in val_args.iter().enumerate() {
+        let s = emit_expr(a, cx)?;
+        parts.push(if i == 0 { format!("&{}", s) } else { s });
+    }
+    parts.push(fn_ident.to_string());
+    Ok(format!("{}({})", vname, parts.join(", ")))
+}
+
+/// HOF in free-call position — the last argument must be a bare function name.
+fn try_hof_call(lname: &str, args: &[Expr], cx: &Ctx) -> Result<Option<String>, String> {
+    let Some(vname) = hof_vname(lname) else { return Ok(None); };
+    let Some((fn_arg, val_args)) = args.split_last() else {
+        return Err(format!("{}() requires arguments", lname));
+    };
+    let Expr::Ident(fname) = fn_arg else {
+        return Err(format!("{}() expects a function name as its last argument", lname));
+    };
+    Ok(Some(emit_hof_core(vname, val_args, &ident(fname), cx)?))
+}
+
+/// HOF in method position — only fires when the trailing arg names a user function,
+/// so `obj.find(some_var)` on a struct still routes as a normal method call.
+fn try_hof_method(lname: &str, recv: &Expr, args: &[Expr], cx: &Ctx) -> Result<Option<String>, String> {
+    let Some(vname) = hof_vname(lname) else { return Ok(None); };
+    let Some((fn_arg, mid)) = args.split_last() else { return Ok(None); };
+    let Expr::Ident(fname) = fn_arg else { return Ok(None); };
+    if !cx.user_fns.contains(fname) { return Ok(None); }
+    let mut val_args = vec![recv.clone()];
+    val_args.extend(mid.iter().cloned());
+    Ok(Some(emit_hof_core(vname, &val_args, &ident(fname), cx)?))
+}
+
+fn emit_expr(expr: &Expr, cx: &Ctx) -> Result<String, String> {
+    if let Some(custom) = cx.hook.expr(expr) {
         return Ok(custom);
     }
     Ok(match expr {
@@ -350,9 +437,11 @@ fn emit_expr(expr: &Expr, hook: &dyn DecomposeHook) -> Result<String, String> {
         Expr::Spice(n, unit) => format!("V::Array(vec![V::Num({}), V::Str({:?}.into())])", fmt_num(*n), unit),
         Expr::Bool(b) => format!("V::Bool({})", b),
         Expr::Str(s) => format!("V::Str({:?}.into())", s),
+        // `pi` is the one builtin constant; everything else is a variable read.
+        Expr::Ident(name) if name == "pi" => "V::Num(std::f64::consts::PI)".to_string(),
         Expr::Ident(name) => format!("{}.clone()", ident(name)),
         Expr::UnaryOp(op, inner) => {
-            let inner_s = emit_expr(inner, hook)?;
+            let inner_s = emit_expr(inner, cx)?;
             match op {
                 Op::Neg => format!("v_neg(&{})", inner_s),
                 Op::Not => format!("v_not(&{})", inner_s),
@@ -361,8 +450,8 @@ fn emit_expr(expr: &Expr, hook: &dyn DecomposeHook) -> Result<String, String> {
             }
         }
         Expr::BinOp(op, l, r) => {
-            let ls = emit_expr(l, hook)?;
-            let rs = emit_expr(r, hook)?;
+            let ls = emit_expr(l, cx)?;
+            let rs = emit_expr(r, cx)?;
             let func = match op {
                 Op::Add => "v_add",
                 Op::Sub => "v_sub",
@@ -383,33 +472,43 @@ fn emit_expr(expr: &Expr, hook: &dyn DecomposeHook) -> Result<String, String> {
             format!("{}(&{}, &{})", func, ls, rs)
         }
         Expr::Call(name, args) => {
-            if let Some(custom) = hook.call(name, args) {
+            if let Some(custom) = cx.hook.call(name, args) {
                 custom
-            } else {
-                let arg_list: Vec<String> = args.iter()
-                    .map(|a| emit_expr(a, hook))
-                    .collect::<Result<_, _>>()?;
+            } else if cx.user_fns.contains(name) {
+                // user-defined function wins over any same-named builtin.
+                let arg_list = emit_args(args, cx)?;
                 format!("{}({})", ident(name), arg_list.join(", "))
+            } else {
+                let lname = name.to_ascii_lowercase();
+                if let Some(s) = try_hof_call(&lname, args, cx)? {
+                    s
+                } else if VALUE_BUILTINS.contains(&lname.as_str()) {
+                    let arg_list = emit_args(args, cx)?;
+                    format!("v_builtin_call({:?}, &[{}]).unwrap_or(V::Void)", lname, arg_list.join(", "))
+                } else {
+                    let arg_list = emit_args(args, cx)?;
+                    format!("{}({})", ident(name), arg_list.join(", "))
+                }
             }
         }
         Expr::Array(items) => {
             let parts: Vec<String> = items.iter()
-                .map(|e| emit_expr(e, hook))
+                .map(|e| emit_expr(e, cx))
                 .collect::<Result<_, _>>()?;
             format!("V::Array(vec![{}])", parts.join(", "))
         }
         Expr::Index(base, idx) => {
-            let b = emit_expr(base, hook)?;
-            let i = emit_expr(idx, hook)?;
+            let b = emit_expr(base, cx)?;
+            let i = emit_expr(idx, cx)?;
             format!("v_index(&{}, &{})", b, i)
         }
         Expr::Range(start, end) => {
-            let s = emit_expr(start, hook)?;
-            let e = emit_expr(end, hook)?;
+            let s = emit_expr(start, cx)?;
+            let e = emit_expr(end, cx)?;
             format!("v_range(&{}, &{})", s, e)
         }
         Expr::IsCheck(inner, type_name) => {
-            let i = emit_expr(inner, hook)?;
+            let i = emit_expr(inner, cx)?;
             format!("v_is(&{}, {:?})", i, type_name)
         }
         Expr::CellRef { table, target, .. } => {
@@ -432,34 +531,46 @@ fn emit_expr(expr: &Expr, hook: &dyn DecomposeHook) -> Result<String, String> {
         Expr::Struct(fields) => {
             let entries: Vec<String> = fields.iter()
                 .map(|(k, v)| {
-                    let val = emit_expr(v, hook)?;
+                    let val = emit_expr(v, cx)?;
                     Ok(format!("({:?}.into(), {})", k, val))
                 })
                 .collect::<Result<Vec<_>, String>>()?;
             format!("V::Struct(vec![{}].into_iter().collect())", entries.join(", "))
         }
         Expr::Field(base, field) => {
-            let b = emit_expr(base, hook)?;
+            let b = emit_expr(base, cx)?;
             format!("v_field(&{}, {:?})", b, field)
         }
         Expr::MethodCall(recv, method, args) => {
-            let r = emit_expr(recv, hook)?;
-            let arg_list: Vec<String> = args.iter()
-                .map(|a| emit_expr(a, hook))
-                .collect::<Result<_, _>>()?;
-            if arg_list.is_empty() {
-                format!("v_method_call(&{}, {:?}, &[])", r, method)
+            let lname = method.to_ascii_lowercase();
+            // `arr.map(f)` style — only when `f` is a known user function (see try_hof_method).
+            if let Some(s) = try_hof_method(&lname, recv, args, cx)? {
+                s
             } else {
-                format!("v_method_call(&{}, {:?}, &[{}])", r, method, arg_list.join(", "))
+                let r = emit_expr(recv, cx)?;
+                let arg_list = emit_args(args, cx)?;
+                if arg_list.is_empty() {
+                    format!("v_method_call(&{}, {:?}, &[])", r, method)
+                } else {
+                    format!("v_method_call(&{}, {:?}, &[{}])", r, method, arg_list.join(", "))
+                }
             }
         }
         Expr::StaticCall(type_name, method, args) => {
-            let arg_list: Vec<String> = args.iter()
-                .map(|a| emit_expr(a, hook))
-                .collect::<Result<_, _>>()?;
+            let arg_list = emit_args(args, cx)?;
             format!("{}__{}({})", ident(type_name), ident(method), arg_list.join(", "))
         }
     })
+}
+
+/// emits each argument expression, in order.
+fn emit_args(args: &[Expr], cx: &Ctx) -> Result<Vec<String>, String> {
+    args.iter().map(|a| emit_expr(a, cx)).collect()
+}
+
+/// `spice` and `ring` are built-in language directives, not resolvable modules.
+fn is_builtin_use(root: &str) -> bool {
+    root == "spice" || root == "ring"
 }
 
 fn indent(out: &mut String, depth: usize, line: &str) {
@@ -650,12 +761,76 @@ fn v_cell_set(_table: &str, _col: u32, _row: u32, _val: &V) {}
 fn v_solve_newton(_target_var: &str, _source_fn: &str) -> V { V::Void }
 fn v_solve_call(_var: &str, _source_fn: &str) -> V { V::Void }
 fn v_method_call(recv: &V, method: &str, args: &[V]) -> V {
+    let mut full = vec![recv.clone()];
+    full.extend_from_slice(args);
     if let Some(t) = v_struct_type(recv) {
-        let mut full = vec![recv.clone()];
-        full.extend_from_slice(args);
         if let Some(r) = v_dispatch(&t, method, &full) { return r; }
     }
+    // UFCS: a non-method call routes to the same builtins as a free call.
+    if let Some(r) = v_builtin_call(method, &full) { return r; }
     V::Void
+}
+fn v_arg(a: &[V], i: usize) -> V { a.get(i).cloned().unwrap_or(V::Void) }
+fn v_scalar_of(v: &V) -> f64 { match v { V::Num(n) => *n, V::Array(a) if a.len() == 2 => match &a[0] { V::Num(n) => *n, _ => 0.0 }, _ => 0.0 } }
+fn v_vals_equal(a: &V, b: &V) -> bool { match (a, b) { (V::Num(x), V::Num(y)) => x == y, (V::Bool(x), V::Bool(y)) => x == y, (V::Str(x), V::Str(y)) => x == y, _ => false } }
+fn v_flatten_nums(v: &V, out: &mut Vec<f64>) { match v { V::Num(n) => out.push(*n), V::Array(items) => { for it in items { v_flatten_nums(it, out); } }, V::Str(s) => { if let Ok(n) = s.trim().parse::<f64>() { out.push(n); } }, _ => {} } }
+fn v_sort_vals(items: &mut Vec<V>) { let all_num = items.iter().all(|v| matches!(v, V::Num(_)) || matches!(v, V::Array(a) if a.len() == 2 && matches!(&a[0], V::Num(_)))); if all_num { items.sort_by(|a, b| v_scalar_of(a).partial_cmp(&v_scalar_of(b)).unwrap_or(std::cmp::Ordering::Equal)); } else { items.sort_by(|a, b| format!("{}", a).cmp(&format!("{}", b))); } }
+fn v_aggregate(name: &str, nums: &[f64]) -> V { match name { "sum" => V::Num(nums.iter().sum()), "count" => V::Num(nums.len() as f64), "avg" => if nums.is_empty() { V::Void } else { V::Num(nums.iter().sum::<f64>() / nums.len() as f64) }, "min" => nums.iter().copied().fold(None, |acc, n| Some(match acc { Some(a) => f64::min(a, n), None => n })).map(V::Num).unwrap_or(V::Void), "max" => nums.iter().copied().fold(None, |acc, n| Some(match acc { Some(a) => f64::max(a, n), None => n })).map(V::Num).unwrap_or(V::Void), "std_devp" | "std_devs" => { let n = nums.len(); if n == 0 || (name == "std_devs" && n < 2) { return V::Void; } let mean = nums.iter().sum::<f64>() / n as f64; let ss: f64 = nums.iter().map(|v| (v - mean).powi(2)).sum(); let div = if name == "std_devp" { n as f64 } else { (n - 1) as f64 }; V::Num((ss / div).sqrt()) }, _ => V::Void } }
+fn v_chunk(v: &V, n: usize) -> V { if n == 0 { return V::Void; } match v { V::Array(a) => V::Array(a.chunks(n).map(|c| V::Array(c.to_vec())).collect()), _ => V::Void } }
+fn v_window(v: &V, n: usize) -> V { if n == 0 { return V::Void; } match v { V::Array(a) => { if a.len() < n { return V::Array(vec![]); } V::Array((0..=a.len() - n).map(|i| V::Array(a[i..i + n].to_vec())).collect()) }, _ => V::Void } }
+fn v_zip_vals(l: &V, r: &V) -> V { match (l, r) { (V::Array(x), V::Array(y)) => V::Array(x.iter().enumerate().map(|(i, e)| V::Array(vec![e.clone(), y.get(i).cloned().unwrap_or(V::Void)])).collect()), _ => V::Void } }
+fn v_flatten_vals(v: &V) -> V { match v { V::Array(a) => { let mut out = Vec::new(); for e in a { match e { V::Array(inner) => out.extend(inner.clone()), o => out.push(o.clone()) } } V::Array(out) }, _ => V::Void } }
+fn v_distinct(v: &V) -> V { match v { V::Array(a) => { let mut out: Vec<V> = Vec::new(); for e in a { if !out.iter().any(|s| v_vals_equal(s, e)) { out.push(e.clone()); } } V::Array(out) }, _ => V::Void } }
+fn v_delta(v: &V) -> V { match v { V::Array(a) => { let nums: Vec<f64> = a.iter().map(v_scalar_of).collect(); V::Array(nums.windows(2).map(|w| V::Num(w[1] - w[0])).collect()) }, _ => V::Void } }
+fn v_rng_state(set: Option<u64>) -> u64 { use std::cell::Cell; thread_local!(static S: Cell<u64> = Cell::new({ use std::time::{SystemTime, UNIX_EPOCH}; let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0x9E3779B97F4A7C15); nanos.wrapping_mul(0x9E3779B97F4A7C15) ^ 0xDEADBEEFCAFEBABE })); S.with(|c| { if let Some(v) = set { c.set(if v == 0 { 0x9E3779B97F4A7C15 } else { v }); return 0; } let mut x = c.get(); if x == 0 { x = 0x9E3779B97F4A7C15; } x ^= x >> 12; x ^= x << 25; x ^= x >> 27; c.set(x); x.wrapping_mul(0x2545F4914F6CDD1D) }) }
+fn v_rng_unit() -> f64 { (v_rng_state(None) >> 11) as f64 / (1u64 << 53) as f64 }
+fn v_rand(a: &[V]) -> V { match a.len() { 0 => V::Num(v_rng_unit()), 1 => match v_arg(a, 0) { V::Num(n) => { if n <= 0.0 { V::Void } else { V::Num((v_rng_unit() * n).floor()) } }, V::Array(x) => { if x.is_empty() { V::Void } else { let i = (v_rng_unit() * x.len() as f64) as usize; x[i.min(x.len() - 1)].clone() } }, _ => V::Void }, _ => { let lo = v_num(&v_arg(a, 0)); let hi = v_num(&v_arg(a, 1)); if hi <= lo { V::Void } else { V::Num(lo + v_rng_unit() * (hi - lo)) } } } }
+fn v_map(a: &V, f: fn(V) -> V) -> V { match a { V::Array(x) => V::Array(x.iter().cloned().map(f).collect()), _ => V::Void } }
+fn v_each(a: &V, f: fn(V) -> V) -> V { if let V::Array(x) = a { for v in x { f(v.clone()); } } V::Void }
+fn v_filter(a: &V, f: fn(V) -> V) -> V { match a { V::Array(x) => V::Array(x.iter().filter(|v| v_truthy(&f((*v).clone()))).cloned().collect()), _ => V::Void } }
+fn v_find(a: &V, f: fn(V) -> V) -> V { if let V::Array(x) = a { for v in x { if v_truthy(&f(v.clone())) { return v.clone(); } } } V::Void }
+fn v_all(a: &V, f: fn(V) -> V) -> V { if let V::Array(x) = a { for v in x { if !v_truthy(&f(v.clone())) { return V::Bool(false); } } } V::Bool(true) }
+fn v_any(a: &V, f: fn(V) -> V) -> V { if let V::Array(x) = a { for v in x { if v_truthy(&f(v.clone())) { return V::Bool(true); } } } V::Bool(false) }
+fn v_take_while(a: &V, f: fn(V) -> V) -> V { let mut out = Vec::new(); if let V::Array(x) = a { for v in x { if !v_truthy(&f(v.clone())) { break; } out.push(v.clone()); } } V::Array(out) }
+fn v_skip_while(a: &V, f: fn(V) -> V) -> V { let mut out = Vec::new(); let mut dropping = true; if let V::Array(x) = a { for v in x { if dropping { if v_truthy(&f(v.clone())) { continue; } dropping = false; } out.push(v.clone()); } } V::Array(out) }
+fn v_inspect(a: &V, f: fn(V) -> V) -> V { if let V::Array(x) = a { for v in x { f(v.clone()); } } a.clone() }
+fn v_flat_map(a: &V, f: fn(V) -> V) -> V { let mut out = Vec::new(); if let V::Array(x) = a { for v in x { match f(v.clone()) { V::Array(inner) => out.extend(inner), V::Void => {}, o => out.push(o) } } } V::Array(out) }
+fn v_sort_by(a: &V, f: fn(V) -> V) -> V { match a { V::Array(x) => { let mut keyed: Vec<(V, V)> = x.iter().map(|v| (f(v.clone()), v.clone())).collect(); let mut keys: Vec<V> = keyed.iter().map(|(k, _)| k.clone()).collect(); v_sort_vals(&mut keys); let mut out = Vec::new(); for k in keys { if let Some(p) = keyed.iter().position(|(kk, _)| v_vals_equal(kk, &k)) { out.push(keyed.remove(p).1); } } V::Array(out) }, _ => V::Void } }
+fn v_reduce(a: &V, f: fn(V, V) -> V) -> V { match a { V::Array(x) => { let mut it = x.iter().cloned(); let mut acc = match it.next() { Some(v) => v, None => return V::Void }; for v in it { acc = f(acc, v); } acc }, _ => V::Void } }
+fn v_fold(a: &V, seed: V, f: fn(V, V) -> V) -> V { let mut acc = seed; if let V::Array(x) = a { for v in x { acc = f(acc, v.clone()); } } acc }
+fn v_scan(a: &V, seed: V, f: fn(V, V) -> V) -> V { let mut acc = seed; let mut out = Vec::new(); if let V::Array(x) = a { for v in x { acc = f(acc, v.clone()); out.push(acc.clone()); } } V::Array(out) }
+fn v_builtin_call(name: &str, a: &[V]) -> Option<V> {
+    let r = match name {
+        "sin" => V::Num(v_num(&v_arg(a, 0)).sin()),
+        "cos" => V::Num(v_num(&v_arg(a, 0)).cos()),
+        "tan" => V::Num(v_num(&v_arg(a, 0)).tan()),
+        "asin" => V::Num(v_num(&v_arg(a, 0)).asin()),
+        "acos" => V::Num(v_num(&v_arg(a, 0)).acos()),
+        "atan" => V::Num(v_num(&v_arg(a, 0)).atan()),
+        "sqrt" => V::Num(v_num(&v_arg(a, 0)).sqrt()),
+        "abs" => V::Num(v_num(&v_arg(a, 0)).abs()),
+        "ln" => V::Num(v_num(&v_arg(a, 0)).ln()),
+        "log" => V::Num(v_num(&v_arg(a, 0)).log10()),
+        "floor" | "ceil" | "round" => { let n = v_num(&v_arg(a, 0)); let digits = if a.len() >= 2 { v_num(&v_arg(a, 1)) as i32 } else { 0 }; let f = 10f64.powi(digits); let s = n * f; V::Num(match name { "floor" => s.floor() / f, "ceil" => s.ceil() / f, _ => s.round() / f }) }
+        "rand" => v_rand(a),
+        "seed" => { v_rng_state(Some(v_num(&v_arg(a, 0)).to_bits())); V::Void }
+        "sum" | "avg" | "min" | "max" | "count" | "std_devp" | "std_devs" => { let mut nums = Vec::new(); v_flatten_nums(&v_arg(a, 0), &mut nums); v_aggregate(name, &nums) }
+        "len" => match v_arg(a, 0) { V::Str(s) => V::Num(s.len() as f64), V::Array(x) => V::Num(x.len() as f64), _ => V::Void },
+        "range" => { let s = v_num(&v_arg(a, 0)) as i64; let e = v_num(&v_arg(a, 1)) as i64; V::Array((s..e).map(|n| V::Num(n as f64)).collect()) }
+        "push" => match v_arg(a, 0) { V::Array(mut x) => { x.push(v_arg(a, 1)); V::Array(x) }, _ => V::Void },
+        "take" => match v_arg(a, 0) { V::Array(x) => V::Array(x.into_iter().take(v_num(&v_arg(a, 1)).max(0.0) as usize).collect()), _ => V::Void },
+        "skip" | "drop" => match v_arg(a, 0) { V::Array(x) => V::Array(x.into_iter().skip(v_num(&v_arg(a, 1)).max(0.0) as usize).collect()), _ => V::Void },
+        "chunk" => v_chunk(&v_arg(a, 0), v_num(&v_arg(a, 1)).max(0.0) as usize),
+        "window" => v_window(&v_arg(a, 0), v_num(&v_arg(a, 1)).max(0.0) as usize),
+        "zip" => v_zip_vals(&v_arg(a, 0), &v_arg(a, 1)),
+        "flatten" => v_flatten_vals(&v_arg(a, 0)),
+        "distinct" | "unique" => v_distinct(&v_arg(a, 0)),
+        "delta" => v_delta(&v_arg(a, 0)),
+        "sort" => { let mut x = match v_arg(a, 0) { V::Array(x) => x, _ => return Some(V::Void) }; v_sort_vals(&mut x); V::Array(x) }
+        "hooks" | "module_paths" | "module_subpaths" => V::Array(vec![]),
+        _ => return None,
+    };
+    Some(r)
 }
 "#;
 
@@ -804,6 +979,81 @@ mod tests {
         assert!(!out.contains("\"len\" => V::Num(a.len()"), "default v_field body must be gone");
         assert!(out.contains("fn v_assign_path("));
         assert!(out.contains("fn v_method_call("));
+    }
+
+    #[test]
+    fn use_spice_is_not_a_module() {
+        let r = dec_full("use spice\nlet x = 1");
+        assert!(!r.code.contains("mod spice"), "spice must not become a rust module");
+        assert!(r.deps.is_empty(), "spice must not be reported as a dependency");
+    }
+
+    #[test]
+    fn use_ring_is_not_a_module() {
+        let r = dec_full("use ring");
+        assert!(!r.code.contains("mod ring"));
+        assert!(r.deps.is_empty());
+    }
+
+    #[test]
+    fn builtins_compile_and_run() {
+        let src = "\
+fn dbl(x) {
+    return x * 2
+}
+fn add(a, b) {
+    return a + b
+}
+fn scalars() {
+    let arr = [1, 2, 3, 4]
+    return sum(arr) + sqrt(16) + cos(0)
+}
+fn doubled() {
+    let arr = [1, 2, 3]
+    return map(arr, dbl)
+}
+fn folded() {
+    let arr = [1, 2, 3, 4]
+    return fold(arr, 0, add)
+}
+fn pushed() {
+    let a = [1]
+    return push(a, 2)
+}
+fn pi_val() {
+    return pi
+}
+";
+        let mut code = decompose(src).unwrap().code;
+        code.push_str(r#"
+fn main() {
+    assert_eq!(scalars(), V::Num(15.0));
+    assert_eq!(doubled(), V::Array(vec![V::Num(2.0), V::Num(4.0), V::Num(6.0)]));
+    assert_eq!(folded(), V::Num(10.0));
+    assert_eq!(pushed(), V::Array(vec![V::Num(1.0), V::Num(2.0)]));
+    assert_eq!(pi_val(), V::Num(std::f64::consts::PI));
+    println!("OK");
+}
+"#);
+        let dir = std::env::temp_dir().join(format!("acord-dec-bi-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src_path = dir.join("prog.rs");
+        let bin_path = dir.join("prog");
+        std::fs::write(&src_path, &code).unwrap();
+
+        let compile = std::process::Command::new("rustc")
+            .arg("--edition").arg("2021").arg("-O")
+            .arg(&src_path).arg("-o").arg(&bin_path)
+            .output();
+        let compile = match compile {
+            Ok(c) => c,
+            Err(_) => { std::fs::remove_dir_all(&dir).ok(); return; }
+        };
+        assert!(compile.status.success(), "rustc failed:\n{}", String::from_utf8_lossy(&compile.stderr));
+        let run = std::process::Command::new(&bin_path).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "OK");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

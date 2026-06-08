@@ -236,6 +236,7 @@ impl EditorState {
                         .wrapping(Wrapping::Word)
                         .key_binding(macos_key_binding)
                         .anchored(anchored_items)
+                        .inline_math(self.build_inline_math(tb.id))
                         .show_gutter(true)
                         .gutter_offset(0)
                         .focused(is_focused)
@@ -543,8 +544,36 @@ impl EditorState {
                 items.push((img.anchor.after_line, LayerItem::Image(img)));
             }
         }
+        for m in &self.computed_maths {
+            if m.display && m.anchor.block_id == block_id {
+                items.push((m.anchor.after_line, LayerItem::Math(m)));
+            }
+        }
         items.sort_by_key(|(line, _)| *line);
         items
+    }
+
+    /// builds inline math placements for the text widget from cached fragments.
+    fn build_inline_math(&self, block_id: crate::selection::BlockId) -> Vec<text_widget::InlineMath> {
+        let mut v = Vec::new();
+        for m in &self.computed_maths {
+            if m.display || m.anchor.block_id != block_id {
+                continue;
+            }
+            let Some((bs, be)) = m.range else { continue };
+            if let Some(frag) = self.math_cache.get(&m.key) {
+                v.push(text_widget::InlineMath {
+                    line: m.anchor.after_line,
+                    byte_start: bs,
+                    byte_end: be,
+                    handle: frag.handle.clone(),
+                    width: frag.width,
+                    height: frag.height,
+                    ascent: frag.ascent,
+                });
+            }
+        }
+        v
     }
 
     /// builds anchored child elements for the text widget compositor
@@ -694,6 +723,35 @@ impl EditorState {
                         element: wrapped,
                     });
                 }
+                LayerItem::Math(m) => {
+                    let el: Element<'a, Message, Theme, iced_wgpu::Renderer> =
+                        if let Some(frag) = self.math_cache.get(&m.key) {
+                            iced_widget::container(
+                                iced_widget::image(frag.handle.clone())
+                                    .width(Length::Fixed(frag.width))
+                                    .height(Length::Fixed(frag.height))
+                            )
+                            .padding(Padding { top: IMAGE_VPAD, right: 8.0, bottom: IMAGE_VPAD, left: 8.0 })
+                            .width(Length::Fill)
+                            .align_x(alignment::Horizontal::Center)
+                            .into()
+                        } else {
+                            iced_widget::container(
+                                iced_widget::text(format!("$$ {} $$", m.latex))
+                                    .font(syntax::EDITOR_FONT)
+                                    .size(self.font_size)
+                                    .color(p.overlay0)
+                            )
+                            .padding(Padding { top: 0.0, right: 8.0, bottom: 0.0, left: 40.0 })
+                            .width(Length::Fill)
+                            .into()
+                        };
+                    anchored.push(AnchoredItem {
+                        after_line: *after_line,
+                        height: item.element_height(lh, self.font_size),
+                        element: el,
+                    });
+                }
             }
         }
 
@@ -725,6 +783,7 @@ impl EditorState {
             .wrapping(Wrapping::Word)
             .key_binding(macos_key_binding)
             .anchored(anchored_items)
+            .inline_math(self.build_inline_math(tb.id))
             .show_gutter(true)
             .gutter_offset(this_global_line)
             .focused(is_focused)

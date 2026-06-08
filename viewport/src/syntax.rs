@@ -323,6 +323,10 @@ impl SyntaxHighlighter {
                 _ => {}
             }
         }
+        let t = line_text.trim();
+        if t.len() >= 4 && t.starts_with("$$") && t.ends_with("$$") {
+            return vec![0..line_text.len()];
+        }
         parse_inline(line_text, 0)
             .into_iter()
             .filter(|(_, h)| h.kind == MD_FORMAT_MARKER)

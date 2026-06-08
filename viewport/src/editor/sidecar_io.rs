@@ -4,7 +4,7 @@ use crate::table_block::TableBlock;
 use crate::text_block::TextBlock;
 
 use super::types::{
-    Anchor, ComputedImage, FreeNodeId, FreePlacement, ImageCacheEntry, LayoutMode,
+    Anchor, ComputedImage, ComputedMath, FreeNodeId, FreePlacement, ImageCacheEntry, LayoutMode,
     IMAGE_MAX_H, IMAGE_PADDING, IMAGE_PLACEHOLDER_H,
 };
 use super::{strip_result_lines, RenderMode};
@@ -451,6 +451,107 @@ impl super::EditorState {
             });
         }
     }
+
+    /// scans text blocks for display math, rendering each into math_cache.
+    pub(super) fn scan_math(
+        &mut self,
+        boundaries: &[(usize, crate::selection::BlockId)],
+        block_ids: &[crate::selection::BlockId],
+    ) {
+        self.computed_maths.retain(|m| !block_ids.contains(&m.anchor.block_id));
+
+        let px = self.font_size;
+        let color = {
+            let c = crate::palette::current().text;
+            [c.r, c.g, c.b]
+        };
+
+        let mut found: Vec<(Anchor, String, bool, Option<(usize, usize)>)> = Vec::new();
+        for &(_start, block_id) in boundaries {
+            let block = match self.registry.get(&block_id) {
+                Some(b) => b,
+                None => continue,
+            };
+            let text = if let Some(tb) = block.as_any().downcast_ref::<TextBlock>() {
+                tb.content.text()
+            } else {
+                continue;
+            };
+            for (line_idx, line) in text.lines().enumerate() {
+                if let Some(latex) = parse_display_math(line) {
+                    found.push((Anchor { block_id, after_line: line_idx }, latex, true, None));
+                } else {
+                    for (start, end, latex) in inline_math_spans(line) {
+                        found.push((
+                            Anchor { block_id, after_line: line_idx },
+                            latex,
+                            false,
+                            Some((start, end)),
+                        ));
+                    }
+                }
+            }
+        }
+
+        for (anchor, latex, display, range) in found {
+            let bucket = px.round() as u32;
+            let key = format!("{}|{}|{}", display as u8, bucket, latex);
+            if !self.math_cache.contains_key(&key) {
+                if let Some(frag) = crate::math::render_math(&latex, px, display, color) {
+                    self.math_cache.insert(key.clone(), frag);
+                }
+            }
+            let height = self.math_cache.get(&key).map(|f| f.height).unwrap_or(px * 1.3);
+            self.computed_maths.push(ComputedMath { anchor, latex, display, key, height, range });
+        }
+    }
+}
+
+/// finds inline math spans in a line as (start_byte, end_byte_exclusive, inner_latex).
+pub(super) fn inline_math_spans(line: &str) -> Vec<(usize, usize, String)> {
+    let bytes = line.as_bytes();
+    let mut spans = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'$' && (i == 0 || bytes[i - 1] != b'\\') {
+            // `$$` is display, never inline
+            if i + 1 < bytes.len() && bytes[i + 1] == b'$' {
+                i += 2;
+                continue;
+            }
+            let mut j = i + 1;
+            while j < bytes.len() {
+                if bytes[j] == b'$' && bytes[j - 1] != b'\\' {
+                    break;
+                }
+                j += 1;
+            }
+            if j < bytes.len() && j > i + 1 {
+                let inner = line[i + 1..j].trim();
+                if !inner.is_empty() {
+                    spans.push((i, j + 1, inner.to_string()));
+                }
+                i = j + 1;
+                continue;
+            } else {
+                break;
+            }
+        }
+        i += 1;
+    }
+    spans
+}
+
+/// extracts the body of a display-math line, or None.
+pub(super) fn parse_display_math(line: &str) -> Option<String> {
+    let t = line.trim();
+    if t.len() >= 4 && t.starts_with("$$") && t.ends_with("$$") {
+        let inner = t[2..t.len() - 2].trim();
+        if !inner.is_empty() {
+            return Some(inner.to_string());
+        }
+    }
+    None
 }
 
 /// parses a markdown image reference ![alt](src) from a line
@@ -485,12 +586,48 @@ pub(super) fn load_image_from_path(src: &str) -> Option<ImageCacheEntry> {
         };
         std::fs::read(&path).ok()?
     };
-    let img = image::load_from_memory(&raw).ok()?;
+    let img = if looks_svg(src, &raw) {
+        rasterize_svg(&raw)?
+    } else {
+        image::load_from_memory(&raw).ok()?
+    };
     let (width, height) = (img.width(), img.height());
     let rgba = img.into_rgba8();
     let pixels = rgba.into_raw();
     let handle = iced_widget::image::Handle::from_rgba(width, height, pixels);
     Some(ImageCacheEntry { handle, width, height })
+}
+
+/// detects SVG by extension or a leading-bytes sniff.
+fn looks_svg(src: &str, raw: &[u8]) -> bool {
+    let ext_svg = std::path::Path::new(src)
+        .extension()
+        .map(|e| e.eq_ignore_ascii_case("svg"))
+        .unwrap_or(false);
+    if ext_svg {
+        return true;
+    }
+    let head = String::from_utf8_lossy(&raw[..raw.len().min(1024)]);
+    head.contains("<svg")
+}
+
+/// rasterizes SVG bytes into a straight-alpha image via resvg.
+fn rasterize_svg(raw: &[u8]) -> Option<image::DynamicImage> {
+    let opt = resvg::usvg::Options::default();
+    let tree = resvg::usvg::Tree::from_data(raw, &opt).ok()?;
+    let size = tree.size();
+    let base = size.width().max(size.height()).max(1.0);
+    let scale = 2.0_f32.min(3000.0 / base).max(0.1);
+    let w = (size.width() * scale).ceil().max(1.0) as u32;
+    let h = (size.height() * scale).ceil().max(1.0) as u32;
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(w, h)?;
+    resvg::render(
+        &tree,
+        resvg::tiny_skia::Transform::from_scale(scale, scale),
+        &mut pixmap.as_mut(),
+    );
+    let png = pixmap.encode_png().ok()?;
+    image::load_from_memory(&png).ok()
 }
 
 /// encodes a clipboard image to PNG and writes it into the on-disk cache

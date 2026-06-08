@@ -48,6 +48,52 @@ impl clipboard::Clipboard for NoopClipboard {
     fn write(&mut self, _kind: clipboard::Kind, _contents: String) {}
 }
 
+/// spacing between staged clipboard writes so a history manager records each.
+#[cfg(feature = "native-shell")]
+const CLIP_STAGGER_MS: u64 = 150;
+
+/// drains staged documents and writes each, then the joined whole, to the clipboard.
+#[cfg(feature = "native-shell")]
+pub fn flush_pending_copy(handle: &mut BrowserHandle) {
+    let items = std::mem::take(&mut handle.state.pending_copy);
+    if items.is_empty() {
+        return;
+    }
+    std::thread::spawn(move || {
+        let Ok(mut board) = arboard::Clipboard::new() else { return };
+        let last = items.len() - 1;
+        for (i, item) in items.into_iter().enumerate() {
+            if i == last {
+                // final entry has to outlive the writer thread on x11/wayland
+                #[cfg(target_os = "linux")]
+                {
+                    use arboard::SetExtLinux;
+                    let _ = board.set().wait().text(item);
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let _ = board.set_text(item);
+                }
+            } else {
+                let _ = board.set_text(item);
+                std::thread::sleep(std::time::Duration::from_millis(CLIP_STAGGER_MS));
+            }
+        }
+    });
+}
+
+#[cfg(not(feature = "native-shell"))]
+pub fn flush_pending_copy(_handle: &mut BrowserHandle) {}
+
+/// matches a logo/control + c keystroke against the keyboard event.
+fn is_copy_chord(ev: &Event) -> bool {
+    use iced_wgpu::core::keyboard::{Event as Kbd, Key};
+    if let Event::Keyboard(Kbd::KeyPressed { key: Key::Character(c), modifiers, .. }) = ev {
+        return (modifiers.logo() || modifiers.control()) && c.as_str().eq_ignore_ascii_case("c");
+    }
+    false
+}
+
 /// creates the wgpu surface, iced renderer, and browser state from raw window handles.
 pub fn create(
     raw_display: RawDisplayHandle,
@@ -175,6 +221,7 @@ pub fn render(handle: &mut BrowserHandle) {
         .push(Event::Window(window::Event::RedrawRequested(iced_wgpu::core::time::Instant::now())));
 
     // pre-scan: update modifier and cursor state before message dispatch
+    let mut do_copy = false;
     for ev in &handle.events {
         match ev {
             Event::Keyboard(iced_wgpu::core::keyboard::Event::ModifiersChanged(m)) => {
@@ -185,6 +232,12 @@ pub fn render(handle: &mut BrowserHandle) {
             }
             _ => {}
         }
+        if is_copy_chord(ev) {
+            do_copy = true;
+        }
+    }
+    if do_copy {
+        handle.state.queue_copy();
     }
 
     let cache = std::mem::take(&mut handle.cache);

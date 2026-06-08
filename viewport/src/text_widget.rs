@@ -73,6 +73,17 @@ pub struct AnchoredItem<'a, Message, Theme = iced_wgpu::core::Theme> {
     pub element: Element<'a, Message, Theme, iced_wgpu::Renderer>,
 }
 
+/// a rendered inline math bitmap drawn over its source span on the baseline.
+pub struct InlineMath {
+    pub line: usize,
+    pub byte_start: usize,
+    pub byte_end: usize,
+    pub handle: iced_wgpu::core::image::Handle,
+    pub width: f32,
+    pub height: f32,
+    pub ascent: f32,
+}
+
 /// per-logical-line metrics published once by layout, read by all consumers.
 #[derive(Clone, Default, Debug)]
 pub struct LineMetric {
@@ -332,6 +343,7 @@ pub struct TextEditor<
     line_indicator: crate::editor::LineIndicator,
     gutter_rainbow: bool,
     line_decors: Vec<crate::syntax::LineDecor>,
+    inline_math: Vec<InlineMath>,
 }
 
 impl<'a, Message, Theme>
@@ -370,6 +382,7 @@ where
             line_indicator: crate::editor::LineIndicator::On,
             gutter_rainbow: false,
             line_decors: Vec::new(),
+            inline_math: Vec::new(),
         }
     }
 
@@ -502,6 +515,7 @@ where
             line_indicator: self.line_indicator,
             gutter_rainbow: self.gutter_rainbow,
             line_decors: self.line_decors,
+            inline_math: self.inline_math,
         }
     }
 
@@ -536,6 +550,12 @@ where
     /// sets the anchored child elements to draw at line boundaries, sorted by after_line.
     pub fn anchored(mut self, items: Vec<AnchoredItem<'a, Message, Theme>>) -> Self {
         self.anchored_children = items;
+        self
+    }
+
+    /// sets inline math fragments drawn over their source spans.
+    pub fn inline_math(mut self, items: Vec<InlineMath>) -> Self {
+        self.inline_math = items;
         self
     }
 
@@ -1644,6 +1664,63 @@ where
                         style.value,
                         text_bounds,
                     );
+
+                    // erases the raw math glyphs and draws the fragment on the baseline
+                    // skipped on the cursor line, where raw source stays editable
+                    if active_cursor_line != Some(line_i)
+                        && self.inline_math.iter().any(|im| im.line == line_i)
+                    {
+                        use iced_wgpu::core::image::{Image as MathImage, Renderer as _};
+                        for im in self.inline_math.iter().filter(|m| m.line == line_i) {
+                            let mut span: Option<(f32, f32, usize, f32)> = None;
+                            if let Some(lines) = buffer.lines[line_i].layout_opt() {
+                                for (row, lline) in lines.iter().enumerate() {
+                                    for g in lline.glyphs.iter() {
+                                        if g.start >= im.byte_start && g.start < im.byte_end {
+                                            let (lo, hi, _, _) = span
+                                                .unwrap_or((g.x, g.x + g.w, row, lline.max_ascent));
+                                            span = Some((lo.min(g.x), hi.max(g.x + g.w), row, lline.max_ascent));
+                                        }
+                                    }
+                                    if span.is_some() {
+                                        break;
+                                    }
+                                }
+                            }
+                            let Some((min_x, max_xw, row, max_ascent)) = span else { continue };
+                            let raw_w = (max_xw - min_x).max(0.0);
+                            let row_top = y + row as f32 * line_h;
+                            let frag_x = text_bounds.x + min_x;
+                            renderer.fill_quad(
+                                renderer::Quad {
+                                    bounds: Rectangle::new(
+                                        Point::new(frag_x, row_top),
+                                        Size::new(raw_w, line_h),
+                                    ),
+                                    border: Border::default(),
+                                    ..renderer::Quad::default()
+                                },
+                                style.background,
+                            );
+                            let baseline = row_top + max_ascent;
+                            let frag_top = baseline - im.ascent;
+                            renderer.draw_image(
+                                MathImage {
+                                    handle: im.handle.clone(),
+                                    filter_method: iced_wgpu::core::image::FilterMethod::Linear,
+                                    rotation: iced_wgpu::core::Radians(0.0),
+                                    border_radius: iced_wgpu::core::border::Radius::default(),
+                                    opacity: 1.0,
+                                    snap: true,
+                                },
+                                Rectangle::new(
+                                    Point::new(frag_x, frag_top),
+                                    Size::new(im.width, im.height),
+                                ),
+                                text_bounds,
+                            );
+                        }
+                    }
                 }
 
                 while child_idx < self.anchored_children.len()

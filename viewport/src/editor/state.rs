@@ -11,7 +11,7 @@ use crate::table_block::TableBlock;
 use crate::text_widget;
 
 use super::types::{
-    ComputedImage, ComputedTable, ComputedTree, ContextMenuState, EditKind, FindState,
+    ComputedImage, ComputedMath, ComputedTable, ComputedTree, ContextMenuState, EditKind, FindState,
     FreeNodeId, FreePlacement, ImageCacheEntry, InlinePressState, InlineResult, LayoutMode,
     LineIndicator, MenuCategory, PromoteDragState, RenderMode, ResizeDragState, SettingsView,
     ShellAction, UndoSnapshot,
@@ -86,6 +86,9 @@ pub struct EditorState {
 
     pub computed_images: Vec<ComputedImage>,
     pub image_cache: HashMap<String, ImageCacheEntry>,
+
+    pub computed_maths: Vec<ComputedMath>,
+    pub math_cache: HashMap<String, crate::math::MathFragment>,
 
     /// previous global cursor line, used to detect line changes
     pub(super) prev_cursor_line: usize,
@@ -174,6 +177,8 @@ impl EditorState {
             pending_clipboard: None,
             computed_images: Vec::new(),
             image_cache: HashMap::new(),
+            computed_maths: Vec::new(),
+            math_cache: HashMap::new(),
             prev_cursor_line: 0,
             menu_open: None,
             pending_shell_action: None,

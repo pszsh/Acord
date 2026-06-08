@@ -159,6 +159,21 @@ void browser_key_event(struct BrowserHandle *handle,
 
 char *browser_take_pending_open(struct BrowserHandle *handle);
 
+/**
+ * count of staged clipboard writes awaiting the shell.
+ */
+uint32_t browser_pending_copy_count(struct BrowserHandle *handle);
+
+/**
+ * returns the staged clipboard write at the index, or null when out of range.
+ */
+char *browser_pending_copy_item(struct BrowserHandle *handle, uint32_t index);
+
+/**
+ * drops the staged clipboard writes once the shell has read them.
+ */
+void browser_clear_pending_copy(struct BrowserHandle *handle);
+
 void browser_refresh(struct BrowserHandle *handle);
 
 /**
