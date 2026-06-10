@@ -727,6 +727,7 @@ fn is_cordial_builtin(w: &str) -> bool {
     matches!(w,
         // math
         "sin" | "cos" | "tan" | "asin" | "acos" | "atan"
+        | "atan2" | "hypot" | "pow" | "copysign" | "fmod"
         | "sqrt" | "abs" | "floor" | "ceil" | "round" | "ln" | "log"
         // collections
         | "len" | "range" | "push"

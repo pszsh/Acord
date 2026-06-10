@@ -364,6 +364,7 @@ fn collect_lvalue_path(expr: &Expr, steps: &mut Vec<String>, cx: &Ctx) -> Result
 /// builtin names lowered to a single runtime dispatch call.
 const VALUE_BUILTINS: &[&str] = &[
     "sin", "cos", "tan", "asin", "acos", "atan", "sqrt", "abs", "ln", "log",
+    "atan2", "hypot", "pow", "copysign", "fmod",
     "floor", "ceil", "round", "rand", "seed",
     "sum", "avg", "min", "max", "count", "std_devp", "std_devs",
     "len", "range", "push",
@@ -954,10 +955,15 @@ fn v_builtin_call(name: &str, a: &[V]) -> Option<V> {
         "asin" => V::Num(v_num(&v_arg(a, 0)).asin()),
         "acos" => V::Num(v_num(&v_arg(a, 0)).acos()),
         "atan" => V::Num(v_num(&v_arg(a, 0)).atan()),
+        "atan2" => V::Num(v_num(&v_arg(a, 0)).atan2(v_num(&v_arg(a, 1)))),
+        "hypot" => V::Num(v_num(&v_arg(a, 0)).hypot(v_num(&v_arg(a, 1)))),
+        "pow" => { let x = v_num(&v_arg(a, 0)); let y = if a.len() >= 2 { v_num(&v_arg(a, 1)) } else { 2.0 }; V::Num(x.powf(y)) }
+        "copysign" => { let x = v_num(&v_arg(a, 0)); let y = if a.len() >= 2 { v_num(&v_arg(a, 1)) } else { 1.0 }; V::Num(x.copysign(y)) }
+        "fmod" => { let x = v_num(&v_arg(a, 0)); let y = if a.len() >= 2 { v_num(&v_arg(a, 1)) } else { 1.0 }; V::Num(x % y) }
         "sqrt" => V::Num(v_num(&v_arg(a, 0)).sqrt()),
         "abs" => V::Num(v_num(&v_arg(a, 0)).abs()),
         "ln" => V::Num(v_num(&v_arg(a, 0)).ln()),
-        "log" => V::Num(v_num(&v_arg(a, 0)).log10()),
+        "log" => { let x = v_num(&v_arg(a, 0)); V::Num(if a.len() >= 2 { x.log(v_num(&v_arg(a, 1))) } else { x.log10() }) }
         "floor" | "ceil" | "round" => { let n = v_num(&v_arg(a, 0)); let digits = if a.len() >= 2 { v_num(&v_arg(a, 1)) as i32 } else { 0 }; let f = 10f64.powi(digits); let s = n * f; V::Num(match name { "floor" => s.floor() / f, "ceil" => s.ceil() / f, _ => s.round() / f }) }
         "rand" => v_rand(a),
         "seed" => { v_rng_state(Some(v_num(&v_arg(a, 0)).to_bits())); V::Void }
@@ -1060,6 +1066,26 @@ mod tests {
     fn field_access() {
         let out = dec("let p = {x: 1}\nlet v = p.x");
         assert!(out.contains("v_field("));
+    }
+
+    #[test]
+    fn two_arg_math_builtins_lower_to_dispatch() {
+        // every new 2-arg math builtin must route through the runtime dispatcher,
+        // keeping the compiled prelude in parity with the interpreter.
+        for src in [
+            "let r = atan2(1, 1)",
+            "let r = hypot(3, 4)",
+            "let r = pow(2, 8)",
+            "let r = pow(5)",
+            "let r = copysign(3, -1)",
+            "let r = fmod(7, 3)",
+            "let r = log(8, 2)",
+        ] {
+            let out = dec(src);
+            assert!(out.contains("v_builtin_call("), "`{src}` did not route through v_builtin_call:\n{out}");
+        }
+        assert!(dec("let r = atan2(1, 1)").contains("v_builtin_call(\"atan2\""));
+        assert!(dec("let r = hypot(3, 4)").contains("v_builtin_call(\"hypot\""));
     }
 
     #[test]
