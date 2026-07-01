@@ -156,9 +156,13 @@ impl Parser {
             if self.peek() == &Token::ColonColon {
                 let type_name = name.clone();
                 self.advance();
-                if let Token::Ident(method) = self.advance() {
-                    let args = self.parse_arg_list()?;
-                    expr = Expr::StaticCall(type_name, method, args);
+                if let Token::Ident(segment) = self.advance() {
+                    if self.peek() == &Token::LParen {
+                        let args = self.parse_arg_list()?;
+                        expr = Expr::StaticCall(type_name, segment, args);
+                    } else {
+                        expr = Expr::Qualified(type_name, segment);
+                    }
                 } else {
                     return Err("expected method name after '::'".into());
                 }

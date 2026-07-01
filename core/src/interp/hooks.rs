@@ -40,6 +40,10 @@ pub trait InterpreterHook {
     fn extern_unop(&self, _i: &mut Interpreter, _op: Op, _operand: &Value, _depth: u32)
         -> Option<Result<Value, String>> { None }
 
+    fn resolve_ident(&self, _i: &Interpreter, _name: &str) -> Option<Result<Value, String>> { None }
+    fn resolve_qualified(&self, _i: &Interpreter, _base: &str, _segment: &str)
+        -> Option<Result<Value, String>> { None }
+
     /// line-classification override: None defers, true = Cordial, false = Markdown.
     fn classify_line(&self, _trimmed: &str) -> Option<bool> { None }
     /// names the binding on a custom assignment line.

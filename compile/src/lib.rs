@@ -590,6 +590,12 @@ fn emit_expr(expr: &Expr, cx: &Ctx) -> Result<String, String> {
             let arg_list = emit_args(args, cx)?;
             format!("{}__{}({})", ident(type_name), ident(method), arg_list.join(", "))
         }
+        Expr::Qualified(base, segment) => {
+            return Err(format!(
+                "qualified path '{}::{}' needs a DecomposeHook to lower it",
+                base, segment
+            ));
+        }
     })
 }
 
@@ -1450,5 +1456,36 @@ fn main() {
         assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "OK");
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn qualified_without_hook_is_error() {
+        let err = match decompose("let x = a::B") {
+            Err(e) => e,
+            Ok(_) => panic!("expected an error for an unlowered qualified path"),
+        };
+        assert!(err.contains("qualified path"), "unexpected error: {err}");
+    }
+
+    struct QualifiedLower;
+    impl DecomposeHook for QualifiedLower {
+        fn expr(&self, expr: &Expr) -> Option<String> {
+            match expr {
+                Expr::Qualified(base, seg) => Some(format!("rt_resolve({:?}, {:?})", base, seg)),
+                _ => None,
+            }
+        }
+    }
+
+    #[test]
+    fn qualified_lowered_by_hook() {
+        let out = decompose_with("let x = a::B", &QualifiedLower).unwrap().code;
+        assert!(out.contains("let mut x = rt_resolve(\"a\", \"B\");"), "got:\n{out}");
+    }
+
+    #[test]
+    fn qualified_field_lowered_by_hook() {
+        let out = decompose_with("let x = a::B.c", &QualifiedLower).unwrap().code;
+        assert!(out.contains("v_field(&rt_resolve(\"a\", \"B\"), \"c\")"), "got:\n{out}");
     }
 }

@@ -27,7 +27,22 @@ impl Interpreter {
                         return self.read_cell(None, None, col, row);
                     }
                 }
+                let hooks_snapshot = self.hooks.hooks.clone();
+                for hook in &hooks_snapshot {
+                    if let Some(r) = hook.resolve_ident(self, name) {
+                        return r;
+                    }
+                }
                 Err(format!("undefined variable '{}'", name))
+            }
+            Expr::Qualified(base, segment) => {
+                let hooks_snapshot = self.hooks.hooks.clone();
+                for hook in &hooks_snapshot {
+                    if let Some(r) = hook.resolve_qualified(self, base, segment) {
+                        return r;
+                    }
+                }
+                Err(format!("unresolved path '{}::{}'", base, segment))
             }
             Expr::SolveMacro { .. } => {
                 Err("solve!(…) can only appear on the right-hand side of a 'let' binding".into())

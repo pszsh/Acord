@@ -106,12 +106,14 @@ pub enum Expr {
     Field(Box<Expr>, String),
     MethodCall(Box<Expr>, String, Vec<Expr>),
     StaticCall(String, String, Vec<Expr>),
+    Qualified(String, String),
 }
 
 /// checks whether an expression names a writable lvalue.
 pub(crate) fn is_lvalue(expr: &Expr) -> bool {
     match expr {
         Expr::Ident(_) => true,
+        Expr::Qualified(_, _) => true,
         Expr::Field(inner, _) => is_lvalue(inner),
         Expr::Index(inner, _) => is_lvalue(inner),
         _ => false,
