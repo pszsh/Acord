@@ -351,6 +351,7 @@ pub struct PromoteDragState {
     pub layer: u8,
     pub escalated: bool,
     pub fallback_table_idx: Option<usize>,
+    pub reorder_target: Option<usize>,
 }
 
 /// pending drag state during edge-band resize of a free-layer object.

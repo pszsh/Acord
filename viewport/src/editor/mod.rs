@@ -85,19 +85,17 @@ impl EditorState {
             .into()
         } else {
             let editor = self.view_blocks();
-            let mut layers: Vec<Element<'_, Message, Theme, iced_wgpu::Renderer>> = vec![editor];
-            if let Some(overlay) = self.build_free_overlay() {
-                layers.push(overlay);
-            }
-            // context menu renders above the free overlay
-            if let Some(menu_state) = &self.context_menu {
-                layers.push(self.context_menu_view(menu_state));
-            }
-            if layers.len() == 1 {
-                layers.pop().unwrap()
-            } else {
-                iced_widget::stack(layers).width(Length::Fill).height(Length::Fill).into()
-            }
+            let empty_layer = || -> Element<'_, Message, Theme, iced_wgpu::Renderer> {
+                iced_widget::Space::new().width(Length::Fixed(0.0)).height(Length::Fixed(0.0)).into()
+            };
+            let free_overlay = self.build_free_overlay().unwrap_or_else(empty_layer);
+            let context_menu = self.context_menu.as_ref()
+                .map(|menu_state| self.context_menu_view(menu_state))
+                .unwrap_or_else(empty_layer);
+            iced_widget::stack![editor, free_overlay, context_menu]
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
         };
 
         let mode_label = match self.render_mode {
@@ -237,6 +235,7 @@ impl EditorState {
                         .key_binding(macos_key_binding)
                         .anchored(anchored_items)
                         .inline_math(self.build_inline_math(tb.id))
+                        .wrap_cutouts(self.anchored_walls())
                         .show_gutter(true)
                         .gutter_offset(0)
                         .focused(is_focused)
@@ -784,6 +783,7 @@ impl EditorState {
             .key_binding(macos_key_binding)
             .anchored(anchored_items)
             .inline_math(self.build_inline_math(tb.id))
+            .wrap_cutouts(self.anchored_walls())
             .show_gutter(true)
             .gutter_offset(this_global_line)
             .focused(is_focused)

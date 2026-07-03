@@ -933,7 +933,14 @@ impl super::EditorState {
                 self.begin_promote_image(block_id, after_line, src);
             }
             Message::PromoteRelease => {
+                let reordered = self.promote_drag.as_ref()
+                    .map(|pd| pd.reorder_target.is_some())
+                    .unwrap_or(false);
                 self.promote_drag = None;
+                if reordered {
+                    self.eval_dirty = true;
+                    self.reparse();
+                }
             }
             Message::ResizePress { node_id, horiz, vert } => {
                 if !matches!(self.render_mode, RenderMode::Live) { return; }
@@ -958,9 +965,7 @@ impl super::EditorState {
                 self.all_blocks_selected = false;
             }
             Message::SetLayoutMode(mode) => {
-                // sets the default mode a newly-dragged object becomes
                 self.default_object_mode = mode;
-                self.snapping = !matches!(mode, LayoutMode::Free);
             }
             Message::SetObjectMode { node_id, mode } => {
                 self.object_modes.insert(node_id.clone(), mode);

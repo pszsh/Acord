@@ -103,8 +103,8 @@ pub struct TableBlock {
     pub table_selected: bool,
     pub read_only: bool,
     pub is_eval_result: bool,
-    pub resize_drag: Option<(usize, f32, f32)>,
-    pub row_resize_drag: Option<(usize, f32, f32)>,
+    pub resize_drag: Option<(usize, Option<f32>)>,
+    pub row_resize_drag: Option<(usize, Option<f32>)>,
     pub reorder_drag: Option<ReorderDrag>,
     pub selection: std::collections::HashSet<(usize, usize)>,
     pub selection_anchor: Option<(usize, usize)>,
@@ -155,13 +155,11 @@ impl TableBlock {
                     })
                     .collect()
             } else {
-                let header = rows.first().map(|r| r.as_slice()).unwrap_or(&[]);
                 (0..col_count)
                     .map(|ci| {
-                        let chars = header.get(ci).map(|s| s.chars().count()).unwrap_or(0);
-                        let raw = chars as f32 * APPROX_CHAR_W
-                            + CELL_PADDING.left + CELL_PADDING.right;
-                        raw.max(DEFAULT_COL_WIDTH).min(AUTO_FIT_MAX)
+                        fit_width(&rows, ci, APPROX_CHAR_W)
+                            .max(DEFAULT_COL_WIDTH)
+                            .min(AUTO_FIT_MAX)
                     })
                     .collect()
             }
@@ -248,15 +246,9 @@ impl TableBlock {
     /// resizes column to fit widest cell content at the given font_size.
     pub fn auto_fit_col(&mut self, col: usize, font_size: f32) {
         if col >= self.col_widths.len() { return; }
-        let max_chars = self.rows.iter()
-            .filter_map(|r| r.get(col))
-            .map(|s| s.chars().count())
-            .max()
-            .unwrap_or(0);
-        let char_w = font_size * 0.6;
-        let pad = CELL_PADDING.left + CELL_PADDING.right;
-        let raw = max_chars as f32 * char_w + pad;
-        self.col_widths[col] = raw.max(MIN_COL_WIDTH).min(AUTO_FIT_MAX);
+        self.col_widths[col] = fit_width(&self.rows, col, font_size * 0.6)
+            .max(MIN_COL_WIDTH)
+            .min(AUTO_FIT_MAX);
     }
 
     /// cycles sort state for a column: Neutral -> Asc -> Desc -> Neutral.
@@ -577,22 +569,26 @@ impl TableBlock {
             TableMessage::CursorMove(x, y) => {
                 self.last_cursor_x = x;
                 self.last_cursor_y = y;
-                if let Some((col, start_w, start_x)) = self.resize_drag {
-                    let delta = x - start_x;
-                    let new_w = (start_w + delta).max(MIN_COL_WIDTH);
-                    if col < self.col_widths.len() {
-                        self.col_widths[col] = new_w;
-                    }
-                }
-                if let Some((row, start_h, start_y)) = self.row_resize_drag {
-                    let delta = y - start_y;
-                    let new_h = (start_h + delta).max(MIN_ROW_HEIGHT);
-                    if row < self.rows.len() {
-                        if self.row_heights.len() <= row {
-                            self.row_heights.resize(row + 1, None);
+                if let Some((col, anchor_x)) = self.resize_drag {
+                    if let Some(prev_x) = anchor_x {
+                        if col < self.col_widths.len() {
+                            self.col_widths[col] =
+                                (self.col_widths[col] + (x - prev_x)).max(MIN_COL_WIDTH);
                         }
-                        self.row_heights[row] = Some(new_h);
                     }
+                    self.resize_drag = Some((col, Some(x)));
+                }
+                if let Some((row, anchor_y)) = self.row_resize_drag {
+                    if let Some(prev_y) = anchor_y {
+                        if row < self.rows.len() {
+                            if self.row_heights.len() <= row {
+                                self.row_heights.resize(row + 1, None);
+                            }
+                            let base = self.row_heights[row].unwrap_or(ROW_HEIGHT_ESTIMATE);
+                            self.row_heights[row] = Some((base + (y - prev_y)).max(MIN_ROW_HEIGHT));
+                        }
+                    }
+                    self.row_resize_drag = Some((row, Some(y)));
                 }
                 if let Some(drag) = self.reorder_drag {
                     match drag {
@@ -608,19 +604,16 @@ impl TableBlock {
                 }
             }
             TableMessage::BeginColResize(col) => {
-                if self.read_only {
+                if self.read_only || col >= self.col_widths.len() {
                     return;
                 }
-                if let Some(w) = self.col_widths.get(col).copied() {
-                    self.resize_drag = Some((col, w, self.last_cursor_x));
-                }
+                self.resize_drag = Some((col, None));
             }
             TableMessage::BeginRowResize(row) => {
                 if self.read_only || row >= self.rows.len() {
                     return;
                 }
-                let current_h = self.row_heights.get(row).copied().flatten().unwrap_or(ROW_HEIGHT_ESTIMATE);
-                self.row_resize_drag = Some((row, current_h, self.last_cursor_y));
+                self.row_resize_drag = Some((row, None));
             }
             TableMessage::BeginColReorder(col) => {
                 if self.read_only || col >= self.col_widths.len() {
@@ -1340,9 +1333,8 @@ where
 
             row_cells.push(cell_element);
 
-            if is_header && !read_only {
+            if !read_only {
                 let handle_col = ci;
-                // fixed-height column-resize grab band
                 let handle: Element<'a, Message, Theme, iced_wgpu::Renderer> =
                     MouseArea::new(
                         container(text(" "))
@@ -1464,7 +1456,15 @@ where
     outer
 }
 
-/// computes wrap-aware row height, manual override taking precedence.
+fn fit_width(rows: &[Vec<String>], col: usize, char_w: f32) -> f32 {
+    let widest = rows.iter()
+        .filter_map(|r| r.get(col))
+        .map(|s| s.chars().count())
+        .max()
+        .unwrap_or(0);
+    widest as f32 * char_w + CELL_PADDING.left + CELL_PADDING.right
+}
+
 fn compute_row_height(
     block: &TableBlock,
     ri: usize,

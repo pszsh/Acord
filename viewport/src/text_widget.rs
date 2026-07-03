@@ -128,6 +128,112 @@ fn widget_y_to_cosmic_y(metrics: &[LineMetric], widget_y: f32, line_h: f32) -> f
     tail.viewport_y + (widget_y - tail.widget_y).max(0.0)
 }
 
+#[derive(Clone, Debug)]
+struct FlowSeg {
+    row: usize,
+    x: f32,
+    start: usize,
+    end: usize,
+}
+
+struct FlowWord {
+    start: usize,
+    width: f32,
+}
+
+fn row_intervals(row_top: f32, line_h: f32, full_width: f32, walls: &[Rectangle]) -> Vec<(f32, f32)> {
+    let row_bot = row_top + line_h;
+    let mut segs = vec![(0.0f32, full_width)];
+    for w in walls {
+        if w.y < row_bot && w.y + w.height > row_top {
+            let bl = w.x.clamp(0.0, full_width);
+            let br = (w.x + w.width).clamp(0.0, full_width);
+            if br <= bl { continue; }
+            let mut next = Vec::with_capacity(segs.len() + 1);
+            for (s, e) in segs.drain(..) {
+                if br <= s || bl >= e {
+                    next.push((s, e));
+                } else {
+                    if s < bl { next.push((s, bl)); }
+                    if br < e { next.push((br, e)); }
+                }
+            }
+            segs = next;
+        }
+    }
+    segs.retain(|(s, e)| e - s > 1.0);
+    if segs.is_empty() { segs.push((0.0, full_width)); }
+    segs
+}
+
+fn flow_words(text: &str, glyphs: &[cosmic_text::LayoutGlyph]) -> Vec<FlowWord> {
+    let mut words = Vec::new();
+    let mut start = 0usize;
+    let mut width = 0.0f32;
+    let mut open = false;
+    for g in glyphs {
+        if !open { start = g.start; open = true; }
+        width += g.w;
+        let is_ws = text.get(g.start..)
+            .and_then(|s| s.chars().next())
+            .map(|c| c.is_whitespace())
+            .unwrap_or(false);
+        if is_ws {
+            words.push(FlowWord { start, width });
+            open = false;
+            width = 0.0;
+        }
+    }
+    if open { words.push(FlowWord { start, width }); }
+    words
+}
+
+fn flow_line(
+    words: &[FlowWord],
+    line_len: usize,
+    full_width: f32,
+    line_top: f32,
+    line_h: f32,
+    walls: &[Rectangle],
+) -> (Vec<FlowSeg>, usize) {
+    let mut out: Vec<FlowSeg> = Vec::new();
+    let Some(first) = words.first() else { return (out, 1); };
+
+    let mut row = 0usize;
+    let mut segs = row_intervals(line_top, line_h, full_width, walls);
+    let mut seg_i = 0usize;
+    let mut seg_x0 = segs[seg_i].0;
+    let mut seg_x1 = segs[seg_i].1;
+    let mut pen = seg_x0;
+    let mut run_start = first.start;
+    let mut filled = false;
+
+    let mut wi = 0usize;
+    while wi < words.len() {
+        let w = &words[wi];
+        if filled && pen + w.width > seg_x1 {
+            out.push(FlowSeg { row, x: seg_x0, start: run_start, end: w.start });
+            seg_i += 1;
+            if seg_i >= segs.len() {
+                row += 1;
+                segs = row_intervals(line_top + row as f32 * line_h, line_h, full_width, walls);
+                seg_i = 0;
+            }
+            seg_x0 = segs[seg_i].0;
+            seg_x1 = segs[seg_i].1;
+            pen = seg_x0;
+            run_start = w.start;
+            filled = false;
+            continue;
+        }
+        pen += w.width;
+        filled = true;
+        wi += 1;
+    }
+    out.push(FlowSeg { row, x: seg_x0, start: run_start, end: line_len });
+    (out, row + 1)
+}
+
 const GUTTER_FADE_CYCLES: f32 = 2.5;
 fn gutter_fade_t(distance: usize) -> f32 {
     let max_d = GUTTER_FADE_CYCLES * crate::syntax::USER_IDENT_PALETTE_SIZE as f32;
@@ -344,6 +450,7 @@ pub struct TextEditor<
     gutter_rainbow: bool,
     line_decors: Vec<crate::syntax::LineDecor>,
     inline_math: Vec<InlineMath>,
+    wrap_cutouts: Vec<iced_wgpu::core::Rectangle>,
 }
 
 impl<'a, Message, Theme>
@@ -383,10 +490,10 @@ where
             gutter_rainbow: false,
             line_decors: Vec::new(),
             inline_math: Vec::new(),
+            wrap_cutouts: Vec::new(),
         }
     }
 
-    /// Sets the [`Id`](widget::Id) of the [`TextEditor`].
     pub fn id(mut self, id: impl Into<widget::Id>) -> Self {
         self.id = Some(id.into());
         self
@@ -516,6 +623,7 @@ where
             gutter_rainbow: self.gutter_rainbow,
             line_decors: self.line_decors,
             inline_math: self.inline_math,
+            wrap_cutouts: self.wrap_cutouts,
         }
     }
 
@@ -553,9 +661,13 @@ where
         self
     }
 
-    /// sets inline math fragments drawn over their source spans.
     pub fn inline_math(mut self, items: Vec<InlineMath>) -> Self {
         self.inline_math = items;
+        self
+    }
+
+    pub fn wrap_cutouts(mut self, walls: Vec<iced_wgpu::core::Rectangle>) -> Self {
+        self.wrap_cutouts = walls;
         self
     }
 
@@ -940,9 +1052,10 @@ pub struct State<Highlighter: text::Highlighter> {
     highlighter_format_address: usize,
     /// paragraphs kept alive across draw->prepare for the renderer's Weak refs.
     retained_paragraphs: RefCell<Vec<iced_graphics::text::Paragraph>>,
-    /// per-logical-line metrics published by layout, read by all consumers.
     line_metrics: RefCell<Vec<LineMetric>>,
+    flow_plans: RefCell<std::collections::HashMap<usize, Vec<FlowSeg>>>,
     gutter_width: std::cell::Cell<f32>,
+    last_bounds: std::cell::Cell<Option<Rectangle>>,
 }
 
 #[derive(Debug, Clone)]
@@ -1021,7 +1134,9 @@ where
             highlighter_format_address: self.highlighter_format as usize,
             retained_paragraphs: RefCell::new(Vec::new()),
             line_metrics: RefCell::new(Vec::new()),
+            flow_plans: RefCell::new(std::collections::HashMap::new()),
             gutter_width: std::cell::Cell::new(0.0),
+            last_bounds: std::cell::Cell::new(None),
         })
     }
 
@@ -1105,6 +1220,18 @@ where
         for _ in 0..scroll.line.min(line_count) {
             metrics.push(LineMetric { widget_y, viewport_y, visual_rows: 0 });
         }
+        let content_w = limits.shrink(effective_padding).max().width;
+        let walls: Vec<Rectangle> = match state.last_bounds.get() {
+            Some(b) if !self.wrap_cutouts.is_empty() => self.wrap_cutouts.iter().map(|c| Rectangle {
+                x: c.x - b.x - self.padding.left - gw,
+                y: c.y - b.y - self.padding.top,
+                width: c.width,
+                height: c.height,
+            }).collect(),
+            _ => Vec::new(),
+        };
+        let mut plans = state.flow_plans.borrow_mut();
+        plans.clear();
         let mut next_child = 0;
         while next_child < self.anchored_children.len()
             && self.anchored_children[next_child].after_line < scroll.line
@@ -1112,11 +1239,30 @@ where
             next_child += 1;
         }
         for line in scroll.line..line_count {
-            let visual_rows = buffer.lines[line]
+            let cosmic_rows = buffer.lines[line]
                 .layout_opt()
                 .map(|v| v.len())
                 .unwrap_or(1)
                 .max(1);
+            let mut visual_rows = cosmic_rows;
+            if !walls.is_empty() {
+                let line_bot = widget_y + cosmic_rows as f32 * line_h;
+                let hit = walls.iter().any(|w| w.y < line_bot && w.y + w.height > widget_y);
+                if hit {
+                    let text = buffer.lines[line].text();
+                    let glyphs: Vec<cosmic_text::LayoutGlyph> = buffer.lines[line]
+                        .layout_opt()
+                        .map(|ls| ls.iter().flat_map(|l| l.glyphs.iter().cloned()).collect())
+                        .unwrap_or_default();
+                    let words = flow_words(text, &glyphs);
+                    if !words.is_empty() {
+                        let (segs, rows) =
+                            flow_line(&words, text.len(), content_w, widget_y, line_h, &walls);
+                        visual_rows = rows.max(1);
+                        plans.insert(line, segs);
+                    }
+                }
+            }
             metrics.push(LineMetric { widget_y, viewport_y, visual_rows });
             let line_visual_h = visual_rows as f32 * line_h;
             widget_y += line_visual_h;
@@ -1521,6 +1667,7 @@ where
             style.background,
         );
 
+        state.last_bounds.set(Some(bounds));
         let gw = state.gutter_width.get();
         let effective_padding = Padding {
             left: self.padding.left + gw,
@@ -1583,6 +1730,7 @@ where
             let p = crate::palette::current();
             let font_size_px: f32 = f32::from(text_size);
             let metrics = state.line_metrics.borrow();
+            let plan_map = state.flow_plans.borrow();
             let mut paras = state.retained_paragraphs.borrow_mut();
             paras.clear();
 
@@ -1616,26 +1764,6 @@ where
                             .map(|h| h.line_marker_ranges(line_i, line_text))
                             .unwrap_or_default()
                     };
-                    let spans = build_color_spans(
-                        line_text,
-                        &glyphs,
-                        attrs_list,
-                        font,
-                        font_size_px,
-                        &marker_ranges,
-                    );
-                    paras.push(iced_graphics::text::Paragraph::with_spans(Text {
-                        content: spans.as_slice(),
-                        bounds: Size::new(text_bounds.width, m.visual_rows as f32 * line_h),
-                        size: text_size,
-                        line_height: self.line_height,
-                        font,
-                        align_x: text::Alignment::Default,
-                        align_y: alignment::Vertical::Top,
-                        shaping: text::Shaping::Advanced,
-                        wrapping: self.wrapping,
-                    }));
-
                     if self.is_focused_block
                         && self.cursor_line == Some(line_i)
                         && self.line_indicator != crate::editor::LineIndicator::Off
@@ -1658,12 +1786,63 @@ where
                         self.draw_gutter_line(renderer, line_i, bounds, y, line_h, gw, &p, font_size_px);
                     }
 
-                    renderer.fill_paragraph(
-                        paras.last().unwrap(),
-                        Point::new(text_bounds.x, y),
-                        style.value,
-                        text_bounds,
-                    );
+                    let line_len = line_text.len();
+                    match plan_map.get(&line_i) {
+                        Some(segs) if !segs.is_empty() => {
+                            for seg in segs {
+                                let mut markers = marker_ranges.clone();
+                                if seg.start > 0 { markers.push(0..seg.start); }
+                                if seg.end < line_len { markers.push(seg.end..line_len); }
+                                let spans = build_color_spans(
+                                    line_text, &glyphs, attrs_list, font, font_size_px, &markers,
+                                );
+                                paras.push(iced_graphics::text::Paragraph::with_spans(Text {
+                                    content: spans.as_slice(),
+                                    bounds: Size::new(text_bounds.width, line_h),
+                                    size: text_size,
+                                    line_height: self.line_height,
+                                    font,
+                                    align_x: text::Alignment::Default,
+                                    align_y: alignment::Vertical::Top,
+                                    shaping: text::Shaping::Advanced,
+                                    wrapping: self.wrapping,
+                                }));
+                                renderer.fill_paragraph(
+                                    paras.last().unwrap(),
+                                    Point::new(text_bounds.x + seg.x, y + seg.row as f32 * line_h),
+                                    style.value,
+                                    text_bounds,
+                                );
+                            }
+                        }
+                        _ => {
+                            let spans = build_color_spans(
+                                line_text,
+                                &glyphs,
+                                attrs_list,
+                                font,
+                                font_size_px,
+                                &marker_ranges,
+                            );
+                            paras.push(iced_graphics::text::Paragraph::with_spans(Text {
+                                content: spans.as_slice(),
+                                bounds: Size::new(text_bounds.width, m.visual_rows as f32 * line_h),
+                                size: text_size,
+                                line_height: self.line_height,
+                                font,
+                                align_x: text::Alignment::Default,
+                                align_y: alignment::Vertical::Top,
+                                shaping: text::Shaping::Advanced,
+                                wrapping: self.wrapping,
+                            }));
+                            renderer.fill_paragraph(
+                                paras.last().unwrap(),
+                                Point::new(text_bounds.x, y),
+                                style.value,
+                                text_bounds,
+                            );
+                        }
+                    }
 
                     // erases the raw math glyphs and draws the fragment on the baseline
                     // skipped on the cursor line, where raw source stays editable

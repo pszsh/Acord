@@ -17,10 +17,16 @@ use super::types::{
 };
 
 impl super::EditorState {
-    /// rounds a coordinate to the nearest 0.25-line increment.
-    pub(super) fn snap_to_grid(&self, value: f32) -> f32 {
+    pub(super) fn snap_y(&self, value: f32) -> f32 {
         if !self.snapping { return value; }
-        let unit = self.font_size * 0.325;
+        let unit = self.line_height();
+        if unit <= 0.0 { return value; }
+        (value / unit).round() * unit
+    }
+
+    pub(super) fn snap_x(&self, value: f32) -> f32 {
+        if !self.snapping { return value; }
+        let unit = self.font_size;
         if unit <= 0.0 { return value; }
         (value / unit).round() * unit
     }
@@ -44,10 +50,26 @@ impl super::EditorState {
             self.promote_snapshot_pushed = true;
         }
         if let Some(pd) = self.promote_drag.as_mut() { pd.escalated = true; }
+
+        if self.object_mode(&node_id) == LayoutMode::Relative {
+            if let FreeNodeId::Block(bid) = &node_id {
+                let bid = *bid;
+                self.free_placements.remove(&node_id);
+                if let Some((from, to)) = self.relative_reorder_target(bid, dy) {
+                    self.move_module(from, to);
+                    if let Some(pd) = self.promote_drag.as_mut() {
+                        pd.start_cursor = self.cursor_pos;
+                        pd.reorder_target = Some(to);
+                    }
+                }
+            }
+            return true;
+        }
+
         let placement = FreePlacement {
             layer,
-            x: self.snap_to_grid(origin.0 + dx),
-            y: self.snap_to_grid(origin.1 + dy),
+            x: self.snap_x(origin.0 + dx),
+            y: self.snap_y(origin.1 + dy),
             w: size.0,
             h: size.1,
         };
@@ -66,8 +88,8 @@ impl super::EditorState {
             let dy = self.cursor_pos.y - rd.start_cursor.y;
             (rd.node_id.clone(), dx, dy, rd.start_size, rd.axes, rd.snapshot_pushed)
         };
-        let new_w = if axes.0 { self.snap_to_grid((start_size.0 + dx).max(60.0)) } else { start_size.0 };
-        let new_h = if axes.1 { self.snap_to_grid((start_size.1 + dy).max(40.0)) } else { start_size.1 };
+        let new_w = if axes.0 { self.snap_x((start_size.0 + dx).max(60.0)) } else { start_size.0 };
+        let new_h = if axes.1 { self.snap_y((start_size.1 + dy).max(40.0)) } else { start_size.1 };
         let changed = self
             .free_placements
             .get(&node_id)
@@ -135,9 +157,65 @@ impl super::EditorState {
         }
     }
 
-    /// an object's layout mode, or the document default when unset.
     pub fn object_mode(&self, node_id: &FreeNodeId) -> LayoutMode {
         self.object_modes.get(node_id).copied().unwrap_or(self.default_object_mode)
+    }
+
+    pub(super) fn anchored_walls(&self) -> Vec<iced_wgpu::core::Rectangle> {
+        self.free_placements.iter()
+            .filter(|(id, _)| self.object_mode(id) == LayoutMode::Anchored)
+            .map(|(_, p)| iced_wgpu::core::Rectangle {
+                x: p.x,
+                y: p.y,
+                width: p.w,
+                height: p.h,
+            })
+            .collect()
+    }
+
+    fn relative_reorder_target(
+        &self,
+        anchor: crate::selection::BlockId,
+        dy: f32,
+    ) -> Option<(usize, usize)> {
+        let runs = self.module_runs();
+        let n = runs.len();
+        if n <= 1 { return None; }
+        let origin = runs.iter().position(|r| r.contains(&anchor))?;
+        let heights: Vec<f32> = runs.iter()
+            .filter_map(|r| r.first().copied())
+            .map(|a| self.module_height(a))
+            .collect();
+        let mut target = origin;
+        if dy > 0.0 {
+            let mut acc = 0.0;
+            let mut i = origin + 1;
+            while i < n {
+                let h = heights[i];
+                if dy > acc + h / 2.0 {
+                    target = i;
+                    acc += h;
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+        } else if dy < 0.0 {
+            let abs = -dy;
+            let mut acc = 0.0;
+            let mut i = origin;
+            while i > 0 {
+                i -= 1;
+                let h = heights[i];
+                if abs > acc + h / 2.0 {
+                    target = i;
+                    acc += h;
+                } else {
+                    break;
+                }
+            }
+        }
+        if target == origin { None } else { Some((origin, target)) }
     }
 
     /// ensures an object has an absolute placement, creating one at the cursor.
@@ -151,8 +229,8 @@ impl super::EditorState {
         let (w, h) = self.natural_size_for_node(&node_id);
         let placement = FreePlacement {
             layer: 1,
-            x: self.snap_to_grid(self.cursor_pos.x),
-            y: self.snap_to_grid(self.cursor_pos.y),
+            x: self.snap_x(self.cursor_pos.x),
+            y: self.snap_y(self.cursor_pos.y),
             w,
             h,
         };
@@ -187,6 +265,7 @@ impl super::EditorState {
             layer,
             escalated: false,
             fallback_table_idx,
+            reorder_target: None,
         });
         self.promote_snapshot_pushed = false;
     }

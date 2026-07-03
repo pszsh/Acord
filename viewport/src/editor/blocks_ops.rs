@@ -82,6 +82,41 @@ impl super::EditorState {
         }
     }
 
+    pub(super) fn module_runs(&self) -> Vec<Vec<crate::selection::BlockId>> {
+        let mut runs: Vec<Vec<crate::selection::BlockId>> = Vec::new();
+        let mut i = 0;
+        while i < self.layout.len() {
+            let len = self.module_block_ids(self.layout[i]).len().max(1);
+            let end = (i + len).min(self.layout.len());
+            runs.push(self.layout[i..end].to_vec());
+            i = end;
+        }
+        runs
+    }
+
+    pub(super) fn module_height(&self, anchor: crate::selection::BlockId) -> f32 {
+        let (_w, h) = self.natural_size_for_node(&super::types::FreeNodeId::Block(anchor));
+        let items: f32 = self
+            .module_block_ids(anchor)
+            .iter()
+            .flat_map(|id| self.item_offsets(*id))
+            .map(|(_line, ih)| ih)
+            .sum();
+        h + items
+    }
+
+    pub(super) fn move_module(&mut self, from: usize, to: usize) {
+        let mut runs = self.module_runs();
+        if from >= runs.len() || from == to {
+            return;
+        }
+        let run = runs.remove(from);
+        let dest = to.min(runs.len());
+        runs.insert(dest, run);
+        self.layout = runs.into_iter().flatten().collect();
+        self.recount_block_lines();
+    }
+
     pub(super) fn clear_layers_for_blocks(&mut self, ids: &[crate::selection::BlockId]) {
         self.eval_results.retain(|r| !ids.contains(&r.anchor.block_id));
         self.computed_tables.retain(|t| !ids.contains(&t.anchor.block_id));
