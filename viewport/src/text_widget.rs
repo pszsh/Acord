@@ -132,6 +132,7 @@ fn widget_y_to_cosmic_y(metrics: &[LineMetric], widget_y: f32, line_h: f32) -> f
 struct FlowSeg {
     row: usize,
     x: f32,
+    width: f32,
     start: usize,
     end: usize,
 }
@@ -212,7 +213,7 @@ fn flow_line(
     while wi < words.len() {
         let w = &words[wi];
         if filled && pen + w.width > seg_x1 {
-            out.push(FlowSeg { row, x: seg_x0, start: run_start, end: w.start });
+            out.push(FlowSeg { row, x: seg_x0, width: seg_x1 - seg_x0, start: run_start, end: w.start });
             seg_i += 1;
             if seg_i >= segs.len() {
                 row += 1;
@@ -230,7 +231,7 @@ fn flow_line(
         filled = true;
         wi += 1;
     }
-    out.push(FlowSeg { row, x: seg_x0, start: run_start, end: line_len });
+    out.push(FlowSeg { row, x: seg_x0, width: seg_x1 - seg_x0, start: run_start, end: line_len });
     (out, row + 1)
 }
 
@@ -1796,13 +1797,19 @@ where
                                 let spans = build_color_spans(
                                     line_text, &glyphs, attrs_list, font, font_size_px, &markers,
                                 );
+                                let justify = seg.end != line_len;
+                                let (align, seg_w) = if justify {
+                                    (text::Alignment::Justified, seg.width)
+                                } else {
+                                    (text::Alignment::Default, text_bounds.width)
+                                };
                                 paras.push(iced_graphics::text::Paragraph::with_spans(Text {
                                     content: spans.as_slice(),
-                                    bounds: Size::new(text_bounds.width, line_h),
+                                    bounds: Size::new(seg_w, line_h),
                                     size: text_size,
                                     line_height: self.line_height,
                                     font,
-                                    align_x: text::Alignment::Default,
+                                    align_x: align,
                                     align_y: alignment::Vertical::Top,
                                     shaping: text::Shaping::Advanced,
                                     wrapping: self.wrapping,
@@ -1940,13 +1947,45 @@ where
 
         if let Some(focus) = state.focus.as_ref() {
             let metrics_for_cursor = state.line_metrics.borrow();
+            let plan_map = state.flow_plans.borrow();
             let adjust_y = |pos: Point| -> Point {
                 Point::new(pos.x, cosmic_y_to_widget_y(&metrics_for_cursor, pos.y, line_h))
             };
 
+            let reflow_caret: Option<Point> = {
+                let cur = internal.editor.cursor();
+                let (cline, cbyte) = (cur.position.line, cur.position.column);
+                match plan_map.get(&cline) {
+                    Some(segs) if !segs.is_empty() => {
+                        let seg = segs.iter()
+                            .find(|s| cbyte >= s.start && cbyte <= s.end)
+                            .or_else(|| segs.last());
+                        let m = metrics_for_cursor.get(cline);
+                        let start = seg.map(|s| s.start).unwrap_or(0);
+                        let buffer = internal.editor.buffer();
+                        let advance: f32 = buffer.lines.get(cline)
+                            .and_then(|l| l.layout_opt())
+                            .map(|ls| ls.iter()
+                                .flat_map(|l| l.glyphs.iter())
+                                .filter(|g| g.start >= start && g.start < cbyte)
+                                .map(|g| g.w)
+                                .sum())
+                            .unwrap_or(0.0);
+                        match (m, seg) {
+                            (Some(m), Some(seg)) => Some(Point::new(
+                                seg.x + advance,
+                                m.widget_y + seg.row as f32 * line_h,
+                            )),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                }
+            };
+
             match internal.editor.selection() {
                 Selection::Caret(position) if focus.is_cursor_visible() => {
-                    let position = adjust_y(position);
+                    let position = reflow_caret.unwrap_or_else(|| adjust_y(position));
                     let cursor =
                         Rectangle::new(
                             position + translation,
