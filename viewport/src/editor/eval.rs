@@ -67,14 +67,25 @@ impl super::EditorState {
 
     pub fn set_diagnostics(&mut self, diags: Vec<acord_core::interp::Diagnostic>) {
         self.diagnostics.clear();
-        let Some(&block_id) = self.layout.get(self.focused_block) else { return; };
-        let Some(block) = self.registry.get(&block_id) else { return; };
-        let Some(tb) = block.as_any().downcast_ref::<TextBlock>() else { return; };
-        let text = tb.content.text();
+        let mut blocks: Vec<(crate::selection::BlockId, usize, String)> = Vec::new();
+        let mut offset = 0usize;
+        for &bid in &self.layout {
+            if let Some(tb) = self.registry.get(&bid)
+                .and_then(|b| b.as_any().downcast_ref::<TextBlock>())
+            {
+                let text = tb.content.text();
+                let len = text.len();
+                blocks.push((bid, offset, text));
+                offset += len + 1;
+            }
+        }
         for d in diags {
-            if let Some((line, col_start, col_end)) = resolve_span_in_text(&text, d.span) {
+            let Some(span) = d.span else { continue; };
+            let Some((bid, start, text)) = blocks.iter().rev().find(|(_, s, _)| span.start >= *s) else { continue; };
+            let local = acord_core::interp::Span::new(span.start - *start, span.end.saturating_sub(*start));
+            if let Some((line, col_start, col_end)) = resolve_span_in_text(text, Some(local)) {
                 self.diagnostics.push(LineDiagnostic {
-                    block_id,
+                    block_id: *bid,
                     line,
                     col_start,
                     col_end,

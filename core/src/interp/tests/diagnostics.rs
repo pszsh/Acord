@@ -49,11 +49,63 @@ fn syntax_error_from_exec_is_spanned() {
 }
 
 #[test]
-fn runtime_error_has_no_span() {
+fn runtime_error_from_eval_carries_expr_span() {
     let mut i = Interpreter::new();
     let err = i.eval("undefined_xyz").unwrap_err();
-    assert_eq!(err.span, None);
+    assert_eq!(err.span, Some(Span::new(0, 13)));
     assert!(err.message.contains("undefined"));
+}
+
+#[test]
+fn runtime_error_from_exec_carries_statement_span() {
+    let mut i = Interpreter::new();
+    let err = i.exec("let q = undefined_xyz").unwrap_err();
+    assert_eq!(err.span, Some(Span::new(0, 21)));
+}
+
+#[test]
+fn runtime_error_attributes_to_the_failing_statement() {
+    let mut i = Interpreter::new();
+    let err = i.exec("let a = 1\nlet b = undefined_xyz").unwrap_err();
+    let span = err.span.expect("runtime error must carry a statement span");
+    assert_eq!(span.start, 10);
+    assert_eq!(span.end, 31);
+}
+
+struct ErrHook;
+impl InterpreterHook for ErrHook {
+    fn name(&self) -> &str { "err_hook" }
+    fn try_call(&self, _i: &mut Interpreter, name: &str, _args: &[Expr], _depth: u32)
+        -> Option<Result<Value, String>>
+    {
+        if name == "kaboom" { Some(Err("hook boom".into())) } else { None }
+    }
+}
+
+#[test]
+fn hook_error_carries_span() {
+    let mut i = Interpreter::new();
+    i.register_hook(std::rc::Rc::new(ErrHook)).unwrap();
+    let err = i.eval("kaboom()").unwrap_err();
+    assert_eq!(err.span, Some(Span::new(0, 8)));
+    assert!(err.message.contains("boom"));
+}
+
+#[test]
+fn multiline_block_runtime_error_span_stays_on_one_line() {
+    let lines: Vec<(usize, &str, bool)> = vec![
+        (0, "for i in [1] {", false),
+        (1, "undefined_in_body", false),
+        (2, "}", false),
+    ];
+    let results = interpret_document(&lines);
+    let err = results.iter()
+        .find(|r| matches!(&r.value, Some(Value::Error(_))))
+        .expect("expected an error result");
+    let span = err.span.expect("runtime error should carry a clamped span");
+    assert_eq!(err.line, 0);
+    assert!(span.start <= span.end);
+    assert!(span.end <= "for i in [1] {".len(), "span must not cross into later lines: {:?}", span);
 }
 
 #[test]

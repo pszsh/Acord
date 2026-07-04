@@ -327,10 +327,10 @@ impl Interpreter {
             hook.rewrite_tokens(&mut tokens);
         }
         let mut parser = parse::Parser::with_hooks(tokens, hooks_snapshot);
-        let stmts = parser.parse_program()?;
+        let stmts = parser.parse_program_spanned()?;
         let mut last = Value::Void;
-        for stmt in stmts {
-            last = self.exec_stmt(&stmt, 0)?;
+        for (stmt, span) in stmts {
+            last = self.exec_stmt(&stmt, 0).map_err(|e| Diagnostic::spanned(e, span))?;
         }
         match last {
             Value::Void => Ok(None),
@@ -355,7 +355,7 @@ impl Interpreter {
         }
         let mut parser = parse::Parser::with_hooks(tokens, hooks_snapshot);
         let e = parser.parse_expr()?;
-        self.eval_expr(&e, 0).map_err(Into::into)
+        self.eval_expr(&e, 0).map_err(|msg| Diagnostic::spanned(msg, Span::new(0, trimmed.len())))
     }
 
     pub fn set_spice_enabled(&mut self, on: bool) {
@@ -433,6 +433,8 @@ fn resolve_error(base_line: usize, fragment: &str, frag_col_offset: usize, diag:
         let line = base_line + before.iter().filter(|&&b| b == b'\n').count();
         return (line, None);
     }
+    let line_end = fragment[start..].find('\n').map(|p| start + p).unwrap_or(fragment.len());
+    let end = end.min(line_end);
     (base_line, Some(Span::new(start + frag_col_offset, end + frag_col_offset)))
 }
 

@@ -71,10 +71,17 @@ impl Parser {
     }
 
     pub fn parse_program(&mut self) -> Result<Vec<Stmt>, Diagnostic> {
+        Ok(self.parse_program_spanned()?.into_iter().map(|(s, _)| s).collect())
+    }
+
+    pub fn parse_program_spanned(&mut self) -> Result<Vec<(Stmt, Span)>, Diagnostic> {
         let mut stmts = Vec::new();
         self.skip_newlines();
         while self.peek() != &TokenKind::Eof {
-            stmts.push(self.parse_stmt()?);
+            let start = self.peek_span().start;
+            let stmt = self.parse_stmt()?;
+            let end = self.prev_span().end.max(start);
+            stmts.push((stmt, Span::new(start, end)));
             self.skip_newlines();
         }
         Ok(stmts)
