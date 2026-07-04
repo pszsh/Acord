@@ -398,17 +398,6 @@ impl super::EditorState {
         !tb.selection.is_empty() || tb.spillover.is_some()
     }
 
-    /// scrolls the viewport and places the cursor at the given line.
-    pub(super) fn jump_to_line(&mut self, line: usize) {
-        let clamped = line.min(self.content().line_count().saturating_sub(1));
-        self.content_mut().jump_to_line(clamped);
-        self.safe_move_to(crate::text_widget::Cursor {
-            position: crate::text_widget::Position { line: clamped, column: 0 },
-            selection: None,
-        });
-    }
-
-    /// builds the clipboard payload from the focused table
     pub(super) fn copy_focused_table_selection(&self) -> Option<String> {
         let block = self.block_at(self.focused_block)?;
         let tb = block.as_any().downcast_ref::<TableBlock>()?;

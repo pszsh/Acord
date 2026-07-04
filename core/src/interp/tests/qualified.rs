@@ -100,7 +100,7 @@ fn resolve_qualified_hook_is_honored() {
 fn resolve_ident_hook_err_surfaces() {
     let mut i = Interpreter::new();
     i.register_hook(Rc::new(ResolveHook)).unwrap();
-    let e = i.eval("amb").unwrap_err();
+    let e = i.eval("amb").unwrap_err().to_string();
     assert!(e.contains("ambiguous"));
 }
 
@@ -108,7 +108,7 @@ fn resolve_ident_hook_err_surfaces() {
 fn resolve_qualified_hook_err_surfaces() {
     let mut i = Interpreter::new();
     i.register_hook(Rc::new(ResolveHook)).unwrap();
-    let e = i.eval("u0::Missing").unwrap_err();
+    let e = i.eval("u0::Missing").unwrap_err().to_string();
     assert!(e.contains("no Missing under u0"));
 }
 
@@ -124,13 +124,13 @@ fn vars_win_over_resolve_ident_hook() {
 #[test]
 fn undefined_ident_without_hook_unchanged() {
     let mut i = Interpreter::new();
-    let e = i.eval("nope").unwrap_err();
+    let e = i.eval("nope").unwrap_err().to_string();
     assert!(e.contains("undefined variable"));
 }
 
 #[test]
 fn qualified_without_hook_errors_unresolved() {
     let mut i = Interpreter::new();
-    let e = i.eval("a::B").unwrap_err();
+    let e = i.eval("a::B").unwrap_err().to_string();
     assert!(e.contains("unresolved path"));
 }

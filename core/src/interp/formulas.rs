@@ -23,9 +23,9 @@ pub fn parse_formula_with_spice(text: &str, spice: bool) -> Result<ParsedFormula
     if trimmed.is_empty() {
         return Err("empty formula".into());
     }
-    let tokens = tokenize(trimmed, spice)?;
+    let tokens = tokenize(trimmed, spice).map_err(|d| d.to_string())?;
     let mut parser = Parser::new(tokens);
-    let ast = parser.parse_expr()?;
+    let ast = parser.parse_expr().map_err(|d| d.to_string())?;
     Ok(ParsedFormula { ast })
 }
 

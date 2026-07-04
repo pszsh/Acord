@@ -1,23 +1,24 @@
 use crate::interp::ast::{CellRefTarget, Expr, Op};
+use crate::interp::diagnostic::Diagnostic;
 use crate::interp::tables::parse_cell_address;
-use crate::interp::token::Token;
+use crate::interp::token::TokenKind;
 
 use super::Parser;
 
 impl Parser {
-    pub fn parse_expr(&mut self) -> Result<Expr, String> {
+    pub fn parse_expr(&mut self) -> Result<Expr, Diagnostic> {
         let left = self.parse_or()?;
-        if self.peek() == &Token::DotDot {
+        if self.peek() == &TokenKind::DotDot {
             self.advance();
             let right = self.parse_or()?;
             return Ok(Expr::Range(Box::new(left), Box::new(right)));
         }
-        if self.peek() == &Token::Colon {
+        if self.peek() == &TokenKind::Colon {
             if let Expr::Ident(ref start_name) = left {
                 if let Some((c0, r0)) = parse_cell_address(start_name) {
                     let saved = self.pos;
                     self.advance();
-                    if let Token::Ident(end_name) = self.peek().clone() {
+                    if let TokenKind::Ident(end_name) = self.peek().clone() {
                         if let Some((c1, r1)) = parse_cell_address(&end_name) {
                             self.advance();
                             return Ok(Expr::CellRef {
@@ -34,9 +35,9 @@ impl Parser {
         Ok(left)
     }
 
-    fn parse_or(&mut self) -> Result<Expr, String> {
+    fn parse_or(&mut self) -> Result<Expr, Diagnostic> {
         let mut left = self.parse_and()?;
-        while self.peek() == &Token::Or {
+        while self.peek() == &TokenKind::Or {
             self.advance();
             let right = self.parse_and()?;
             left = Expr::BinOp(Op::Or, Box::new(left), Box::new(right));
@@ -44,9 +45,9 @@ impl Parser {
         Ok(left)
     }
 
-    fn parse_and(&mut self) -> Result<Expr, String> {
+    fn parse_and(&mut self) -> Result<Expr, Diagnostic> {
         let mut left = self.parse_comparison()?;
-        while self.peek() == &Token::And {
+        while self.peek() == &TokenKind::And {
             self.advance();
             let right = self.parse_comparison()?;
             left = Expr::BinOp(Op::And, Box::new(left), Box::new(right));
@@ -54,30 +55,27 @@ impl Parser {
         Ok(left)
     }
 
-    fn parse_comparison(&mut self) -> Result<Expr, String> {
+    fn parse_comparison(&mut self) -> Result<Expr, Diagnostic> {
         let mut left = self.parse_additive()?;
         loop {
-            if self.peek() == &Token::Is {
+            if self.peek() == &TokenKind::Is {
                 self.advance();
                 let type_name = match self.advance() {
-                    Token::Ident(t) => t,
+                    TokenKind::Ident(t) => t,
                     t => {
-                        return Err(format!(
-                            "expected type name after 'is', got {:?}",
-                            t
-                        ));
+                        return self.err_prev(format!("expected type name after 'is', got {:?}", t));
                     }
                 };
                 left = Expr::IsCheck(Box::new(left), type_name);
                 continue;
             }
             let op = match self.peek() {
-                Token::EqEq => Op::Eq,
-                Token::BangEq => Op::Neq,
-                Token::Lt => Op::Lt,
-                Token::Gt => Op::Gt,
-                Token::LtEq => Op::Lte,
-                Token::GtEq => Op::Gte,
+                TokenKind::EqEq => Op::Eq,
+                TokenKind::BangEq => Op::Neq,
+                TokenKind::Lt => Op::Lt,
+                TokenKind::Gt => Op::Gt,
+                TokenKind::LtEq => Op::Lte,
+                TokenKind::GtEq => Op::Gte,
                 _ => break,
             };
             self.advance();
@@ -87,12 +85,12 @@ impl Parser {
         Ok(left)
     }
 
-    fn parse_additive(&mut self) -> Result<Expr, String> {
+    fn parse_additive(&mut self) -> Result<Expr, Diagnostic> {
         let mut left = self.parse_multiplicative()?;
         loop {
             let op = match self.peek() {
-                Token::Plus => Op::Add,
-                Token::Minus => Op::Sub,
+                TokenKind::Plus => Op::Add,
+                TokenKind::Minus => Op::Sub,
                 _ => break,
             };
             self.advance();
@@ -102,13 +100,13 @@ impl Parser {
         Ok(left)
     }
 
-    fn parse_multiplicative(&mut self) -> Result<Expr, String> {
+    fn parse_multiplicative(&mut self) -> Result<Expr, Diagnostic> {
         let mut left = self.parse_power()?;
         loop {
             let op = match self.peek() {
-                Token::Star => Op::Mul,
-                Token::Slash => Op::Div,
-                Token::Percent => Op::Mod,
+                TokenKind::Star => Op::Mul,
+                TokenKind::Slash => Op::Div,
+                TokenKind::Percent => Op::Mod,
                 _ => break,
             };
             self.advance();
@@ -118,9 +116,9 @@ impl Parser {
         Ok(left)
     }
 
-    fn parse_power(&mut self) -> Result<Expr, String> {
+    fn parse_power(&mut self) -> Result<Expr, Diagnostic> {
         let base = self.parse_unary()?;
-        if self.peek() == &Token::Caret {
+        if self.peek() == &TokenKind::Caret {
             self.advance();
             let exp = self.parse_power()?;
             Ok(Expr::BinOp(Op::Pow, Box::new(base), Box::new(exp)))
@@ -129,19 +127,19 @@ impl Parser {
         }
     }
 
-    fn parse_unary(&mut self) -> Result<Expr, String> {
+    fn parse_unary(&mut self) -> Result<Expr, Diagnostic> {
         match self.peek() {
-            Token::Bang => {
+            TokenKind::Bang => {
                 self.advance();
                 let expr = self.parse_unary()?;
                 Ok(Expr::UnaryOp(Op::Not, Box::new(expr)))
             }
-            Token::Minus => {
+            TokenKind::Minus => {
                 self.advance();
                 let expr = self.parse_unary()?;
                 Ok(Expr::UnaryOp(Op::Neg, Box::new(expr)))
             }
-            Token::Tilde => {
+            TokenKind::Tilde => {
                 self.advance();
                 let expr = self.parse_unary()?;
                 Ok(Expr::UnaryOp(Op::Strip, Box::new(expr)))
@@ -150,51 +148,51 @@ impl Parser {
         }
     }
 
-    fn parse_call(&mut self) -> Result<Expr, String> {
+    fn parse_call(&mut self) -> Result<Expr, Diagnostic> {
         let mut expr = self.parse_atom()?;
         if let Expr::Ident(ref name) = expr {
-            if self.peek() == &Token::ColonColon {
+            if self.peek() == &TokenKind::ColonColon {
                 let type_name = name.clone();
                 self.advance();
-                if let Token::Ident(segment) = self.advance() {
-                    if self.peek() == &Token::LParen {
+                if let TokenKind::Ident(segment) = self.advance() {
+                    if self.peek() == &TokenKind::LParen {
                         let args = self.parse_arg_list()?;
                         expr = Expr::StaticCall(type_name, segment, args);
                     } else {
                         expr = Expr::Qualified(type_name, segment);
                     }
                 } else {
-                    return Err("expected method name after '::'".into());
+                    return self.err_prev("expected method name after '::'");
                 }
-            } else if self.peek() == &Token::LParen {
+            } else if self.peek() == &TokenKind::LParen {
                 self.advance();
                 let mut args = Vec::new();
-                if self.peek() != &Token::RParen {
+                if self.peek() != &TokenKind::RParen {
                     args.push(self.parse_expr()?);
-                    while self.peek() == &Token::Comma {
+                    while self.peek() == &TokenKind::Comma {
                         self.advance();
                         args.push(self.parse_expr()?);
                     }
                 }
-                self.expect(&Token::RParen)?;
+                self.expect(&TokenKind::RParen)?;
                 expr = Expr::Call(name.clone(), args);
             }
         }
         loop {
             match self.peek() {
-                Token::LBracket => {
+                TokenKind::LBracket => {
                     self.advance();
                     let index = self.parse_expr()?;
-                    self.expect(&Token::RBracket)?;
+                    self.expect(&TokenKind::RBracket)?;
                     expr = Expr::Index(Box::new(expr), Box::new(index));
                 }
-                Token::Dot => {
+                TokenKind::Dot => {
                     self.advance();
                     let field = match self.advance() {
-                        Token::Ident(name) => name,
-                        other => return Err(format!("expected field name after '.', got {:?}", other)),
+                        TokenKind::Ident(name) => name,
+                        other => return self.err_prev(format!("expected field name after '.', got {:?}", other)),
                     };
-                    if self.peek() == &Token::LParen {
+                    if self.peek() == &TokenKind::LParen {
                         let args = self.parse_arg_list()?;
                         expr = Expr::MethodCall(Box::new(expr), field, args);
                     } else {
@@ -207,40 +205,39 @@ impl Parser {
         Ok(expr)
     }
 
-    pub(super) fn parse_arg_list(&mut self) -> Result<Vec<Expr>, String> {
-        self.expect(&Token::LParen)?;
+    pub(super) fn parse_arg_list(&mut self) -> Result<Vec<Expr>, Diagnostic> {
+        self.expect(&TokenKind::LParen)?;
         let mut args = Vec::new();
-        if self.peek() != &Token::RParen {
+        if self.peek() != &TokenKind::RParen {
             args.push(self.parse_expr()?);
-            while self.peek() == &Token::Comma {
+            while self.peek() == &TokenKind::Comma {
                 self.advance();
                 args.push(self.parse_expr()?);
             }
         }
-        self.expect(&Token::RParen)?;
+        self.expect(&TokenKind::RParen)?;
         Ok(args)
     }
 
-    fn parse_atom(&mut self) -> Result<Expr, String> {
+    fn parse_atom(&mut self) -> Result<Expr, Diagnostic> {
         match self.peek().clone() {
-            Token::Number(n) => { self.advance(); Ok(Expr::Num(n)) }
-            Token::Spice(n, unit) => {
+            TokenKind::Number(n) => { self.advance(); Ok(Expr::Num(n)) }
+            TokenKind::Spice(n, unit) => {
                 self.advance();
                 Ok(Expr::Spice(n, unit))
             }
-            Token::Str(s) => { self.advance(); Ok(Expr::Str(s)) }
-            Token::Bool(b) => { self.advance(); Ok(Expr::Bool(b)) }
-            Token::At => self.parse_cell_ref(),
-            Token::Ident(name) => {
+            TokenKind::Str(s) => { self.advance(); Ok(Expr::Str(s)) }
+            TokenKind::Bool(b) => { self.advance(); Ok(Expr::Bool(b)) }
+            TokenKind::At => self.parse_cell_ref(),
+            TokenKind::Ident(name) => {
                 if name == "solve"
-                    && self.tokens.get(self.pos + 1) == Some(&Token::Bang)
-                    && self.tokens.get(self.pos + 2) == Some(&Token::LParen)
+                    && self.tokens.get(self.pos + 1).map(|t| &t.kind) == Some(&TokenKind::Bang)
+                    && self.tokens.get(self.pos + 2).map(|t| &t.kind) == Some(&TokenKind::LParen)
                 {
                     return self.parse_solve_macro();
                 }
-                // name!(...) desugars to name(...); bang consumed and discarded.
-                if self.tokens.get(self.pos + 1) == Some(&Token::Bang)
-                    && self.tokens.get(self.pos + 2) == Some(&Token::LParen)
+                if self.tokens.get(self.pos + 1).map(|t| &t.kind) == Some(&TokenKind::Bang)
+                    && self.tokens.get(self.pos + 2).map(|t| &t.kind) == Some(&TokenKind::LParen)
                 {
                     self.advance();
                     self.advance();
@@ -249,44 +246,44 @@ impl Parser {
                 self.advance();
                 Ok(Expr::Ident(name))
             }
-            Token::LParen => {
+            TokenKind::LParen => {
                 self.advance();
                 let expr = self.parse_expr()?;
-                self.expect(&Token::RParen)?;
+                self.expect(&TokenKind::RParen)?;
                 Ok(expr)
             }
-            Token::LBracket => {
+            TokenKind::LBracket => {
                 self.advance();
                 let mut items = Vec::new();
-                if self.peek() != &Token::RBracket {
+                if self.peek() != &TokenKind::RBracket {
                     items.push(self.parse_expr()?);
-                    while self.peek() == &Token::Comma {
+                    while self.peek() == &TokenKind::Comma {
                         self.advance();
                         items.push(self.parse_expr()?);
                     }
                 }
-                self.expect(&Token::RBracket)?;
+                self.expect(&TokenKind::RBracket)?;
                 Ok(Expr::Array(items))
             }
-            Token::LBrace => {
+            TokenKind::LBrace => {
                 self.advance();
                 let mut fields: Vec<(String, Expr)> = Vec::new();
-                while self.peek() != &Token::RBrace {
+                while self.peek() != &TokenKind::RBrace {
                     let key = match self.advance() {
-                        Token::Ident(name) => name,
-                        Token::Str(s) => s,
-                        other => return Err(format!("expected field name in struct literal, got {:?}", other)),
+                        TokenKind::Ident(name) => name,
+                        TokenKind::Str(s) => s,
+                        other => return self.err_prev(format!("expected field name in struct literal, got {:?}", other)),
                     };
-                    self.expect(&Token::Colon)?;
+                    self.expect(&TokenKind::Colon)?;
                     let val = self.parse_expr()?;
                     fields.push((key, val));
-                    if self.peek() == &Token::Comma { self.advance(); }
+                    if self.peek() == &TokenKind::Comma { self.advance(); }
                     else { break; }
                 }
-                self.expect(&Token::RBrace)?;
+                self.expect(&TokenKind::RBrace)?;
                 Ok(Expr::Struct(fields))
             }
-            t => Err(format!("unexpected token: {:?}", t)),
+            t => self.err_here(format!("unexpected token: {:?}", t)),
         }
     }
 }

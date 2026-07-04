@@ -203,6 +203,6 @@ fn fib(n) {
     fn runaway_recursion_hits_depth_guard() {
         let mut i = Interpreter::new();
         i.exec("fn loop_rec(n) { return loop_rec(n + 1) }").unwrap();
-        let err = i.eval("loop_rec(0)").unwrap_err();
+        let err = i.eval("loop_rec(0)").unwrap_err().to_string();
         assert!(err.contains("call depth"));
     }

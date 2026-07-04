@@ -17,7 +17,7 @@ pub use state::EditorState;
 #[cfg(all(not(target_os = "ios"), feature = "native-shell"))]
 pub use sidecar_io::write_clipboard_image_to_cache;
 pub use types::{
-    Anchor, ComputedImage, ComputedTable, ComputedTree, ContextMenuState, CtxTarget, FindState,
+    Anchor, ColorPickerState, ComputedImage, ComputedTable, ComputedTree, ContextMenuState, CtxTarget, FindState,
     FreeNodeId, FreePlacement, ImageCacheEntry, InlinePressState, InlineResult,
     LayoutMode, LineIndicator, MenuCategory, Message, PromoteDragState, RenderMode,
     ResizeDragState, SettingsView, ShellAction, TableIndex,
@@ -56,6 +56,13 @@ use crate::table_block::{self, TableBlock, TableMessage};
 use crate::text_block::TextBlock;
 use crate::tree_block::TreeBlock;
 
+fn clamp_overlay(pos: f32, size: f32, viewport: f32) -> f32 {
+    if viewport <= size {
+        return pos.max(0.0);
+    }
+    pos.clamp(0.0, viewport - size)
+}
+
 impl EditorState {
     pub fn view(&self) -> Element<'_, Message, Theme, iced_wgpu::Renderer> {
         let main_content: Element<'_, Message, Theme, iced_wgpu::Renderer> = if self.preview {
@@ -92,7 +99,10 @@ impl EditorState {
             let context_menu = self.context_menu.as_ref()
                 .map(|menu_state| self.context_menu_view(menu_state))
                 .unwrap_or_else(empty_layer);
-            iced_widget::stack![editor, free_overlay, context_menu]
+            let color_picker = self.color_picker.as_ref()
+                .map(|cp| self.color_picker_overlay(cp))
+                .unwrap_or_else(empty_layer);
+            iced_widget::stack![editor, free_overlay, context_menu, color_picker]
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .into()
@@ -243,6 +253,7 @@ impl EditorState {
                         .line_indicator(self.line_indicator)
                         .gutter_rainbow(self.gutter_rainbow)
                         .line_decors(decors)
+                        .diagnostics(self.block_diagnostics(tb.id))
                         .style(|_theme, _status| {
                             let p = palette::current();
                             text_widget::Style {
@@ -354,6 +365,16 @@ impl EditorState {
             )
             .id(WidgetId::new(DOC_SCROLLABLE_ID))
             .height(Length::Fill)
+            .style(|theme, status| {
+                let mut s = iced_widget::scrollable::default(theme, status);
+                if matches!(status, iced_widget::scrollable::Status::Active { .. }) {
+                    s.vertical_rail.background = None;
+                    s.vertical_rail.scroller.background = Background::Color(Color::TRANSPARENT);
+                    s.horizontal_rail.background = None;
+                    s.horizontal_rail.scroller.background = Background::Color(Color::TRANSPARENT);
+                }
+                s
+            })
             .into()
         };
 
@@ -381,47 +402,14 @@ impl EditorState {
             empty_layer()
         };
 
-        let minimap_layer = self.minimap_overlay().unwrap_or_else(empty_layer);
         let spillover_layer = self.spillover_view().unwrap_or_else(empty_layer);
 
-        // the document scrollable stays at stack layer 0, never re-wrapped by an overlay.
-        // a Fill stack gives the scrollable the viewport height, not the zero intrinsic of a Shrink stack
-        iced_widget::stack![inner, selection_tint, minimap_layer, spillover_layer]
+        iced_widget::stack![inner, selection_tint, spillover_layer]
             .width(Length::Fill)
             .height(Length::Fill)
             .into()
     }
 
-    /// builds the right-edge minimap as a clickable AST declaration list.
-    fn minimap_overlay(&self) -> Option<Element<'_, Message, Theme, iced_wgpu::Renderer>> {
-        if !self.minimap_enabled { return None; }
-        if self.render_mode != RenderMode::Editor { return None; }
-        if self.cached_minimap_lines.is_empty() { return None; }
-
-        let suppressed = self.minimap_hover_only && !self.minimap_hovered;
-
-        let data = crate::minimap::MinimapData {
-            entries: self.cached_minimap_lines.clone(),
-            hovered: self.minimap_hovered,
-            suppressed,
-        };
-
-        let strip_w = self.font_size * 12.0;
-        let map = crate::minimap::minimap(data, strip_w, self.font_size, Message::MinimapJump);
-
-        let hover_zone = iced_widget::mouse_area(map)
-            .on_enter(Message::MinimapHover(true))
-            .on_exit(Message::MinimapHover(false));
-
-        let aligned = iced_widget::container(hover_zone)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .align_x(iced_wgpu::core::alignment::Horizontal::Right);
-
-        Some(aligned.into())
-    }
-
-    /// renders the spillover popup for the first table with an open spillover cell.
     fn spillover_view(&self) -> Option<Element<'_, Message, Theme, iced_wgpu::Renderer>> {
         let p = palette::current();
         let cell_text = self.layout.iter()
@@ -791,6 +779,7 @@ impl EditorState {
             .line_indicator(self.line_indicator)
             .gutter_rainbow(self.gutter_rainbow)
             .line_decors(decors)
+            .diagnostics(self.block_diagnostics(tb.id))
             .style(|_theme, _status| {
                 let p = palette::current();
                 text_widget::Style {
@@ -862,7 +851,41 @@ impl EditorState {
     }
 
 
-    /// builds the context menu overlay for a right-clicked cell
+    fn dismiss_backdrop(&self, on_press: Message) -> Element<'_, Message, Theme, iced_wgpu::Renderer> {
+        MouseArea::new(
+            iced_widget::Space::new().width(Length::Fill).height(Length::Fill),
+        )
+        .on_press(on_press)
+        .into()
+    }
+
+    fn color_picker_overlay(
+        &self,
+        cp: &ColorPickerState,
+    ) -> Element<'_, Message, Theme, iced_wgpu::Renderer> {
+        use crate::color_picker::{BAR, GAP, PAD, PANEL_PAD};
+        let panel_inner = crate::color_picker::panel(cp.h, cp.s, cp.v, cp.a, self.font_size)
+            .map(Message::ColorPickerChanged);
+        let panel = MouseArea::new(panel_inner).on_press(Message::OverlayClickCatch);
+        let (vw, vh) = self.viewport_size;
+        let panel_w = PAD + 2.0 * PANEL_PAD;
+        let panel_h = PAD + 3.0 * BAR + 3.0 * GAP + 2.0 * PANEL_PAD;
+        let x = clamp_overlay(cp.anchor.x, panel_w, vw);
+        let y = clamp_overlay(cp.anchor.y, panel_h, vh);
+        let positioned = iced_widget::column![
+            iced_widget::Space::new().width(Length::Shrink).height(Length::Fixed(y)),
+            iced_widget::row![
+                iced_widget::Space::new().width(Length::Fixed(x)).height(Length::Shrink),
+                panel
+            ]
+        ];
+        iced_widget::stack![
+            self.dismiss_backdrop(Message::CloseColorPicker),
+            positioned
+        ]
+        .into()
+    }
+
     fn context_menu_view(
         &self,
         state: &ContextMenuState,
@@ -946,6 +969,7 @@ impl EditorState {
             }
         };
 
+        let menu_items_len = menu_items.len();
         let menu = iced_widget::container(
             iced_widget::column(menu_items).spacing(0.0).width(Length::Fixed(180.0))
         )
@@ -962,15 +986,20 @@ impl EditorState {
         });
 
         let menu_element: Element<'_, Message, Theme, iced_wgpu::Renderer> = menu.into();
-        let v_spacer = iced_widget::Space::new()
-            .width(Length::Shrink)
-            .height(Length::Fixed(state.y));
-        let h_spacer = iced_widget::Space::new()
-            .width(Length::Fixed(state.x))
-            .height(Length::Shrink);
-        iced_widget::column![
-            v_spacer,
-            iced_widget::row![h_spacer, menu_element]
+        let (vw, vh) = self.viewport_size;
+        let approx_h = menu_items_len as f32 * (self.font_size + 8.0);
+        let x = clamp_overlay(state.x, 180.0, vw);
+        let y = clamp_overlay(state.y, approx_h, vh);
+        let positioned = iced_widget::column![
+            iced_widget::Space::new().width(Length::Shrink).height(Length::Fixed(y)),
+            iced_widget::row![
+                iced_widget::Space::new().width(Length::Fixed(x)).height(Length::Shrink),
+                menu_element
+            ]
+        ];
+        iced_widget::stack![
+            self.dismiss_backdrop(Message::HideContextMenu),
+            positioned
         ]
         .into()
     }
@@ -1149,10 +1178,11 @@ impl EditorState {
             snap: false,
         });
 
+        let x = clamp_overlay(x_offset, dropdown_width, self.viewport_size.0);
         iced_widget::column![
             iced_widget::Space::new().width(Length::Shrink).height(Length::Fixed(strip_h)),
             iced_widget::row![
-                iced_widget::Space::new().width(Length::Fixed(x_offset)).height(Length::Shrink),
+                iced_widget::Space::new().width(Length::Fixed(x)).height(Length::Shrink),
                 panel,
             ],
         ]

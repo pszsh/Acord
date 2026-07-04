@@ -212,7 +212,7 @@ fn unknown_item_errors() {
 
     let mut i = Interpreter::new();
     i.add_module_path("mod", dir.join("mod.cord"));
-    let err = i.exec("use mod::absent").unwrap_err();
+    let err = i.exec("use mod::absent").unwrap_err().to_string();
     assert!(err.contains("absent"));
 
     fs::remove_dir_all(&dir).ok();

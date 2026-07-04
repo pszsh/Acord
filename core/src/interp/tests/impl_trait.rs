@@ -63,7 +63,7 @@ use super::helpers::*;
         i.exec("trait Drawable {\n    fn draw(self)\n    fn bounds(self)\n}").unwrap();
         let result = i.exec("impl Drawable for Box {\n    fn draw(self) {\n        return 0\n    }\n}");
         assert!(result.is_err());
-        assert!(result.unwrap_err().contains("missing required method 'bounds'"));
+        assert!(result.unwrap_err().to_string().contains("missing required method 'bounds'"));
     }
 
     #[test]

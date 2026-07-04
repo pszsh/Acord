@@ -1,7 +1,8 @@
+use super::diagnostic::{Diagnostic, Span};
 use super::spice::parse_spice_suffix;
 
 #[derive(Debug, Clone, PartialEq)]
-pub enum Token {
+pub enum TokenKind {
     Number(f64),
     Spice(f64, String),
     Str(String),
@@ -53,7 +54,22 @@ pub enum Token {
     Eof,
 }
 
-/// parses an optional exponent suffix into a multiplier.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Token {
+    pub kind: TokenKind,
+    pub span: Span,
+}
+
+impl Token {
+    pub fn new(kind: TokenKind, span: Span) -> Self {
+        Token { kind, span }
+    }
+
+    pub fn synthetic(kind: TokenKind) -> Self {
+        Token { kind, span: Span::zero() }
+    }
+}
+
 fn try_consume_exponent(chars: &[char], i: &mut usize) -> f64 {
     let len = chars.len();
     if *i >= len { return 1.0; }
@@ -68,13 +84,14 @@ fn try_consume_exponent(chars: &[char], i: &mut usize) -> f64 {
     10f64.powi(exp)
 }
 
-/// emits a Number or Spice token with implicit-multiplication Star.
 fn finalize_number(
     tokens: &mut Vec<Token>,
     mut value: f64,
     chars: &[char],
     i: &mut usize,
     spice: bool,
+    num_start: usize,
+    byte_offsets: &[usize],
 ) {
     value *= try_consume_exponent(chars, i);
     let len = chars.len();
@@ -88,44 +105,65 @@ fn finalize_number(
     if spice && run_end > run_start {
         let run: String = chars[run_start..run_end].iter().collect();
         if let Some((scale, unit)) = parse_spice_suffix(&run) {
-            tokens.push(Token::Spice(value * scale, unit));
+            tokens.push(Token::new(
+                TokenKind::Spice(value * scale, unit),
+                Span::new(byte_offsets[num_start], byte_offsets[run_end]),
+            ));
             *i = run_end;
             return;
         }
     }
-    // bare f/F suffix consumed silently; all numbers already f64.
     if !spice && run_end - run_start == 1 {
         let c = chars[run_start];
         if c == 'f' || c == 'F' {
-            tokens.push(Token::Number(value));
+            tokens.push(Token::new(
+                TokenKind::Number(value),
+                Span::new(byte_offsets[num_start], byte_offsets[run_end]),
+            ));
             *i = run_end;
             return;
         }
     }
-    tokens.push(Token::Number(value));
+    tokens.push(Token::new(
+        TokenKind::Number(value),
+        Span::new(byte_offsets[num_start], byte_offsets[*i]),
+    ));
     if *i < len {
         let c = chars[*i];
         if c.is_alphabetic() || c == '_' || c == '(' || c == 'µ' || c == 'μ' {
-            tokens.push(Token::Star);
+            tokens.push(Token::new(TokenKind::Star, Span::new(byte_offsets[*i], byte_offsets[*i])));
         }
     }
 }
 
-pub fn tokenize(input: &str, spice: bool) -> Result<Vec<Token>, String> {
+pub fn tokenize(input: &str, spice: bool) -> Result<Vec<Token>, Diagnostic> {
     let mut tokens = Vec::new();
     let chars: Vec<char> = input.chars().collect();
     let len = chars.len();
-    let mut i = 0;
 
+    let byte_offsets: Vec<usize> = {
+        let mut v = Vec::with_capacity(len + 1);
+        let mut b = 0usize;
+        for c in &chars {
+            v.push(b);
+            b += c.len_utf8();
+        }
+        v.push(b);
+        v
+    };
+    let span = |a: usize, b: usize| Span::new(byte_offsets[a], byte_offsets[b]);
+
+    let mut i = 0;
     while i < len {
+        let start = i;
         let c = chars[i];
         match c {
             ' ' | '\t' | '\r' => { i += 1; }
-            '\n' => { tokens.push(Token::Newline); i += 1; }
-            '+' => { tokens.push(Token::Plus); i += 1; }
+            '\n' => { tokens.push(Token::new(TokenKind::Newline, span(start, start + 1))); i += 1; }
+            '+' => { tokens.push(Token::new(TokenKind::Plus, span(start, start + 1))); i += 1; }
             '-' => {
                 if i + 1 < len && chars[i + 1] == '>' {
-                    tokens.push(Token::Arrow);
+                    tokens.push(Token::new(TokenKind::Arrow, span(start, start + 2)));
                     i += 2;
                     continue;
                 }
@@ -133,106 +171,105 @@ pub fn tokenize(input: &str, spice: bool) -> Result<Vec<Token>, String> {
                     let can_be_neg = if tokens.is_empty() {
                         true
                     } else {
-                        matches!(tokens.last(), Some(
-                            Token::Plus | Token::Minus | Token::Star | Token::Slash |
-                            Token::Percent | Token::Caret | Token::LParen | Token::LBracket |
-                            Token::Comma | Token::Eq | Token::EqEq | Token::BangEq |
-                            Token::Lt | Token::Gt | Token::LtEq | Token::GtEq |
-                            Token::And | Token::Or | Token::Bang | Token::Tilde |
-                            Token::Newline | Token::Colon
+                        matches!(tokens.last().map(|t| &t.kind), Some(
+                            TokenKind::Plus | TokenKind::Minus | TokenKind::Star | TokenKind::Slash |
+                            TokenKind::Percent | TokenKind::Caret | TokenKind::LParen | TokenKind::LBracket |
+                            TokenKind::Comma | TokenKind::Eq | TokenKind::EqEq | TokenKind::BangEq |
+                            TokenKind::Lt | TokenKind::Gt | TokenKind::LtEq | TokenKind::GtEq |
+                            TokenKind::And | TokenKind::Or | TokenKind::Bang | TokenKind::Tilde |
+                            TokenKind::Newline | TokenKind::Colon
                         ))
                     };
                     if can_be_neg {
-                        let start = i;
                         i += 1;
                         while i < len && (chars[i].is_ascii_digit() || (chars[i] == '.' && !(i + 1 < len && chars[i + 1] == '.'))) {
                             i += 1;
                         }
                         let s: String = chars[start..i].iter().collect();
-                        let n: f64 = s.parse().map_err(|_| format!("invalid number: {}", s))?;
-                        finalize_number(&mut tokens, n, &chars, &mut i, spice);
+                        let n: f64 = s.parse().map_err(|_| Diagnostic::spanned(format!("invalid number: {}", s), span(start, i)))?;
+                        finalize_number(&mut tokens, n, &chars, &mut i, spice, start, &byte_offsets);
                     } else {
-                        tokens.push(Token::Minus);
+                        tokens.push(Token::new(TokenKind::Minus, span(start, start + 1)));
                         i += 1;
                     }
                 } else {
-                    tokens.push(Token::Minus);
+                    tokens.push(Token::new(TokenKind::Minus, span(start, start + 1)));
                     i += 1;
                 }
             }
-            '*' => { tokens.push(Token::Star); i += 1; }
+            '*' => { tokens.push(Token::new(TokenKind::Star, span(start, start + 1))); i += 1; }
             '/' => {
                 if i + 1 < len && chars[i + 1] == '/' {
                     while i < len && chars[i] != '\n' { i += 1; }
                 } else {
-                    tokens.push(Token::Slash);
+                    tokens.push(Token::new(TokenKind::Slash, span(start, start + 1)));
                     i += 1;
                 }
             }
-            '%' => { tokens.push(Token::Percent); i += 1; }
-            '^' => { tokens.push(Token::Caret); i += 1; }
-            '(' => { tokens.push(Token::LParen); i += 1; }
-            ')' => { tokens.push(Token::RParen); i += 1; }
-            '{' => { tokens.push(Token::LBrace); i += 1; }
-            '}' => { tokens.push(Token::RBrace); i += 1; }
-            '[' => { tokens.push(Token::LBracket); i += 1; }
-            ']' => { tokens.push(Token::RBracket); i += 1; }
-            ',' => { tokens.push(Token::Comma); i += 1; }
+            '%' => { tokens.push(Token::new(TokenKind::Percent, span(start, start + 1))); i += 1; }
+            '^' => { tokens.push(Token::new(TokenKind::Caret, span(start, start + 1))); i += 1; }
+            '(' => { tokens.push(Token::new(TokenKind::LParen, span(start, start + 1))); i += 1; }
+            ')' => { tokens.push(Token::new(TokenKind::RParen, span(start, start + 1))); i += 1; }
+            '{' => { tokens.push(Token::new(TokenKind::LBrace, span(start, start + 1))); i += 1; }
+            '}' => { tokens.push(Token::new(TokenKind::RBrace, span(start, start + 1))); i += 1; }
+            '[' => { tokens.push(Token::new(TokenKind::LBracket, span(start, start + 1))); i += 1; }
+            ']' => { tokens.push(Token::new(TokenKind::RBracket, span(start, start + 1))); i += 1; }
+            ',' => { tokens.push(Token::new(TokenKind::Comma, span(start, start + 1))); i += 1; }
             ':' => {
                 if i + 1 < len && chars[i + 1] == ':' {
-                    tokens.push(Token::ColonColon); i += 2;
+                    tokens.push(Token::new(TokenKind::ColonColon, span(start, start + 2))); i += 2;
                 } else {
-                    tokens.push(Token::Colon); i += 1;
+                    tokens.push(Token::new(TokenKind::Colon, span(start, start + 1))); i += 1;
                 }
             }
             '.' if i + 1 < len && chars[i + 1] == '.' => {
-                tokens.push(Token::DotDot); i += 2;
+                tokens.push(Token::new(TokenKind::DotDot, span(start, start + 2))); i += 2;
             }
             '.' if !(i + 1 < len && chars[i + 1].is_ascii_digit()) => {
-                tokens.push(Token::Dot); i += 1;
+                tokens.push(Token::new(TokenKind::Dot, span(start, start + 1))); i += 1;
             }
             '!' => {
                 if i + 1 < len && chars[i + 1] == '=' {
-                    tokens.push(Token::BangEq); i += 2;
+                    tokens.push(Token::new(TokenKind::BangEq, span(start, start + 2))); i += 2;
                 } else {
-                    tokens.push(Token::Bang); i += 1;
+                    tokens.push(Token::new(TokenKind::Bang, span(start, start + 1))); i += 1;
                 }
             }
-            '~' => { tokens.push(Token::Tilde); i += 1; }
-            '@' => { tokens.push(Token::At); i += 1; }
+            '~' => { tokens.push(Token::new(TokenKind::Tilde, span(start, start + 1))); i += 1; }
+            '@' => { tokens.push(Token::new(TokenKind::At, span(start, start + 1))); i += 1; }
             '=' => {
                 if i + 1 < len && chars[i + 1] == '=' {
-                    tokens.push(Token::EqEq); i += 2;
+                    tokens.push(Token::new(TokenKind::EqEq, span(start, start + 2))); i += 2;
                 } else {
-                    tokens.push(Token::Eq); i += 1;
+                    tokens.push(Token::new(TokenKind::Eq, span(start, start + 1))); i += 1;
                 }
             }
             '<' => {
                 if i + 1 < len && chars[i + 1] == '=' {
-                    tokens.push(Token::LtEq); i += 2;
+                    tokens.push(Token::new(TokenKind::LtEq, span(start, start + 2))); i += 2;
                 } else {
-                    tokens.push(Token::Lt); i += 1;
+                    tokens.push(Token::new(TokenKind::Lt, span(start, start + 1))); i += 1;
                 }
             }
             '>' => {
                 if i + 1 < len && chars[i + 1] == '=' {
-                    tokens.push(Token::GtEq); i += 2;
+                    tokens.push(Token::new(TokenKind::GtEq, span(start, start + 2))); i += 2;
                 } else {
-                    tokens.push(Token::Gt); i += 1;
+                    tokens.push(Token::new(TokenKind::Gt, span(start, start + 1))); i += 1;
                 }
             }
             '&' => {
                 if i + 1 < len && chars[i + 1] == '&' {
-                    tokens.push(Token::And); i += 2;
+                    tokens.push(Token::new(TokenKind::And, span(start, start + 2))); i += 2;
                 } else {
-                    return Err("unexpected '&', did you mean '&&'?".into());
+                    return Err(Diagnostic::spanned("unexpected '&', did you mean '&&'?", span(start, start + 1)));
                 }
             }
             '|' => {
                 if i + 1 < len && chars[i + 1] == '|' {
-                    tokens.push(Token::Or); i += 2;
+                    tokens.push(Token::new(TokenKind::Or, span(start, start + 2))); i += 2;
                 } else {
-                    return Err("unexpected '|', did you mean '||'?".into());
+                    return Err(Diagnostic::spanned("unexpected '|', did you mean '||'?", span(start, start + 1)));
                 }
             }
             '"' => {
@@ -254,53 +291,52 @@ pub fn tokenize(input: &str, spice: bool) -> Result<Vec<Token>, String> {
                     i += 1;
                 }
                 if i >= len {
-                    return Err("unterminated string".into());
+                    return Err(Diagnostic::spanned("unterminated string", span(start, len)));
                 }
                 i += 1;
-                tokens.push(Token::Str(s));
+                tokens.push(Token::new(TokenKind::Str(s), span(start, i)));
             }
             _ if c.is_ascii_digit() || (c == '.' && i + 1 < len && chars[i + 1].is_ascii_digit()) => {
-                let start = i;
                 while i < len && (chars[i].is_ascii_digit() || (chars[i] == '.' && !(i + 1 < len && chars[i + 1] == '.'))) {
                     i += 1;
                 }
                 let s: String = chars[start..i].iter().collect();
-                let n: f64 = s.parse().map_err(|_| format!("invalid number: {}", s))?;
-                finalize_number(&mut tokens, n, &chars, &mut i, spice);
+                let n: f64 = s.parse().map_err(|_| Diagnostic::spanned(format!("invalid number: {}", s), span(start, i)))?;
+                finalize_number(&mut tokens, n, &chars, &mut i, spice, start, &byte_offsets);
             }
             _ if c.is_alphabetic() || c == '_' => {
-                let start = i;
                 while i < len && (chars[i].is_alphanumeric() || chars[i] == '_') {
                     i += 1;
                 }
                 let word: String = chars[start..i].iter().collect();
-                match word.as_str() {
-                    "let" => tokens.push(Token::Let),
-                    "while" => tokens.push(Token::While),
-                    "fn" => tokens.push(Token::Fn),
-                    "if" => tokens.push(Token::If),
-                    "else" => tokens.push(Token::Else),
-                    "for" => tokens.push(Token::For),
-                    "in" => tokens.push(Token::In),
-                    "return" => tokens.push(Token::Return),
-                    "true" => tokens.push(Token::Bool(true)),
-                    "false" => tokens.push(Token::Bool(false)),
-                    "and" => tokens.push(Token::And),
-                    "or" => tokens.push(Token::Or),
-                    "not" => tokens.push(Token::Bang),
-                    "is" => tokens.push(Token::Is),
-                    "use" => tokens.push(Token::Use),
-                    "impl" => tokens.push(Token::Impl),
-                    "trait" => tokens.push(Token::Trait),
-                    _ => tokens.push(Token::Ident(word)),
-                }
+                let sp = span(start, i);
+                let kind = match word.as_str() {
+                    "let" => TokenKind::Let,
+                    "while" => TokenKind::While,
+                    "fn" => TokenKind::Fn,
+                    "if" => TokenKind::If,
+                    "else" => TokenKind::Else,
+                    "for" => TokenKind::For,
+                    "in" => TokenKind::In,
+                    "return" => TokenKind::Return,
+                    "true" => TokenKind::Bool(true),
+                    "false" => TokenKind::Bool(false),
+                    "and" => TokenKind::And,
+                    "or" => TokenKind::Or,
+                    "not" => TokenKind::Bang,
+                    "is" => TokenKind::Is,
+                    "use" => TokenKind::Use,
+                    "impl" => TokenKind::Impl,
+                    "trait" => TokenKind::Trait,
+                    _ => TokenKind::Ident(word),
+                };
+                tokens.push(Token::new(kind, sp));
             }
             _ => {
-                return Err(format!("unexpected character: '{}'", c));
+                return Err(Diagnostic::spanned(format!("unexpected character: '{}'", c), span(start, start + 1)));
             }
         }
     }
-    tokens.push(Token::Eof);
+    tokens.push(Token::new(TokenKind::Eof, Span::new(byte_offsets[len], byte_offsets[len])));
     Ok(tokens)
 }
-

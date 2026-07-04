@@ -112,6 +112,7 @@ fn classify_spans(lines: &[&str]) -> Vec<BlockSpan> {
     let mut spans = Vec::new();
     let mut i = 0;
     let mut text_start: Option<usize> = None;
+    let mut in_fence = false;
 
     let flush_text = |text_start: &mut Option<usize>, i: usize, spans: &mut Vec<BlockSpan>| {
         if let Some(s) = text_start.take() {
@@ -129,6 +130,21 @@ fn classify_spans(lines: &[&str]) -> Vec<BlockSpan> {
     };
 
     while i < lines.len() {
+        let fence_delim = {
+            let t = lines[i].trim_start();
+            t.starts_with("```") || t.starts_with("~~~")
+        };
+        if fence_delim {
+            in_fence = !in_fence;
+            if text_start.is_none() { text_start = Some(i); }
+            i += 1;
+            continue;
+        }
+        if in_fence {
+            if text_start.is_none() { text_start = Some(i); }
+            i += 1;
+            continue;
+        }
         if is_hr_line(lines[i]) {
             flush_text(&mut text_start, i, &mut spans);
             spans.push(BlockSpan {
@@ -368,4 +384,27 @@ pub fn block_at_line(blocks: &[BoxedBlock], global_line: usize) -> Option<usize>
 
 pub fn line_count_with_trailing(text: &str) -> usize {
     split_lines(text).len().max(1)
+}
+
+#[cfg(test)]
+mod fence_tests {
+    use super::*;
+
+    #[test]
+    fn headings_inside_fence_are_not_headings() {
+        let text = "# Real Title\n\n```bash\n# a comment\n# another comment\ncargo build\n```\n\nafter";
+        let lines = split_lines(text);
+        let spans = classify_spans(&lines);
+        let heading_count = spans.iter().filter(|s| s.kind == SpanKind::Heading).count();
+        assert_eq!(heading_count, 1, "only the real title is a heading; fence comments are not");
+    }
+
+    #[test]
+    fn hr_and_table_inside_fence_are_inert() {
+        let text = "```\n---\n| a | b |\n| - | - |\n| 1 | 2 |\n```";
+        let lines = split_lines(text);
+        let spans = classify_spans(&lines);
+        assert!(spans.iter().all(|s| s.kind == SpanKind::Text),
+            "fence contents must not become hr/table spans");
+    }
 }

@@ -26,3 +26,4 @@ mod qualified;
 mod loader;
 mod module_paths;
 mod operators;
+mod diagnostics;

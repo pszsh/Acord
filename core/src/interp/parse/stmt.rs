@@ -1,33 +1,34 @@
 use crate::interp::ast::{is_lvalue, CellRefTarget, Expr, Stmt};
-use crate::interp::token::Token;
+use crate::interp::diagnostic::Diagnostic;
+use crate::interp::token::TokenKind;
 
 use super::Parser;
 
 impl Parser {
-    pub fn parse_stmt(&mut self) -> Result<Stmt, String> {
+    pub fn parse_stmt(&mut self) -> Result<Stmt, Diagnostic> {
         self.skip_newlines();
         for hook_idx in 0..self.hooks.len() {
             let hook = self.hooks[hook_idx].clone();
             let saved = self.pos;
             if let Some(result) = hook.try_parse_stmt(self) {
-                return result;
+                return result.map_err(Into::into);
             }
             self.pos = saved;
         }
         match self.peek().clone() {
-            Token::Let => self.parse_let(),
-            Token::While => self.parse_while(),
-            Token::If => self.parse_if(),
-            Token::For => self.parse_for(),
-            Token::Return => self.parse_return(),
-            Token::Fn => self.parse_fn_def(),
-            Token::Use => self.parse_use(),
-            Token::Trait => self.parse_trait_def(),
-            Token::Impl => self.parse_impl_block(),
-            Token::At => {
+            TokenKind::Let => self.parse_let(),
+            TokenKind::While => self.parse_while(),
+            TokenKind::If => self.parse_if(),
+            TokenKind::For => self.parse_for(),
+            TokenKind::Return => self.parse_return(),
+            TokenKind::Fn => self.parse_fn_def(),
+            TokenKind::Use => self.parse_use(),
+            TokenKind::Trait => self.parse_trait_def(),
+            TokenKind::Impl => self.parse_impl_block(),
+            TokenKind::At => {
                 let saved = self.pos;
                 let cref = self.parse_cell_ref()?;
-                if self.peek() == &Token::Eq {
+                if self.peek() == &TokenKind::Eq {
                     self.advance();
                     let value = self.parse_expr()?;
                     self.skip_newlines();
@@ -49,21 +50,21 @@ impl Parser {
                 self.skip_newlines();
                 Ok(Stmt::ExprStmt(expr))
             }
-            Token::Ident(_) => {
+            TokenKind::Ident(_) => {
                 let saved = self.pos;
-                if let Token::Ident(name) = self.advance() {
-                    if self.peek() == &Token::LParen {
+                if let TokenKind::Ident(name) = self.advance() {
+                    if self.peek() == &TokenKind::LParen {
                         let paren_saved = self.pos;
                         self.advance();
                         let mut params = Vec::new();
                         let mut valid = true;
-                        if self.peek() != &Token::RParen {
+                        if self.peek() != &TokenKind::RParen {
                             match self.peek() {
-                                Token::Ident(_) => {
-                                    if let Token::Ident(p) = self.advance() { params.push(p); }
-                                    while self.peek() == &Token::Comma {
+                                TokenKind::Ident(_) => {
+                                    if let TokenKind::Ident(p) = self.advance() { params.push(p); }
+                                    while self.peek() == &TokenKind::Comma {
                                         self.advance();
-                                        if let Token::Ident(p) = self.advance() {
+                                        if let TokenKind::Ident(p) = self.advance() {
                                             params.push(p);
                                         } else {
                                             valid = false;
@@ -74,9 +75,9 @@ impl Parser {
                                 _ => { valid = false; }
                             }
                         }
-                        if valid && self.peek() == &Token::RParen {
+                        if valid && self.peek() == &TokenKind::RParen {
                             self.advance();
-                            if self.peek() == &Token::Eq {
+                            if self.peek() == &TokenKind::Eq {
                                 self.advance();
                                 let body_expr = self.parse_expr()?;
                                 self.skip_newlines();
@@ -92,7 +93,7 @@ impl Parser {
                         }
                         self.pos = paren_saved;
                     }
-                    if self.peek() == &Token::Eq {
+                    if self.peek() == &TokenKind::Eq {
                         self.advance();
                         let expr = self.parse_expr()?;
                         self.skip_newlines();
@@ -101,7 +102,7 @@ impl Parser {
                 }
                 self.pos = saved;
                 let expr = self.parse_expr()?;
-                if self.peek() == &Token::Eq && is_lvalue(&expr) {
+                if self.peek() == &TokenKind::Eq && is_lvalue(&expr) {
                     self.advance();
                     let rhs = self.parse_expr()?;
                     self.skip_newlines();
@@ -121,51 +122,51 @@ impl Parser {
         }
     }
 
-    fn parse_let(&mut self) -> Result<Stmt, String> {
-        self.expect(&Token::Let)?;
+    fn parse_let(&mut self) -> Result<Stmt, Diagnostic> {
+        self.expect(&TokenKind::Let)?;
         let name = match self.advance() {
-            Token::Ident(n) => n,
-            t => return Err(format!("expected identifier after 'let', got {:?}", t)),
+            TokenKind::Ident(n) => n,
+            t => return self.err_prev(format!("expected identifier after 'let', got {:?}", t)),
         };
-        if self.peek() == &Token::LParen {
+        if self.peek() == &TokenKind::LParen {
             return self.parse_let_with_params(name);
         }
-        let type_ann = if self.peek() == &Token::Colon {
+        let type_ann = if self.peek() == &TokenKind::Colon {
             self.advance();
             match self.advance() {
-                Token::Ident(t) => Some(t),
-                t => return Err(format!("expected type name after ':', got {:?}", t)),
+                TokenKind::Ident(t) => Some(t),
+                t => return self.err_prev(format!("expected type name after ':', got {:?}", t)),
             }
         } else {
             None
         };
-        self.expect(&Token::Eq)?;
+        self.expect(&TokenKind::Eq)?;
         let expr = self.parse_expr()?;
         self.skip_newlines();
         Ok(Stmt::Let(name, type_ann, expr))
     }
 
-    fn parse_let_with_params(&mut self, name: String) -> Result<Stmt, String> {
-        self.expect(&Token::LParen)?;
+    fn parse_let_with_params(&mut self, name: String) -> Result<Stmt, Diagnostic> {
+        self.expect(&TokenKind::LParen)?;
         let mut params = Vec::new();
-        if self.peek() != &Token::RParen {
+        if self.peek() != &TokenKind::RParen {
             match self.advance() {
-                Token::Ident(p) => params.push(p),
-                t => return Err(format!("expected parameter name, got {:?}", t)),
+                TokenKind::Ident(p) => params.push(p),
+                t => return self.err_prev(format!("expected parameter name, got {:?}", t)),
             }
-            while self.peek() == &Token::Comma {
+            while self.peek() == &TokenKind::Comma {
                 self.advance();
                 match self.advance() {
-                    Token::Ident(p) => params.push(p),
-                    t => return Err(format!("expected parameter name, got {:?}", t)),
+                    TokenKind::Ident(p) => params.push(p),
+                    t => return self.err_prev(format!("expected parameter name, got {:?}", t)),
                 }
             }
         }
-        self.expect(&Token::RParen)?;
-        self.expect(&Token::Eq)?;
+        self.expect(&TokenKind::RParen)?;
+        self.expect(&TokenKind::Eq)?;
         let rhs = self.parse_expr()?;
 
-        let is_where = matches!(self.peek(), Token::Ident(w) if w == "where");
+        let is_where = matches!(self.peek(), TokenKind::Ident(w) if w == "where");
         if is_where {
             let target_var = match rhs {
                 Expr::Ident(s) => s,
@@ -173,29 +174,29 @@ impl Parser {
             };
             self.advance();
             let source_fn = match self.advance() {
-                Token::Ident(n) => n,
-                t => return Err(format!("expected source function name after 'where', got {:?}", t)),
+                TokenKind::Ident(n) => n,
+                t => return self.err_prev(format!("expected source function name after 'where', got {:?}", t)),
             };
-            self.expect(&Token::LParen)?;
+            self.expect(&TokenKind::LParen)?;
             let mut source_args = Vec::new();
-            if self.peek() != &Token::RParen {
+            if self.peek() != &TokenKind::RParen {
                 match self.advance() {
-                    Token::Ident(a) => source_args.push(a),
-                    t => return Err(format!("expected argument name, got {:?}", t)),
+                    TokenKind::Ident(a) => source_args.push(a),
+                    t => return self.err_prev(format!("expected argument name, got {:?}", t)),
                 }
-                while self.peek() == &Token::Comma {
+                while self.peek() == &TokenKind::Comma {
                     self.advance();
                     match self.advance() {
-                        Token::Ident(a) => source_args.push(a),
-                        t => return Err(format!("expected argument name, got {:?}", t)),
+                        TokenKind::Ident(a) => source_args.push(a),
+                        t => return self.err_prev(format!("expected argument name, got {:?}", t)),
                     }
                 }
             }
-            self.expect(&Token::RParen)?;
-            self.expect(&Token::Eq)?;
+            self.expect(&TokenKind::RParen)?;
+            self.expect(&TokenKind::Eq)?;
             let result_var = match self.advance() {
-                Token::Ident(n) => n,
-                t => return Err(format!("expected result variable after '=', got {:?}", t)),
+                TokenKind::Ident(n) => n,
+                t => return self.err_prev(format!("expected result variable after '=', got {:?}", t)),
             };
             self.skip_newlines();
             return Ok(Stmt::SolveDef {
@@ -219,9 +220,9 @@ impl Parser {
         })
     }
 
-    fn parse_while(&mut self) -> Result<Stmt, String> {
-        self.expect(&Token::While)?;
-        let has_paren = if self.peek() == &Token::LParen {
+    fn parse_while(&mut self) -> Result<Stmt, Diagnostic> {
+        self.expect(&TokenKind::While)?;
+        let has_paren = if self.peek() == &TokenKind::LParen {
             self.advance();
             true
         } else {
@@ -229,16 +230,16 @@ impl Parser {
         };
         let cond = self.parse_expr()?;
         if has_paren {
-            self.expect(&Token::RParen)?;
+            self.expect(&TokenKind::RParen)?;
         }
         self.skip_newlines();
         let body = self.parse_block()?;
         Ok(Stmt::While(cond, body))
     }
 
-    fn parse_if(&mut self) -> Result<Stmt, String> {
-        self.expect(&Token::If)?;
-        let has_paren = if self.peek() == &Token::LParen {
+    fn parse_if(&mut self) -> Result<Stmt, Diagnostic> {
+        self.expect(&TokenKind::If)?;
+        let has_paren = if self.peek() == &TokenKind::LParen {
             self.advance();
             true
         } else {
@@ -246,15 +247,15 @@ impl Parser {
         };
         let cond = self.parse_expr()?;
         if has_paren {
-            self.expect(&Token::RParen)?;
+            self.expect(&TokenKind::RParen)?;
         }
         self.skip_newlines();
         let then_body = self.parse_block()?;
         self.skip_newlines();
-        let else_body = if self.peek() == &Token::Else {
+        let else_body = if self.peek() == &TokenKind::Else {
             self.advance();
             self.skip_newlines();
-            if self.peek() == &Token::If {
+            if self.peek() == &TokenKind::If {
                 Some(vec![self.parse_if()?])
             } else {
                 Some(self.parse_block()?)
@@ -265,22 +266,22 @@ impl Parser {
         Ok(Stmt::IfElse(cond, then_body, else_body))
     }
 
-    fn parse_for(&mut self) -> Result<Stmt, String> {
-        self.expect(&Token::For)?;
+    fn parse_for(&mut self) -> Result<Stmt, Diagnostic> {
+        self.expect(&TokenKind::For)?;
         let var = match self.advance() {
-            Token::Ident(n) => n,
-            t => return Err(format!("expected loop variable, got {:?}", t)),
+            TokenKind::Ident(n) => n,
+            t => return self.err_prev(format!("expected loop variable, got {:?}", t)),
         };
-        self.expect(&Token::In)?;
+        self.expect(&TokenKind::In)?;
         let iter = self.parse_expr()?;
         self.skip_newlines();
         let body = self.parse_block()?;
         Ok(Stmt::ForLoop(var, iter, body))
     }
 
-    fn parse_return(&mut self) -> Result<Stmt, String> {
-        self.expect(&Token::Return)?;
-        if matches!(self.peek(), Token::Newline | Token::Eof | Token::RBrace) {
+    fn parse_return(&mut self) -> Result<Stmt, Diagnostic> {
+        self.expect(&TokenKind::Return)?;
+        if matches!(self.peek(), TokenKind::Newline | TokenKind::Eof | TokenKind::RBrace) {
             return Ok(Stmt::Return(Expr::Bool(false)));
         }
         let expr = self.parse_expr()?;
@@ -288,54 +289,53 @@ impl Parser {
         Ok(Stmt::Return(expr))
     }
 
-    pub(crate) fn parse_use(&mut self) -> Result<Stmt, String> {
-        self.expect(&Token::Use)?;
+    pub(crate) fn parse_use(&mut self) -> Result<Stmt, Diagnostic> {
+        self.expect(&TokenKind::Use)?;
         let mut segments = Vec::new();
         let mut wildcard = false;
         match self.advance() {
-            Token::Ident(name) => segments.push(name),
-            other => return Err(format!("expected module name after 'use', got {:?}", other)),
+            TokenKind::Ident(name) => segments.push(name),
+            other => return self.err_prev(format!("expected module name after 'use', got {:?}", other)),
         }
-        while self.peek() == &Token::ColonColon {
+        while self.peek() == &TokenKind::ColonColon {
             self.advance();
             match self.advance() {
-                Token::Ident(name) => segments.push(name),
-                Token::Star => { wildcard = true; break; }
-                other => return Err(format!("expected name or '*' after '::', got {:?}", other)),
+                TokenKind::Ident(name) => segments.push(name),
+                TokenKind::Star => { wildcard = true; break; }
+                other => return self.err_prev(format!("expected name or '*' after '::', got {:?}", other)),
             }
         }
         self.skip_newlines();
         Ok(Stmt::Use(segments, wildcard))
     }
 
-    fn parse_trait_def(&mut self) -> Result<Stmt, String> {
-        self.expect(&Token::Trait)?;
+    fn parse_trait_def(&mut self) -> Result<Stmt, Diagnostic> {
+        self.expect(&TokenKind::Trait)?;
         let name = match self.advance() {
-            Token::Ident(n) => n,
-            other => return Err(format!("expected trait name, got {:?}", other)),
+            TokenKind::Ident(n) => n,
+            other => return self.err_prev(format!("expected trait name, got {:?}", other)),
         };
         self.skip_newlines();
-        self.expect(&Token::LBrace)?;
+        self.expect(&TokenKind::LBrace)?;
         self.skip_newlines();
         let mut methods = Vec::new();
-        while self.peek() != &Token::RBrace && self.peek() != &Token::Eof {
-            if self.peek() == &Token::Fn {
+        while self.peek() != &TokenKind::RBrace && self.peek() != &TokenKind::Eof {
+            if self.peek() == &TokenKind::Fn {
                 self.advance();
                 match self.advance() {
-                    Token::Ident(m) => methods.push(m),
-                    other => return Err(format!("expected method name in trait, got {:?}", other)),
+                    TokenKind::Ident(m) => methods.push(m),
+                    other => return self.err_prev(format!("expected method name in trait, got {:?}", other)),
                 }
-                while !matches!(self.peek(), Token::Newline | Token::LBrace | Token::RBrace | Token::Eof) {
+                while !matches!(self.peek(), TokenKind::Newline | TokenKind::LBrace | TokenKind::RBrace | TokenKind::Eof) {
                     self.advance();
                 }
-                // skip body if present
-                if self.peek() == &Token::LBrace {
+                if self.peek() == &TokenKind::LBrace {
                     let mut depth = 1;
                     self.advance();
-                    while depth > 0 && self.peek() != &Token::Eof {
+                    while depth > 0 && self.peek() != &TokenKind::Eof {
                         match self.advance() {
-                            Token::LBrace => depth += 1,
-                            Token::RBrace => depth -= 1,
+                            TokenKind::LBrace => depth += 1,
+                            TokenKind::RBrace => depth -= 1,
                             _ => {}
                         }
                     }
@@ -343,68 +343,67 @@ impl Parser {
             }
             self.skip_newlines();
         }
-        self.expect(&Token::RBrace)?;
+        self.expect(&TokenKind::RBrace)?;
         self.skip_newlines();
         Ok(Stmt::TraitDef { name, methods })
     }
 
-    fn parse_impl_block(&mut self) -> Result<Stmt, String> {
-        self.expect(&Token::Impl)?;
+    fn parse_impl_block(&mut self) -> Result<Stmt, Diagnostic> {
+        self.expect(&TokenKind::Impl)?;
         let first_name = match self.advance() {
-            Token::Ident(n) => n,
-            other => return Err(format!("expected type name after 'impl', got {:?}", other)),
+            TokenKind::Ident(n) => n,
+            other => return self.err_prev(format!("expected type name after 'impl', got {:?}", other)),
         };
-        // impl Trait for Type  OR  impl Type
-        let (type_name, trait_name) = if self.peek() == &Token::For {
+        let (type_name, trait_name) = if self.peek() == &TokenKind::For {
             self.advance();
             let tn = match self.advance() {
-                Token::Ident(n) => n,
-                other => return Err(format!("expected type name after 'for', got {:?}", other)),
+                TokenKind::Ident(n) => n,
+                other => return self.err_prev(format!("expected type name after 'for', got {:?}", other)),
             };
             (tn, Some(first_name))
         } else {
             (first_name, None)
         };
         self.skip_newlines();
-        self.expect(&Token::LBrace)?;
+        self.expect(&TokenKind::LBrace)?;
         self.skip_newlines();
         let mut methods = Vec::new();
-        while self.peek() != &Token::RBrace && self.peek() != &Token::Eof {
-            if self.peek() == &Token::Fn {
+        while self.peek() != &TokenKind::RBrace && self.peek() != &TokenKind::Eof {
+            if self.peek() == &TokenKind::Fn {
                 methods.push(self.parse_fn_def()?);
             } else {
                 self.skip_newlines();
-                if self.peek() != &Token::Fn && self.peek() != &Token::RBrace {
+                if self.peek() != &TokenKind::Fn && self.peek() != &TokenKind::RBrace {
                     self.advance();
                 }
             }
         }
-        self.expect(&Token::RBrace)?;
+        self.expect(&TokenKind::RBrace)?;
         self.skip_newlines();
         Ok(Stmt::ImplBlock { type_name, trait_name, methods })
     }
 
-    pub(super) fn parse_fn_def(&mut self) -> Result<Stmt, String> {
-        self.expect(&Token::Fn)?;
+    pub(super) fn parse_fn_def(&mut self) -> Result<Stmt, Diagnostic> {
+        self.expect(&TokenKind::Fn)?;
         let name = match self.advance() {
-            Token::Ident(n) => n,
-            t => return Err(format!("expected function name, got {:?}", t)),
+            TokenKind::Ident(n) => n,
+            t => return self.err_prev(format!("expected function name, got {:?}", t)),
         };
-        self.expect(&Token::LParen)?;
+        self.expect(&TokenKind::LParen)?;
         let mut params: Vec<(String, Option<String>)> = Vec::new();
-        if self.peek() != &Token::RParen {
+        if self.peek() != &TokenKind::RParen {
             params.push(self.parse_typed_param()?);
-            while self.peek() == &Token::Comma {
+            while self.peek() == &TokenKind::Comma {
                 self.advance();
                 params.push(self.parse_typed_param()?);
             }
         }
-        self.expect(&Token::RParen)?;
-        let return_type = if self.peek() == &Token::Arrow {
+        self.expect(&TokenKind::RParen)?;
+        let return_type = if self.peek() == &TokenKind::Arrow {
             self.advance();
             match self.advance() {
-                Token::Ident(t) => Some(t),
-                t => return Err(format!("expected return type after '->', got {:?}", t)),
+                TokenKind::Ident(t) => Some(t),
+                t => return self.err_prev(format!("expected return type after '->', got {:?}", t)),
             }
         } else {
             None
@@ -414,16 +413,16 @@ impl Parser {
         Ok(Stmt::FnDef { name, params, return_type, body })
     }
 
-    fn parse_typed_param(&mut self) -> Result<(String, Option<String>), String> {
+    fn parse_typed_param(&mut self) -> Result<(String, Option<String>), Diagnostic> {
         let name = match self.advance() {
-            Token::Ident(p) => p,
-            t => return Err(format!("expected parameter name, got {:?}", t)),
+            TokenKind::Ident(p) => p,
+            t => return self.err_prev(format!("expected parameter name, got {:?}", t)),
         };
-        let ty = if self.peek() == &Token::Colon {
+        let ty = if self.peek() == &TokenKind::Colon {
             self.advance();
             match self.advance() {
-                Token::Ident(t) => Some(t),
-                t => return Err(format!("expected type after ':', got {:?}", t)),
+                TokenKind::Ident(t) => Some(t),
+                t => return self.err_prev(format!("expected type after ':', got {:?}", t)),
             }
         } else {
             None

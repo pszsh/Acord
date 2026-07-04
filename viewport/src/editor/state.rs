@@ -13,8 +13,8 @@ use crate::text_widget;
 use super::types::{
     ComputedImage, ComputedMath, ComputedTable, ComputedTree, ContextMenuState, EditKind, FindState,
     FreeNodeId, FreePlacement, ImageCacheEntry, InlinePressState, InlineResult, LayoutMode,
-    LineIndicator, MenuCategory, PromoteDragState, RenderMode, ResizeDragState, SettingsView,
-    ShellAction, UndoSnapshot,
+    LineDiagnostic, LineIndicator, MenuCategory, PromoteDragState, RenderMode, ResizeDragState,
+    SettingsView, ShellAction, UndoSnapshot,
 };
 
 pub struct EditorState {
@@ -62,6 +62,7 @@ pub struct EditorState {
     pub context_menu: Option<ContextMenuState>,
 
     pub eval_results: Vec<InlineResult>,
+    pub diagnostics: Vec<LineDiagnostic>,
     pub computed_tables: Vec<ComputedTable>,
     pub computed_trees: Vec<ComputedTree>,
     /// per-cell evaluated formula results, keyed by (block_id, col, row)
@@ -74,14 +75,6 @@ pub struct EditorState {
     pub line_indicator: LineIndicator,
     /// whether the gutter line numbers cycle through the rainbow palette
     pub gutter_rainbow: bool,
-    pub minimap_enabled: bool,
-    /// hover-only fade gate.
-    pub minimap_hover_only: bool,
-    /// suppresses the hover reveal during a pointer drag.
-    pub minimap_drag_suppress: bool,
-    pub minimap_hovered: bool,
-
-    /// pending clipboard text, drained by the shell each frame
     pub pending_clipboard: Option<String>,
 
     pub computed_images: Vec<ComputedImage>,
@@ -98,8 +91,8 @@ pub struct EditorState {
     pub settings_open: bool,
     pub settings_view: SettingsView,
 
+    pub color_picker: Option<super::types::ColorPickerState>,
     pub free_placements: HashMap<FreeNodeId, FreePlacement>,
-    /// per-object layout mode, falling back to default_object_mode when absent
     pub object_modes: HashMap<FreeNodeId, LayoutMode>,
     /// placements and modes parked by stable key during Editor mode
     pub parked_objects: Vec<(String, Option<FreePlacement>, Option<LayoutMode>)>,
@@ -115,8 +108,6 @@ pub struct EditorState {
 
     /// cached document-wide identifier rainbow map, recomputed on text change only.
     pub(super) cached_user_idents: HashMap<String, u8>,
-    /// cached minimap line data, recomputed on text change only.
-    pub(super) cached_minimap_lines: Vec<crate::minimap::MinimapLine>,
     /// custom keyword/builtin/type table layered on top of Cordial.
     pub syntax_rules: crate::syntax::SyntaxRules,
     /// optional rules for highlighting inline eval output.
@@ -164,16 +155,13 @@ impl EditorState {
             context_menu: None,
             pending_scroll: 0.0,
             eval_results: Vec::new(),
+            diagnostics: Vec::new(),
             computed_tables: Vec::new(),
             computed_trees: Vec::new(),
             computed_cells: HashMap::new(),
             inline_press: None,
             line_indicator: LineIndicator::On,
             gutter_rainbow: true,
-            minimap_enabled: true,
-            minimap_hover_only: true,
-            minimap_drag_suppress: false,
-            minimap_hovered: false,
             pending_clipboard: None,
             computed_images: Vec::new(),
             image_cache: HashMap::new(),
@@ -184,6 +172,7 @@ impl EditorState {
             pending_shell_action: None,
             settings_open: false,
             settings_view: SettingsView::default(),
+            color_picker: None,
             free_placements: HashMap::new(),
             object_modes: HashMap::new(),
             parked_objects: Vec::new(),
@@ -196,7 +185,6 @@ impl EditorState {
             default_object_mode: LayoutMode::Relative,
             snapping: true,
             cached_user_idents: HashMap::new(),
-            cached_minimap_lines: Vec::new(),
             syntax_rules: crate::syntax::SyntaxRules::cordial(),
             heavy_token: 0,
             heavy_pending: false,
@@ -237,7 +225,6 @@ impl EditorState {
     pub(super) fn refresh_text_caches(&mut self) {
         let text = self.full_text();
         self.cached_user_idents = crate::syntax::scan_user_idents_in(&text);
-        self.cached_minimap_lines = crate::minimap::classify_text(&text);
     }
 
     /// returns the queued shell action and clears it

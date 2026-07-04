@@ -13,6 +13,14 @@
 #include <stdint.h>
 #include <stdlib.h>
 
+#define PANEL_PAD 10.0
+
+#define GAP 8.0
+
+#define PAD 180.0
+
+#define BAR 16.0
+
 #define PAREN (1 << 0)
 
 #define BRACKET (1 << 1)

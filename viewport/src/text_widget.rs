@@ -73,7 +73,6 @@ pub struct AnchoredItem<'a, Message, Theme = iced_wgpu::core::Theme> {
     pub element: Element<'a, Message, Theme, iced_wgpu::Renderer>,
 }
 
-/// a rendered inline math bitmap drawn over its source span on the baseline.
 pub struct InlineMath {
     pub line: usize,
     pub byte_start: usize,
@@ -84,7 +83,47 @@ pub struct InlineMath {
     pub ascent: f32,
 }
 
-/// per-logical-line metrics published once by layout, read by all consumers.
+#[derive(Clone, Debug)]
+pub struct DiagUnderline {
+    pub line: usize,
+    pub col_start: usize,
+    pub col_end: usize,
+}
+
+const SCROLLBAR_WIDTH: f32 = 6.0;
+const SCROLLBAR_MIN_THUMB: f32 = 24.0;
+const SCROLLBAR_REVEAL_MS: u128 = 900;
+
+fn scrollbar_rects(
+    text_bounds: Rectangle,
+    line_h: f32,
+    line_count: usize,
+    scroll_line: usize,
+    scroll_vertical: f32,
+) -> Option<(Rectangle, Rectangle)> {
+    if line_h <= 0.0 || text_bounds.height <= 0.0 {
+        return None;
+    }
+    let visible_lines = text_bounds.height / line_h;
+    let total_lines = line_count as f32;
+    if total_lines <= visible_lines + 0.5 {
+        return None;
+    }
+    let track_x = text_bounds.x + text_bounds.width - SCROLLBAR_WIDTH;
+    let track_y = text_bounds.y;
+    let track_h = text_bounds.height;
+    let min_thumb = SCROLLBAR_MIN_THUMB.min(track_h);
+    let thumb_h = (track_h * (visible_lines / total_lines)).clamp(min_thumb, track_h);
+    let top_line = scroll_line as f32 + scroll_vertical / line_h;
+    let max_top = (total_lines - visible_lines).max(0.0001);
+    let scroll_frac = (top_line / max_top).clamp(0.0, 1.0);
+    let thumb_y = track_y + (track_h - thumb_h) * scroll_frac;
+    Some((
+        Rectangle::new(Point::new(track_x, track_y), Size::new(SCROLLBAR_WIDTH, track_h)),
+        Rectangle::new(Point::new(track_x, thumb_y), Size::new(SCROLLBAR_WIDTH, thumb_h)),
+    ))
+}
+
 #[derive(Clone, Default, Debug)]
 pub struct LineMetric {
     /// widget-y of first visual row (relative to text_bounds.y).
@@ -452,6 +491,7 @@ pub struct TextEditor<
     line_decors: Vec<crate::syntax::LineDecor>,
     inline_math: Vec<InlineMath>,
     wrap_cutouts: Vec<iced_wgpu::core::Rectangle>,
+    diagnostics: Vec<DiagUnderline>,
 }
 
 impl<'a, Message, Theme>
@@ -492,6 +532,7 @@ where
             line_decors: Vec::new(),
             inline_math: Vec::new(),
             wrap_cutouts: Vec::new(),
+            diagnostics: Vec::new(),
         }
     }
 
@@ -625,6 +666,7 @@ where
             line_decors: self.line_decors,
             inline_math: self.inline_math,
             wrap_cutouts: self.wrap_cutouts,
+            diagnostics: self.diagnostics,
         }
     }
 
@@ -669,6 +711,11 @@ where
 
     pub fn wrap_cutouts(mut self, walls: Vec<iced_wgpu::core::Rectangle>) -> Self {
         self.wrap_cutouts = walls;
+        self
+    }
+
+    pub fn diagnostics(mut self, diags: Vec<DiagUnderline>) -> Self {
+        self.diagnostics = diags;
         self
     }
 
@@ -1057,6 +1104,9 @@ pub struct State<Highlighter: text::Highlighter> {
     flow_plans: RefCell<std::collections::HashMap<usize, Vec<FlowSeg>>>,
     gutter_width: std::cell::Cell<f32>,
     last_bounds: std::cell::Cell<Option<Rectangle>>,
+    scrollbar_hover: std::cell::Cell<bool>,
+    scrollbar_drag: std::cell::Cell<Option<f32>>,
+    scrollbar_shown_at: std::cell::Cell<Option<Instant>>,
 }
 
 #[derive(Debug, Clone)]
@@ -1138,6 +1188,9 @@ where
             flow_plans: RefCell::new(std::collections::HashMap::new()),
             gutter_width: std::cell::Cell::new(0.0),
             last_bounds: std::cell::Cell::new(None),
+            scrollbar_hover: std::cell::Cell::new(false),
+            scrollbar_drag: std::cell::Cell::new(None),
+            scrollbar_shown_at: std::cell::Cell::new(None),
         })
     }
 
@@ -1401,6 +1454,79 @@ where
             _ => {}
         }
 
+        if matches!(self.height, Length::Fill | Length::FillPortion(_)) {
+            let line_h: f32 = self.line_height.to_absolute(
+                self.text_size.unwrap_or_else(|| renderer.default_size()),
+            ).into();
+            let gw = state.gutter_width.get();
+            let effective_padding = Padding { left: self.padding.left + gw, ..self.padding };
+            let text_bounds = layout.bounds().shrink(effective_padding);
+            let (line_count, scroll) = {
+                let internal = self.content.0.borrow();
+                let buffer = internal.editor.buffer();
+                (buffer.lines.len(), buffer.scroll())
+            };
+            if let Some((rail, thumb)) =
+                scrollbar_rects(text_bounds, line_h, line_count, scroll.line, scroll.vertical)
+            {
+                let visible_lines = text_bounds.height / line_h;
+                let max_top = (line_count as f32 - visible_lines).max(0.0);
+                let current_top = scroll.line as f32 + scroll.vertical / line_h;
+                let scroll_to = |py: f32, grab: f32, shell: &mut Shell<'_, Message>| {
+                    let denom = (rail.height - thumb.height).max(1.0);
+                    let frac = ((py - rail.y - grab) / denom).clamp(0.0, 1.0);
+                    let delta = (frac * max_top - current_top).round() as i32;
+                    if delta != 0 {
+                        shell.publish(on_edit(Action::Scroll { lines: delta }));
+                    }
+                    state.scrollbar_shown_at.set(Some(Instant::now()));
+                    shell.request_redraw();
+                };
+                match event {
+                    Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                        if let Some(p) = cursor.position() {
+                            if thumb.contains(p) {
+                                state.scrollbar_drag.set(Some(p.y - thumb.y));
+                                state.scrollbar_shown_at.set(Some(Instant::now()));
+                                shell.capture_event();
+                                return;
+                            } else if rail.contains(p) {
+                                state.scrollbar_drag.set(Some(thumb.height / 2.0));
+                                scroll_to(p.y, thumb.height / 2.0, shell);
+                                shell.capture_event();
+                                return;
+                            }
+                        }
+                    }
+                    Event::Mouse(mouse::Event::CursorMoved { .. }) => {
+                        let over = cursor.position().is_some_and(|p| {
+                            p.x >= rail.x - 4.0 && p.x <= rail.x + rail.width
+                                && p.y >= rail.y && p.y <= rail.y + rail.height
+                        });
+                        if state.scrollbar_hover.replace(over) != over {
+                            shell.request_redraw();
+                        }
+                        if state.scrollbar_drag.get().is_some() {
+                            if let (Some(p), Some(grab)) = (cursor.position(), state.scrollbar_drag.get()) {
+                                scroll_to(p.y, grab, shell);
+                                shell.capture_event();
+                                return;
+                            }
+                        }
+                    }
+                    Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+                        if state.scrollbar_drag.take().is_some() {
+                            shell.capture_event();
+                            return;
+                        }
+                    }
+                    _ => {}
+                }
+            } else if state.scrollbar_hover.replace(false) {
+                shell.request_redraw();
+            }
+        }
+
         if let Some(update) = Update::from_event(
             event,
             state,
@@ -1459,6 +1585,8 @@ where
                     shell.publish(on_edit(Action::Scroll {
                         lines: lines as i32,
                     }));
+                    state.scrollbar_shown_at.set(Some(Instant::now()));
+                    shell.request_redraw();
                     shell.capture_event();
                 }
                 Update::InputMethod(update) => match update {
@@ -1907,6 +2035,45 @@ where
                             );
                         }
                     }
+
+                    for diag in self.diagnostics.iter().filter(|d| d.line == line_i) {
+                        let mut span: Option<(f32, f32, usize)> = None;
+                        let mut anchor: Option<(f32, usize)> = None;
+                        let mut line_end: Option<(f32, usize)> = None;
+                        if let Some(lines) = buffer.lines[line_i].layout_opt() {
+                            for (row, lline) in lines.iter().enumerate() {
+                                for g in lline.glyphs.iter() {
+                                    if anchor.is_none() && g.start >= diag.col_start {
+                                        anchor = Some((g.x, row));
+                                    }
+                                    line_end = Some((g.x + g.w, row));
+                                    if g.start >= diag.col_start && g.start < diag.col_end {
+                                        let (lo, hi, _) = span.unwrap_or((g.x, g.x + g.w, row));
+                                        span = Some((lo.min(g.x), hi.max(g.x + g.w), row));
+                                    }
+                                }
+                                if span.is_some() { break; }
+                            }
+                        }
+                        let (min_x, max_x, row) = match span.or_else(|| {
+                            anchor.or(line_end).map(|(x, row)| (x, x + font_size_px * 0.5, row))
+                        }) {
+                            Some(v) => v,
+                            None => continue,
+                        };
+                        let uy = y + row as f32 * line_h + line_h - 1.5;
+                        renderer.fill_quad(
+                            renderer::Quad {
+                                bounds: Rectangle::new(
+                                    Point::new(text_bounds.x + min_x, uy),
+                                    Size::new((max_x - min_x).max(2.0), 1.5),
+                                ),
+                                border: Border::default(),
+                                ..renderer::Quad::default()
+                            },
+                            Background::Color(p.red),
+                        );
+                    }
                 }
 
                 while child_idx < self.anchored_children.len()
@@ -1952,36 +2119,30 @@ where
                 Point::new(pos.x, cosmic_y_to_widget_y(&metrics_for_cursor, pos.y, line_h))
             };
 
-            let reflow_caret: Option<Point> = {
-                let cur = internal.editor.cursor();
-                let (cline, cbyte) = (cur.position.line, cur.position.column);
-                match plan_map.get(&cline) {
-                    Some(segs) if !segs.is_empty() => {
-                        let seg = segs.iter()
-                            .find(|s| cbyte >= s.start && cbyte <= s.end)
-                            .or_else(|| segs.last());
-                        let m = metrics_for_cursor.get(cline);
-                        let start = seg.map(|s| s.start).unwrap_or(0);
-                        let buffer = internal.editor.buffer();
-                        let advance: f32 = buffer.lines.get(cline)
-                            .and_then(|l| l.layout_opt())
-                            .map(|ls| ls.iter()
-                                .flat_map(|l| l.glyphs.iter())
-                                .filter(|g| g.start >= start && g.start < cbyte)
-                                .map(|g| g.w)
-                                .sum())
-                            .unwrap_or(0.0);
-                        match (m, seg) {
-                            (Some(m), Some(seg)) => Some(Point::new(
-                                seg.x + advance,
-                                m.widget_y + seg.row as f32 * line_h,
-                            )),
-                            _ => None,
-                        }
-                    }
-                    _ => None,
-                }
-            };
+            let cursor_shaped = self.cursor_line
+                .and_then(|cl| internal.editor.buffer().lines.get(cl))
+                .and_then(|l| l.layout_opt())
+                .is_some();
+
+            if cursor_shaped {
+            let reflow_caret: Option<Point> = self.cursor_line.and_then(|cline| {
+                let segs = plan_map.get(&cline)?;
+                if segs.is_empty() { return None; }
+                let cbyte = internal.editor.cursor().position.column;
+                let seg = segs.iter()
+                    .find(|s| cbyte >= s.start && cbyte <= s.end)
+                    .or_else(|| segs.last())?;
+                let m = metrics_for_cursor.get(cline)?;
+                let advance: f32 = internal.editor.buffer().lines.get(cline)
+                    .and_then(|l| l.layout_opt())
+                    .map(|ls| ls.iter()
+                        .flat_map(|l| l.glyphs.iter())
+                        .filter(|g| g.start >= seg.start && g.start < cbyte)
+                        .map(|g| g.w)
+                        .sum())
+                    .unwrap_or(0.0);
+                Some(Point::new(seg.x + advance, m.widget_y + seg.row as f32 * line_h))
+            });
 
             match internal.editor.selection() {
                 Selection::Caret(position) if focus.is_cursor_visible() => {
@@ -2022,6 +2183,40 @@ where
                     }
                 }
                 Selection::Caret(_) => {}
+            }
+            }
+        }
+
+        if matches!(self.height, Length::Fill | Length::FillPortion(_)) {
+            let buffer = internal.editor.buffer();
+            let line_count = buffer.lines.len();
+            let scroll = buffer.scroll();
+            if let Some((rail, thumb)) =
+                scrollbar_rects(text_bounds, line_h, line_count, scroll.line, scroll.vertical)
+            {
+                let recent = state.scrollbar_shown_at.get()
+                    .is_some_and(|t| t.elapsed().as_millis() < SCROLLBAR_REVEAL_MS);
+                let active = state.scrollbar_drag.get().is_some() || state.scrollbar_hover.get();
+                if active || recent {
+                    let p = crate::palette::current();
+                    let radius = (SCROLLBAR_WIDTH / 2.0).into();
+                    renderer.fill_quad(
+                        renderer::Quad {
+                            bounds: rail,
+                            border: Border { radius, ..Border::default() },
+                            ..renderer::Quad::default()
+                        },
+                        Background::Color(Color { a: 0.06, ..p.text }),
+                    );
+                    renderer.fill_quad(
+                        renderer::Quad {
+                            bounds: thumb,
+                            border: Border { radius, ..Border::default() },
+                            ..renderer::Quad::default()
+                        },
+                        Background::Color(Color { a: if active { 0.85 } else { 0.5 }, ..p.overlay1 }),
+                    );
+                }
             }
         }
     }

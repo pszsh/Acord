@@ -13,6 +13,7 @@ pub struct EvalResult {
 pub struct EvalError {
     pub line: usize,
     pub error: String,
+    pub span: Option<interp::Span>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -44,7 +45,7 @@ pub fn evaluate_document(text: &str) -> DocumentResult {
         };
         match ir.value {
             Some(interp::Value::Error(e)) => {
-                errors.push(EvalError { line: ir.line, error: e });
+                errors.push(EvalError { line: ir.line, error: e, span: ir.span });
             }
             Some(v) => {
                 let s = match ir.format {
@@ -265,7 +266,7 @@ pub fn evaluate_document_with_interp(interp: &mut interp::Interpreter, text: &st
         };
         match ir.value {
             Some(interp::Value::Error(e)) => {
-                errors.push(EvalError { line: ir.line, error: e });
+                errors.push(EvalError { line: ir.line, error: e, span: ir.span });
             }
             Some(v) => {
                 let s = match ir.format {

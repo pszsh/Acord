@@ -5,8 +5,11 @@ mod stmt;
 use std::rc::Rc;
 
 use super::ast::Stmt;
+use super::diagnostic::{Diagnostic, Span};
 use super::hooks::InterpreterHook;
-use super::token::{tokenize, Token};
+use super::token::{tokenize, Token, TokenKind};
+
+static EOF_KIND: TokenKind = TokenKind::Eof;
 
 pub struct Parser {
     pub(super) tokens: Vec<Token>,
@@ -23,56 +26,74 @@ impl Parser {
         Parser { tokens, pos: 0, hooks }
     }
 
-    pub fn peek(&self) -> &Token {
-        self.tokens.get(self.pos).unwrap_or(&Token::Eof)
+    pub fn peek(&self) -> &TokenKind {
+        self.tokens.get(self.pos).map(|t| &t.kind).unwrap_or(&EOF_KIND)
     }
 
-    pub fn advance(&mut self) -> Token {
-        let tok = self.tokens.get(self.pos).cloned().unwrap_or(Token::Eof);
+    pub fn advance(&mut self) -> TokenKind {
+        let kind = self.tokens.get(self.pos).map(|t| t.kind.clone()).unwrap_or(TokenKind::Eof);
         self.pos += 1;
-        tok
+        kind
     }
 
-    pub fn expect(&mut self, expected: &Token) -> Result<(), String> {
+    pub(super) fn peek_span(&self) -> Span {
+        self.tokens.get(self.pos).map(|t| t.span)
+            .or_else(|| self.tokens.last().map(|t| t.span))
+            .unwrap_or(Span::zero())
+    }
+
+    pub(super) fn prev_span(&self) -> Span {
+        self.tokens.get(self.pos.saturating_sub(1)).map(|t| t.span).unwrap_or(Span::zero())
+    }
+
+    pub(super) fn err_here<T>(&self, msg: impl Into<String>) -> Result<T, Diagnostic> {
+        Err(Diagnostic::spanned(msg, self.peek_span()))
+    }
+
+    pub(super) fn err_prev<T>(&self, msg: impl Into<String>) -> Result<T, Diagnostic> {
+        Err(Diagnostic::spanned(msg, self.prev_span()))
+    }
+
+    pub fn expect(&mut self, expected: &TokenKind) -> Result<(), Diagnostic> {
+        let span = self.peek_span();
         let tok = self.advance();
         if &tok == expected {
             Ok(())
         } else {
-            Err(format!("expected {:?}, got {:?}", expected, tok))
+            Err(Diagnostic::spanned(format!("expected {:?}, got {:?}", expected, tok), span))
         }
     }
 
     pub fn skip_newlines(&mut self) {
-        while self.peek() == &Token::Newline {
+        while self.peek() == &TokenKind::Newline {
             self.advance();
         }
     }
 
-    pub fn parse_program(&mut self) -> Result<Vec<Stmt>, String> {
+    pub fn parse_program(&mut self) -> Result<Vec<Stmt>, Diagnostic> {
         let mut stmts = Vec::new();
         self.skip_newlines();
-        while self.peek() != &Token::Eof {
+        while self.peek() != &TokenKind::Eof {
             stmts.push(self.parse_stmt()?);
             self.skip_newlines();
         }
         Ok(stmts)
     }
 
-    pub fn parse_block(&mut self) -> Result<Vec<Stmt>, String> {
-        self.expect(&Token::LBrace)?;
+    pub fn parse_block(&mut self) -> Result<Vec<Stmt>, Diagnostic> {
+        self.expect(&TokenKind::LBrace)?;
         self.skip_newlines();
         let mut stmts = Vec::new();
-        while self.peek() != &Token::RBrace && self.peek() != &Token::Eof {
+        while self.peek() != &TokenKind::RBrace && self.peek() != &TokenKind::Eof {
             stmts.push(self.parse_stmt()?);
             self.skip_newlines();
         }
-        self.expect(&Token::RBrace)?;
+        self.expect(&TokenKind::RBrace)?;
         Ok(stmts)
     }
 }
 
-/// parses a cordial source string into a statement list with no hook context.
-pub fn parse_program(source: &str) -> Result<Vec<Stmt>, String> {
+pub fn parse_program(source: &str) -> Result<Vec<Stmt>, Diagnostic> {
     let trimmed = source.trim();
     if trimmed.is_empty() {
         return Ok(Vec::new());

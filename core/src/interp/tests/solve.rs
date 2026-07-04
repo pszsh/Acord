@@ -26,14 +26,14 @@ use super::helpers::*;
     #[test]
     fn solve_macro_unknown_source_errors() {
         let mut i = Interpreter::new();
-        let err = i.exec("let bad = solve!(x, nonexistent)").unwrap_err();
+        let err = i.exec("let bad = solve!(x, nonexistent)").unwrap_err().to_string();
         assert!(err.contains("not defined"), "error was: {}", err);
     }
 
     #[test]
     fn solve_macro_unknown_var_errors() {
         let mut i = solve_interp();
-        let err = i.exec("let bad = solve!(y, square)").unwrap_err();
+        let err = i.exec("let bad = solve!(y, square)").unwrap_err().to_string();
         assert!(err.contains("not a parameter"), "error was: {}", err);
     }
 
@@ -50,7 +50,7 @@ use super::helpers::*;
     #[test]
     fn math_form_result_not_first_errors() {
         let mut i = solve_interp();
-        let err = i.exec("let bad(x) = x where square(x) = out").unwrap_err();
+        let err = i.exec("let bad(x) = x where square(x) = out").unwrap_err().to_string();
         assert!(err.contains("first parameter"), "error was: {}", err);
     }
 
@@ -58,7 +58,7 @@ use super::helpers::*;
     fn math_form_mismatched_params_errors() {
         let mut i = Interpreter::new();
         i.exec("fn f(a, b) { a + b }").unwrap();
-        let err = i.exec("let bad(out, c) = a where f(a, b) = out").unwrap_err();
+        let err = i.exec("let bad(out, c) = a where f(a, b) = out").unwrap_err().to_string();
         assert!(err.contains("parameters"), "error was: {}", err);
     }
 
@@ -96,7 +96,7 @@ use super::helpers::*;
         let mut i = Interpreter::new();
         i.exec("fn flat(x) { 42 }").unwrap();
         i.exec("let inv = solve!(x, flat)").unwrap();
-        let err = i.eval("inv(10)").unwrap_err();
+        let err = i.eval("inv(10)").unwrap_err().to_string();
         assert!(
             err.contains("flat derivative") || err.contains("did not converge"),
             "unexpected error: {}", err
@@ -106,7 +106,7 @@ use super::helpers::*;
     #[test]
     fn solve_macro_outside_let_errors() {
         let mut i = solve_interp();
-        let err = i.eval("solve!(x, square)").unwrap_err();
+        let err = i.eval("solve!(x, square)").unwrap_err().to_string();
         assert!(err.contains("right-hand side"), "error was: {}", err);
     }
 

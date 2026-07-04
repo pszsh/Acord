@@ -5,6 +5,7 @@ use std::rc::Rc;
 
 pub(crate) mod ast;
 pub(crate) mod builtins;
+pub(crate) mod diagnostic;
 pub(crate) mod eval;
 pub(crate) mod formulas;
 pub(crate) mod hooks;
@@ -21,6 +22,7 @@ pub(crate) mod value;
 
 pub use ast::{CellRefTarget, Expr, Op, Stmt};
 pub use builtins::seed_rng;
+pub use diagnostic::{Diagnostic, Span};
 pub use formulas::{parse_formula, parse_formula_with_spice, FormulaRef, ParsedFormula};
 pub use hooks::{DisplayFormat, InterpreterHook};
 pub use module_paths::ModuleRegistry;
@@ -28,7 +30,7 @@ pub use modules::{extract_use_declarations, read_module_source, ModuleExports, U
 pub use parse::{parse_program, Parser};
 pub use ring::RingBuf;
 pub use tables::{display_addr, parse_cell_address};
-pub use token::{tokenize, Token};
+pub use token::{tokenize, Token, TokenKind};
 pub use value::{display_value_with_type, ExternHandle, Value};
 
 use hooks::HookList;
@@ -308,7 +310,7 @@ impl Interpreter {
         Ok(Value::Array(out_rows))
     }
 
-    pub fn exec(&mut self, line: &str) -> Result<Option<Value>, String> {
+    pub fn exec(&mut self, line: &str) -> Result<Option<Value>, Diagnostic> {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             return Ok(None);
@@ -341,7 +343,7 @@ impl Interpreter {
         self.eval_expr(&f.ast, 0)
     }
 
-    pub fn eval(&mut self, expr: &str) -> Result<Value, String> {
+    pub fn eval(&mut self, expr: &str) -> Result<Value, Diagnostic> {
         let trimmed = expr.trim();
         if trimmed.is_empty() {
             return Err("empty expression".into());
@@ -353,7 +355,7 @@ impl Interpreter {
         }
         let mut parser = parse::Parser::with_hooks(tokens, hooks_snapshot);
         let e = parser.parse_expr()?;
-        self.eval_expr(&e, 0)
+        self.eval_expr(&e, 0).map_err(Into::into)
     }
 
     pub fn set_spice_enabled(&mut self, on: bool) {
@@ -419,6 +421,19 @@ pub struct InterpResult {
     pub line: usize,
     pub value: Option<Value>,
     pub format: EvalFormat,
+    pub span: Option<Span>,
+}
+
+fn resolve_error(base_line: usize, fragment: &str, frag_col_offset: usize, diag: &Diagnostic) -> (usize, Option<Span>) {
+    let Some(s) = diag.span else { return (base_line, None); };
+    let start = s.start.min(fragment.len());
+    let end = s.end.min(fragment.len()).max(start);
+    let before = &fragment.as_bytes()[..start];
+    if before.contains(&b'\n') {
+        let line = base_line + before.iter().filter(|&&b| b == b'\n').count();
+        return (line, None);
+    }
+    (base_line, Some(Span::new(start + frag_col_offset, end + frag_col_offset)))
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -438,6 +453,8 @@ pub fn interpret_document_with(interp: &mut Interpreter, lines: &[(usize, &str, 
 
     let mut brace_depth: i32 = 0;
     let mut block_acc: Vec<String> = Vec::new();
+    let mut block_start: usize = 0;
+    let mut block_lead: usize = 0;
 
     for &(idx, content, is_eval) in lines {
         if is_eval {
@@ -445,33 +462,44 @@ pub fn interpret_document_with(interp: &mut Interpreter, lines: &[(usize, &str, 
                 let block_text = block_acc.join("\n");
                 block_acc.clear();
                 brace_depth = 0;
-                match interp.exec(&block_text) {
-                    Ok(_) => {}
-                    Err(e) => {
-                        results.push(InterpResult { line: idx, value: Some(Value::Error(e)), format: EvalFormat::Inline });
-                        continue;
-                    }
+                if let Err(e) = interp.exec(&block_text) {
+                    let (line, span) = resolve_error(block_start, &block_text, block_lead, &e);
+                    results.push(InterpResult { line, value: Some(Value::Error(e.to_string())), format: EvalFormat::Inline, span });
+                    continue;
                 }
             }
 
             let trimmed = content.trim();
-            let (format, expr) = if let Some(rest) = trimmed.strip_prefix("/=|") {
-                (EvalFormat::Table, rest.trim())
-            } else if let Some(rest) = trimmed.strip_prefix("/=\\") {
-                (EvalFormat::Tree, rest.trim())
+            let marker_len = if trimmed.starts_with("/=|") || trimmed.starts_with("/=\\") {
+                3
+            } else if trimmed.starts_with("/=") {
+                2
             } else {
-                (EvalFormat::Inline, trimmed.strip_prefix("/=").unwrap_or("").trim())
+                0
+            };
+            let (format, expr) = match marker_len {
+                3 if trimmed.starts_with("/=|") => (EvalFormat::Table, trimmed[3..].trim()),
+                3 => (EvalFormat::Tree, trimmed[3..].trim()),
+                2 => (EvalFormat::Inline, trimmed[2..].trim()),
+                _ => (EvalFormat::Inline, trimmed),
             };
             if expr.is_empty() {
-                results.push(InterpResult { line: idx, value: Some(Value::Error("empty expression".into())), format });
+                results.push(InterpResult { line: idx, value: Some(Value::Error("empty expression".into())), format, span: None });
                 continue;
             }
+            let lead = content.len() - content.trim_start().len();
+            let inner_lead = trimmed[marker_len..].len() - trimmed[marker_len..].trim_start().len();
+            let frag_col_offset = lead + marker_len + inner_lead;
             match interp.eval(expr) {
-                Ok(val) => results.push(InterpResult { line: idx, value: Some(val), format }),
-                Err(e) => results.push(InterpResult { line: idx, value: Some(Value::Error(e)), format }),
+                Ok(val) => results.push(InterpResult { line: idx, value: Some(val), format, span: None }),
+                Err(e) => {
+                    let (line, span) = resolve_error(idx, expr, frag_col_offset, &e);
+                    results.push(InterpResult { line, value: Some(Value::Error(e.to_string())), format, span });
+                }
             }
         } else {
             let trimmed = content.trim();
+            let lead = content.len() - content.trim_start().len();
             let opens = trimmed.matches('{').count() as i32;
             let closes = trimmed.matches('}').count() as i32;
 
@@ -483,15 +511,19 @@ pub fn interpret_document_with(interp: &mut Interpreter, lines: &[(usize, &str, 
                     block_acc.clear();
                     brace_depth = 0;
                     if let Err(e) = interp.exec(&block_text) {
-                        results.push(InterpResult { line: idx, value: Some(Value::Error(e)), format: EvalFormat::Inline });
+                        let (line, span) = resolve_error(block_start, &block_text, block_lead, &e);
+                        results.push(InterpResult { line, value: Some(Value::Error(e.to_string())), format: EvalFormat::Inline, span });
                     }
                 }
             } else if opens > closes {
+                block_start = idx;
+                block_lead = lead;
                 block_acc.push(trimmed.to_string());
                 brace_depth = opens - closes;
             } else {
                 if let Err(e) = interp.exec(trimmed) {
-                    results.push(InterpResult { line: idx, value: Some(Value::Error(e)), format: EvalFormat::Inline });
+                    let (line, span) = resolve_error(idx, trimmed, lead, &e);
+                    results.push(InterpResult { line, value: Some(Value::Error(e.to_string())), format: EvalFormat::Inline, span });
                 }
             }
         }

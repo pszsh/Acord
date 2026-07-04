@@ -11,11 +11,22 @@ use crate::text_block::TextBlock;
 use crate::text_widget::{self, Action, Motion};
 
 use super::types::{
-    Anchor, ComputedTable, ComputedTree, InlineResult, TableIndex,
+    Anchor, ComputedTable, ComputedTree, InlineResult, LineDiagnostic, TableIndex,
     EVAL_DEBOUNCE_MS, LONG_PRESS_MS,
 };
 use super::types::{resolve_ref_key, ERROR_PREFIX, RESULT_PREFIX};
 use super::{block_editor_id, RenderMode};
+
+fn resolve_span_in_text(text: &str, span: Option<acord_core::interp::Span>) -> Option<(usize, usize, usize)> {
+    let s = span?;
+    let start = s.start.min(text.len());
+    let end = s.end.min(text.len()).max(start);
+    let before = &text.as_bytes()[..start];
+    let line = before.iter().filter(|&&b| b == b'\n').count();
+    let line_start = before.iter().rposition(|&b| b == b'\n').map(|p| p + 1).unwrap_or(0);
+    let line_end = text[line_start..].find('\n').map(|p| line_start + p).unwrap_or(text.len());
+    Some((line, start - line_start, end.min(line_end) - line_start))
+}
 
 impl super::EditorState {
     /// maps a line number in concatenated module source back to a per-block anchor
@@ -36,6 +47,41 @@ impl super::EditorState {
         Anchor {
             block_id: best_id,
             after_line: global_line - best_start,
+        }
+    }
+
+    pub(super) fn block_diagnostics(&self, block_id: crate::selection::BlockId) -> Vec<crate::text_widget::DiagUnderline> {
+        self.diagnostics.iter()
+            .filter(|d| d.block_id == block_id)
+            .map(|d| crate::text_widget::DiagUnderline {
+                line: d.line,
+                col_start: d.col_start,
+                col_end: d.col_end,
+            })
+            .collect()
+    }
+
+    pub fn clear_diagnostics(&mut self) {
+        self.diagnostics.clear();
+    }
+
+    pub fn set_diagnostics(&mut self, diags: Vec<acord_core::interp::Diagnostic>) {
+        self.diagnostics.clear();
+        let Some(&block_id) = self.layout.get(self.focused_block) else { return; };
+        let Some(block) = self.registry.get(&block_id) else { return; };
+        let Some(tb) = block.as_any().downcast_ref::<TextBlock>() else { return; };
+        let text = tb.content.text();
+        for d in diags {
+            if let Some((line, col_start, col_end)) = resolve_span_in_text(&text, d.span) {
+                self.diagnostics.push(LineDiagnostic {
+                    block_id,
+                    line,
+                    col_start,
+                    col_end,
+                    message: d.message,
+                    label: d.label,
+                });
+            }
         }
     }
 
@@ -693,6 +739,16 @@ impl super::EditorState {
         }
         for e in &doc.errors {
             let anchor = Self::map_line_to_anchor(&boundaries, e.line);
+            if let Some(span) = e.span {
+                self.diagnostics.push(LineDiagnostic {
+                    block_id: anchor.block_id,
+                    line: anchor.after_line,
+                    col_start: span.start,
+                    col_end: span.end,
+                    message: e.error.clone(),
+                    label: None,
+                });
+            }
             self.eval_results.push(InlineResult {
                 anchor,
                 text: format!("{}{}", ERROR_PREFIX, e.error),

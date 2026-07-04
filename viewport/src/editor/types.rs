@@ -163,14 +163,9 @@ pub enum Message {
     ToggleMenu(MenuCategory),
     CloseMenu,
     Shell(ShellAction),
-    /// turns the minimap on/off entirely.
-    ToggleMinimap(bool),
-    /// toggles between hover-only fade and always-on visibility.
-    ToggleMinimapHoverOnly(bool),
-    /// reports pointer hover state over the minimap.
-    MinimapHover(bool),
-    /// minimap click at y-fraction 0.0..1.0.
-    MinimapJump(usize),
+    ColorPickerChanged(crate::color_picker::ColorMsg),
+    CloseColorPicker,
+    OverlayClickCatch,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -247,6 +242,16 @@ pub struct InlineResult {
 
 impl InlineResult {
     pub fn element_height(&self, line_h: f32) -> f32 { line_h }
+}
+
+#[derive(Debug, Clone)]
+pub struct LineDiagnostic {
+    pub block_id: crate::selection::BlockId,
+    pub line: usize,
+    pub col_start: usize,
+    pub col_end: usize,
+    pub message: String,
+    pub label: Option<String>,
 }
 
 /// computed table produced by `/=|` evaluation
@@ -331,7 +336,19 @@ pub enum FreeNodeId {
     Image(crate::selection::BlockId, usize, String),
 }
 
-/// position and size of a free-layer object in editor-content coordinates.
+#[derive(Debug, Clone, Copy)]
+pub struct ColorPickerState {
+    pub block_id: crate::selection::BlockId,
+    pub line: usize,
+    pub start: usize,
+    pub end: usize,
+    pub h: f32,
+    pub s: f32,
+    pub v: f32,
+    pub a: f32,
+    pub anchor: Point,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct FreePlacement {
     pub layer: u8,

@@ -65,6 +65,11 @@ impl super::EditorState {
         let is_edit = action.is_edit();
         let is_enter = matches!(&action, Action::Edit(text_widget::Edit::Enter));
         let is_paste = matches!(&action, Action::Edit(text_widget::Edit::Paste(_)));
+        let is_select_word = matches!(&action, Action::SelectWord);
+
+        if is_edit || matches!(&action, Action::Click(_)) {
+            self.color_picker = None;
+        }
 
         if let Some(kind) = Self::classify_edit(&action) {
             self.maybe_snapshot(kind);
@@ -187,6 +192,60 @@ impl super::EditorState {
                 self.eval_dirty = true;
             }
         }
+
+        if is_select_word {
+            self.detect_color_picker();
+        }
+    }
+
+    pub(super) fn detect_color_picker(&mut self) {
+        let cursor = self.content().cursor();
+        let line = cursor.position.line;
+        let col = cursor.position.column;
+        let line_text = self.content().line(line).map(|l| l.text.to_string()).unwrap_or_default();
+        match crate::color_picker::find_hex_color(&line_text, col) {
+            Some((start, end, (r, g, b, a))) => {
+                let (h, s, v) = crate::color_picker::rgb_to_hsv(r, g, b);
+                let Some(block_id) = self.layout.get(self.focused_block).copied() else { return };
+                self.push_undo_snapshot();
+                self.redo_stack.clear();
+                self.color_picker = Some(super::types::ColorPickerState {
+                    block_id, line, start, end, h, s, v, a,
+                    anchor: self.cursor_pos,
+                });
+            }
+            None => self.color_picker = None,
+        }
+    }
+
+    pub(super) fn apply_color_picker(&mut self, cp: &mut super::types::ColorPickerState) {
+        let (r, g, b) = crate::color_picker::hsv_to_rgb(cp.h, cp.s, cp.v);
+        let hex = crate::color_picker::format_hex(r, g, b, cp.a);
+        let Some(idx) = self.index_of_block_id(cp.block_id) else { return };
+        {
+            let Some(tb) = self.text_block_at_mut(idx) else { return };
+            let text = tb.content.text();
+            let mut out = String::with_capacity(text.len() + hex.len());
+            for (li, line) in text.split('\n').enumerate() {
+                if li > 0 { out.push('\n'); }
+                if li == cp.line && cp.start <= cp.end && cp.end <= line.len() {
+                    out.push_str(&line[..cp.start]);
+                    out.push_str(&hex);
+                    out.push_str(&line[cp.end..]);
+                } else {
+                    out.push_str(line);
+                }
+            }
+            let mut new_content = crate::text_widget::Content::with_text(&out);
+            new_content.move_to(crate::text_widget::Cursor {
+                position: crate::text_widget::Position { line: cp.line, column: cp.start + hex.len() },
+                selection: None,
+            });
+            tb.content = new_content;
+        }
+        cp.end = cp.start + hex.len();
+        self.eval_dirty = true;
+        self.last_edit = Instant::now();
     }
 
     /// replaces the currently-selected match with the find-bar replacement text.
@@ -986,18 +1045,22 @@ impl super::EditorState {
             Message::ToggleSnapping => {
                 self.snapping = !self.snapping;
             }
-            Message::ToggleMinimap(on) => {
-                self.minimap_enabled = on;
+            Message::ColorPickerChanged(cm) => {
+                if let Some(mut cp) = self.color_picker {
+                    use crate::color_picker::ColorMsg;
+                    match cm {
+                        ColorMsg::Sv(s, v) => { cp.s = s; cp.v = v; }
+                        ColorMsg::Hue(h) => { cp.h = h; }
+                        ColorMsg::Alpha(a) => { cp.a = a; }
+                    }
+                    self.apply_color_picker(&mut cp);
+                    self.color_picker = Some(cp);
+                }
             }
-            Message::ToggleMinimapHoverOnly(on) => {
-                self.minimap_hover_only = on;
+            Message::CloseColorPicker => {
+                self.color_picker = None;
             }
-            Message::MinimapHover(over) => {
-                self.minimap_hovered = over;
-            }
-            Message::MinimapJump(line) => {
-                self.jump_to_line(line);
-            }
+            Message::OverlayClickCatch => {}
         }
     }
 }

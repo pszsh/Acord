@@ -121,6 +121,7 @@ impl super::EditorState {
         self.eval_results.retain(|r| !ids.contains(&r.anchor.block_id));
         self.computed_tables.retain(|t| !ids.contains(&t.anchor.block_id));
         self.computed_trees.retain(|t| !ids.contains(&t.anchor.block_id));
+        self.diagnostics.retain(|d| !ids.contains(&d.block_id));
     }
 
     pub(super) fn block_index_at_line(&self, global_line: usize) -> Option<usize> {
@@ -240,5 +241,49 @@ impl super::EditorState {
         self.remove_block(next_idx);
         self.recount_block_lines();
         true
+    }
+}
+
+#[cfg(test)]
+mod reorder_undo_tests {
+    use crate::editor::EditorState;
+
+    #[test]
+    fn move_module_undo_redo_restores_order() {
+        let mut ed = EditorState::new();
+        ed.set_text("# A\n\n# B\n\n# C");
+        let before = ed.get_clean_text();
+        assert!(ed.module_runs().len() >= 3, "expected 3 modules, got: {before:?}");
+
+        ed.push_undo_snapshot();
+        ed.move_module(0, 2);
+        let after = ed.get_clean_text();
+        assert_ne!(before, after, "reorder should change document order");
+
+        ed.perform_undo();
+        assert_eq!(ed.get_clean_text(), before, "undo should restore original order");
+
+        ed.perform_redo();
+        assert_eq!(ed.get_clean_text(), after, "redo should reapply the reorder");
+    }
+
+    #[test]
+    fn relative_drag_reorder_is_undoable() {
+        use iced_wgpu::core::Point;
+        let mut ed = EditorState::new();
+        ed.set_text("# A\n\n# B\n\n# C");
+        let before = ed.get_clean_text();
+
+        let first_id = ed.layout[0];
+        ed.cursor_pos = Point::new(0.0, 0.0);
+        ed.begin_promote_block(first_id);
+        ed.cursor_pos = Point::new(0.0, 500.0);
+        ed.tick_promote_drag();
+
+        let after = ed.get_clean_text();
+        assert_ne!(before, after, "relative drag should reorder the modules");
+
+        ed.perform_undo();
+        assert_eq!(ed.get_clean_text(), before, "undo should restore original order");
     }
 }
