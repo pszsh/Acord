@@ -152,18 +152,29 @@ impl Parser {
         let mut expr = self.parse_atom()?;
         if let Expr::Ident(ref name) = expr {
             if self.peek() == &TokenKind::ColonColon {
-                let type_name = name.clone();
-                self.advance();
-                if let TokenKind::Ident(segment) = self.advance() {
-                    if self.peek() == &TokenKind::LParen {
-                        let args = self.parse_arg_list()?;
-                        expr = Expr::StaticCall(type_name, segment, args);
-                    } else {
-                        expr = Expr::Qualified(type_name, segment);
+                let mut segments = vec![name.clone()];
+                while self.peek() == &TokenKind::ColonColon {
+                    self.advance();
+                    match self.advance() {
+                        TokenKind::Ident(seg) => segments.push(seg),
+                        _ => return self.err_prev("expected name after '::'"),
+                    }
+                }
+                let args = if self.peek() == &TokenKind::LParen {
+                    Some(self.parse_arg_list()?)
+                } else {
+                    None
+                };
+                expr = if segments.len() == 2 {
+                    let segment = segments.pop().unwrap();
+                    let base = segments.pop().unwrap();
+                    match args {
+                        Some(a) => Expr::StaticCall(base, segment, a),
+                        None => Expr::Qualified(base, segment),
                     }
                 } else {
-                    return self.err_prev("expected method name after '::'");
-                }
+                    Expr::Path { segments, args }
+                };
             } else if self.peek() == &TokenKind::LParen {
                 self.advance();
                 let mut args = Vec::new();

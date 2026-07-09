@@ -49,6 +49,7 @@ pub enum TokenKind {
     Use,
     Impl,
     Trait,
+    Struct,
     ColonColon,
     Newline,
     Eof,
@@ -328,6 +329,7 @@ pub fn tokenize(input: &str, spice: bool) -> Result<Vec<Token>, Diagnostic> {
                     "use" => TokenKind::Use,
                     "impl" => TokenKind::Impl,
                     "trait" => TokenKind::Trait,
+                    "Struct" => TokenKind::Struct,
                     _ => TokenKind::Ident(word),
                 };
                 tokens.push(Token::new(kind, sp));

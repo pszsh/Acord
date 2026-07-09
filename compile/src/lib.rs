@@ -61,7 +61,7 @@ pub fn decompose(source: &str) -> Result<Decomposed, String> {
 
 /// decomposes with a custom hook for external extensions.
 pub fn decompose_with(source: &str, hook: &dyn DecomposeHook) -> Result<Decomposed, String> {
-    let stmts = parse_program(source)?;
+    let stmts = parse_program(source).map_err(|e| e.to_string())?;
     decompose_stmts(&stmts, hook)
 }
 
@@ -69,7 +69,7 @@ pub fn decompose_with(source: &str, hook: &dyn DecomposeHook) -> Result<Decompos
 pub fn decompose_module(path: &Path, hook: &dyn DecomposeHook) -> Result<Decomposed, String> {
     let source = read_module_source(path)
         .map_err(|e| format!("reading module '{}': {}", path.display(), e))?;
-    let stmts = parse_program(&source)?;
+    let stmts = parse_program(&source).map_err(|e| e.to_string())?;
     decompose_stmts(&stmts, hook)
 }
 
@@ -336,8 +336,16 @@ fn emit_stmt(out: &mut String, stmt: &Stmt, depth: usize, deps: &mut Vec<Depende
             ));
             indent(out, depth, "}");
         }
-        // hoisted to free functions in emit_program.
         Stmt::TraitDef { .. } | Stmt::ImplBlock { .. } => {}
+        Stmt::StructDef { name, fields } => {
+            let entries: Vec<String> = fields.iter()
+                .map(|(f, _)| format!("({:?}.into(), V::Void)", f))
+                .collect();
+            indent(out, depth, &format!(
+                "let mut {} = V::Struct(vec![{}].into_iter().collect());",
+                ident(name), entries.join(", ")
+            ));
+        }
     }
     Ok(())
 }
@@ -594,6 +602,12 @@ fn emit_expr(expr: &Expr, cx: &Ctx) -> Result<String, String> {
             return Err(format!(
                 "qualified path '{}::{}' needs a DecomposeHook to lower it",
                 base, segment
+            ));
+        }
+        Expr::Path { segments, .. } => {
+            return Err(format!(
+                "path expression '{}' needs a DecomposeHook to lower it",
+                segments.join("::")
             ));
         }
     })

@@ -1,0 +1,381 @@
+use crate::interp::ast::{CellRefTarget, Expr, Op, Stmt};
+use crate::interp::value::Value;
+use crate::interp::{FnDef, Interpreter};
+
+pub(crate) fn expr(e: &Expr) -> Result<String, String> {
+    emit(e, 0)
+}
+
+pub(crate) fn stmt(s: &Stmt, indent: usize) -> Result<String, String> {
+    let pad = "    ".repeat(indent);
+    let out = match s {
+        Stmt::Let(name, ann, e) => {
+            let a = match ann {
+                Some(t) => format!(": {}", t),
+                None => String::new(),
+            };
+            format!("{}let {}{} = {}", pad, name, a, expr(e)?)
+        }
+        Stmt::Assign(name, e) => format!("{}{} = {}", pad, name, expr(e)?),
+        Stmt::PathAssign(lhs, e) => format!("{}{} = {}", pad, expr(lhs)?, expr(e)?),
+        Stmt::Return(e) => format!("{}return {}", pad, expr(e)?),
+        Stmt::ExprStmt(e) => format!("{}{}", pad, expr(e)?),
+        Stmt::Use(segs, wild) => {
+            let mut s = format!("{}use {}", pad, segs.join("::"));
+            if *wild {
+                s.push_str("::*");
+            }
+            s
+        }
+        Stmt::While(c, body) => {
+            format!("{}while {} {{\n{}\n{}}}", pad, expr(c)?, block(body, indent + 1)?, pad)
+        }
+        Stmt::IfElse(c, then_body, else_body) => {
+            let mut s = format!("{}if {} {{\n{}\n{}}}", pad, expr(c)?, block(then_body, indent + 1)?, pad);
+            if let Some(els) = else_body {
+                s.push_str(&format!(" else {{\n{}\n{}}}", block(els, indent + 1)?, pad));
+            }
+            s
+        }
+        Stmt::ForLoop(v, it, body) => {
+            format!("{}for {} in {} {{\n{}\n{}}}", pad, v, expr(it)?, block(body, indent + 1)?, pad)
+        }
+        Stmt::FnDef { name, params, return_type, body } => {
+            let f = FnDef { params: params.clone(), return_type: return_type.clone(), body: body.clone() };
+            reindent(&fn_def(name, &f)?, indent)
+        }
+        Stmt::CellAssign { block, table, cell, value } => {
+            format!("{}@{}:{} = {}", pad, table_ref(block.as_deref(), table), addr(cell.0, cell.1), expr(value)?)
+        }
+        Stmt::SolveDef { name, params, target_var, source_fn, source_args, result_var } => {
+            format!(
+                "{}let {}({}) = {} where {}({}) = {}",
+                pad, name, params.join(", "), target_var, source_fn, source_args.join(", "), result_var
+            )
+        }
+        Stmt::TraitDef { name, methods } => {
+            let inner = methods.iter()
+                .map(|m| format!("{}    fn {}()", pad, m))
+                .collect::<Vec<_>>()
+                .join("\n");
+            format!("{}trait {} {{\n{}\n{}}}", pad, name, inner, pad)
+        }
+        Stmt::ImplBlock { type_name, trait_name, methods } => {
+            let head = match trait_name {
+                Some(t) => format!("impl {} for {}", t, type_name),
+                None => format!("impl {}", type_name),
+            };
+            let inner = block(methods, indent + 1)?;
+            format!("{}{} {{\n{}\n{}}}", pad, head, inner, pad)
+        }
+        Stmt::StructDef { name, fields } => {
+            let inner = fields.iter()
+                .map(|(f, ty)| match ty {
+                    Some(t) => format!("{}    {}: {},", pad, f, t),
+                    None => format!("{}    {},", pad, f),
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            format!("{}Struct {} {{\n{}\n{}}}", pad, name, inner, pad)
+        }
+    };
+    Ok(out)
+}
+
+pub(crate) fn fn_def(name: &str, f: &FnDef) -> Result<String, String> {
+    let params: Vec<String> = f.params.iter().map(|(p, ty)| match ty {
+        Some(t) => format!("{}: {}", p, t),
+        None => p.clone(),
+    }).collect();
+    let ret = match &f.return_type {
+        Some(t) => format!(" -> {}", t),
+        None => String::new(),
+    };
+    let body = match f.body.as_slice() {
+        [Stmt::Return(e)] | [Stmt::ExprStmt(e)] => format!("    return {}", expr(e)?),
+        stmts => block(stmts, 1)?,
+    };
+    Ok(format!("fn {}({}){} {{\n{}\n}}", name, params.join(", "), ret, body))
+}
+
+pub(crate) fn value_source(v: &Value) -> Result<String, String> {
+    match v {
+        Value::Number(n) => fmt_num(*n),
+        Value::Bool(b) => Ok(b.to_string()),
+        Value::Str(s) => Ok(escape_str(s)),
+        Value::Array(items) => {
+            let parts: Result<Vec<String>, String> = items.iter().map(value_source).collect();
+            Ok(format!("[{}]", parts?.join(", ")))
+        }
+        Value::Struct(s) => {
+            let map = s.borrow();
+            let mut parts = Vec::new();
+            for (k, val) in map.iter() {
+                if k == "__type" {
+                    continue;
+                }
+                parts.push(format!("{}: {}", struct_key(k), value_source(val)?));
+            }
+            Ok(format!("{{{}}}", parts.join(", ")))
+        }
+        Value::Spice(n, unit) => spice_literal(*n, unit),
+        Value::Void => Err("void has no source form".into()),
+        Value::Ring(_) => Err("ring has no source form".into()),
+        Value::Extern(_) => Err("extern handle has no source form".into()),
+        Value::Error(e) => Err(format!("cannot spit an error value: {}", e)),
+    }
+}
+
+pub(crate) fn needs_spice_guard(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.windows(2).any(|w| w[0].is_ascii_digit() && w[1].is_ascii_uppercase())
+}
+
+impl Interpreter {
+    pub(crate) fn spit_source(&mut self, arg: &Expr, depth: u32) -> Result<String, String> {
+        if let Expr::Ident(name) = arg {
+            if let Some(fdef) = self.fns.get(name).cloned() {
+                return Ok(guarded(fn_def(name, &fdef)?));
+            }
+            if self.solved_fns.contains_key(name) {
+                return self.spit_solved(name);
+            }
+        }
+        let v = self.eval_expr(arg, depth)?;
+        Ok(guarded(value_source(&v)?))
+    }
+
+    fn spit_solved(&self, name: &str) -> Result<String, String> {
+        let def = self.solved_fns.get(name)
+            .ok_or_else(|| format!("undefined solved function '{}'", name))?;
+        let fdef = self.fns.get(&def.source_fn)
+            .ok_or_else(|| format!("solve source function '{}' is no longer defined", def.source_fn))?;
+        let target_var = fdef.params.get(def.solve_param_idx)
+            .map(|(p, _)| p.clone())
+            .ok_or_else(|| format!("solve parameter index out of range for '{}'", def.source_fn))?;
+        Ok(format!("let {} = solve!({}, {})", name, target_var, def.source_fn))
+    }
+}
+
+fn guarded(src: String) -> String {
+    if needs_spice_guard(&src) {
+        format!("use spice\n{}", src)
+    } else {
+        src
+    }
+}
+
+fn block(stmts: &[Stmt], indent: usize) -> Result<String, String> {
+    let mut lines = Vec::with_capacity(stmts.len());
+    for s in stmts {
+        lines.push(stmt(s, indent)?);
+    }
+    Ok(lines.join("\n"))
+}
+
+fn reindent(s: &str, indent: usize) -> String {
+    let pad = "    ".repeat(indent);
+    s.lines()
+        .map(|l| if l.is_empty() { String::new() } else { format!("{}{}", pad, l) })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn emit(e: &Expr, min_prec: u8) -> Result<String, String> {
+    let s = emit_inner(e)?;
+    if prec(e) < min_prec {
+        Ok(format!("({})", s))
+    } else {
+        Ok(s)
+    }
+}
+
+fn emit_inner(e: &Expr) -> Result<String, String> {
+    match e {
+        Expr::Num(n) => fmt_num(*n),
+        Expr::Spice(n, unit) => spice_literal(*n, unit),
+        Expr::Str(s) => Ok(escape_str(s)),
+        Expr::Bool(b) => Ok(b.to_string()),
+        Expr::Ident(name) => Ok(name.clone()),
+        Expr::BinOp(op, l, r) => {
+            let p = op_level(*op);
+            let right_assoc = matches!(op, Op::Pow);
+            let (lp, rp) = if right_assoc { (p + 1, p) } else { (p, p + 1) };
+            Ok(format!("{} {} {}", emit(l, lp)?, op_glyph(*op), emit(r, rp)?))
+        }
+        Expr::UnaryOp(op, x) => Ok(format!("{}{}", op_glyph(*op), emit(x, 7)?)),
+        Expr::Call(name, args) => Ok(format!("{}({})", name, emit_args(args)?)),
+        Expr::Array(items) => Ok(format!("[{}]", emit_args(items)?)),
+        Expr::Index(base, idx) => Ok(format!("{}[{}]", emit(base, 8)?, emit(idx, 0)?)),
+        Expr::Range(s, e) => Ok(format!("{}..{}", emit(s, 1)?, emit(e, 1)?)),
+        Expr::IsCheck(x, ty) => Ok(format!("{} is {}", emit(x, 4)?, ty)),
+        Expr::CellRef { block, table, target } => Ok(cell_ref(block.as_deref(), table.as_deref(), target)),
+        Expr::SolveMacro { var, source_fn } => Ok(format!("solve!({}, {})", var, source_fn)),
+        Expr::Struct(fields) => {
+            let mut parts = Vec::with_capacity(fields.len());
+            for (k, v) in fields {
+                parts.push(format!("{}: {}", struct_key(k), emit(v, 0)?));
+            }
+            Ok(format!("{{{}}}", parts.join(", ")))
+        }
+        Expr::Field(base, name) => Ok(format!("{}.{}", emit(base, 8)?, name)),
+        Expr::MethodCall(recv, method, args) => {
+            Ok(format!("{}.{}({})", emit(recv, 8)?, method, emit_args(args)?))
+        }
+        Expr::StaticCall(ty, method, args) => {
+            Ok(format!("{}::{}({})", ty, method, emit_args(args)?))
+        }
+        Expr::Qualified(base, seg) => Ok(format!("{}::{}", base, seg)),
+        Expr::Path { segments, args } => {
+            let base = segments.join("::");
+            match args {
+                Some(a) => Ok(format!("{}({})", base, emit_args(a)?)),
+                None => Ok(base),
+            }
+        }
+    }
+}
+
+fn emit_args(args: &[Expr]) -> Result<String, String> {
+    let parts: Result<Vec<String>, String> = args.iter().map(|a| emit(a, 0)).collect();
+    Ok(parts?.join(", "))
+}
+
+fn prec(e: &Expr) -> u8 {
+    match e {
+        Expr::Range(_, _) => 0,
+        Expr::BinOp(op, _, _) => op_level(*op),
+        Expr::UnaryOp(_, _) => 7,
+        Expr::IsCheck(_, _) => 3,
+        _ => 8,
+    }
+}
+
+fn op_level(op: Op) -> u8 {
+    match op {
+        Op::Or => 1,
+        Op::And => 2,
+        Op::Eq | Op::Neq | Op::Lt | Op::Gt | Op::Lte | Op::Gte => 3,
+        Op::Add | Op::Sub => 4,
+        Op::Mul | Op::Div | Op::Mod => 5,
+        Op::Pow => 6,
+        Op::Not | Op::Neg | Op::Strip => 7,
+    }
+}
+
+fn op_glyph(op: Op) -> &'static str {
+    match op {
+        Op::Add => "+",
+        Op::Sub => "-",
+        Op::Mul => "*",
+        Op::Div => "/",
+        Op::Mod => "%",
+        Op::Pow => "^",
+        Op::Eq => "==",
+        Op::Neq => "!=",
+        Op::Lt => "<",
+        Op::Gt => ">",
+        Op::Lte => "<=",
+        Op::Gte => ">=",
+        Op::And => "&&",
+        Op::Or => "||",
+        Op::Not => "!",
+        Op::Neg => "-",
+        Op::Strip => "~",
+    }
+}
+
+fn fmt_num(n: f64) -> Result<String, String> {
+    if !n.is_finite() {
+        return Err(format!("cannot render non-finite number {}", n));
+    }
+    Ok(format!("{}", n))
+}
+
+fn spice_literal(n: f64, unit: &str) -> Result<String, String> {
+    if unit.is_empty() {
+        return fmt_num(n);
+    }
+    if unit.chars().all(|c| c.is_ascii_alphabetic()) {
+        Ok(format!("{}{}", fmt_num(n)?, unit))
+    } else {
+        Err(format!("cannot render spice value with derived unit '{}'", unit))
+    }
+}
+
+fn escape_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn is_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn struct_key(k: &str) -> String {
+    if is_ident(k) {
+        k.to_string()
+    } else {
+        escape_str(k)
+    }
+}
+
+fn table_ref(block: Option<&str>, table: &str) -> String {
+    match block {
+        Some(b) => format!("{}::{}", b, table),
+        None => table.to_string(),
+    }
+}
+
+fn cell_ref(block: Option<&str>, table: Option<&str>, target: &CellRefTarget) -> String {
+    if block.is_none() && table.is_none() {
+        return match target {
+            CellRefTarget::Range(c0, r0, c1, r1) => format!("{}:{}", addr(*c0, *r0), addr(*c1, *r1)),
+            CellRefTarget::Cell(c, r) => addr(*c, *r),
+            CellRefTarget::Whole => String::new(),
+        };
+    }
+    let base = match table {
+        Some(t) => table_ref(block, t),
+        None => String::new(),
+    };
+    match target {
+        CellRefTarget::Whole => format!("@{}", base),
+        CellRefTarget::Cell(c, r) => format!("@{}:{}", base, addr(*c, *r)),
+        CellRefTarget::Range(c0, r0, c1, r1) => {
+            format!("@{}:{}:{}", base, addr(*c0, *r0), addr(*c1, *r1))
+        }
+    }
+}
+
+fn addr(col: u32, row: u32) -> String {
+    format!("{}{}", col_to_letters(col), row + 1)
+}
+
+fn col_to_letters(mut col: u32) -> String {
+    let mut s = String::new();
+    loop {
+        s.insert(0, (b'A' + (col % 26) as u8) as char);
+        if col < 26 {
+            break;
+        }
+        col = col / 26 - 1;
+    }
+    s
+}

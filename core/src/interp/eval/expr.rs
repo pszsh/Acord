@@ -44,6 +44,22 @@ impl Interpreter {
                 }
                 Err(format!("unresolved path '{}::{}'", base, segment))
             }
+            Expr::Path { segments, args } => {
+                if args.is_some() {
+                    return Err(format!(
+                        "call-on-path '{}(...)' is not supported",
+                        segments.join("::")
+                    ));
+                }
+                let seg_refs: Vec<&str> = segments.iter().map(|s| s.as_str()).collect();
+                let hooks_snapshot = self.hooks.hooks.clone();
+                for hook in &hooks_snapshot {
+                    if let Some(r) = hook.resolve_path(self, &seg_refs) {
+                        return r;
+                    }
+                }
+                Err(format!("unresolved path {}", segments.join("::")))
+            }
             Expr::SolveMacro { .. } => {
                 Err("solve!(…) can only appear on the right-hand side of a 'let' binding".into())
             }

@@ -25,6 +25,7 @@ impl Parser {
             TokenKind::Use => self.parse_use(),
             TokenKind::Trait => self.parse_trait_def(),
             TokenKind::Impl => self.parse_impl_block(),
+            TokenKind::Struct => self.parse_struct_def(),
             TokenKind::At => {
                 let saved = self.pos;
                 let cref = self.parse_cell_ref()?;
@@ -381,6 +382,27 @@ impl Parser {
         self.expect(&TokenKind::RBrace)?;
         self.skip_newlines();
         Ok(Stmt::ImplBlock { type_name, trait_name, methods })
+    }
+
+    fn parse_struct_def(&mut self) -> Result<Stmt, Diagnostic> {
+        self.expect(&TokenKind::Struct)?;
+        let name = match self.advance() {
+            TokenKind::Ident(n) => n,
+            other => return self.err_prev(format!("expected struct name, got {:?}", other)),
+        };
+        self.skip_newlines();
+        self.expect(&TokenKind::LBrace)?;
+        self.skip_newlines();
+        let mut fields: Vec<(String, Option<String>)> = Vec::new();
+        while self.peek() != &TokenKind::RBrace && self.peek() != &TokenKind::Eof {
+            fields.push(self.parse_typed_param()?);
+            while self.peek() == &TokenKind::Comma || self.peek() == &TokenKind::Newline {
+                self.advance();
+            }
+        }
+        self.expect(&TokenKind::RBrace)?;
+        self.skip_newlines();
+        Ok(Stmt::StructDef { name, fields })
     }
 
     pub(super) fn parse_fn_def(&mut self) -> Result<Stmt, Diagnostic> {

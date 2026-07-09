@@ -19,6 +19,7 @@ mod solve;
 mod spice;
 mod ring;
 mod structs;
+mod spit;
 mod impl_trait;
 mod embedding;
 mod hooks;

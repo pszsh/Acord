@@ -14,6 +14,9 @@ impl Interpreter {
         args: &[Expr],
         depth: u32,
     ) -> Result<Value, String> {
+        if method == "spit" && args.is_empty() {
+            return self.spit_source(receiver, depth).map(Value::Str);
+        }
         let recv_val = self.eval_expr(receiver, depth)?;
         match &recv_val {
             Value::Extern(_) => self.dispatch_extern_method(recv_val, method, args, depth),

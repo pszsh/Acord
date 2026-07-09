@@ -118,6 +118,13 @@ fn collect_formula_refs(expr: &Expr, current_table: &str, out: &mut Vec<FormulaR
                 collect_formula_refs(a, current_table, out);
             }
         }
+        Expr::Path { args, .. } => {
+            if let Some(a) = args {
+                for e in a {
+                    collect_formula_refs(e, current_table, out);
+                }
+            }
+        }
         Expr::Qualified(_, _)
         | Expr::Num(_) | Expr::Spice(_, _) | Expr::Str(_) | Expr::Bool(_) | Expr::SolveMacro { .. } => {}
     }

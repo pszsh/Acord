@@ -238,10 +238,21 @@ impl Interpreter {
                 }
                 Ok(Value::Void)
             }
+            Stmt::StructDef { name, fields } => {
+                let mut map: std::collections::BTreeMap<String, Value> =
+                    std::collections::BTreeMap::new();
+                for (fname, _fty) in fields {
+                    map.insert(fname.clone(), Value::Void);
+                }
+                self.vars.insert(
+                    name.clone(),
+                    Value::Struct(std::rc::Rc::new(std::cell::RefCell::new(map))),
+                );
+                Ok(Value::Void)
+            }
         }
     }
 
-    /// writes a value to the place named by an lvalue chain.
     pub(crate) fn assign_path(&mut self, lhs: &Expr, value: Value, depth: u32) -> Result<(), String> {
         match lhs {
             Expr::Ident(name) => {

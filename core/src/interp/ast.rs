@@ -70,6 +70,10 @@ pub enum Stmt {
         trait_name: Option<String>,
         methods: Vec<Stmt>,
     },
+    StructDef {
+        name: String,
+        fields: Vec<(String, Option<String>)>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -107,6 +111,10 @@ pub enum Expr {
     MethodCall(Box<Expr>, String, Vec<Expr>),
     StaticCall(String, String, Vec<Expr>),
     Qualified(String, String),
+    Path {
+        segments: Vec<String>,
+        args: Option<Vec<Expr>>,
+    },
 }
 
 /// checks whether an expression names a writable lvalue.

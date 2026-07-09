@@ -78,6 +78,13 @@ impl InterpreterHook for ResolveHook {
             Some(Err(format!("no {} under {}", segment, base)))
         }
     }
+
+    fn resolve_path(&self, _i: &Interpreter, segments: &[&str]) -> Option<Result<Value, String>> {
+        match segments {
+            ["sitter", module, item] => Some(Ok(Value::Str(format!("{}/{}", module, item)))),
+            _ => None,
+        }
+    }
 }
 
 #[test]
@@ -133,4 +140,69 @@ fn qualified_without_hook_errors_unresolved() {
     let mut i = Interpreter::new();
     let e = i.eval("a::B").unwrap_err().to_string();
     assert!(e.contains("unresolved path"));
+}
+
+#[test]
+fn parses_three_segment_path() {
+    match parse_one("a::b::c") {
+        Expr::Path { segments, args } => {
+            assert_eq!(segments, vec!["a".to_string(), "b".to_string(), "c".to_string()]);
+            assert!(args.is_none());
+        }
+        other => panic!("expected Path, got {:?}", other),
+    }
+}
+
+#[test]
+fn parses_four_segment_path() {
+    match parse_one("a::b::c::d") {
+        Expr::Path { segments, .. } => assert_eq!(segments.len(), 4),
+        other => panic!("expected Path, got {:?}", other),
+    }
+}
+
+#[test]
+fn parses_path_with_call_args() {
+    match parse_one("a::b::c(1, 2)") {
+        Expr::Path { segments, args } => {
+            assert_eq!(segments.len(), 3);
+            assert_eq!(args.expect("args").len(), 2);
+        }
+        other => panic!("expected Path, got {:?}", other),
+    }
+}
+
+#[test]
+fn resolve_path_routes_by_segments() {
+    let mut i = Interpreter::new();
+    i.register_hook(Rc::new(ResolveHook)).unwrap();
+    let v = i.eval("sitter::guitar::formations").unwrap();
+    assert!(matches!(v, Value::Str(ref s) if s == "guitar/formations"));
+}
+
+#[test]
+fn path_without_hook_errors_unresolved() {
+    let mut i = Interpreter::new();
+    let e = i.eval("a::b::c").unwrap_err().to_string();
+    assert!(e.contains("unresolved path a::b::c"));
+}
+
+#[test]
+fn two_segment_stays_qualified_and_static() {
+    match parse_one("a::B") {
+        Expr::Qualified(_, _) => {}
+        other => panic!("expected Qualified, got {:?}", other),
+    }
+    match parse_one("T::m(1)") {
+        Expr::StaticCall(_, _, _) => {}
+        other => panic!("expected StaticCall, got {:?}", other),
+    }
+}
+
+#[test]
+fn call_on_path_errors_for_now() {
+    let mut i = Interpreter::new();
+    i.register_hook(Rc::new(ResolveHook)).unwrap();
+    let e = i.eval("sitter::guitar::formations(1)").unwrap_err().to_string();
+    assert!(e.contains("call-on-path"));
 }

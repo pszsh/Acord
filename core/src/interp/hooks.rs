@@ -43,6 +43,8 @@ pub trait InterpreterHook {
     fn resolve_ident(&self, _i: &Interpreter, _name: &str) -> Option<Result<Value, String>> { None }
     fn resolve_qualified(&self, _i: &Interpreter, _base: &str, _segment: &str)
         -> Option<Result<Value, String>> { None }
+    fn resolve_path(&self, _i: &Interpreter, _segments: &[&str])
+        -> Option<Result<Value, String>> { None }
 
     /// line-classification override: None defers, true = Cordial, false = Markdown.
     fn classify_line(&self, _trimmed: &str) -> Option<bool> { None }

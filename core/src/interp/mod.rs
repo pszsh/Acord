@@ -18,6 +18,7 @@ pub(crate) mod spice;
 pub(crate) mod tables;
 pub(crate) mod token;
 pub(crate) mod types;
+pub(crate) mod unparse;
 pub(crate) mod value;
 
 pub use ast::{CellRefTarget, Expr, Op, Stmt};
