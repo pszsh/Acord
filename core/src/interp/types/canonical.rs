@@ -7,6 +7,10 @@ pub(crate) fn canonical_type(t: &str) -> &str {
         "bool" | "boolean" => "bool",
         "str" | "string" | "String" => "str",
         "number" | "num" => "number",
+        "bigint" | "bignum" | "biginteger" => "bigint",
+        "rational" | "ratio" | "frac" | "fraction" => "rational",
+        "real" | "bigfloat" | "decimal" => "real",
+        "complex" | "cplx" => "complex",
         "void" | "null" | "nil" | "none" | "unit" | "()" => "void",
         "struct" | "obj" | "object" | "map" | "dict" => "struct",
         "ring" => "ring",
@@ -17,5 +21,6 @@ pub(crate) fn canonical_type(t: &str) -> &str {
 pub(crate) fn is_known_type(t: &str) -> bool {
     matches!(canonical_type(t),
         "int" | "float" | "bool" | "str" | "number"
+        | "bigint" | "rational" | "real" | "complex"
         | "array" | "struct" | "void" | "ring")
 }

@@ -1,3 +1,5 @@
+use dashu::integer::IBig;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Op {
     Add, Sub, Mul, Div, Mod, Pow,
@@ -86,6 +88,8 @@ pub enum CellRefTarget {
 #[derive(Debug, Clone)]
 pub enum Expr {
     Num(f64),
+    Complex(f64, f64),
+    BigInt(IBig),
     Spice(f64, String),
     Str(String),
     Bool(bool),

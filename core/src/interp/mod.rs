@@ -5,6 +5,7 @@ use std::rc::Rc;
 
 pub(crate) mod ast;
 pub(crate) mod builtins;
+pub(crate) mod cas;
 pub(crate) mod diagnostic;
 pub(crate) mod eval;
 pub(crate) mod formulas;
@@ -20,6 +21,7 @@ pub(crate) mod token;
 pub(crate) mod types;
 pub(crate) mod unparse;
 pub(crate) mod value;
+pub(crate) mod value_tower;
 
 pub use ast::{CellRefTarget, Expr, Op, Stmt};
 pub use builtins::seed_rng;
@@ -36,6 +38,7 @@ pub use value::{display_value_with_type, ExternHandle, Value};
 
 use hooks::HookList;
 use spice::source_enables_spice;
+use value_tower::source_enables_dashu;
 use tables::{coerce_cell_value, rows_to_value};
 
 pub(crate) const MAX_ITERATIONS: usize = 1_000_000;
@@ -69,6 +72,7 @@ pub struct Interpreter {
     pub(crate) solved_fns: HashMap<String, SolvedFnDef>,
     pub(crate) spice_enabled: bool,
     pub(crate) ring_enabled: bool,
+    pub(crate) dashu_enabled: bool,
     pub(crate) return_slot: Option<Value>,
     pub(crate) custom_builtins: HashMap<String, Rc<dyn Fn(&mut Interpreter, &[Value]) -> Result<Value, String>>>,
     pub(crate) tables: HashMap<String, Vec<Vec<String>>>,
@@ -91,6 +95,7 @@ impl Interpreter {
             solved_fns: HashMap::new(),
             spice_enabled: false,
             ring_enabled: false,
+            dashu_enabled: false,
             return_slot: None,
             custom_builtins: HashMap::new(),
             tables: HashMap::new(),
@@ -322,6 +327,9 @@ impl Interpreter {
         if !self.ring_enabled && ring::source_enables_ring(trimmed) {
             self.ring_enabled = true;
         }
+        if !self.dashu_enabled && source_enables_dashu(trimmed) {
+            self.dashu_enabled = true;
+        }
         let mut tokens = tokenize(trimmed, self.spice_enabled)?;
         let hooks_snapshot = self.hooks.hooks.clone();
         for hook in &hooks_snapshot {
@@ -373,6 +381,14 @@ impl Interpreter {
 
     pub fn ring_enabled(&self) -> bool {
         self.ring_enabled
+    }
+
+    pub fn set_dashu_enabled(&mut self, on: bool) {
+        self.dashu_enabled = on;
+    }
+
+    pub fn dashu_enabled(&self) -> bool {
+        self.dashu_enabled
     }
 
     /// installs an embedder-side builtin.

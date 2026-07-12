@@ -55,21 +55,31 @@ fn call_sort_by(interp: &mut Interpreter, args: &[Expr], depth: u32) -> Result<V
     Ok(Value::Array(out))
 }
 
-/// in-place Value array sort.
 pub(crate) fn sort_values(items: &mut Vec<Value>) -> Result<(), String> {
     let all_numeric = items.iter().all(|v| match v {
-        Value::Number(_) => true,
-        Value::Array(a) if a.len() == 2 => matches!(&a[0], Value::Number(_)),
+        Value::Number(_) | Value::Big(_) => true,
+        Value::Array(a) if a.len() == 2 => matches!(&a[0], Value::Number(_) | Value::Big(_)),
         _ => false,
     });
-    if all_numeric {
+    if !all_numeric {
+        items.sort_by(|a, b| a.display().cmp(&b.display()));
+        return Ok(());
+    }
+    if items.iter().any(|v| matches!(v, Value::Big(_))) {
+        for v in items.iter() {
+            if matches!(v, Value::Big(crate::interp::value::Num::Complex(_))) {
+                return Err("cannot sort complex numbers".into());
+            }
+        }
+        items.sort_by(|a, b| {
+            crate::interp::value_tower::compare_values(a, b).unwrap_or(std::cmp::Ordering::Equal)
+        });
+    } else {
         items.sort_by(|a, b| {
             let na = scalar_of(a);
             let nb = scalar_of(b);
             na.partial_cmp(&nb).unwrap_or(std::cmp::Ordering::Equal)
         });
-    } else {
-        items.sort_by(|a, b| a.display().cmp(&b.display()));
     }
     Ok(())
 }

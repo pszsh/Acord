@@ -1,5 +1,6 @@
-use crate::interp::ast::Expr;
+use crate::interp::ast::{Expr, Op};
 use crate::interp::value::Value;
+use crate::interp::value_tower;
 use crate::interp::Interpreter;
 
 /// aggregate builtins.
@@ -27,8 +28,72 @@ fn call_aggregate(
         return Err(format!("{}() expects 1 argument", name));
     }
     let v = interp.eval_expr(&args[0], depth)?;
+    if contains_big(&v) && matches!(name, "sum" | "avg" | "min" | "max") {
+        return aggregate_tower(name, &v);
+    }
     let nums = flatten_numbers(&v);
     aggregate(name, &nums)
+}
+
+fn contains_big(v: &Value) -> bool {
+    match v {
+        Value::Big(_) => true,
+        Value::Array(items) => items.iter().any(contains_big),
+        _ => false,
+    }
+}
+
+fn collect_numeric(v: &Value, out: &mut Vec<Value>) {
+    match v {
+        Value::Number(_) | Value::Big(_) => out.push(v.clone()),
+        Value::Array(items) => {
+            for item in items {
+                collect_numeric(item, out);
+            }
+        }
+        Value::Str(s) => {
+            if let Ok(n) = s.trim().parse::<f64>() {
+                out.push(Value::Number(n));
+            }
+        }
+        _ => {}
+    }
+}
+
+fn aggregate_tower(name: &str, v: &Value) -> Result<Value, String> {
+    let vals = {
+        let mut out = Vec::new();
+        collect_numeric(v, &mut out);
+        out
+    };
+    if vals.is_empty() {
+        return Err(format!("{}() of empty range", name));
+    }
+    match name {
+        "sum" | "avg" => {
+            let mut acc = vals[0].clone();
+            for x in &vals[1..] {
+                acc = value_tower::eval_binop_tower(Op::Add, &acc, x)?;
+            }
+            if name == "sum" {
+                Ok(acc)
+            } else {
+                let count = Value::Number(vals.len() as f64);
+                value_tower::eval_binop_tower(Op::Div, &acc, &count)
+            }
+        }
+        "min" | "max" => {
+            let op = if name == "min" { Op::Lt } else { Op::Gt };
+            let mut best = vals[0].clone();
+            for x in &vals[1..] {
+                if let Value::Bool(true) = value_tower::eval_binop_tower(op, x, &best)? {
+                    best = x.clone();
+                }
+            }
+            Ok(best)
+        }
+        _ => unreachable!(),
+    }
 }
 
 pub(crate) fn flatten_numbers(v: &Value) -> Vec<f64> {
@@ -39,6 +104,7 @@ pub(crate) fn flatten_numbers(v: &Value) -> Vec<f64> {
     fn walk(v: &Value, out: &mut Vec<f64>) {
         match v {
             Value::Number(n) => out.push(*n),
+            Value::Big(n) => out.push(n.to_f64()),
             Value::Array(items) => {
                 for item in items {
                     walk(item, out);

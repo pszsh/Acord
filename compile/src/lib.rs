@@ -5,11 +5,17 @@ use std::path::Path;
 
 use acord_core::interp::{parse_program, read_module_source, Expr, Op, Stmt};
 
-/// decomposition context threaded through every emit step.
 struct Ctx<'a> {
     hook: &'a dyn DecomposeHook,
-    /// names of user functions and solve-defs, shadowing same-named builtins.
     user_fns: HashSet<String>,
+    dashu: bool,
+}
+
+fn source_enables_dashu(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(|s| {
+        matches!(s, Stmt::Use(segs, _)
+            if segs.len() == 1 && matches!(segs[0].as_str(), "dashu" | "bignum" | "complex"))
+    })
 }
 
 /// extension point for external projects adding custom decomposition rules.
@@ -46,12 +52,10 @@ impl Dependency {
     }
 }
 
-/// result of decomposing a single cordial source.
 pub struct Decomposed {
-    /// self-contained rust source for this module.
     pub code: String,
-    /// external modules referenced by use declarations.
     pub deps: Vec<Dependency>,
+    pub needs_dashu: bool,
 }
 
 /// decomposes cordial source into standalone rust + a dependency list.
@@ -94,7 +98,7 @@ pub fn decompose_stmts(stmts: &[Stmt], hook: &dyn DecomposeHook) -> Result<Decom
     }
     out.push_str("\n// --- generated code below ---\n\n");
     emit_program(&mut out, stmts, &mut deps, hook)?;
-    Ok(Decomposed { code: out, deps })
+    Ok(Decomposed { code: out, deps, needs_dashu: source_enables_dashu(stmts) })
 }
 
 /// splits a runtime source block into (fn name, full definition) pairs.
@@ -144,7 +148,7 @@ fn emit_program(out: &mut String, stmts: &[Stmt], deps: &mut Vec<Dependency>, ho
             _ => {}
         }
     }
-    let cx = Ctx { hook, user_fns };
+    let cx = Ctx { hook, user_fns, dashu: source_enables_dashu(stmts) };
 
     for s in &uses {
         emit_stmt(out, s, 0, deps, &cx)?;
@@ -371,7 +375,7 @@ fn collect_lvalue_path(expr: &Expr, steps: &mut Vec<String>, cx: &Ctx) -> Result
 
 /// builtin names lowered to a single runtime dispatch call.
 const VALUE_BUILTINS: &[&str] = &[
-    "sin", "cos", "tan", "asin", "acos", "atan", "sqrt", "abs", "ln", "log",
+    "sin", "cos", "tan", "asin", "acos", "atan", "sqrt", "cbrt", "abs", "ln", "log",
     "atan2", "hypot", "pow", "copysign", "fmod",
     "floor", "ceil", "round", "rand", "seed",
     "sum", "avg", "min", "max", "count", "std_devp", "std_devs",
@@ -472,11 +476,25 @@ fn emit_expr(expr: &Expr, cx: &Ctx) -> Result<String, String> {
     }
     Ok(match expr {
         Expr::Num(n) => format!("V::Num({})", fmt_num(*n)),
+        Expr::Complex(_, _) => {
+            return Err(if cx.dashu {
+                "complex literals are not yet supported in AOT export".into()
+            } else {
+                "imaginary literals require `use dashu` (or `use complex`)".into()
+            });
+        }
+        Expr::BigInt(_) => {
+            return Err(if cx.dashu {
+                "big-integer literals are not yet supported in AOT export".into()
+            } else {
+                "big-integer literals require `use dashu`".into()
+            });
+        }
         Expr::Spice(n, unit) => format!("V::Spice({}, {:?}.into())", fmt_num(*n), unit),
         Expr::Bool(b) => format!("V::Bool({})", b),
         Expr::Str(s) => format!("V::Str({:?}.into())", s),
-        // builtin constant pi.
         Expr::Ident(name) if name == "pi" => "V::Num(std::f64::consts::PI)".to_string(),
+        Expr::Ident(name) if name == "e" => "V::Num(std::f64::consts::E)".to_string(),
         Expr::Ident(name) => format!("{}.clone()", ident(name)),
         Expr::UnaryOp(op, inner) => {
             let inner_s = emit_expr(inner, cx)?;
@@ -523,6 +541,12 @@ fn emit_expr(expr: &Expr, cx: &Ctx) -> Result<String, String> {
                 } else if VALUE_BUILTINS.contains(&lname.as_str()) {
                     let arg_list = emit_args(args, cx)?;
                     format!("v_builtin_call({:?}, &[{}]).unwrap_or(V::Void)", lname, arg_list.join(", "))
+                } else if matches!(lname.as_str(), "big" | "rational" | "real" | "complex") {
+                    return Err(if cx.dashu {
+                        format!("{}() is not yet supported in AOT export", name)
+                    } else {
+                        format!("{}() requires `use dashu` (or `use bignum` / `use complex`)", name)
+                    });
                 } else {
                     let arg_list = emit_args(args, cx)?;
                     format!("{}({})", ident(name), arg_list.join(", "))
@@ -981,6 +1005,7 @@ fn v_builtin_call(name: &str, a: &[V]) -> Option<V> {
         "copysign" => { let x = v_num(&v_arg(a, 0)); let y = if a.len() >= 2 { v_num(&v_arg(a, 1)) } else { 1.0 }; V::Num(x.copysign(y)) }
         "fmod" => { let x = v_num(&v_arg(a, 0)); let y = if a.len() >= 2 { v_num(&v_arg(a, 1)) } else { 1.0 }; V::Num(x % y) }
         "sqrt" => V::Num(v_num(&v_arg(a, 0)).sqrt()),
+        "cbrt" => V::Num(v_num(&v_arg(a, 0)).cbrt()),
         "abs" => V::Num(v_num(&v_arg(a, 0)).abs()),
         "ln" => V::Num(v_num(&v_arg(a, 0)).ln()),
         "log" => { let x = v_num(&v_arg(a, 0)); V::Num(if a.len() >= 2 { x.log(v_num(&v_arg(a, 1))) } else { x.log10() }) }
@@ -1037,6 +1062,24 @@ mod tests {
     fn binop() {
         let out = dec("let x = 1 + 2");
         assert!(out.contains("v_add("));
+    }
+
+    #[test]
+    fn cbrt_lowers_to_dispatch() {
+        assert!(dec("let r = cbrt(27)").contains("v_builtin_call(\"cbrt\""));
+    }
+
+    #[test]
+    fn e_constant_emits() {
+        assert!(dec("let x = e").contains("std::f64::consts::E"));
+    }
+
+    #[test]
+    fn tower_constructors_error_without_dashu() {
+        assert!(decompose("let x = big(2)").is_err());
+        assert!(decompose("let z = complex(0, 1)").is_err());
+        assert!(decompose("let r = 3 + 4i").is_err());
+        assert!(decompose("let n = 100000000000000000000").is_err());
     }
 
     #[test]

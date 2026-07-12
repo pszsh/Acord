@@ -12,6 +12,22 @@ impl Interpreter {
     pub fn eval_expr(&mut self, expr: &Expr, depth: u32) -> Result<Value, String> {
         match expr {
             Expr::Num(n) => Ok(Value::Number(*n)),
+            Expr::BigInt(i) => {
+                if !self.dashu_enabled {
+                    return Err("integer literal exceeds f64 precision — add `use dashu` for exact bignums".into());
+                }
+                Ok(Value::Big(crate::interp::value::Num::Int(i.clone())))
+            }
+            Expr::Complex(re, im) => {
+                if !self.dashu_enabled {
+                    return Err("imaginary literals need the number tower — add `use dashu` (or `use complex`)".into());
+                }
+                let re_d = crate::interp::value_tower::f64_to_dbig(*re)?;
+                let im_d = crate::interp::value_tower::f64_to_dbig(*im)?;
+                Ok(Value::Big(crate::interp::value::Num::Complex(
+                    crate::interp::value::Cplx::from_parts(re_d, im_d),
+                )))
+            }
             Expr::Spice(n, unit) => Ok(Value::Spice(*n, unit.clone())),
             Expr::Str(s) => Ok(Value::Str(s.clone())),
             Expr::Bool(b) => Ok(Value::Bool(*b)),
@@ -94,6 +110,7 @@ impl Interpreter {
                 }
                 match v {
                     Value::Number(n) => Ok(Value::Number(-n)),
+                    Value::Big(n) => Ok(Value::Big(crate::interp::value_tower::num_neg(n))),
                     _ => Err("cannot negate non-number".into()),
                 }
             }

@@ -53,6 +53,16 @@ impl Interpreter {
             }
         };
 
+        if crate::interp::value_tower::is_tower(&l) || crate::interp::value_tower::is_tower(&r) {
+            let out = crate::interp::value_tower::eval_binop_tower(*op, &l, &r)?;
+            if let (Some(u), Value::Big(_)) = (&unit_after, &out) {
+                if !u.is_empty() {
+                    return Err(format!("cannot attach unit '{}' to a {} result", u, type_name(&out)));
+                }
+            }
+            return Ok(out);
+        }
+
         let result = match (op, &l, &r) {
             (Op::Add, Value::Number(a), Value::Number(b)) => Ok(Value::Number(a + b)),
             (Op::Sub, Value::Number(a), Value::Number(b)) => Ok(Value::Number(a - b)),

@@ -1,9 +1,15 @@
+use std::str::FromStr;
+
+use dashu::integer::IBig;
+
 use super::diagnostic::{Diagnostic, Span};
 use super::spice::parse_spice_suffix;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum TokenKind {
     Number(f64),
+    Imaginary(f64),
+    BigInt(IBig),
     Spice(f64, String),
     Str(String),
     Bool(bool),
@@ -94,6 +100,9 @@ fn finalize_number(
     num_start: usize,
     byte_offsets: &[usize],
 ) {
+    let digits: String = chars[num_start..*i].iter().collect();
+    let exp_follows = *i < chars.len() && (chars[*i] == 'e' || chars[*i] == 'E');
+
     value *= try_consume_exponent(chars, i);
     let len = chars.len();
 
@@ -124,15 +133,37 @@ fn finalize_number(
             *i = run_end;
             return;
         }
+        if c == 'i' {
+            tokens.push(Token::new(
+                TokenKind::Imaginary(value),
+                Span::new(byte_offsets[num_start], byte_offsets[run_end]),
+            ));
+            *i = run_end;
+            return;
+        }
+    }
+    if !spice && !exp_follows && !digits.contains('.') && value.abs() >= 2f64.powi(53) {
+        if let Ok(int_value) = IBig::from_str(&digits) {
+            tokens.push(Token::new(
+                TokenKind::BigInt(int_value),
+                Span::new(byte_offsets[num_start], byte_offsets[*i]),
+            ));
+            push_implicit_star(tokens, chars, *i, byte_offsets);
+            return;
+        }
     }
     tokens.push(Token::new(
         TokenKind::Number(value),
         Span::new(byte_offsets[num_start], byte_offsets[*i]),
     ));
-    if *i < len {
-        let c = chars[*i];
+    push_implicit_star(tokens, chars, *i, byte_offsets);
+}
+
+fn push_implicit_star(tokens: &mut Vec<Token>, chars: &[char], i: usize, byte_offsets: &[usize]) {
+    if i < chars.len() {
+        let c = chars[i];
         if c.is_alphabetic() || c == '_' || c == '(' || c == 'µ' || c == 'μ' {
-            tokens.push(Token::new(TokenKind::Star, Span::new(byte_offsets[*i], byte_offsets[*i])));
+            tokens.push(Token::new(TokenKind::Star, Span::new(byte_offsets[i], byte_offsets[i])));
         }
     }
 }

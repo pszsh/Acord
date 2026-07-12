@@ -101,6 +101,7 @@ pub(crate) fn fn_def(name: &str, f: &FnDef) -> Result<String, String> {
 pub(crate) fn value_source(v: &Value) -> Result<String, String> {
     match v {
         Value::Number(n) => fmt_num(*n),
+        Value::Big(n) => Ok(n.display()),
         Value::Bool(b) => Ok(b.to_string()),
         Value::Str(s) => Ok(escape_str(s)),
         Value::Array(items) => {
@@ -150,10 +151,34 @@ impl Interpreter {
             .ok_or_else(|| format!("undefined solved function '{}'", name))?;
         let fdef = self.fns.get(&def.source_fn)
             .ok_or_else(|| format!("solve source function '{}' is no longer defined", def.source_fn))?;
-        let target_var = fdef.params.get(def.solve_param_idx)
+        let solve_var = fdef.params.get(def.solve_param_idx)
             .map(|(p, _)| p.clone())
             .ok_or_else(|| format!("solve parameter index out of range for '{}'", def.source_fn))?;
-        Ok(format!("let {} = solve!({}, {})", name, target_var, def.source_fn))
+
+        let single_body = match fdef.body.as_slice() {
+            [Stmt::Return(e)] | [Stmt::ExprStmt(e)] => Some(e),
+            _ => None,
+        };
+        if let Some(body) = single_body {
+            let result_sym = if def.new_params.first().map(|s| s.as_str()) == Some("target") {
+                def.source_fn.clone()
+            } else {
+                def.new_params.first().cloned().unwrap_or_else(|| def.source_fn.clone())
+            };
+            if let Ok(rearranged) = crate::interp::cas::solve_expr(body, &solve_var, &result_sym) {
+                let mut params = vec![(result_sym, None)];
+                for p in def.new_params.iter().skip(1) {
+                    params.push((p.clone(), None));
+                }
+                let solved = FnDef {
+                    params,
+                    return_type: fdef.return_type.clone(),
+                    body: vec![Stmt::Return(rearranged)],
+                };
+                return Ok(guarded(fn_def(name, &solved)?));
+            }
+        }
+        Ok(format!("let {} = solve!({}, {})", name, solve_var, def.source_fn))
     }
 }
 
@@ -193,6 +218,14 @@ fn emit(e: &Expr, min_prec: u8) -> Result<String, String> {
 fn emit_inner(e: &Expr) -> Result<String, String> {
     match e {
         Expr::Num(n) => fmt_num(*n),
+        Expr::Complex(re, im) => {
+            if *re == 0.0 {
+                Ok(format!("{}i", fmt_num(*im)?))
+            } else {
+                Ok(format!("({} + {}i)", fmt_num(*re)?, fmt_num(*im)?))
+            }
+        }
+        Expr::BigInt(i) => Ok(i.to_string()),
         Expr::Spice(n, unit) => spice_literal(*n, unit),
         Expr::Str(s) => Ok(escape_str(s)),
         Expr::Bool(b) => Ok(b.to_string()),

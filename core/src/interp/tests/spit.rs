@@ -71,14 +71,20 @@ use super::helpers::*;
     }
 
     #[test]
-    fn spit_solved_fn_falls_back_to_solve_source() {
+    fn spit_solved_fn_shows_rearranged_source() {
         let mut i = Interpreter::new();
         i.exec("fn ohms_pow(I, V) { return I * V }").unwrap();
         i.exec("let ohms_volt = solve!(V, ohms_pow)").unwrap();
-        assert_eq!(
-            i.eval("spit(ohms_volt)").unwrap().display(),
-            "let ohms_volt = solve!(V, ohms_pow)"
-        );
+        let expected = "fn ohms_volt(ohms_pow, I) {\n    return ohms_pow / I\n}";
+        assert_eq!(i.eval("spit(ohms_volt)").unwrap().display(), expected);
+    }
+
+    #[test]
+    fn spit_solved_fn_falls_back_when_unsolvable() {
+        let mut i = Interpreter::new();
+        i.exec("fn f(x) { return x + sin(x) }").unwrap();
+        i.exec("let g = solve!(x, f)").unwrap();
+        assert_eq!(i.eval("spit(g)").unwrap().display(), "let g = solve!(x, f)");
     }
 
     #[test]

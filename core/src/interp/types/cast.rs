@@ -1,12 +1,25 @@
-use crate::interp::value::{format_number, type_name, values_equal, Value};
+use std::str::FromStr;
+
+use dashu::float::DBig;
+use dashu::integer::IBig;
+use dashu::rational::RBig;
+
+use crate::interp::value::{format_number, type_name, values_equal, Cplx, Num, Value};
+use crate::interp::value_tower::f64_to_dbig;
 
 use super::canonical::{canonical_type, is_known_type};
 
 pub(crate) fn value_is_kind(v: &Value, kind: &str) -> bool {
     match (canonical_type(kind), v) {
         ("int", Value::Number(n)) => *n == n.trunc() && n.is_finite(),
+        ("int", Value::Big(Num::Int(_))) => true,
         ("float", Value::Number(_)) => true,
         ("number", Value::Number(_)) => true,
+        ("number", Value::Big(_)) => true,
+        ("bigint", Value::Big(Num::Int(_))) => true,
+        ("rational", Value::Big(Num::Ratio(_))) => true,
+        ("real", Value::Big(Num::Real(_))) => true,
+        ("complex", Value::Big(Num::Complex(_))) => true,
         ("bool", Value::Bool(_)) => true,
         ("str", Value::Str(_)) => true,
         ("array", Value::Array(_)) => true,
@@ -58,6 +71,22 @@ pub(crate) fn try_cast(v: &Value, target: &str) -> Option<Value> {
             .map(Value::Number),
         ("float", Value::Str(s)) => s.parse::<f64>().ok().map(Value::Number),
         ("str", Value::Array(_)) => Some(Value::Str(v.display())),
+
+        ("bigint", Value::Number(n)) if *n == n.trunc() && n.is_finite() => {
+            IBig::try_from(*n).ok().map(|i| Value::Big(Num::Int(i)))
+        }
+        ("bigint", Value::Str(s)) => {
+            IBig::from_str(s.trim()).ok().map(|i| Value::Big(Num::Int(i)))
+        }
+        ("rational", Value::Number(n)) => {
+            RBig::simplest_from_f64(*n).map(|r| Value::Big(Num::Ratio(r)))
+        }
+        ("real", Value::Number(n)) => f64_to_dbig(*n).ok().map(|d| Value::Big(Num::Real(d))),
+        ("complex", Value::Number(n)) => f64_to_dbig(*n)
+            .ok()
+            .map(|d| Value::Big(Num::Complex(Cplx::from_parts(d, DBig::ZERO)))),
+        ("float", Value::Big(n)) => Some(Value::Number(n.to_f64())),
+        ("str", Value::Big(n)) => Some(Value::Str(n.display())),
 
         _ => None,
     }

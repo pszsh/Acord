@@ -1,0 +1,199 @@
+use crate::interp::*;
+
+    fn tower_interp() -> Interpreter {
+        let mut interp = Interpreter::new();
+        interp.set_dashu_enabled(true);
+        interp
+    }
+
+    #[test]
+    fn f64_fast_path_unchanged() {
+        let mut i = tower_interp();
+        assert_eq!(i.eval("2 + 3").unwrap().display(), "5");
+        assert_eq!(i.eval("10 / 4").unwrap().display(), "2.5");
+    }
+
+    #[test]
+    fn complex_i_squared_is_minus_one() {
+        let mut i = tower_interp();
+        assert_eq!(
+            i.eval("complex(0, 1) * complex(0, 1) == -1").unwrap().display(),
+            "true"
+        );
+    }
+
+    #[test]
+    fn bignum_power_is_exact() {
+        let mut i = tower_interp();
+        assert_eq!(
+            i.eval("big(2) ^ 64").unwrap().display(),
+            "18446744073709551616"
+        );
+    }
+
+    #[test]
+    fn rational_addition_is_exact() {
+        let mut i = tower_interp();
+        assert_eq!(i.eval("rational(1, 3) + rational(1, 6)").unwrap().display(), "1/2");
+    }
+
+    #[test]
+    fn f64_promotes_on_mix() {
+        let mut i = tower_interp();
+        assert_eq!(i.eval("3 + big(1)").unwrap().display(), "4");
+    }
+
+    #[test]
+    fn cross_rung_equality() {
+        let mut i = tower_interp();
+        assert_eq!(i.eval("big(5) == 5").unwrap().display(), "true");
+        assert_eq!(i.eval("rational(1, 2) == 0.5").unwrap().display(), "true");
+    }
+
+    #[test]
+    fn complex_cannot_be_ordered() {
+        let mut i = tower_interp();
+        assert!(i.eval("complex(1, 2) < complex(3, 4)").is_err());
+    }
+
+    #[test]
+    fn sum_does_not_drop_bignums() {
+        let mut i = tower_interp();
+        assert_eq!(i.eval("sum([big(1), big(2), big(3)])").unwrap().display(), "6");
+    }
+
+    #[test]
+    fn sum_of_bignums_stays_exact() {
+        let mut i = tower_interp();
+        assert_eq!(
+            i.eval("sum([big(10) ^ 18, big(1)])").unwrap().display(),
+            "1000000000000000001"
+        );
+        assert_eq!(i.eval("avg([big(1), big(2)])").unwrap().display(), "3/2");
+        assert_eq!(i.eval("max([big(5), big(3), big(9)])").unwrap().display(), "9");
+    }
+
+    #[test]
+    fn sort_bignums_orders_numerically() {
+        let mut i = tower_interp();
+        assert_eq!(i.eval("sort([big(9), big(100), big(2)])").unwrap().display(), "[2, 9, 100]");
+        assert_eq!(i.eval("sort([big(100), 9, big(2)])").unwrap().display(), "[2, 9, 100]");
+    }
+
+    #[test]
+    fn tower_transcendentals() {
+        let mut i = tower_interp();
+        assert_eq!(i.eval("pow(big(2), 10)").unwrap().display(), "1024");
+        assert_eq!(i.eval("(ln(big(-1))) is complex").unwrap().display(), "true");
+        assert_eq!(i.eval("sin(real(0))").unwrap().display(), "0");
+        assert_eq!(i.eval("cos(real(0))").unwrap().display(), "1");
+        assert_eq!(i.eval("(sin(real(1))) is real").unwrap().display(), "true");
+        assert_eq!(i.eval("(log(big(1000), 10)) is real").unwrap().display(), "true");
+    }
+
+    #[test]
+    fn tower_abs_floor_ceil_round() {
+        let mut i = tower_interp();
+        assert_eq!(i.eval("abs(big(-5))").unwrap().display(), "5");
+        assert_eq!(i.eval("abs(rational(-1, 2))").unwrap().display(), "1/2");
+        assert_eq!(i.eval("floor(rational(7, 2))").unwrap().display(), "3");
+        assert_eq!(i.eval("ceil(rational(7, 2))").unwrap().display(), "4");
+        assert_eq!(i.eval("round(rational(7, 3))").unwrap().display(), "2");
+        assert_eq!(i.eval("floor(real(3.7))").unwrap().display(), "3");
+    }
+
+    #[test]
+    fn imaginary_literal_builds_complex() {
+        let mut i = tower_interp();
+        assert_eq!(i.eval("3 + 4i == complex(3, 4)").unwrap().display(), "true");
+        assert_eq!(i.eval("4i * 4i == -16").unwrap().display(), "true");
+    }
+
+    #[test]
+    fn oversized_int_literal_is_exact() {
+        let mut i = tower_interp();
+        assert_eq!(
+            i.eval("100000000000000000000 + 1").unwrap().display(),
+            "100000000000000000001"
+        );
+    }
+
+    #[test]
+    fn small_int_literal_stays_f64() {
+        let mut i = tower_interp();
+        assert_eq!(i.eval("2 + 3").unwrap().display(), "5");
+        assert_eq!(i.eval("(2 + 3) is float").unwrap().display(), "true");
+    }
+
+    #[test]
+    fn is_checks_follow_the_rungs() {
+        let mut i = tower_interp();
+        assert_eq!(i.eval("big(5) is bigint").unwrap().display(), "true");
+        assert_eq!(i.eval("big(5) is int").unwrap().display(), "true");
+        assert_eq!(i.eval("big(5) is number").unwrap().display(), "true");
+        assert_eq!(i.eval("5 is bigint").unwrap().display(), "false");
+        assert_eq!(i.eval("rational(1, 2) is rational").unwrap().display(), "true");
+        assert_eq!(i.eval("rational(1, 2) is number").unwrap().display(), "true");
+        assert_eq!(i.eval("real(3.5) is real").unwrap().display(), "true");
+        assert_eq!(i.eval("complex(1, 2) is complex").unwrap().display(), "true");
+        assert_eq!(i.eval("complex(1, 2) is number").unwrap().display(), "true");
+        assert_eq!(i.eval("5 is complex").unwrap().display(), "false");
+    }
+
+    #[test]
+    fn exact_rational_roots() {
+        let mut i = tower_interp();
+        assert_eq!(i.eval("real(8) ^ (1 / 3) == 2").unwrap().display(), "true");
+        assert_eq!(i.eval("real(8) ^ (2 / 3) == 4").unwrap().display(), "true");
+        assert_eq!(i.eval("big(4) ^ (3 / 2) == 8").unwrap().display(), "true");
+        assert_eq!(i.eval("(big(2) ^ 0.5) is real").unwrap().display(), "true");
+    }
+
+    #[test]
+    fn sqrt_of_negatives_is_complex() {
+        let mut i = tower_interp();
+        assert_eq!(i.eval("sqrt(-16) == complex(0, 4)").unwrap().display(), "true");
+        assert_eq!(i.eval("sqrt(real(-16)) == complex(0, 4)").unwrap().display(), "true");
+        assert_eq!(i.eval("sqrt(complex(0, 2)) == complex(1, 1)").unwrap().display(), "true");
+        assert_eq!(i.eval("sqrt(big(16)) == 4").unwrap().display(), "true");
+        assert_eq!(i.eval("(real(-16) ^ 0.5) is complex").unwrap().display(), "true");
+    }
+
+    #[test]
+    fn annotations_coerce_into_the_tower() {
+        let mut i = tower_interp();
+        assert_eq!(i.exec("let z: complex = 3\nz is complex").unwrap().unwrap().display(), "true");
+        assert_eq!(i.exec("let n: bigint = 5\nn is bigint").unwrap().unwrap().display(), "true");
+        assert_eq!(i.exec("let r: real = 0.5\nr is real").unwrap().unwrap().display(), "true");
+    }
+
+    #[test]
+    fn f64_works_without_dashu() {
+        let mut i = Interpreter::new();
+        assert_eq!(i.eval("2 + 3").unwrap().display(), "5");
+        assert_eq!(i.eval("sqrt(16)").unwrap().display(), "4");
+        assert!(i.eval("sqrt(-16)").unwrap().display().contains("NaN"));
+    }
+
+    #[test]
+    fn tower_requires_use_dashu() {
+        let mut i = Interpreter::new();
+        assert!(i.eval("big(2)").is_err());
+        assert!(i.eval("complex(0, 1)").is_err());
+        assert!(i.eval("rational(1, 2)").is_err());
+        assert!(i.eval("3 + 4i").is_err());
+    }
+
+    #[test]
+    fn use_dashu_directive_enables_tower() {
+        let mut i = Interpreter::new();
+        i.exec("use dashu").unwrap();
+        assert_eq!(i.exec("big(2) ^ 10").unwrap().unwrap().display(), "1024");
+
+        let mut j = Interpreter::new();
+        j.exec("use complex").unwrap();
+        assert_eq!(
+            j.exec("complex(0, 1) * complex(0, 1) == -1").unwrap().unwrap().display(),
+            "true"
+        );
+    }

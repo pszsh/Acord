@@ -8,6 +8,7 @@ pub(crate) mod math;
 pub(crate) mod random;
 pub(crate) mod sort;
 pub(crate) mod spit;
+pub(crate) mod tower;
 
 pub use random::seed_rng;
 
@@ -24,6 +25,7 @@ pub(crate) fn dispatch(
     depth: u32,
 ) -> Option<Result<Value, String>> {
     if let Some(r) = spit::try_call(interp, name, args, depth) { return Some(r); }
+    if let Some(r) = tower::try_call(interp, name, args, depth) { return Some(r); }
     if let Some(r) = math::try_call(interp, name, args, depth) { return Some(r); }
     if let Some(r) = random::try_call(interp, name, args, depth) { return Some(r); }
     if let Some(r) = agg::try_call(interp, name, args, depth) { return Some(r); }

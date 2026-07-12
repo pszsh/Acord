@@ -233,6 +233,8 @@ impl Parser {
     fn parse_atom(&mut self) -> Result<Expr, Diagnostic> {
         match self.peek().clone() {
             TokenKind::Number(n) => { self.advance(); Ok(Expr::Num(n)) }
+            TokenKind::Imaginary(im) => { self.advance(); Ok(Expr::Complex(0.0, im)) }
+            TokenKind::BigInt(i) => { self.advance(); Ok(Expr::BigInt(i)) }
             TokenKind::Spice(n, unit) => {
                 self.advance();
                 Ok(Expr::Spice(n, unit))
