@@ -1,10 +1,9 @@
 use std::str::FromStr;
 
-use dashu::float::DBig;
 use dashu::integer::IBig;
 use dashu::rational::RBig;
 
-use crate::interp::value::{format_number, type_name, values_equal, Cplx, Num, Value};
+use crate::interp::value::{format_number, type_name, values_equal, Num, Value};
 use crate::interp::value_tower::f64_to_dbig;
 
 use super::canonical::{canonical_type, is_known_type};
@@ -19,7 +18,7 @@ pub(crate) fn value_is_kind(v: &Value, kind: &str) -> bool {
         ("bigint", Value::Big(Num::Int(_))) => true,
         ("rational", Value::Big(Num::Ratio(_))) => true,
         ("real", Value::Big(Num::Real(_))) => true,
-        ("complex", Value::Big(Num::Complex(_))) => true,
+        ("complex", Value::Big(Num::Complex(_, _))) => true,
         ("bool", Value::Bool(_)) => true,
         ("str", Value::Str(_)) => true,
         ("array", Value::Array(_)) => true,
@@ -82,9 +81,13 @@ pub(crate) fn try_cast(v: &Value, target: &str) -> Option<Value> {
             RBig::simplest_from_f64(*n).map(|r| Value::Big(Num::Ratio(r)))
         }
         ("real", Value::Number(n)) => f64_to_dbig(*n).ok().map(|d| Value::Big(Num::Real(d))),
-        ("complex", Value::Number(n)) => f64_to_dbig(*n)
-            .ok()
-            .map(|d| Value::Big(Num::Complex(Cplx::from_parts(d, DBig::ZERO)))),
+        ("complex", Value::Number(n)) => {
+            crate::interp::value_tower::make_complex(Value::Number(*n), Value::Number(0.0)).ok()
+        }
+        ("complex", Value::Array(items)) => {
+            let zeros = Value::Array(vec![Value::Number(0.0); items.len()]);
+            crate::interp::value_tower::make_complex(v.clone(), zeros).ok()
+        }
         ("float", Value::Big(n)) => Some(Value::Number(n.to_f64())),
         ("str", Value::Big(n)) => Some(Value::Str(n.display())),
 
@@ -116,6 +119,10 @@ pub(crate) fn coerce_to(val: &Value, target: &str) -> Result<Value, String> {
     };
 
     if matches!(canon, "array" | "struct" | "ring" | "void") {
+        return Ok(t1);
+    }
+
+    if canon == "complex" && matches!(val, Value::Array(_)) {
         return Ok(t1);
     }
 

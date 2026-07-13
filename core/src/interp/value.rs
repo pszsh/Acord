@@ -18,7 +18,7 @@ pub enum Num {
     Int(IBig),
     Ratio(RBig),
     Real(DBig),
-    Complex(Cplx),
+    Complex(Box<Value>, Box<Value>),
 }
 
 #[derive(Clone, Debug)]
@@ -106,7 +106,7 @@ impl Num {
             Num::Int(i) => i.to_f64().value(),
             Num::Ratio(r) => r.to_f64().value(),
             Num::Real(f) => f.to_f64().value(),
-            Num::Complex(c) => c.re().to_f64().value(),
+            Num::Complex(re, _) => scalar_of(re),
         }
     }
 
@@ -115,7 +115,7 @@ impl Num {
             Num::Int(i) => i == &IBig::ZERO,
             Num::Ratio(r) => r == &RBig::ZERO,
             Num::Real(f) => f == &DBig::ZERO,
-            Num::Complex(c) => c.is_zero(),
+            Num::Complex(re, im) => super::value_tower::complex_is_zero(re, im),
         }
     }
 
@@ -124,7 +124,7 @@ impl Num {
             Num::Int(_) => "bigint",
             Num::Ratio(_) => "rational",
             Num::Real(_) => "real",
-            Num::Complex(_) => "complex",
+            Num::Complex(_, _) => "complex",
         }
     }
 
@@ -133,7 +133,7 @@ impl Num {
             Num::Int(i) => i.to_string(),
             Num::Ratio(r) => r.to_string(),
             Num::Real(f) => f.to_string(),
-            Num::Complex(c) => c.to_string(),
+            Num::Complex(re, im) => super::value_tower::complex_display(re, im),
         }
     }
 }

@@ -67,7 +67,7 @@ pub(crate) fn sort_values(items: &mut Vec<Value>) -> Result<(), String> {
     }
     if items.iter().any(|v| matches!(v, Value::Big(_))) {
         for v in items.iter() {
-            if matches!(v, Value::Big(crate::interp::value::Num::Complex(_))) {
+            if matches!(v, Value::Big(crate::interp::value::Num::Complex(_, _))) {
                 return Err("cannot sort complex numbers".into());
             }
         }

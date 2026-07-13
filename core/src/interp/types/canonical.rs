@@ -7,7 +7,7 @@ pub(crate) fn canonical_type(t: &str) -> &str {
         "bool" | "boolean" => "bool",
         "str" | "string" | "String" => "str",
         "number" | "num" => "number",
-        "bigint" | "bignum" | "biginteger" => "bigint",
+        "bigint" | "bignum" | "biginteger" | "big" => "bigint",
         "rational" | "ratio" | "frac" | "fraction" => "rational",
         "real" | "bigfloat" | "decimal" => "real",
         "complex" | "cplx" => "complex",

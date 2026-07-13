@@ -232,16 +232,18 @@ pub struct Anchor {
     pub after_line: usize,
 }
 
-/// inline eval result text or error message
 #[derive(Debug, Clone)]
 pub struct InlineResult {
     pub anchor: Anchor,
     pub text: String,
     pub is_error: bool,
+    pub is_warning: bool,
 }
 
 impl InlineResult {
-    pub fn element_height(&self, line_h: f32) -> f32 { line_h }
+    pub fn element_height(&self, line_h: f32) -> f32 {
+        line_h * self.text.lines().count().max(1) as f32
+    }
 }
 
 #[derive(Debug, Clone)]

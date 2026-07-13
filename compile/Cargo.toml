@@ -8,3 +8,4 @@ crate-type = ["rlib"]
 
 [dependencies]
 acord-core = { path = "../core" }
+libloading = "0.8"

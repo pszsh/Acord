@@ -62,6 +62,11 @@ pub struct EditorState {
     pub context_menu: Option<ContextMenuState>,
 
     pub eval_results: Vec<InlineResult>,
+    pub(super) cargo_output: HashMap<String, String>,
+    pub(super) crate_warning_shown: bool,
+    pub(super) compiled_jit: Option<std::rc::Rc<acord_compile::CompiledJit>>,
+    pub(super) compile_job: Option<super::eval::CompileJob>,
+    pub(super) compiled_source_key: Option<u64>,
     pub diagnostics: Vec<LineDiagnostic>,
     pub computed_tables: Vec<ComputedTable>,
     pub computed_trees: Vec<ComputedTree>,
@@ -155,6 +160,11 @@ impl EditorState {
             context_menu: None,
             pending_scroll: 0.0,
             eval_results: Vec::new(),
+            cargo_output: HashMap::new(),
+            crate_warning_shown: false,
+            compiled_jit: None,
+            compile_job: None,
+            compiled_source_key: None,
             diagnostics: Vec::new(),
             computed_tables: Vec::new(),
             computed_trees: Vec::new(),
@@ -267,6 +277,7 @@ impl EditorState {
     /// returns true while an eval debounce is pending
     pub fn has_pending_eval(&self) -> bool {
         self.eval_dirty
+            || self.compile_job.is_some()
             || self.inline_press.as_ref().is_some_and(|s| !s.fired_long_press)
             || self.layout.iter().any(|id| {
                 self.registry.get(id)

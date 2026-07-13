@@ -3,7 +3,9 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use acord_core::interp::{parse_program, read_module_source, Expr, Op, Stmt};
+use std::cell::RefCell;
+
+use acord_core::interp::{parse_program, read_module_source, CompiledDispatch, Expr, Op, Stmt};
 
 struct Ctx<'a> {
     hook: &'a dyn DecomposeHook,
@@ -56,6 +58,22 @@ pub struct Decomposed {
     pub code: String,
     pub deps: Vec<Dependency>,
     pub needs_dashu: bool,
+    pub crate_deps: Vec<String>,
+}
+
+fn external_crates(stmts: &[Stmt]) -> Vec<String> {
+    let mut out = Vec::new();
+    for s in stmts {
+        if let Stmt::Use(segs, _) = s {
+            if segs.first().map(|s| s.as_str()) == Some("crate") && segs.len() >= 2 {
+                let name = segs[1].clone();
+                if !out.contains(&name) {
+                    out.push(name);
+                }
+            }
+        }
+    }
+    out
 }
 
 /// decomposes cordial source into standalone rust + a dependency list.
@@ -69,7 +87,6 @@ pub fn decompose_with(source: &str, hook: &dyn DecomposeHook) -> Result<Decompos
     decompose_stmts(&stmts, hook)
 }
 
-/// decomposes a module resolved on disk, applying registry file discovery.
 pub fn decompose_module(path: &Path, hook: &dyn DecomposeHook) -> Result<Decomposed, String> {
     let source = read_module_source(path)
         .map_err(|e| format!("reading module '{}': {}", path.display(), e))?;
@@ -77,13 +94,106 @@ pub fn decompose_module(path: &Path, hook: &dyn DecomposeHook) -> Result<Decompo
     decompose_stmts(&stmts, hook)
 }
 
+pub fn decompose_library(source: &str) -> Result<Decomposed, String> {
+    let stmts = parse_program(source).map_err(|e| e.to_string())?;
+    let mut d = decompose_stmts(&stmts, &NoHook)?;
+    d.code.push_str(&emit_library_shim(&stmts));
+    Ok(d)
+}
+
+pub struct CompiledLibrary {
+    lib: libloading::Library,
+}
+
+impl CompiledLibrary {
+    pub unsafe fn load(path: &Path) -> Result<Self, String> {
+        let lib = unsafe { libloading::Library::new(path) }.map_err(|e| e.to_string())?;
+        Ok(Self { lib })
+    }
+
+    pub fn call_num(&self, name: &str, args: &[f64]) -> Option<f64> {
+        type CallNum = unsafe extern "C" fn(*const u8, usize, *const f64, usize, *mut f64) -> i32;
+        let sym: libloading::Symbol<CallNum> = unsafe { self.lib.get(b"acord_call_num").ok()? };
+        let mut out = 0.0f64;
+        let ok = unsafe { sym(name.as_ptr(), name.len(), args.as_ptr(), args.len(), &mut out) };
+        if ok == 1 { Some(out) } else { None }
+    }
+}
+
+pub struct CompiledJit {
+    lib: CompiledLibrary,
+    compiled: HashMap<String, u64>,
+    current: RefCell<HashMap<String, u64>>,
+}
+
+impl CompiledJit {
+    pub fn new(lib: CompiledLibrary, compiled: HashMap<String, u64>) -> Self {
+        let current = RefCell::new(compiled.clone());
+        CompiledJit { lib, compiled, current }
+    }
+
+    pub fn set_current(&self, current: HashMap<String, u64>) {
+        *self.current.borrow_mut() = current;
+    }
+}
+
+impl CompiledDispatch for CompiledJit {
+    fn call_num(&self, name: &str, args: &[f64]) -> Option<f64> {
+        let baked = self.compiled.get(name)?;
+        if self.current.borrow().get(name) != Some(baked) {
+            return None;
+        }
+        self.lib.call_num(name, args)
+    }
+}
+
+fn emit_library_shim(stmts: &[Stmt]) -> String {
+    let mut fns: Vec<(&str, usize)> = Vec::new();
+    for s in stmts {
+        match s {
+            Stmt::FnDef { name, params, .. } => fns.push((name, params.len())),
+            Stmt::SolveDef { name, params, .. } => fns.push((name, params.len())),
+            _ => {}
+        }
+    }
+    let mut out = String::from("\n// --- library dispatch ---\n");
+    out.push_str("pub fn __acord_dispatch(name: &str, args: &[V]) -> V {\n    match name {\n");
+    for (name, arity) in &fns {
+        let call_args: String = (0..*arity)
+            .map(|i| format!("args.get({}).cloned().unwrap_or(V::Void)", i))
+            .collect::<Vec<_>>()
+            .join(", ");
+        out.push_str(&format!("        {:?} => {}({}),\n", name, ident(name), call_args));
+    }
+    out.push_str("        _ => V::Void,\n    }\n}\n");
+    out.push_str("#[no_mangle]\npub extern \"C\" fn acord_call_num(name_ptr: *const u8, name_len: usize, args_ptr: *const f64, args_len: usize, out: *mut f64) -> i32 {\n");
+    out.push_str("    let name = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(name_ptr, name_len)) };\n");
+    out.push_str("    let args: Vec<V> = if args_len == 0 { Vec::new() } else { unsafe { std::slice::from_raw_parts(args_ptr, args_len) }.iter().map(|n| V::Num(*n)).collect() };\n");
+    out.push_str("    match __acord_dispatch(name, &args) {\n");
+    out.push_str("        V::Num(n) => { unsafe { *out = n; } 1 }\n");
+    out.push_str("        _ => 0,\n");
+    out.push_str("    }\n}\n");
+    out
+}
+
 /// decomposes a pre-parsed statement list.
 pub fn decompose_stmts(stmts: &[Stmt], hook: &dyn DecomposeHook) -> Result<Decomposed, String> {
+    let dashu = source_enables_dashu(stmts);
     let mut deps = Vec::new();
     let mut out = String::new();
-    out.push_str(PRELUDE_HEADER);
+    if dashu {
+        out.push_str(&dashu_header());
+        out.push_str(DASHU_TOWER);
+    } else {
+        out.push_str(PRELUDE_HEADER);
+    }
 
-    let overrides: HashMap<&str, String> = hook.prelude_overrides().into_iter().collect();
+    let mut overrides: HashMap<&str, String> = hook.prelude_overrides().into_iter().collect();
+    if dashu {
+        for (name, body) in dashu_overrides() {
+            overrides.entry(name).or_insert(body);
+        }
+    }
     for (name, body) in split_runtime_fns(PRELUDE_FNS) {
         match overrides.get(name.as_str()) {
             Some(custom) => { out.push_str(custom); out.push('\n'); }
@@ -98,7 +208,12 @@ pub fn decompose_stmts(stmts: &[Stmt], hook: &dyn DecomposeHook) -> Result<Decom
     }
     out.push_str("\n// --- generated code below ---\n\n");
     emit_program(&mut out, stmts, &mut deps, hook)?;
-    Ok(Decomposed { code: out, deps, needs_dashu: source_enables_dashu(stmts) })
+    Ok(Decomposed {
+        code: out,
+        deps,
+        needs_dashu: source_enables_dashu(stmts),
+        crate_deps: external_crates(stmts),
+    })
 }
 
 /// splits a runtime source block into (fn name, full definition) pairs.
@@ -305,8 +420,16 @@ fn emit_stmt(out: &mut String, stmt: &Stmt, depth: usize, deps: &mut Vec<Depende
         }
         Stmt::Use(segments, wildcard) => {
             let Some(root) = segments.first() else { return Ok(()); };
-            // skips spice and ring directives, leaving no module import.
             if is_builtin_use(root) { return Ok(()); }
+            if root == "crate" && segments.len() >= 2 {
+                let path: Vec<String> = segments.iter().skip(1).map(|s| ident(s)).collect();
+                if *wildcard {
+                    indent(out, depth, &format!("use {}::*;", path.join("::")));
+                } else {
+                    indent(out, depth, &format!("use {};", path.join("::")));
+                }
+                return Ok(());
+            }
             deps.push(Dependency { segments: segments.clone(), wildcard: *wildcard });
             let mod_ident = root.replace('-', "_");
             indent(out, depth, &format!("mod {};", mod_ident));
@@ -476,19 +599,19 @@ fn emit_expr(expr: &Expr, cx: &Ctx) -> Result<String, String> {
     }
     Ok(match expr {
         Expr::Num(n) => format!("V::Num({})", fmt_num(*n)),
-        Expr::Complex(_, _) => {
-            return Err(if cx.dashu {
-                "complex literals are not yet supported in AOT export".into()
+        Expr::ComplexPair(l, r) => {
+            if cx.dashu {
+                format!("make_complex_v({}, {})", emit_expr(l, cx)?, emit_expr(r, cx)?)
             } else {
-                "imaginary literals require `use dashu` (or `use complex`)".into()
-            });
+                return Err("`;` builds a complex number — add `use dashu` (or `use complex`)".into());
+            }
         }
-        Expr::BigInt(_) => {
-            return Err(if cx.dashu {
-                "big-integer literals are not yet supported in AOT export".into()
+        Expr::BigInt(i) => {
+            if cx.dashu {
+                format!("V::Big(Num::Int(IBig::from_str({:?}).unwrap()))", i.to_string())
             } else {
-                "big-integer literals require `use dashu`".into()
-            });
+                return Err("big-integer literals require `use dashu`".into());
+            }
         }
         Expr::Spice(n, unit) => format!("V::Spice({}, {:?}.into())", fmt_num(*n), unit),
         Expr::Bool(b) => format!("V::Bool({})", b),
@@ -542,11 +665,27 @@ fn emit_expr(expr: &Expr, cx: &Ctx) -> Result<String, String> {
                     let arg_list = emit_args(args, cx)?;
                     format!("v_builtin_call({:?}, &[{}]).unwrap_or(V::Void)", lname, arg_list.join(", "))
                 } else if matches!(lname.as_str(), "big" | "rational" | "real" | "complex") {
-                    return Err(if cx.dashu {
-                        format!("{}() is not yet supported in AOT export", name)
-                    } else {
-                        format!("{}() requires `use dashu` (or `use bignum` / `use complex`)", name)
-                    });
+                    if !cx.dashu {
+                        return Err(format!(
+                            "{}() requires `use dashu` (or `use bignum` / `use complex`)",
+                            name
+                        ));
+                    }
+                    match lname.as_str() {
+                        "big" if args.len() == 1 => format!("v_big(&{})", emit_expr(&args[0], cx)?),
+                        "real" if args.len() == 1 => format!("v_real(&{})", emit_expr(&args[0], cx)?),
+                        "rational" if args.len() == 2 => format!(
+                            "v_rational(&{}, &{})",
+                            emit_expr(&args[0], cx)?,
+                            emit_expr(&args[1], cx)?
+                        ),
+                        "complex" if args.len() == 2 => format!(
+                            "make_complex_v({}, {})",
+                            emit_expr(&args[0], cx)?,
+                            emit_expr(&args[1], cx)?
+                        ),
+                        _ => return Err(format!("{}() called with the wrong number of arguments", name)),
+                    }
                 } else {
                     let arg_list = emit_args(args, cx)?;
                     format!("{}({})", ident(name), arg_list.join(", "))
@@ -644,7 +783,7 @@ fn emit_args(args: &[Expr], cx: &Ctx) -> Result<Vec<String>, String> {
 
 /// recognizes spice and ring as language directives rather than resolvable modules.
 fn is_builtin_use(root: &str) -> bool {
-    root == "spice" || root == "ring"
+    matches!(root, "spice" | "ring" | "dashu" | "bignum" | "complex")
 }
 
 fn indent(out: &mut String, depth: usize, line: &str) {
@@ -1034,6 +1173,104 @@ fn v_builtin_call(name: &str, a: &[V]) -> Option<V> {
 }
 "#;
 
+const DASHU_TOWER: &str = r#"
+use dashu::integer::{IBig, UBig};
+use dashu::rational::RBig;
+use dashu::float::DBig;
+use dashu::complex::CBig;
+use dashu::float::round::mode::HalfAway;
+use std::str::FromStr;
+
+type Cplx = CBig<HalfAway, 10>;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Num { Int(IBig), Ratio(RBig), Real(DBig), Complex(Box<V>, Box<V>) }
+
+fn num_prec() -> usize { 128 }
+fn num_display(n: &Num) -> String { match n { Num::Int(i) => i.to_string(), Num::Ratio(r) => r.to_string(), Num::Real(f) => f.to_string(), Num::Complex(re, im) => complex_display(re, im) } }
+fn num_to_f64(n: &Num) -> f64 { match n { Num::Int(i) => i.to_f64().value(), Num::Ratio(r) => r.to_f64().value(), Num::Real(f) => f.to_f64().value(), Num::Complex(re, _) => value_to_dbig(re).to_f64().value() } }
+fn num_is_zero(n: &Num) -> bool { match n { Num::Int(i) => i == &IBig::ZERO, Num::Ratio(r) => r == &RBig::ZERO, Num::Real(f) => f == &DBig::ZERO, Num::Complex(re, im) => v_is_zero_val(re) && v_is_zero_val(im) } }
+fn num_rank(n: &Num) -> u8 { match n { Num::Int(_) => 1, Num::Ratio(_) => 2, Num::Real(_) => 3, Num::Complex(_, _) => 4 } }
+fn v_to_num(v: &V) -> Num { match v { V::Big(n) => n.clone(), V::Num(n) => if n.fract() == 0.0 && n.is_finite() { Num::Int(IBig::try_from(*n).unwrap_or(IBig::ZERO)) } else { Num::Ratio(RBig::simplest_from_f64(*n).unwrap_or(RBig::ZERO)) }, _ => Num::Int(IBig::ZERO) } }
+fn ratio_to_real(r: &RBig) -> DBig { r.to_float::<dashu::float::round::mode::HalfAway, 10>(num_prec()).value() }
+fn num_lift(n: Num, target: u8) -> Num { if num_rank(&n) >= target { return n; } match n { Num::Int(i) => if target == 2 { Num::Ratio(RBig::from(i)) } else { Num::Real(DBig::from(i).with_precision(num_prec()).value()) }, Num::Ratio(r) => Num::Real(ratio_to_real(&r)), other => other } }
+fn num_promote(a: Num, b: Num) -> (Num, Num) { let t = num_rank(&a).max(num_rank(&b)); (num_lift(a, t), num_lift(b, t)) }
+fn num_add(a: Num, b: Num) -> Num { match num_promote(a, b) { (Num::Int(a), Num::Int(b)) => Num::Int(a + b), (Num::Ratio(a), Num::Ratio(b)) => Num::Ratio(a + b), (Num::Real(a), Num::Real(b)) => Num::Real(a + b), _ => Num::Int(IBig::ZERO) } }
+fn num_sub(a: Num, b: Num) -> Num { match num_promote(a, b) { (Num::Int(a), Num::Int(b)) => Num::Int(a - b), (Num::Ratio(a), Num::Ratio(b)) => Num::Ratio(a - b), (Num::Real(a), Num::Real(b)) => Num::Real(a - b), _ => Num::Int(IBig::ZERO) } }
+fn num_mul(a: Num, b: Num) -> Num { match num_promote(a, b) { (Num::Int(a), Num::Int(b)) => Num::Int(a * b), (Num::Ratio(a), Num::Ratio(b)) => Num::Ratio(a * b), (Num::Real(a), Num::Real(b)) => Num::Real(a * b), _ => Num::Int(IBig::ZERO) } }
+fn num_div(a: Num, b: Num) -> Num { match num_promote(a, b) { (Num::Int(a), Num::Int(b)) => Num::Ratio(RBig::from(a) / RBig::from(b)), (Num::Ratio(a), Num::Ratio(b)) => Num::Ratio(a / b), (Num::Real(a), Num::Real(b)) => Num::Real(a.with_precision(num_prec()).value() / b.with_precision(num_prec()).value()), _ => Num::Int(IBig::ZERO) } }
+fn num_neg(n: Num) -> Num { match n { Num::Int(a) => Num::Int(-a), Num::Ratio(a) => Num::Ratio(-a), Num::Real(a) => Num::Real(-a), Num::Complex(re, im) => Num::Complex(Box::new(v_neg(&re)), Box::new(v_neg(&im))) } }
+fn num_as_i32(n: &Num) -> Option<i32> { match n { Num::Int(i) => i32::try_from(i).ok(), Num::Ratio(r) => if r.denominator() == &UBig::ONE { i32::try_from(r.numerator()).ok() } else { None }, _ => None } }
+fn num_ipow(base: Num, e: i32) -> Num { if e == 0 { return Num::Int(IBig::ONE); } let neg = e < 0; let mut k = e.unsigned_abs(); let mut acc = Num::Int(IBig::ONE); let mut b = base; while k > 0 { if k & 1 == 1 { acc = num_mul(acc, b.clone()); } k >>= 1; if k > 0 { b = num_mul(b.clone(), b); } } if neg { num_div(Num::Int(IBig::ONE), acc) } else { acc } }
+fn num_pow(base: Num, exp: Num) -> Num { if matches!(base, Num::Complex(_, _)) || matches!(exp, Num::Complex(_, _)) { let b = num_to_cbig(&base); return match num_as_i32(&exp) { Some(e) => cbig_to_num(&b.powi(IBig::from(e))), None => cbig_to_num(&b.powf(&num_to_cbig(&exp))) }; } if let Some(e) = num_as_i32(&exp) { return num_ipow(base, e); } if num_is_negative(&base) { return cbig_to_num(&Cplx::from(num_to_dbig(&base)).powf(&Cplx::from(num_to_dbig(&exp)))); } let base_real = num_to_dbig(&base); if let Num::Ratio(r) = &exp { if let Ok(q) = usize::try_from(r.denominator().clone()) { if (2..=64).contains(&q) { let root = base_real.nth_root(q); return Num::Real(root.powi(r.numerator().clone())); } } } Num::Real(base_real.powf(&num_to_dbig(&exp))) }
+fn num_cmp(a: Num, b: Num) -> std::cmp::Ordering { match num_promote(a, b) { (Num::Int(a), Num::Int(b)) => a.cmp(&b), (Num::Ratio(a), Num::Ratio(b)) => a.cmp(&b), (Num::Real(a), Num::Real(b)) => a.partial_cmp(&b).unwrap_or(std::cmp::Ordering::Equal), _ => std::cmp::Ordering::Equal } }
+fn v_big(v: &V) -> V { match v { V::Num(n) if n.fract() == 0.0 && n.is_finite() => V::Big(Num::Int(IBig::try_from(*n).unwrap_or(IBig::ZERO))), V::Str(s) => V::Big(Num::Int(IBig::from_str(s.trim()).unwrap_or(IBig::ZERO))), V::Big(Num::Int(i)) => V::Big(Num::Int(i.clone())), _ => V::Void } }
+fn v_rational(a: &V, b: &V) -> V { let n = match v_big(a) { V::Big(Num::Int(i)) => i, _ => IBig::ZERO }; let d = match v_big(b) { V::Big(Num::Int(i)) => i, _ => IBig::ONE }; if d == IBig::ZERO { return V::Void; } V::Big(Num::Ratio(RBig::from(n) / RBig::from(d))) }
+fn v_real(v: &V) -> V { match v { V::Num(n) => V::Big(Num::Real(DBig::from_str(&n.to_string()).map(|d| d.with_precision(num_prec()).value()).unwrap_or(DBig::ZERO))), V::Big(Num::Int(i)) => V::Big(Num::Real(DBig::from(i.clone()).with_precision(num_prec()).value())), V::Big(Num::Real(f)) => V::Big(Num::Real(f.clone())), _ => V::Void } }
+fn v_is_tower(a: &V) -> bool { matches!(a, V::Big(_)) }
+fn value_to_dbig(v: &V) -> DBig { match v { V::Num(n) => DBig::from_str(&n.to_string()).map(|d| d.with_precision(num_prec()).value()).unwrap_or(DBig::ZERO), V::Big(Num::Int(i)) => DBig::from(i.clone()).with_precision(num_prec()).value(), V::Big(Num::Ratio(r)) => ratio_to_real(r), V::Big(Num::Real(f)) => f.clone(), _ => DBig::ZERO } }
+fn v_is_zero_val(v: &V) -> bool { match v { V::Num(n) => *n == 0.0, V::Big(n) => num_is_zero(n), V::Array(items) => items.iter().all(v_is_zero_val), _ => false } }
+fn make_complex_v(re: V, im: V) -> V { V::Big(Num::Complex(Box::new(re), Box::new(im))) }
+fn is_complex_v(v: &V) -> bool { matches!(v, V::Big(Num::Complex(_, _))) }
+fn complex_parts(v: &V) -> (V, V) { match v { V::Big(Num::Complex(re, im)) => ((**re).clone(), (**im).clone()), other => (other.clone(), V::Num(0.0)) } }
+fn part_binop(op: &str, a: &V, b: &V) -> V { match (a, b) { (V::Array(xs), V::Array(ys)) => V::Array(xs.iter().zip(ys.iter()).map(|(x, y)| part_binop(op, x, y)).collect()), (V::Array(xs), s) => V::Array(xs.iter().map(|x| part_binop(op, x, s)).collect()), (s, V::Array(ys)) => V::Array(ys.iter().map(|y| part_binop(op, s, y)).collect()), (V::Num(x), V::Num(y)) => V::Num(match op { "add" => x + y, "sub" => x - y, "mul" => x * y, "div" => x / y, _ => 0.0 }), _ => V::Big(match op { "add" => num_add(v_to_num(a), v_to_num(b)), "sub" => num_sub(v_to_num(a), v_to_num(b)), "mul" => num_mul(v_to_num(a), v_to_num(b)), "div" => num_div(v_to_num(a), v_to_num(b)), _ => Num::Int(IBig::ZERO) }) } }
+fn part_eq(a: &V, b: &V) -> bool { matches!(v_eq(a, b), V::Bool(true)) }
+fn complex_binop(op: &str, l: &V, r: &V) -> V { let (a, b) = complex_parts(l); let (c, d) = complex_parts(r); match op { "add" => make_complex_v(part_binop("add", &a, &c), part_binop("add", &b, &d)), "sub" => make_complex_v(part_binop("sub", &a, &c), part_binop("sub", &b, &d)), "mul" => { let ac = part_binop("mul", &a, &c); let bd = part_binop("mul", &b, &d); let ad = part_binop("mul", &a, &d); let bc = part_binop("mul", &b, &c); make_complex_v(part_binop("sub", &ac, &bd), part_binop("add", &ad, &bc)) }, "div" => { let denom = part_binop("add", &part_binop("mul", &c, &c), &part_binop("mul", &d, &d)); let re_num = part_binop("add", &part_binop("mul", &a, &c), &part_binop("mul", &b, &d)); let im_num = part_binop("sub", &part_binop("mul", &b, &c), &part_binop("mul", &a, &d)); make_complex_v(part_binop("div", &re_num, &denom), part_binop("div", &im_num, &denom)) }, "eq" => V::Bool(part_eq(&a, &c) && part_eq(&b, &d)), "ne" => V::Bool(!(part_eq(&a, &c) && part_eq(&b, &d))), "pow" => V::Big(num_pow(v_to_num(l), v_to_num(r))), _ => V::Void } }
+fn pair_to_cbig(re: &V, im: &V) -> Cplx { Cplx::from_parts(value_to_dbig(re), value_to_dbig(im)) }
+fn cbig_to_num(c: &Cplx) -> Num { let (re, im) = c.clone().into_parts(); Num::Complex(Box::new(V::Big(Num::Real(re))), Box::new(V::Big(Num::Real(im)))) }
+fn num_to_cbig(n: &Num) -> Cplx { match n { Num::Complex(re, im) => pair_to_cbig(re, im), other => Cplx::from(num_to_dbig(other)) } }
+fn num_to_dbig(n: &Num) -> DBig { match n { Num::Int(i) => DBig::from(i.clone()).with_precision(num_prec()).value(), Num::Ratio(r) => ratio_to_real(r), Num::Real(f) => f.clone(), Num::Complex(re, _) => value_to_dbig(re) } }
+fn num_is_negative(n: &Num) -> bool { match n { Num::Int(i) => i < &IBig::ZERO, Num::Ratio(r) => r < &RBig::ZERO, Num::Real(f) => f < &DBig::ZERO, Num::Complex(_, _) => false } }
+fn complex_transcend(re: &V, im: &V, f: impl Fn(&Cplx) -> Cplx) -> Num { if let (V::Array(rs), V::Array(is)) = (re, im) { let mut out_re = Vec::with_capacity(rs.len()); let mut out_im = Vec::with_capacity(rs.len()); for (r, i) in rs.iter().zip(is.iter()) { let (cr, ci) = f(&pair_to_cbig(r, i)).into_parts(); out_re.push(V::Big(Num::Real(cr))); out_im.push(V::Big(Num::Real(ci))); } Num::Complex(Box::new(V::Array(out_re)), Box::new(V::Array(out_im))) } else { cbig_to_num(&f(&pair_to_cbig(re, im))) } }
+fn scalar_complex_display(re: &V, im: &V) -> String { Cplx::from_parts(value_to_dbig(re), value_to_dbig(im)).to_string() }
+fn complex_display(re: &V, im: &V) -> String { if let (V::Array(rs), V::Array(is)) = (re, im) { let parts: Vec<String> = rs.iter().zip(is.iter()).map(|(r, i)| scalar_complex_display(r, i)).collect(); format!("[{}]", parts.join(", ")) } else { scalar_complex_display(re, im) } }
+fn num_sqrt(n: &Num) -> Num { match n { Num::Complex(re, im) => complex_transcend(re, im, |c| c.sqrt()), real if num_is_negative(real) => cbig_to_num(&Cplx::from(num_to_dbig(real)).sqrt()), real => Num::Real(num_to_dbig(real).sqrt()) } }
+fn num_cbrt(n: &Num) -> Num { match n { Num::Complex(re, im) => { let third = Cplx::from(ratio_to_real(&(RBig::from(IBig::ONE) / RBig::from(IBig::from(3))))); complex_transcend(re, im, |c| c.powf(&third)) }, real => Num::Real(num_to_dbig(real).nth_root(3)) } }
+fn num_ln(n: &Num) -> Num { match n { Num::Complex(re, im) => complex_transcend(re, im, |c| c.ln()), real => { let d = num_to_dbig(real); if d < DBig::ZERO { cbig_to_num(&Cplx::from(d).ln()) } else { Num::Real(d.ln()) } } } }
+fn num_trig(name: &str, n: &Num) -> Num { if let Num::Complex(re, im) = n { return match name { "sin" => complex_transcend(re, im, |c| c.sin()), "cos" => complex_transcend(re, im, |c| c.cos()), "tan" => complex_transcend(re, im, |c| c.tan()), "asin" => complex_transcend(re, im, |c| c.asin()), "acos" => complex_transcend(re, im, |c| c.acos()), "atan" => complex_transcend(re, im, |c| c.atan()), _ => Num::Int(IBig::ZERO) }; } let d = num_to_dbig(n); if matches!(name, "asin" | "acos") && (d > DBig::ONE || d < -DBig::ONE) { let c = Cplx::from(d); return cbig_to_num(&if name == "asin" { c.asin() } else { c.acos() }); } Num::Real(match name { "sin" => d.sin(), "cos" => d.cos(), "tan" => d.tan(), "asin" => d.asin(), "acos" => d.acos(), "atan" => d.atan(), _ => d }) }
+fn num_abs(n: &Num) -> Num { match n { Num::Int(i) => Num::Int(if i < &IBig::ZERO { -i.clone() } else { i.clone() }), Num::Ratio(r) => Num::Ratio(if r < &RBig::ZERO { -r.clone() } else { r.clone() }), Num::Real(f) => Num::Real(if f < &DBig::ZERO { -f.clone() } else { f.clone() }), Num::Complex(re, im) => { let r = value_to_dbig(re); let i = value_to_dbig(im); Num::Real((r.clone() * r + i.clone() * i).sqrt()) } } }
+fn num_floor(n: &Num) -> Num { match n { Num::Int(i) => Num::Int(i.clone()), Num::Ratio(r) => Num::Int(r.floor()), Num::Real(f) => Num::Real(f.floor()), Num::Complex(re, _) => num_floor(&v_to_num(re)) } }
+fn num_ceil(n: &Num) -> Num { match n { Num::Int(i) => Num::Int(i.clone()), Num::Ratio(r) => Num::Int(r.ceil()), Num::Real(f) => Num::Real(f.ceil()), Num::Complex(re, _) => num_ceil(&v_to_num(re)) } }
+fn num_round(n: &Num) -> Num { match n { Num::Int(i) => Num::Int(i.clone()), Num::Ratio(r) => Num::Int(r.round()), Num::Real(f) => Num::Real(f.round()), Num::Complex(re, _) => num_round(&v_to_num(re)) } }
+fn v_tower_math(name: &str, a: &[V]) -> Option<V> { let x = a.get(0)?; if !matches!(x, V::Big(_)) { return None; } let n = v_to_num(x); let r = match name { "sqrt" => num_sqrt(&n), "cbrt" => num_cbrt(&n), "abs" => num_abs(&n), "ln" => { if num_is_zero(&n) { return None; } num_ln(&n) }, "sin" | "cos" | "tan" | "asin" | "acos" | "atan" => num_trig(name, &n), "floor" | "ceil" | "round" => { if a.len() >= 2 { return None; } match name { "floor" => num_floor(&n), "ceil" => num_ceil(&n), _ => num_round(&n) } }, _ => return None }; Some(V::Big(r)) }
+"#;
+
+fn dashu_header() -> String {
+    PRELUDE_HEADER
+        .replace("    Num(f64),\n", "    Num(f64),\n    Big(Num),\n")
+        .replace(
+            "            V::Num(n) => write!(f, \"{}\", n),\n",
+            "            V::Num(n) => write!(f, \"{}\", n),\n            V::Big(n) => write!(f, \"{}\", num_display(n)),\n",
+        )
+}
+
+fn dashu_overrides() -> Vec<(&'static str, String)> {
+    let mut ov: Vec<(&'static str, String)> = vec![
+        ("v_num", r#"fn v_num(v: &V) -> f64 { match v { V::Num(n) => *n, V::Big(n) => num_to_f64(n), V::Spice(n, _) => *n, V::Bool(b) => if *b { 1.0 } else { 0.0 }, _ => 0.0 } }"#.into()),
+        ("v_neg", r#"fn v_neg(a: &V) -> V { if let Some(r) = v_unop_overload("neg", a) { return r; } if let V::Big(n) = a { return V::Big(num_neg(n.clone())); } V::Num(-v_num(a)) }"#.into()),
+        ("v_add", r#"fn v_add(a: &V, b: &V) -> V { if let Some(r) = v_binop_overload("add", a, b) { return r; } if is_complex_v(a) || is_complex_v(b) { return complex_binop("add", a, b); } match (a, b) { (V::Str(s1), V::Str(s2)) => V::Str(format!("{}{}", s1, s2)), (V::Str(s), o) => V::Str(format!("{}{}", s, o)), (o, V::Str(s)) => V::Str(format!("{}{}", o, s)), (V::Array(a1), V::Array(a2)) => V::Array([a1.as_slice(), a2.as_slice()].concat()), (V::Array(a1), o) => { let mut v = a1.clone(); v.push(o.clone()); V::Array(v) }, (o, V::Array(a2)) => { let mut v = vec![o.clone()]; v.extend(a2.iter().cloned()); V::Array(v) }, _ if v_is_tower(a) || v_is_tower(b) => V::Big(num_add(v_to_num(a), v_to_num(b))), _ => v_spice_arith("add", a, b) } }"#.into()),
+        ("v_sub", r#"fn v_sub(a: &V, b: &V) -> V { if let Some(r) = v_binop_overload("sub", a, b) { return r; } if is_complex_v(a) || is_complex_v(b) { return complex_binop("sub", a, b); } if v_is_tower(a) || v_is_tower(b) { return V::Big(num_sub(v_to_num(a), v_to_num(b))); } v_spice_arith("sub", a, b) }"#.into()),
+        ("v_mul", r#"fn v_mul(a: &V, b: &V) -> V { if let Some(r) = v_binop_overload("mul", a, b) { return r; } if is_complex_v(a) || is_complex_v(b) { return complex_binop("mul", a, b); } if v_is_tower(a) || v_is_tower(b) { return V::Big(num_mul(v_to_num(a), v_to_num(b))); } v_spice_arith("mul", a, b) }"#.into()),
+        ("v_div", r#"fn v_div(a: &V, b: &V) -> V { if let Some(r) = v_binop_overload("div", a, b) { return r; } if is_complex_v(a) || is_complex_v(b) { return complex_binop("div", a, b); } if v_is_tower(a) || v_is_tower(b) { return V::Big(num_div(v_to_num(a), v_to_num(b))); } v_spice_arith("div", a, b) }"#.into()),
+        ("v_pow", r#"fn v_pow(a: &V, b: &V) -> V { if let Some(r) = v_binop_overload("pow", a, b) { return r; } if v_is_tower(a) || v_is_tower(b) { return V::Big(num_pow(v_to_num(a), v_to_num(b))); } v_spice_arith("pow", a, b) }"#.into()),
+        ("v_eq", r#"fn v_eq(a: &V, b: &V) -> V { if let Some(r) = v_binop_overload("eq", a, b) { return r; } if is_complex_v(a) || is_complex_v(b) { return complex_binop("eq", a, b); } if v_is_tower(a) || v_is_tower(b) { return V::Bool(num_cmp(v_to_num(a), v_to_num(b)) == std::cmp::Ordering::Equal); } if v_is_spice(a) || v_is_spice(b) { return V::Bool(v_num(a) == v_num(b)); } V::Bool(a == b) }"#.into()),
+        ("v_neq", r#"fn v_neq(a: &V, b: &V) -> V { if let Some(r) = v_binop_overload("ne", a, b) { return r; } if is_complex_v(a) || is_complex_v(b) { return complex_binop("ne", a, b); } if v_is_tower(a) || v_is_tower(b) { return V::Bool(num_cmp(v_to_num(a), v_to_num(b)) != std::cmp::Ordering::Equal); } if v_is_spice(a) || v_is_spice(b) { return V::Bool(v_num(a) != v_num(b)); } V::Bool(a != b) }"#.into()),
+        ("v_lt", r#"fn v_lt(a: &V, b: &V) -> V { if let Some(r) = v_binop_overload("lt", a, b) { return r; } if is_complex_v(a) || is_complex_v(b) { return V::Void; } if v_is_tower(a) || v_is_tower(b) { return V::Bool(num_cmp(v_to_num(a), v_to_num(b)) == std::cmp::Ordering::Less); } V::Bool(v_num(a) < v_num(b)) }"#.into()),
+        ("v_gt", r#"fn v_gt(a: &V, b: &V) -> V { if let Some(r) = v_binop_overload("gt", a, b) { return r; } if is_complex_v(a) || is_complex_v(b) { return V::Void; } if v_is_tower(a) || v_is_tower(b) { return V::Bool(num_cmp(v_to_num(a), v_to_num(b)) == std::cmp::Ordering::Greater); } V::Bool(v_num(a) > v_num(b)) }"#.into()),
+        ("v_lte", r#"fn v_lte(a: &V, b: &V) -> V { if let Some(r) = v_binop_overload("le", a, b) { return r; } if is_complex_v(a) || is_complex_v(b) { return V::Void; } if v_is_tower(a) || v_is_tower(b) { return V::Bool(num_cmp(v_to_num(a), v_to_num(b)) != std::cmp::Ordering::Greater); } V::Bool(v_num(a) <= v_num(b)) }"#.into()),
+        ("v_gte", r#"fn v_gte(a: &V, b: &V) -> V { if let Some(r) = v_binop_overload("ge", a, b) { return r; } if is_complex_v(a) || is_complex_v(b) { return V::Void; } if v_is_tower(a) || v_is_tower(b) { return V::Bool(num_cmp(v_to_num(a), v_to_num(b)) != std::cmp::Ordering::Less); } V::Bool(v_num(a) >= v_num(b)) }"#.into()),
+    ];
+    if let Some((_, body)) = split_runtime_fns(PRELUDE_FNS).into_iter().find(|(n, _)| n == "v_builtin_call") {
+        let wrapped = body.replacen(
+            "fn v_builtin_call(name: &str, a: &[V]) -> Option<V> {",
+            "fn v_builtin_call(name: &str, a: &[V]) -> Option<V> {\n    if let Some(__t) = v_tower_math(name, a) { return Some(__t); }",
+            1,
+        );
+        ov.push(("v_builtin_call", wrapped));
+    }
+    ov
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1075,10 +1312,228 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "compiles a temp cargo crate against dashu; run with --ignored"]
+    fn dashu_tower_compiles_and_runs() {
+        let src = "use dashu\n\
+fn big_pow() {\n    return big(2) ^ 100\n}\n\
+fn exact() {\n    return rational(1, 3) + rational(1, 6)\n}\n\
+fn cmp() {\n    return big(5) == 5\n}\n\
+fn root2() {\n    return sqrt(big(2))\n}\n\
+fn cmul() {\n    return (big(1);big(2)) * (big(3);big(4))\n}";
+        let d = decompose(src).expect("decompose failed");
+        assert!(d.needs_dashu);
+        let mut code = d.code;
+        code.push_str(
+            "\nfn main() {\n    println!(\"{}\", big_pow());\n    println!(\"{}\", exact());\n    println!(\"{}\", cmp());\n    println!(\"{}\", root2());\n    println!(\"{}\", cmul());\n}\n",
+        );
+
+        let dir = std::env::temp_dir().join(format!("acord-dashu-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"adashu\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n[dependencies]\ndashu = { version = \"0.5\", features = [\"num-order\"] }\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("src/main.rs"), &code).unwrap();
+
+        let run = std::process::Command::new("cargo")
+            .arg("run")
+            .arg("--quiet")
+            .current_dir(&dir)
+            .output();
+        let run = match run {
+            Ok(o) => o,
+            Err(_) => { std::fs::remove_dir_all(&dir).ok(); return; }
+        };
+        if !run.status.success() {
+            let err = String::from_utf8_lossy(&run.stderr).to_string();
+            std::fs::remove_dir_all(&dir).ok();
+            panic!("generated dashu crate failed to build/run:\n{}", err);
+        }
+        let out = String::from_utf8_lossy(&run.stdout).to_string();
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(out.contains("1267650600228229401496703205376"), "big(2)^100: {}", out);
+        assert!(out.contains("1/2"), "1/3+1/6: {}", out);
+        assert!(out.contains("true"), "big(5)==5: {}", out);
+        assert!(out.contains("1.41421"), "sqrt(big(2)): {}", out);
+        assert!(out.contains("-5") && out.contains("10"), "(1;2)*(3;4): {}", out);
+    }
+
+    #[test]
+    fn external_crate_via_use_crate() {
+        let d = decompose("use crate::serde\nlet x = 1").unwrap();
+        assert_eq!(d.crate_deps, vec!["serde".to_string()]);
+        assert!(d.code.contains("use serde;"), "{}", d.code);
+        assert!(!d.code.contains("mod crate"), "{}", d.code);
+    }
+
+    #[test]
+    fn library_emits_dispatch_shim() {
+        let out = decompose_library("fn dbl(x) {\n    return x * 2\n}").unwrap().code;
+        assert!(out.contains("pub fn __acord_dispatch(name: &str, args: &[V]) -> V"), "{}", out);
+        assert!(out.contains("\"dbl\" => dbl("), "{}", out);
+        assert!(out.contains("pub extern \"C\" fn acord_call_num"), "{}", out);
+    }
+
+    #[test]
+    #[ignore = "compiles a temp crate; run with --ignored"]
+    fn library_compiles_and_dispatches() {
+        let src = "fn dbl(x) {\n    return x * 2\n}\nfn add(a, b) {\n    return a + b\n}\nfn pair(x) {\n    return [x, x]\n}";
+        let d = decompose_library(src).expect("decompose failed");
+        let mut code = d.code;
+        code.push_str(
+            "\nfn main() {\n    let mut o = 0.0f64;\n    let ok1 = acord_call_num(\"dbl\".as_ptr(), 3, [21.0f64].as_ptr(), 1, &mut o);\n    println!(\"dbl {} {}\", ok1, o);\n    let ok2 = acord_call_num(\"pair\".as_ptr(), 4, [5.0f64].as_ptr(), 1, &mut o);\n    println!(\"pair {}\", ok2);\n    println!(\"add {}\", v_num(&__acord_dispatch(\"add\", &[V::Num(2.0), V::Num(40.0)])));\n}\n",
+        );
+
+        let dir = std::env::temp_dir().join(format!("acord-lib-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"alib\"\nversion = \"0.0.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("src/main.rs"), &code).unwrap();
+
+        let run = std::process::Command::new("cargo")
+            .arg("run")
+            .arg("--quiet")
+            .current_dir(&dir)
+            .output();
+        let run = match run {
+            Ok(o) => o,
+            Err(_) => { std::fs::remove_dir_all(&dir).ok(); return; }
+        };
+        if !run.status.success() {
+            let err = String::from_utf8_lossy(&run.stderr).to_string();
+            std::fs::remove_dir_all(&dir).ok();
+            panic!("generated library failed to build/run:\n{}", err);
+        }
+        let out = String::from_utf8_lossy(&run.stdout).to_string();
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(out.contains("dbl 1 42"), "numeric dispatch: {}", out);
+        assert!(out.contains("pair 0"), "non-numeric result must report 0: {}", out);
+        assert!(out.contains("add 42"), "by-name dispatch: {}", out);
+    }
+
+    #[test]
+    #[ignore = "builds and dlopens a cdylib; run with --ignored"]
+    fn compiled_library_loads_and_calls() {
+        let src = "fn dbl(x) {\n    return x * 2\n}\nfn pair(x) {\n    return [x, x]\n}";
+        let d = decompose_library(src).expect("decompose failed");
+
+        let dir = std::env::temp_dir().join(format!("acord-cdylib-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"acdl\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("src").join("lib.rs"), &d.code).unwrap();
+
+        let build = std::process::Command::new("cargo")
+            .arg("build")
+            .arg("--quiet")
+            .current_dir(&dir)
+            .output();
+        let build = match build {
+            Ok(o) => o,
+            Err(_) => { std::fs::remove_dir_all(&dir).ok(); return; }
+        };
+        if !build.status.success() {
+            let err = String::from_utf8_lossy(&build.stderr).to_string();
+            std::fs::remove_dir_all(&dir).ok();
+            panic!("cdylib build failed:\n{}", err);
+        }
+
+        let debug = dir.join("target").join("debug");
+        let lib_path = std::fs::read_dir(&debug)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .find(|p| {
+                p.extension()
+                    .and_then(|x| x.to_str())
+                    .map(|x| matches!(x, "dylib" | "so" | "dll"))
+                    .unwrap_or(false)
+            })
+            .expect("no dynamic library produced");
+
+        let lib = unsafe { CompiledLibrary::load(&lib_path) }.expect("load");
+        assert_eq!(lib.call_num("dbl", &[21.0]), Some(42.0));
+        assert_eq!(lib.call_num("pair", &[5.0]), None);
+        assert_eq!(lib.call_num("nonexistent", &[1.0]), None);
+        drop(lib);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    #[ignore = "builds and dlopens a cdylib; run with --ignored"]
+    fn compiled_jit_declines_stale_functions() {
+        use acord_core::interp::definition_fingerprints;
+
+        let src = "fn sq(x) {\n    return x * x\n}";
+        let d = decompose_library(src).expect("decompose failed");
+        let baked = definition_fingerprints(&parse_program(src).unwrap());
+
+        let dir = std::env::temp_dir().join(format!("acord-jit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"ajit\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("src").join("lib.rs"), &d.code).unwrap();
+
+        let build = std::process::Command::new("cargo")
+            .arg("build")
+            .arg("--quiet")
+            .current_dir(&dir)
+            .output();
+        let build = match build {
+            Ok(o) => o,
+            Err(_) => { std::fs::remove_dir_all(&dir).ok(); return; }
+        };
+        if !build.status.success() {
+            let err = String::from_utf8_lossy(&build.stderr).to_string();
+            std::fs::remove_dir_all(&dir).ok();
+            panic!("cdylib build failed:\n{}", err);
+        }
+
+        let lib_path = std::fs::read_dir(dir.join("target").join("debug"))
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .find(|p| {
+                p.extension()
+                    .and_then(|x| x.to_str())
+                    .map(|x| matches!(x, "dylib" | "so" | "dll"))
+                    .unwrap_or(false)
+            })
+            .expect("no dynamic library produced");
+
+        let lib = unsafe { CompiledLibrary::load(&lib_path) }.expect("load");
+        let jit = CompiledJit::new(lib, baked.clone());
+
+        assert_eq!(jit.call_num("sq", &[5.0]), Some(25.0));
+
+        let edited = definition_fingerprints(&parse_program("fn sq(x) {\n    return x * x * x\n}").unwrap());
+        jit.set_current(edited);
+        assert_eq!(jit.call_num("sq", &[5.0]), None);
+
+        jit.set_current(baked);
+        assert_eq!(jit.call_num("sq", &[5.0]), Some(25.0));
+
+        drop(jit);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn tower_constructors_error_without_dashu() {
         assert!(decompose("let x = big(2)").is_err());
         assert!(decompose("let z = complex(0, 1)").is_err());
-        assert!(decompose("let r = 3 + 4i").is_err());
+        assert!(decompose("let r = 3;4").is_err());
         assert!(decompose("let n = 100000000000000000000").is_err());
     }
 

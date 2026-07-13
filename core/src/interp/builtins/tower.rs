@@ -5,7 +5,7 @@ use dashu::integer::IBig;
 use dashu::rational::RBig;
 
 use crate::interp::ast::Expr;
-use crate::interp::value::{type_name, Cplx, Num, Value};
+use crate::interp::value::{type_name, Num, Value};
 use crate::interp::Interpreter;
 
 pub(crate) fn try_call(
@@ -89,7 +89,7 @@ fn call_complex(interp: &mut Interpreter, args: &[Expr], depth: u32) -> Result<V
     if args.len() != 2 {
         return Err("complex() expects 2 arguments (real, imaginary)".into());
     }
-    let re = as_dbig(interp.eval_expr(&args[0], depth)?, "complex")?;
-    let im = as_dbig(interp.eval_expr(&args[1], depth)?, "complex")?;
-    Ok(Value::Big(Num::Complex(Cplx::from_parts(re, im))))
+    let re = interp.eval_expr(&args[0], depth)?;
+    let im = interp.eval_expr(&args[1], depth)?;
+    crate::interp::value_tower::make_complex(re, im)
 }

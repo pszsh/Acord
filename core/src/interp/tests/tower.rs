@@ -103,10 +103,45 @@ use crate::interp::*;
     }
 
     #[test]
-    fn imaginary_literal_builds_complex() {
+    fn complex_is_a_lazy_pair() {
         let mut i = tower_interp();
-        assert_eq!(i.eval("3 + 4i == complex(3, 4)").unwrap().display(), "true");
-        assert_eq!(i.eval("4i * 4i == -16").unwrap().display(), "true");
+        assert_eq!(i.eval("(1;2) * (3;4)").unwrap().display(), "-5+10i");
+        assert_eq!(i.eval("(2;3) ^ 2").unwrap().display(), "-5+12i");
+        assert_eq!(i.eval("big(2);big(3)").unwrap().display(), "2+3i");
+        assert_eq!(i.eval("(1;2) / (1;0)").unwrap().display(), "1+2i");
+    }
+
+    #[test]
+    fn complex_arrays_are_two_arrays() {
+        let mut i = tower_interp();
+        assert_eq!(i.eval("[9,7,6];[5,4,3]").unwrap().display(), "[9+5i, 7+4i, 6+3i]");
+        assert_eq!(
+            i.eval("([1,2];[3,4]) + ([5,6];[7,8])").unwrap().display(),
+            "[6+10i, 8+12i]"
+        );
+        assert_eq!(i.eval("sqrt([9,16];[0,0])").unwrap().display(), "[3, 4]");
+        assert_eq!(i.eval("([9,7,6];[5,4,3]).re").unwrap().display(), "[9, 7, 6]");
+        assert_eq!(i.eval("([9,7,6];[5,4,3]).im").unwrap().display(), "[5, 4, 3]");
+        assert_eq!(i.eval("([9,7,6];[5,4,3])[0]").unwrap().display(), "9+5i");
+        assert_eq!(i.eval("(3;4).re").unwrap().display(), "3");
+        assert_eq!(i.eval("(3;4).im").unwrap().display(), "4");
+    }
+
+    #[test]
+    fn complex_annotation_binds_i() {
+        let mut i = tower_interp();
+        assert_eq!(i.exec("let z: complex = 3 + 4i\nz").unwrap().unwrap().display(), "3+4i");
+        assert!(i.exec("let w = 3 + 4i\nw").is_err());
+        assert_eq!(i.exec("let n: big = 5\nn is bigint").unwrap().unwrap().display(), "true");
+        assert_eq!(i.exec("let c: complex = [1, 2, 3]\nc.im").unwrap().unwrap().display(), "[0, 0, 0]");
+    }
+
+    #[test]
+    fn complex_pair_builds_complex() {
+        let mut i = tower_interp();
+        assert_eq!(i.eval("3;4 == complex(3, 4)").unwrap().display(), "true");
+        assert_eq!(i.eval("(0;4) * (0;4) == -16").unwrap().display(), "true");
+        assert_eq!(i.exec("let z = 3;4\nz").unwrap().unwrap().display(), "3+4i");
     }
 
     #[test]
@@ -181,7 +216,7 @@ use crate::interp::*;
         assert!(i.eval("big(2)").is_err());
         assert!(i.eval("complex(0, 1)").is_err());
         assert!(i.eval("rational(1, 2)").is_err());
-        assert!(i.eval("3 + 4i").is_err());
+        assert!(i.eval("3;4").is_err());
     }
 
     #[test]

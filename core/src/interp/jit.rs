@@ -1,0 +1,185 @@
+use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+
+use super::ast::{Expr, Stmt};
+
+pub fn definition_hash(stmt: &Stmt) -> u64 {
+    let mut h = DefaultHasher::new();
+    format!("{:?}", stmt).hash(&mut h);
+    h.finish()
+}
+
+pub fn definition_name(stmt: &Stmt) -> Option<&str> {
+    match stmt {
+        Stmt::FnDef { name, .. } => Some(name),
+        Stmt::SolveDef { name, .. } => Some(name),
+        Stmt::StructDef { name, .. } => Some(name),
+        Stmt::TraitDef { name, .. } => Some(name),
+        Stmt::ImplBlock { type_name, .. } => Some(type_name),
+        _ => None,
+    }
+}
+
+pub fn definition_fingerprints(stmts: &[Stmt]) -> HashMap<String, u64> {
+    let mut out = HashMap::new();
+    for s in stmts {
+        if let Some(name) = definition_name(s) {
+            out.insert(name.to_string(), definition_hash(s));
+        }
+    }
+    out
+}
+
+pub fn dirty_definitions(prev: &HashMap<String, u64>, stmts: &[Stmt]) -> Vec<String> {
+    let mut dirty = Vec::new();
+    for s in stmts {
+        if let Some(name) = definition_name(s) {
+            if prev.get(name) != Some(&definition_hash(s)) {
+                dirty.push(name.to_string());
+            }
+        }
+    }
+    dirty
+}
+
+pub trait CompiledDispatch {
+    fn call_num(&self, name: &str, args: &[f64]) -> Option<f64>;
+}
+
+const DISPATCH_BUILTINS: &[&str] = &[
+    "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "hypot", "pow", "copysign", "fmod",
+    "sqrt", "cbrt", "abs", "ln", "log", "floor", "ceil", "round",
+    "min", "max", "sum", "avg", "count", "len", "range",
+];
+
+pub fn is_pure_numeric_body(body: &[Stmt]) -> bool {
+    body.iter().all(stmt_is_pure)
+}
+
+fn stmt_is_pure(s: &Stmt) -> bool {
+    match s {
+        Stmt::Let(_, ann, e) => ann.is_none() && expr_is_pure(e),
+        Stmt::Assign(_, e) | Stmt::Return(e) | Stmt::ExprStmt(e) => expr_is_pure(e),
+        Stmt::While(c, b) => expr_is_pure(c) && b.iter().all(stmt_is_pure),
+        Stmt::IfElse(c, t, e) => {
+            expr_is_pure(c)
+                && t.iter().all(stmt_is_pure)
+                && e.as_ref().map_or(true, |b| b.iter().all(stmt_is_pure))
+        }
+        Stmt::ForLoop(_, it, b) => expr_is_pure(it) && b.iter().all(stmt_is_pure),
+        _ => false,
+    }
+}
+
+fn expr_is_pure(e: &Expr) -> bool {
+    match e {
+        Expr::Num(_) | Expr::Str(_) | Expr::Bool(_) | Expr::Ident(_) | Expr::BigInt(_)
+        | Expr::Spice(_, _) => true,
+        Expr::ComplexPair(a, b) | Expr::BinOp(_, a, b) | Expr::Index(a, b) | Expr::Range(a, b) => {
+            expr_is_pure(a) && expr_is_pure(b)
+        }
+        Expr::UnaryOp(_, a) | Expr::Field(a, _) | Expr::IsCheck(a, _) => expr_is_pure(a),
+        Expr::Array(xs) => xs.iter().all(expr_is_pure),
+        Expr::Struct(fs) => fs.iter().all(|(_, v)| expr_is_pure(v)),
+        Expr::Call(name, args) => {
+            DISPATCH_BUILTINS.contains(&name.to_ascii_lowercase().as_str())
+                && args.iter().all(expr_is_pure)
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::interp::parse_program;
+
+    fn hashes(src: &str) -> HashMap<String, u64> {
+        definition_fingerprints(&parse_program(src).expect("parse"))
+    }
+
+    #[test]
+    fn reformatting_leaves_the_fingerprint_unchanged() {
+        let tight = "fn add(a,b){return a+b}";
+        let loose = "fn add( a , b ) {\n    return a + b\n}";
+        assert_eq!(hashes(tight)["add"], hashes(loose)["add"]);
+    }
+
+    #[test]
+    fn comments_and_blank_lines_do_not_dirty_a_definition() {
+        let plain = "fn area(r) {\n    return 3 * r * r\n}";
+        let noisy = "fn area(r) {\n\n    // the area, roughly\n    return 3 * r * r\n\n}";
+        let prev = hashes(plain);
+        assert!(dirty_definitions(&prev, &parse_program(noisy).unwrap()).is_empty());
+    }
+
+    #[test]
+    fn a_changed_body_is_dirty() {
+        let before = "fn f(x) {\n    return x + 1\n}";
+        let after = "fn f(x) {\n    return x + 2\n}";
+        let prev = hashes(before);
+        assert_eq!(dirty_definitions(&prev, &parse_program(after).unwrap()), vec!["f".to_string()]);
+    }
+
+    #[test]
+    fn a_rename_reads_as_a_new_definition() {
+        let before = "fn f(x) {\n    return x\n}";
+        let after = "fn g(x) {\n    return x\n}";
+        let prev = hashes(before);
+        assert_eq!(dirty_definitions(&prev, &parse_program(after).unwrap()), vec!["g".to_string()]);
+    }
+
+    #[test]
+    fn an_untouched_neighbour_stays_clean_when_a_sibling_changes() {
+        let before = "fn a(x) {\n    return x + 1\n}\nfn b(x) {\n    return x * 2\n}";
+        let after = "fn a(x) {\n    return x + 1\n}\nfn b(x) {\n    return x * 3\n}";
+        let prev = hashes(before);
+        assert_eq!(dirty_definitions(&prev, &parse_program(after).unwrap()), vec!["b".to_string()]);
+    }
+
+    #[test]
+    fn pure_bodies_are_dispatch_candidates_and_impure_ones_are_not() {
+        let pure = parse_program("fn f(x) {\n    let y = x * x\n    return sqrt(y) + 1\n}").unwrap();
+        let Stmt::FnDef { body, .. } = &pure[0] else { panic!() };
+        assert!(is_pure_numeric_body(body));
+
+        let impure = parse_program("fn g(x) {\n    return x + rand()\n}").unwrap();
+        let Stmt::FnDef { body, .. } = &impure[0] else { panic!() };
+        assert!(!is_pure_numeric_body(body));
+
+        let via_helper = parse_program("fn h(x) {\n    return other(x)\n}").unwrap();
+        let Stmt::FnDef { body, .. } = &via_helper[0] else { panic!() };
+        assert!(!is_pure_numeric_body(body));
+    }
+
+    #[test]
+    fn routes_pure_numeric_calls_and_interprets_the_rest() {
+        use crate::interp::Interpreter;
+        use std::rc::Rc;
+
+        struct Mock;
+        impl CompiledDispatch for Mock {
+            fn call_num(&self, name: &str, args: &[f64]) -> Option<f64> {
+                match name {
+                    "sq" | "ptyped" => Some(args[0] * args[0] + 1000.0),
+                    _ => None,
+                }
+            }
+        }
+
+        let mut i = Interpreter::new();
+        i.exec("fn sq(x) {\n    return x * x\n}\nfn cube(x) {\n    return x * x * x\n}\nfn ptyped(x: number) {\n    return x * x\n}").unwrap();
+
+        assert_eq!(i.eval("sq(3)").unwrap().display(), "9");
+
+        i.set_compiled_dispatch(Rc::new(Mock));
+
+        assert_eq!(i.eval("sq(3)").unwrap().display(), "1009");
+        assert_eq!(i.eval("cube(3)").unwrap().display(), "27");
+        assert_eq!(i.eval("ptyped(3)").unwrap().display(), "9");
+
+        i.clear_compiled_dispatch();
+        assert_eq!(i.eval("sq(3)").unwrap().display(), "9");
+    }
+}

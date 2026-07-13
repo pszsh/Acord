@@ -18,15 +18,13 @@ impl Interpreter {
                 }
                 Ok(Value::Big(crate::interp::value::Num::Int(i.clone())))
             }
-            Expr::Complex(re, im) => {
+            Expr::ComplexPair(l, r) => {
                 if !self.dashu_enabled {
-                    return Err("imaginary literals need the number tower — add `use dashu` (or `use complex`)".into());
+                    return Err("`;` builds a complex number — add `use dashu` (or `use complex`) first".into());
                 }
-                let re_d = crate::interp::value_tower::f64_to_dbig(*re)?;
-                let im_d = crate::interp::value_tower::f64_to_dbig(*im)?;
-                Ok(Value::Big(crate::interp::value::Num::Complex(
-                    crate::interp::value::Cplx::from_parts(re_d, im_d),
-                )))
+                let re = self.eval_expr(l, depth)?;
+                let im = self.eval_expr(r, depth)?;
+                crate::interp::value_tower::make_complex(re, im)
             }
             Expr::Spice(n, unit) => Ok(Value::Spice(*n, unit.clone())),
             Expr::Str(s) => Ok(Value::Str(s.clone())),
@@ -147,6 +145,19 @@ impl Interpreter {
                         chars.get(idx).map(|c| Value::Str(c.to_string()))
                             .ok_or_else(|| format!("index {} out of bounds (len {})", i, chars.len()))
                     }
+                    (Value::Big(crate::interp::value::Num::Complex(re, im)), Value::Number(n)) => {
+                        match (&**re, &**im) {
+                            (Value::Array(rs), Value::Array(is)) => {
+                                let i = *n as i64;
+                                let idx = if i < 0 { (rs.len() as i64 + i) as usize } else { i as usize };
+                                match (rs.get(idx), is.get(idx)) {
+                                    (Some(r), Some(m)) => crate::interp::value_tower::make_complex(r.clone(), m.clone()),
+                                    _ => Err(format!("index {} out of bounds (len {})", i, rs.len())),
+                                }
+                            }
+                            _ => Err("cannot index a scalar complex number".into()),
+                        }
+                    }
                     _ => Err(format!("cannot index {} with {}", type_name(&target_val), type_name(&index_val))),
                 }
             }
@@ -165,6 +176,11 @@ impl Interpreter {
             Expr::Field(target, name) => {
                 let target_val = self.eval_expr(target, depth)?;
                 match target_val {
+                    Value::Big(crate::interp::value::Num::Complex(re, im)) => match name.as_str() {
+                        "re" | "real" => Ok(*re),
+                        "im" | "imag" | "imaginary" => Ok(*im),
+                        _ => Err(format!("a complex number has no field '{}'", name)),
+                    },
                     Value::Struct(s) => s.borrow().get(name).cloned().ok_or_else(||
                         format!("struct has no field '{}'", name)
                     ),

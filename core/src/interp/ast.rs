@@ -88,7 +88,7 @@ pub enum CellRefTarget {
 #[derive(Debug, Clone)]
 pub enum Expr {
     Num(f64),
-    Complex(f64, f64),
+    ComplexPair(Box<Expr>, Box<Expr>),
     BigInt(IBig),
     Spice(f64, String),
     Str(String),

@@ -17,6 +17,83 @@ use super::types::{
 use super::types::{resolve_ref_key, ERROR_PREFIX, RESULT_PREFIX};
 use super::{block_editor_id, RenderMode};
 
+fn parse_cargo_eval(line: &str) -> Option<String> {
+    let body = line.trim_start().strip_prefix("/=")?.trim_start();
+    if body == "cargo" || body.starts_with("cargo ") {
+        Some(body.to_string())
+    } else {
+        None
+    }
+}
+
+fn run_cargo(dir: &std::path::Path, cmd: &str) -> String {
+    let args: Vec<&str> = cmd.split_whitespace().skip(1).collect();
+    match std::process::Command::new("cargo").args(&args).current_dir(dir).output() {
+        Ok(o) => {
+            let mut s = String::new();
+            s.push_str(&String::from_utf8_lossy(&o.stdout));
+            s.push_str(&String::from_utf8_lossy(&o.stderr));
+            let s = s.trim_end().to_string();
+            if s.is_empty() { format!("$ {} — ok", cmd) } else { s }
+        }
+        Err(e) => format!("$ {} — cargo unavailable: {}", cmd, e),
+    }
+}
+
+const CRATE_WARNING: &str =
+    "⚠ external crate added — this note now depends on it and is no longer self-contained. cargo output:";
+
+fn parse_crate_use(line: &str) -> Option<String> {
+    let rest = line.trim().strip_prefix("use ")?.trim_start().strip_prefix("crate::")?;
+    let name: String = rest
+        .chars()
+        .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    if name.is_empty() { None } else { Some(name) }
+}
+
+fn ensure_compilercache(dir: &std::path::Path) {
+    let _ = std::fs::create_dir_all(dir.join("src"));
+    let manifest = dir.join("Cargo.toml");
+    if !manifest.exists() {
+        let _ = std::fs::write(
+            &manifest,
+            "[package]\nname = \"acord_compilercache\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n\n[dependencies]\n",
+        );
+    }
+    let lib_rs = dir.join("src").join("lib.rs");
+    if !lib_rs.exists() {
+        let _ = std::fs::write(&lib_rs, "\n");
+    }
+}
+
+fn crate_in_manifest(dir: &std::path::Path, name: &str) -> bool {
+    let Ok(toml) = std::fs::read_to_string(dir.join("Cargo.toml")) else { return false };
+    toml.lines().any(|l| {
+        let l = l.trim();
+        l.strip_prefix(name)
+            .is_some_and(|after| after.trim_start().starts_with('=') || after.trim_start().starts_with('.'))
+    })
+}
+
+pub(super) struct CompileJob {
+    handle: std::thread::JoinHandle<Result<std::path::PathBuf, String>>,
+    fingerprints: HashMap<String, u64>,
+    source_key: u64,
+}
+
+fn fingerprint_key(fps: &HashMap<String, u64>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut entries: Vec<(&String, &u64)> = fps.iter().collect();
+    entries.sort();
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for (k, v) in entries {
+        k.hash(&mut h);
+        v.hash(&mut h);
+    }
+    h.finish()
+}
+
 fn resolve_span_in_text(text: &str, span: Option<acord_core::interp::Span>) -> Option<(usize, usize, usize)> {
     let s = span?;
     let start = s.start.min(text.len());
@@ -100,7 +177,9 @@ impl super::EditorState {
         if self.heavy_pending && self.last_edit.elapsed().as_millis() >= 300 {
             self.heavy_token = self.heavy_token.wrapping_add(1);
             self.heavy_pending = false;
+            self.maybe_trigger_compile();
         }
+        self.poll_compile();
         if self.render_mode != RenderMode::Live { return; }
         if self.eval_dirty && self.last_edit.elapsed().as_millis() >= EVAL_DEBOUNCE_MS {
             self.eval_dirty = false;
@@ -499,10 +578,18 @@ impl super::EditorState {
             }
         }
 
+        if let Some(jit) = &self.compiled_jit {
+            if let Some(src) = self.compilable_source() {
+                if let Ok(stmts) = acord_core::interp::parse_program(&src) {
+                    jit.set_current(acord_core::interp::definition_fingerprints(&stmts));
+                }
+            }
+            eval_interp.set_compiled_dispatch(jit.clone());
+        }
+
         eval_interp
     }
 
-    /// recursively evaluates a module with use declarations resolved.
     pub(super) fn resolve_module_exports(
         &self,
         module: &crate::module::Module,
@@ -645,6 +732,93 @@ impl super::EditorState {
         PathBuf::from(".")
     }
 
+    pub(super) fn compilercache_dir(&self) -> PathBuf {
+        self.notes_dir().join("compilercache")
+    }
+
+    fn compilable_source(&self) -> Option<String> {
+        let focused_id = *self.layout.get(self.focused_block)?;
+        let module = self.modules.iter().find(|m| m.block_ids.contains(&focused_id))?;
+        let mut out: Vec<String> = Vec::new();
+        for &bid in &module.block_ids {
+            if let Some(block) = self.registry.get(&bid) {
+                if block.kind_tag() == "text" {
+                    for line in block.to_md().lines() {
+                        if line.trim_start().starts_with("/=") || parse_crate_use(line).is_some() {
+                            out.push(String::new());
+                        } else {
+                            out.push(line.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        Some(out.join("\n"))
+    }
+
+    pub(super) fn maybe_trigger_compile(&mut self) {
+        if self.compile_job.is_some() {
+            return;
+        }
+        let Some(src) = self.compilable_source() else { return };
+        let Ok(stmts) = acord_core::interp::parse_program(&src) else { return };
+        let fps = acord_core::interp::definition_fingerprints(&stmts);
+        if fps.is_empty() {
+            return;
+        }
+        let key = fingerprint_key(&fps);
+        if self.compiled_source_key == Some(key) {
+            return;
+        }
+        let Ok(dec) = acord_compile::decompose_library(&src) else { return };
+        if dec.needs_dashu || !dec.crate_deps.is_empty() {
+            return;
+        }
+        let dir = self.compilercache_dir();
+        ensure_compilercache(&dir);
+        if std::fs::write(dir.join("src").join("lib.rs"), &dec.code).is_err() {
+            return;
+        }
+        let build_dir = dir.clone();
+        let handle = std::thread::spawn(move || -> Result<PathBuf, String> {
+            let out = std::process::Command::new("cargo")
+                .arg("build")
+                .arg("--quiet")
+                .current_dir(&build_dir)
+                .output()
+                .map_err(|e| e.to_string())?;
+            if !out.status.success() {
+                return Err(String::from_utf8_lossy(&out.stderr).to_string());
+            }
+            std::fs::read_dir(build_dir.join("target").join("debug"))
+                .map_err(|e| e.to_string())?
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .find(|p| {
+                    p.extension()
+                        .and_then(|x| x.to_str())
+                        .map(|x| matches!(x, "dylib" | "so" | "dll"))
+                        .unwrap_or(false)
+                })
+                .ok_or_else(|| "no dynamic library produced".to_string())
+        });
+        self.compile_job = Some(CompileJob { handle, fingerprints: fps, source_key: key });
+    }
+
+    pub(super) fn poll_compile(&mut self) {
+        let done = self.compile_job.as_ref().is_some_and(|j| j.handle.is_finished());
+        if !done {
+            return;
+        }
+        let job = self.compile_job.take().unwrap();
+        if let Ok(Ok(lib_path)) = job.handle.join() {
+            if let Ok(lib) = unsafe { acord_compile::CompiledLibrary::load(&lib_path) } {
+                let jit = acord_compile::CompiledJit::new(lib, job.fingerprints);
+                self.compiled_jit = Some(std::rc::Rc::new(jit));
+                self.compiled_source_key = Some(job.source_key);
+            }
+        }
+    }
+
     pub(super) fn run_eval(&mut self) {
         self.rebuild_modules();
 
@@ -661,14 +835,28 @@ impl super::EditorState {
         let mut boundaries: Vec<(usize, crate::selection::BlockId)> = Vec::new();
         let mut cumulative = 0usize;
         let mut block_ids: Vec<crate::selection::BlockId> = Vec::new();
+        let mut cargo_lines: Vec<(usize, String)> = Vec::new();
+        let mut crate_uses: Vec<(usize, String)> = Vec::new();
         for &bid in &module.block_ids {
             if let Some(block) = self.registry.get(&bid) {
                 if block.kind_tag() == "text" {
                     boundaries.push((cumulative, bid));
                     block_ids.push(bid);
                     let text = block.to_md();
-                    let lc = text.lines().count().max(1);
-                    source_parts.push(text);
+                    let mut kept: Vec<String> = Vec::new();
+                    for (li, line) in text.lines().enumerate() {
+                        if let Some(cmd) = parse_cargo_eval(line) {
+                            cargo_lines.push((cumulative + li, cmd));
+                            kept.push(String::new());
+                        } else if let Some(name) = parse_crate_use(line) {
+                            crate_uses.push((cumulative + li, name));
+                            kept.push(String::new());
+                        } else {
+                            kept.push(line.to_string());
+                        }
+                    }
+                    let lc = kept.len().max(1);
+                    source_parts.push(kept.join("\n"));
                     cumulative += lc;
                 }
             }
@@ -680,7 +868,7 @@ impl super::EditorState {
 
         let has_text_eval = source.lines().any(|l| l.trim_start().starts_with("/="));
         let has_cell_formulas = self.any_visible_cell_formulas();
-        if !has_text_eval && !has_cell_formulas {
+        if !has_text_eval && !has_cell_formulas && cargo_lines.is_empty() && crate_uses.is_empty() {
             self.clear_layers_for_blocks(&block_ids);
             self.computed_cells.clear();
             return;
@@ -726,6 +914,7 @@ impl super::EditorState {
                     anchor,
                     text: format!("{}{}", RESULT_PREFIX, r.result),
                     is_error: false,
+                    is_warning: false,
                 });
             } else if r.format == "tree" {
                 match serde_json::from_str::<serde_json::Value>(&r.result) {
@@ -737,6 +926,7 @@ impl super::EditorState {
                             anchor,
                             text: format!("{}{}", RESULT_PREFIX, r.result),
                             is_error: false,
+                            is_warning: false,
                         });
                     }
                 }
@@ -745,6 +935,7 @@ impl super::EditorState {
                     anchor,
                     text: format!("{}{}", RESULT_PREFIX, r.result),
                     is_error: false,
+                    is_warning: false,
                 });
             }
         }
@@ -764,11 +955,57 @@ impl super::EditorState {
                 anchor,
                 text: format!("{}{}", ERROR_PREFIX, e.error),
                 is_error: true,
+                is_warning: false,
+            });
+        }
+
+        let cache_dir = self.compilercache_dir();
+        if !cargo_lines.is_empty() || !crate_uses.is_empty() {
+            ensure_compilercache(&cache_dir);
+        }
+
+        for (line, cmd) in cargo_lines {
+            if !self.cargo_output.contains_key(&cmd) {
+                let out = run_cargo(&cache_dir, &cmd);
+                self.cargo_output.insert(cmd.clone(), out);
+            }
+            let output = self.cargo_output.get(&cmd).cloned().unwrap_or_default();
+            let anchor = Self::map_line_to_anchor(&boundaries, line);
+            self.eval_results.push(InlineResult {
+                anchor,
+                text: output,
+                is_error: false,
+                is_warning: true,
+            });
+        }
+
+        for (line, name) in crate_uses {
+            let key = format!("crate:{}", name);
+            if !self.cargo_output.contains_key(&key) {
+                let text = if crate_in_manifest(&cache_dir, &name) {
+                    format!("crate `{}` already added", name)
+                } else {
+                    let out = run_cargo(&cache_dir, &format!("cargo add {}", name));
+                    if self.crate_warning_shown {
+                        out
+                    } else {
+                        self.crate_warning_shown = true;
+                        format!("{}\n\n{}", CRATE_WARNING, out)
+                    }
+                };
+                self.cargo_output.insert(key.clone(), text);
+            }
+            let output = self.cargo_output.get(&key).cloned().unwrap_or_default();
+            let anchor = Self::map_line_to_anchor(&boundaries, line);
+            self.eval_results.push(InlineResult {
+                anchor,
+                text: output,
+                is_error: false,
+                is_warning: true,
             });
         }
     }
 
-    /// evaluates every module in document order
     pub(super) fn run_eval_all(&mut self) {
         self.rebuild_modules();
         self.eval_results.clear();
@@ -792,7 +1029,7 @@ impl super::EditorState {
     /// returns the inline result text for a given anchor
     pub(super) fn inline_result_value(&self, block_id: crate::selection::BlockId, after_line: usize) -> Option<String> {
         let r = self.eval_results.iter().find(|r| {
-            r.anchor.block_id == block_id && r.anchor.after_line == after_line && !r.is_error
+            r.anchor.block_id == block_id && r.anchor.after_line == after_line && !r.is_error && !r.is_warning
         })?;
         Some(r.text.trim_start_matches(RESULT_PREFIX).trim().to_string())
     }

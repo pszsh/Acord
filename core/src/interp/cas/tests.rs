@@ -33,7 +33,9 @@ fn re_im(v: &Value) -> (f64, f64) {
     use crate::interp::value::Num;
     match v {
         Value::Number(n) => (*n, 0.0),
-        Value::Big(Num::Complex(c)) => (c.re().to_f64().value(), c.im().to_f64().value()),
+        Value::Big(Num::Complex(re, im)) => {
+            (crate::interp::value::scalar_of(re), crate::interp::value::scalar_of(im))
+        }
         Value::Big(n) => (n.to_f64(), 0.0),
         other => panic!("not numeric: {}", other.display()),
     }

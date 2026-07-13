@@ -26,6 +26,80 @@ pub(crate) fn f64_to_dbig(n: f64) -> Result<DBig, String> {
         .map_err(|_| format!("cannot represent {} as a real number", n))
 }
 
+pub(crate) fn value_to_dbig(v: &Value) -> Result<DBig, String> {
+    match v {
+        Value::Number(n) => f64_to_dbig(*n),
+        Value::Big(Num::Int(i)) => Ok(at_prec(DBig::from(i.clone()))),
+        Value::Big(Num::Ratio(r)) => Ok(ratio_to_real(r)),
+        Value::Big(Num::Real(f)) => Ok(f.clone()),
+        other => Err(format!("cannot use a {} as part of a complex number", type_name(other))),
+    }
+}
+
+fn validate_complex_part(v: &Value) -> Result<(), String> {
+    match v {
+        Value::Number(_)
+        | Value::Big(Num::Int(_))
+        | Value::Big(Num::Ratio(_))
+        | Value::Big(Num::Real(_)) => Ok(()),
+        Value::Array(items) => {
+            for it in items {
+                validate_complex_part(it)?;
+            }
+            Ok(())
+        }
+        other => Err(format!("cannot use a {} as part of a complex number", type_name(other))),
+    }
+}
+
+pub(crate) fn make_complex(re: Value, im: Value) -> Result<Value, String> {
+    validate_complex_part(&re)?;
+    validate_complex_part(&im)?;
+    if let (Value::Array(rs), Value::Array(is)) = (&re, &im) {
+        if rs.len() != is.len() {
+            return Err(format!(
+                "complex needs equal-length real and imaginary arrays (got {} and {})",
+                rs.len(),
+                is.len()
+            ));
+        }
+    }
+    Ok(Value::Big(Num::Complex(Box::new(re), Box::new(im))))
+}
+
+fn value_is_zero(v: &Value) -> bool {
+    match v {
+        Value::Number(n) => *n == 0.0,
+        Value::Big(n) => n.is_zero(),
+        Value::Array(items) => items.iter().all(value_is_zero),
+        _ => false,
+    }
+}
+
+pub(crate) fn complex_is_zero(re: &Value, im: &Value) -> bool {
+    value_is_zero(re) && value_is_zero(im)
+}
+
+fn scalar_complex_display(re: &Value, im: &Value) -> String {
+    match (value_to_dbig(re), value_to_dbig(im)) {
+        (Ok(r), Ok(i)) => Cplx::from_parts(r, i).to_string(),
+        _ => format!("{} ; {}", re.display(), im.display()),
+    }
+}
+
+pub(crate) fn complex_display(re: &Value, im: &Value) -> String {
+    if let (Value::Array(rs), Value::Array(is)) = (re, im) {
+        let parts: Vec<String> = rs
+            .iter()
+            .zip(is.iter())
+            .map(|(r, i)| scalar_complex_display(r, i))
+            .collect();
+        format!("[{}]", parts.join(", "))
+    } else {
+        scalar_complex_display(re, im)
+    }
+}
+
 pub(crate) fn is_tower(v: &Value) -> bool {
     matches!(v, Value::Big(_))
 }
@@ -49,16 +123,12 @@ fn rank(n: &Num) -> u8 {
         Num::Int(_) => 1,
         Num::Ratio(_) => 2,
         Num::Real(_) => 3,
-        Num::Complex(_) => 4,
+        Num::Complex(_, _) => 4,
     }
 }
 
 fn ratio_to_real(r: &RBig) -> DBig {
     r.to_float::<HalfAway, 10>(PREC).value()
-}
-
-fn to_complex(re: DBig) -> Cplx {
-    Cplx::from_parts(re, DBig::ZERO)
 }
 
 fn lift(n: Num, target: u8) -> Num {
@@ -68,14 +138,9 @@ fn lift(n: Num, target: u8) -> Num {
     match n {
         Num::Int(i) => match target {
             2 => Num::Ratio(RBig::from(i)),
-            3 => Num::Real(at_prec(DBig::from(i))),
-            _ => Num::Complex(to_complex(at_prec(DBig::from(i)))),
+            _ => Num::Real(at_prec(DBig::from(i))),
         },
-        Num::Ratio(r) => match target {
-            3 => Num::Real(ratio_to_real(&r)),
-            _ => Num::Complex(to_complex(ratio_to_real(&r))),
-        },
-        Num::Real(f) => Num::Complex(to_complex(f)),
+        Num::Ratio(r) => Num::Real(ratio_to_real(&r)),
         other => other,
     }
 }
@@ -86,13 +151,26 @@ pub(crate) fn promote_pair(a: Num, b: Num) -> (Num, Num) {
 }
 
 pub(crate) fn num_eq(a: &Value, b: &Value) -> bool {
+    if is_complex(a) || is_complex(b) {
+        let (ar, ai) = complex_parts(a);
+        let (br, bi) = complex_parts(b);
+        return part_eq(&ar, &br) && part_eq(&ai, &bi);
+    }
     let (x, y) = promote_pair(value_to_num(a), value_to_num(b));
     match (x, y) {
         (Num::Int(p), Num::Int(q)) => p == q,
         (Num::Ratio(p), Num::Ratio(q)) => p == q,
         (Num::Real(p), Num::Real(q)) => p == q,
-        (Num::Complex(p), Num::Complex(q)) => p == q,
         _ => false,
+    }
+}
+
+fn value_neg(v: &Value) -> Value {
+    match v {
+        Value::Number(n) => Value::Number(-n),
+        Value::Big(n) => Value::Big(num_neg(n.clone())),
+        Value::Array(items) => Value::Array(items.iter().map(value_neg).collect()),
+        other => other.clone(),
     }
 }
 
@@ -101,11 +179,91 @@ pub(crate) fn num_neg(n: Num) -> Num {
         Num::Int(a) => Num::Int(-a),
         Num::Ratio(a) => Num::Ratio(-a),
         Num::Real(a) => Num::Real(-a),
-        Num::Complex(a) => Num::Complex(-a),
+        Num::Complex(re, im) => Num::Complex(Box::new(value_neg(&re)), Box::new(value_neg(&im))),
     }
 }
 
+fn is_complex(v: &Value) -> bool {
+    matches!(v, Value::Big(Num::Complex(_, _)))
+}
+
+fn complex_parts(v: &Value) -> (Value, Value) {
+    match v {
+        Value::Big(Num::Complex(re, im)) => ((**re).clone(), (**im).clone()),
+        other => (other.clone(), Value::Number(0.0)),
+    }
+}
+
+fn part_binop(op: Op, a: &Value, b: &Value) -> Result<Value, String> {
+    match (a, b) {
+        (Value::Array(xs), Value::Array(ys)) => {
+            if xs.len() != ys.len() {
+                return Err("complex arrays have mismatched lengths".into());
+            }
+            let out: Result<Vec<Value>, String> =
+                xs.iter().zip(ys.iter()).map(|(x, y)| part_binop(op, x, y)).collect();
+            Ok(Value::Array(out?))
+        }
+        (Value::Array(xs), scalar) => {
+            let out: Result<Vec<Value>, String> =
+                xs.iter().map(|x| part_binop(op, x, scalar)).collect();
+            Ok(Value::Array(out?))
+        }
+        (scalar, Value::Array(ys)) => {
+            let out: Result<Vec<Value>, String> =
+                ys.iter().map(|y| part_binop(op, scalar, y)).collect();
+            Ok(Value::Array(out?))
+        }
+        (Value::Number(x), Value::Number(y)) => Ok(Value::Number(match op {
+            Op::Add => x + y,
+            Op::Sub => x - y,
+            Op::Mul => x * y,
+            Op::Div => x / y,
+            _ => return Err("unsupported operation on complex parts".into()),
+        })),
+        _ => eval_binop_tower(op, a, b),
+    }
+}
+
+fn complex_binop(op: Op, l: &Value, r: &Value) -> Result<Value, String> {
+    let (a, b) = complex_parts(l);
+    let (c, d) = complex_parts(r);
+    match op {
+        Op::Add => make_complex(part_binop(Op::Add, &a, &c)?, part_binop(Op::Add, &b, &d)?),
+        Op::Sub => make_complex(part_binop(Op::Sub, &a, &c)?, part_binop(Op::Sub, &b, &d)?),
+        Op::Mul => {
+            let ac = part_binop(Op::Mul, &a, &c)?;
+            let bd = part_binop(Op::Mul, &b, &d)?;
+            let ad = part_binop(Op::Mul, &a, &d)?;
+            let bc = part_binop(Op::Mul, &b, &c)?;
+            make_complex(part_binop(Op::Sub, &ac, &bd)?, part_binop(Op::Add, &ad, &bc)?)
+        }
+        Op::Div => {
+            let denom =
+                part_binop(Op::Add, &part_binop(Op::Mul, &c, &c)?, &part_binop(Op::Mul, &d, &d)?)?;
+            let re_num =
+                part_binop(Op::Add, &part_binop(Op::Mul, &a, &c)?, &part_binop(Op::Mul, &b, &d)?)?;
+            let im_num =
+                part_binop(Op::Sub, &part_binop(Op::Mul, &b, &c)?, &part_binop(Op::Mul, &a, &d)?)?;
+            make_complex(part_binop(Op::Div, &re_num, &denom)?, part_binop(Op::Div, &im_num, &denom)?)
+        }
+        Op::Eq => Ok(Value::Bool(part_eq(&a, &c) && part_eq(&b, &d))),
+        Op::Neq => Ok(Value::Bool(!(part_eq(&a, &c) && part_eq(&b, &d)))),
+        Op::Pow => num_pow(value_to_num(l), value_to_num(r)).map(Value::Big),
+        Op::Lt | Op::Gt | Op::Lte | Op::Gte => Err("complex numbers cannot be ordered".into()),
+        Op::Mod => Err("modulo is not defined for complex numbers".into()),
+        _ => Err("operator cannot apply to complex values".into()),
+    }
+}
+
+fn part_eq(a: &Value, b: &Value) -> bool {
+    crate::interp::value::values_equal(a, b)
+}
+
 pub(crate) fn eval_binop_tower(op: Op, l: &Value, r: &Value) -> Result<Value, String> {
+    if is_complex(l) || is_complex(r) {
+        return complex_binop(op, l, r);
+    }
     let a = value_to_num(l);
     let b = value_to_num(r);
     match op {
@@ -142,7 +300,6 @@ fn num_add(x: Num, y: Num) -> Num {
         (Num::Int(a), Num::Int(b)) => Num::Int(a + b),
         (Num::Ratio(a), Num::Ratio(b)) => Num::Ratio(a + b),
         (Num::Real(a), Num::Real(b)) => Num::Real(a + b),
-        (Num::Complex(a), Num::Complex(b)) => Num::Complex(a + b),
         _ => unreachable!("promote_pair keeps variants equal"),
     }
 }
@@ -152,7 +309,6 @@ fn num_sub(x: Num, y: Num) -> Num {
         (Num::Int(a), Num::Int(b)) => Num::Int(a - b),
         (Num::Ratio(a), Num::Ratio(b)) => Num::Ratio(a - b),
         (Num::Real(a), Num::Real(b)) => Num::Real(a - b),
-        (Num::Complex(a), Num::Complex(b)) => Num::Complex(a - b),
         _ => unreachable!("promote_pair keeps variants equal"),
     }
 }
@@ -162,7 +318,6 @@ fn num_mul(x: Num, y: Num) -> Num {
         (Num::Int(a), Num::Int(b)) => Num::Int(a * b),
         (Num::Ratio(a), Num::Ratio(b)) => Num::Ratio(a * b),
         (Num::Real(a), Num::Real(b)) => Num::Real(a * b),
-        (Num::Complex(a), Num::Complex(b)) => Num::Complex(a * b),
         _ => unreachable!("promote_pair keeps variants equal"),
     }
 }
@@ -177,7 +332,6 @@ fn num_div(x: Num, y: Num) -> Result<Num, String> {
         (Num::Real(a), Num::Real(b)) => {
             Num::Real(a.with_precision(PREC).value() / b.with_precision(PREC).value())
         }
-        (Num::Complex(a), Num::Complex(b)) => Num::Complex(a / b),
         _ => unreachable!("promote_pair keeps variants equal"),
     })
 }
@@ -229,14 +383,18 @@ fn num_mul_promote(x: Num, y: Num) -> Num {
 const MAX_EXACT_ROOT: usize = 64;
 
 fn num_pow(base: Num, exp: Num) -> Result<Num, String> {
+    if matches!(base, Num::Complex(_, _)) || matches!(exp, Num::Complex(_, _)) {
+        let b = num_to_cbig(&base);
+        return Ok(match num_as_i32(&exp) {
+            Some(e) => cbig_to_num(&b.powi(IBig::from(e))),
+            None => cbig_to_num(&b.powf(&num_to_cbig(&exp))),
+        });
+    }
     if let Some(e) = num_as_i32(&exp) {
         return integer_pow(base, e);
     }
-    if matches!(base, Num::Complex(_)) || matches!(exp, Num::Complex(_)) {
-        return Ok(Num::Complex(num_to_cbig(&base).powf(&num_to_cbig(&exp))));
-    }
     if num_is_negative(&base) {
-        return Ok(Num::Complex(num_to_cbig(&base).powf(&num_to_cbig(&exp))));
+        return Ok(cbig_to_num(&num_to_cbig(&base).powf(&num_to_cbig(&exp))));
     }
     let base_real = num_to_dbig(&base);
     if let Num::Ratio(r) = &exp {
@@ -280,7 +438,7 @@ fn num_is_negative(n: &Num) -> bool {
         Num::Int(i) => i < &IBig::ZERO,
         Num::Ratio(r) => r < &RBig::ZERO,
         Num::Real(f) => f < &DBig::ZERO,
-        Num::Complex(_) => false,
+        Num::Complex(_, _) => false,
     }
 }
 
@@ -289,34 +447,60 @@ fn num_to_dbig(n: &Num) -> DBig {
         Num::Int(i) => at_prec(DBig::from(i.clone())),
         Num::Ratio(r) => ratio_to_real(r),
         Num::Real(f) => f.clone(),
-        Num::Complex(_) => DBig::ZERO,
+        Num::Complex(re, _) => value_to_dbig(re).unwrap_or(DBig::ZERO),
+    }
+}
+
+fn pair_to_cbig(re: &Value, im: &Value) -> Cplx {
+    let r = value_to_dbig(re).unwrap_or(DBig::ZERO);
+    let i = value_to_dbig(im).unwrap_or(DBig::ZERO);
+    Cplx::from_parts(r, i)
+}
+
+fn cbig_to_num(c: &Cplx) -> Num {
+    let (re, im) = c.clone().into_parts();
+    Num::Complex(Box::new(Value::Big(Num::Real(re))), Box::new(Value::Big(Num::Real(im))))
+}
+
+fn complex_transcend(re: &Value, im: &Value, f: impl Fn(&Cplx) -> Cplx) -> Num {
+    if let (Value::Array(rs), Value::Array(is)) = (re, im) {
+        let mut out_re = Vec::with_capacity(rs.len());
+        let mut out_im = Vec::with_capacity(rs.len());
+        for (r, i) in rs.iter().zip(is.iter()) {
+            let (cr, ci) = f(&pair_to_cbig(r, i)).into_parts();
+            out_re.push(Value::Big(Num::Real(cr)));
+            out_im.push(Value::Big(Num::Real(ci)));
+        }
+        Num::Complex(Box::new(Value::Array(out_re)), Box::new(Value::Array(out_im)))
+    } else {
+        cbig_to_num(&f(&pair_to_cbig(re, im)))
     }
 }
 
 fn num_to_cbig(n: &Num) -> Cplx {
     match n {
-        Num::Complex(c) => c.clone(),
+        Num::Complex(re, im) => pair_to_cbig(re, im),
         other => Cplx::from(num_to_dbig(other)),
     }
 }
 
 pub(crate) fn num_sqrt(n: &Num) -> Num {
     match n {
-        Num::Complex(c) => Num::Complex(c.sqrt()),
-        real if num_is_negative(real) => Num::Complex(Cplx::from(num_to_dbig(real)).sqrt()),
+        Num::Complex(re, im) => complex_transcend(re, im, |c| c.sqrt()),
+        real if num_is_negative(real) => cbig_to_num(&Cplx::from(num_to_dbig(real)).sqrt()),
         real => Num::Real(num_to_dbig(real).sqrt()),
     }
 }
 
 pub(crate) fn num_ln(n: &Num) -> Result<Num, String> {
     match n {
-        Num::Complex(c) => Ok(Num::Complex(c.ln())),
+        Num::Complex(re, im) => Ok(complex_transcend(re, im, |c| c.ln())),
         real => {
             let d = num_to_dbig(real);
             if d == DBig::ZERO {
                 Err("ln(0) is undefined".into())
             } else if d < DBig::ZERO {
-                Ok(Num::Complex(Cplx::from(d).ln()))
+                Ok(cbig_to_num(&Cplx::from(d).ln()))
             } else {
                 Ok(Num::Real(d.ln()))
             }
@@ -325,23 +509,21 @@ pub(crate) fn num_ln(n: &Num) -> Result<Num, String> {
 }
 
 pub(crate) fn num_trig(name: &str, n: &Num) -> Result<Num, String> {
-    if let Num::Complex(c) = n {
-        let r = match name {
-            "sin" => c.sin(),
-            "cos" => c.cos(),
-            "tan" => c.tan(),
-            "asin" => c.asin(),
-            "acos" => c.acos(),
-            "atan" => c.atan(),
+    if let Num::Complex(re, im) = n {
+        return Ok(match name {
+            "sin" => complex_transcend(re, im, |c| c.sin()),
+            "cos" => complex_transcend(re, im, |c| c.cos()),
+            "tan" => complex_transcend(re, im, |c| c.tan()),
+            "asin" => complex_transcend(re, im, |c| c.asin()),
+            "acos" => complex_transcend(re, im, |c| c.acos()),
+            "atan" => complex_transcend(re, im, |c| c.atan()),
             _ => return Err(format!("{}() is not a supported function", name)),
-        };
-        return Ok(Num::Complex(r));
+        });
     }
     let d = num_to_dbig(n);
     if matches!(name, "asin" | "acos") && (d > DBig::ONE || d < -DBig::ONE) {
         let c = Cplx::from(d);
-        let r = if name == "asin" { c.asin() } else { c.acos() };
-        return Ok(Num::Complex(r));
+        return Ok(cbig_to_num(&if name == "asin" { c.asin() } else { c.acos() }));
     }
     let r = match name {
         "sin" => d.sin(),
@@ -360,7 +542,7 @@ pub(crate) fn num_abs(n: &Num) -> Result<Num, String> {
         Num::Int(i) => Num::Int(if i < &IBig::ZERO { -i.clone() } else { i.clone() }),
         Num::Ratio(r) => Num::Ratio(if r < &RBig::ZERO { -r.clone() } else { r.clone() }),
         Num::Real(f) => Num::Real(if f < &DBig::ZERO { -f.clone() } else { f.clone() }),
-        Num::Complex(_) => return Err("abs() of a complex number is not supported yet".into()),
+        Num::Complex(_, _) => return Err("abs() of a complex number is not supported yet".into()),
     })
 }
 
@@ -369,7 +551,7 @@ pub(crate) fn num_floor(n: &Num) -> Result<Num, String> {
         Num::Int(i) => Num::Int(i.clone()),
         Num::Ratio(r) => Num::Int(r.floor()),
         Num::Real(f) => Num::Real(f.floor()),
-        Num::Complex(_) => return Err("floor() of a complex number is undefined".into()),
+        Num::Complex(_, _) => return Err("floor() of a complex number is undefined".into()),
     })
 }
 
@@ -378,7 +560,7 @@ pub(crate) fn num_ceil(n: &Num) -> Result<Num, String> {
         Num::Int(i) => Num::Int(i.clone()),
         Num::Ratio(r) => Num::Int(r.ceil()),
         Num::Real(f) => Num::Real(f.ceil()),
-        Num::Complex(_) => return Err("ceil() of a complex number is undefined".into()),
+        Num::Complex(_, _) => return Err("ceil() of a complex number is undefined".into()),
     })
 }
 
@@ -387,15 +569,16 @@ pub(crate) fn num_round(n: &Num) -> Result<Num, String> {
         Num::Int(i) => Num::Int(i.clone()),
         Num::Ratio(r) => Num::Int(r.round()),
         Num::Real(f) => Num::Real(f.round()),
-        Num::Complex(_) => return Err("round() of a complex number is undefined".into()),
+        Num::Complex(_, _) => return Err("round() of a complex number is undefined".into()),
     })
 }
 
 pub(crate) fn num_cbrt(n: &Num) -> Num {
     match n {
-        Num::Complex(c) => {
-            let third = ratio_to_real(&(RBig::from(IBig::ONE) / RBig::from(IBig::from(3))));
-            Num::Complex(c.powf(&Cplx::from(third)))
+        Num::Complex(re, im) => {
+            let third =
+                Cplx::from(ratio_to_real(&(RBig::from(IBig::ONE) / RBig::from(IBig::from(3)))));
+            complex_transcend(re, im, |c| c.powf(&third))
         }
         real => Num::Real(num_to_dbig(real).nth_root(3)),
     }

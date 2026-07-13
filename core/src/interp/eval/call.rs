@@ -50,6 +50,22 @@ impl Interpreter {
             arg_vals.push(self.eval_expr(arg, depth)?);
         }
 
+        if let Some(dispatch) = self.compiled.clone() {
+            if fdef.return_type.is_none()
+                && fdef.params.iter().all(|(_, t)| t.is_none())
+                && arg_vals.iter().all(|v| matches!(v, Value::Number(_)))
+                && crate::interp::jit::is_pure_numeric_body(&fdef.body)
+            {
+                let nums: Vec<f64> = arg_vals
+                    .iter()
+                    .filter_map(|v| match v { Value::Number(n) => Some(*n), _ => None })
+                    .collect();
+                if let Some(r) = dispatch.call_num(name, &nums) {
+                    return Ok(Value::Number(r));
+                }
+            }
+        }
+
         let saved_vars = self.vars.clone();
         let saved_types = self.var_types.clone();
         for ((pname, pty), val) in fdef.params.iter().zip(arg_vals) {

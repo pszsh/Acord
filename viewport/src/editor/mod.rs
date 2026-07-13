@@ -576,7 +576,16 @@ impl EditorState {
         for (after_line, item) in &items {
             match item {
                 LayerItem::Inline(r) => {
-                    let inner = if r.is_error {
+                    let inner = if r.is_warning {
+                        iced_widget::container(
+                            iced_widget::text(&r.text)
+                                .font(syntax::EDITOR_FONT)
+                                .size(self.font_size)
+                                .color(oklab::lighten_for_size(p.yellow, self.font_size))
+                        )
+                        .padding(Padding { top: 0.0, right: 8.0, bottom: 0.0, left: 40.0 })
+                        .width(Length::Fill)
+                    } else if r.is_error {
                         iced_widget::container(
                             iced_widget::text(&r.text)
                                 .font(syntax::EDITOR_FONT)
@@ -638,7 +647,7 @@ impl EditorState {
                             .padding(Padding { top: 0.0, right: 8.0, bottom: 0.0, left: 40.0 })
                             .width(Length::Fill)
                     };
-                    let el: Element<'a, Message, Theme, iced_wgpu::Renderer> = if r.is_error {
+                    let el: Element<'a, Message, Theme, iced_wgpu::Renderer> = if r.is_error || r.is_warning {
                         inner.into()
                     } else {
                         let bid = r.anchor.block_id;

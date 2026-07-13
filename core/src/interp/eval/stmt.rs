@@ -33,7 +33,23 @@ impl Interpreter {
                 Ok(Value::Void)
             }
             Stmt::Let(name, type_ann, expr) => {
-                let val = self.eval_expr(expr, depth)?;
+                let val = if self.dashu_enabled
+                    && matches!(type_ann.as_deref(), Some("complex") | Some("cplx"))
+                {
+                    let unit = crate::interp::value_tower::make_complex(
+                        Value::Number(0.0),
+                        Value::Number(1.0),
+                    )?;
+                    let saved = self.vars.insert("i".to_string(), unit);
+                    let result = self.eval_expr(expr, depth);
+                    match saved {
+                        Some(v) => { self.vars.insert("i".to_string(), v); }
+                        None => { self.vars.remove("i"); }
+                    }
+                    result?
+                } else {
+                    self.eval_expr(expr, depth)?
+                };
                 let val = match apply_type_annotation(&val, type_ann.as_deref()) {
                     Ok(v) => v,
                     Err(_) => {

@@ -10,6 +10,7 @@ pub(crate) mod diagnostic;
 pub(crate) mod eval;
 pub(crate) mod formulas;
 pub(crate) mod hooks;
+pub(crate) mod jit;
 pub(crate) mod methods;
 pub(crate) mod module_paths;
 pub(crate) mod modules;
@@ -28,6 +29,10 @@ pub use builtins::seed_rng;
 pub use diagnostic::{Diagnostic, Span};
 pub use formulas::{parse_formula, parse_formula_with_spice, FormulaRef, ParsedFormula};
 pub use hooks::{DisplayFormat, InterpreterHook};
+pub use jit::{
+    definition_fingerprints, definition_hash, definition_name, dirty_definitions,
+    is_pure_numeric_body, CompiledDispatch,
+};
 pub use module_paths::ModuleRegistry;
 pub use modules::{extract_use_declarations, read_module_source, ModuleExports, UseDecl};
 pub use parse::{parse_program, Parser};
@@ -84,6 +89,7 @@ pub struct Interpreter {
     pub(crate) hooks: HookList,
     pub(crate) shared: RefCell<HashMap<TypeId, Rc<dyn Any>>>,
     pub(crate) module_paths: Rc<RefCell<ModuleRegistry>>,
+    pub(crate) compiled: Option<Rc<dyn jit::CompiledDispatch>>,
 }
 
 impl Interpreter {
@@ -107,7 +113,16 @@ impl Interpreter {
             hooks: HookList::new(),
             shared: RefCell::new(HashMap::new()),
             module_paths: Rc::new(RefCell::new(ModuleRegistry::new())),
+            compiled: None,
         }
+    }
+
+    pub fn set_compiled_dispatch(&mut self, dispatch: Rc<dyn jit::CompiledDispatch>) {
+        self.compiled = Some(dispatch);
+    }
+
+    pub fn clear_compiled_dispatch(&mut self) {
+        self.compiled = None;
     }
 
     /// shared module registry handle.

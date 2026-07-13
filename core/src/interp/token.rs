@@ -8,9 +8,9 @@ use super::spice::parse_spice_suffix;
 #[derive(Debug, Clone, PartialEq)]
 pub enum TokenKind {
     Number(f64),
-    Imaginary(f64),
     BigInt(IBig),
     Spice(f64, String),
+    Semicolon,
     Str(String),
     Bool(bool),
     Ident(String),
@@ -133,14 +133,6 @@ fn finalize_number(
             *i = run_end;
             return;
         }
-        if c == 'i' {
-            tokens.push(Token::new(
-                TokenKind::Imaginary(value),
-                Span::new(byte_offsets[num_start], byte_offsets[run_end]),
-            ));
-            *i = run_end;
-            return;
-        }
     }
     if !spice && !exp_follows && !digits.contains('.') && value.abs() >= 2f64.powi(53) {
         if let Ok(int_value) = IBig::from_str(&digits) {
@@ -247,6 +239,7 @@ pub fn tokenize(input: &str, spice: bool) -> Result<Vec<Token>, Diagnostic> {
             '[' => { tokens.push(Token::new(TokenKind::LBracket, span(start, start + 1))); i += 1; }
             ']' => { tokens.push(Token::new(TokenKind::RBracket, span(start, start + 1))); i += 1; }
             ',' => { tokens.push(Token::new(TokenKind::Comma, span(start, start + 1))); i += 1; }
+            ';' => { tokens.push(Token::new(TokenKind::Semicolon, span(start, start + 1))); i += 1; }
             ':' => {
                 if i + 1 < len && chars[i + 1] == ':' {
                     tokens.push(Token::new(TokenKind::ColonColon, span(start, start + 2))); i += 2;

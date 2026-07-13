@@ -218,13 +218,7 @@ fn emit(e: &Expr, min_prec: u8) -> Result<String, String> {
 fn emit_inner(e: &Expr) -> Result<String, String> {
     match e {
         Expr::Num(n) => fmt_num(*n),
-        Expr::Complex(re, im) => {
-            if *re == 0.0 {
-                Ok(format!("{}i", fmt_num(*im)?))
-            } else {
-                Ok(format!("({} + {}i)", fmt_num(*re)?, fmt_num(*im)?))
-            }
-        }
+        Expr::ComplexPair(l, r) => Ok(format!("{} ; {}", emit(l, 1)?, emit(r, 1)?)),
         Expr::BigInt(i) => Ok(i.to_string()),
         Expr::Spice(n, unit) => spice_literal(*n, unit),
         Expr::Str(s) => Ok(escape_str(s)),
@@ -277,6 +271,7 @@ fn emit_args(args: &[Expr]) -> Result<String, String> {
 fn prec(e: &Expr) -> u8 {
     match e {
         Expr::Range(_, _) => 0,
+        Expr::ComplexPair(_, _) => 0,
         Expr::BinOp(op, _, _) => op_level(*op),
         Expr::UnaryOp(_, _) => 7,
         Expr::IsCheck(_, _) => 3,

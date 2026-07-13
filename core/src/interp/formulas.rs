@@ -125,8 +125,12 @@ fn collect_formula_refs(expr: &Expr, current_table: &str, out: &mut Vec<FormulaR
                 }
             }
         }
+        Expr::ComplexPair(l, r) => {
+            collect_formula_refs(l, current_table, out);
+            collect_formula_refs(r, current_table, out);
+        }
         Expr::Qualified(_, _)
-        | Expr::Num(_) | Expr::Complex(_, _) | Expr::BigInt(_) | Expr::Spice(_, _)
+        | Expr::Num(_) | Expr::BigInt(_) | Expr::Spice(_, _)
         | Expr::Str(_) | Expr::Bool(_) | Expr::SolveMacro { .. } => {}
     }
 }

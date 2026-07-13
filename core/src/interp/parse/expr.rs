@@ -55,8 +55,18 @@ impl Parser {
         Ok(left)
     }
 
+    fn parse_pair(&mut self) -> Result<Expr, Diagnostic> {
+        let left = self.parse_additive()?;
+        if self.peek() == &TokenKind::Semicolon {
+            self.advance();
+            let right = self.parse_additive()?;
+            return Ok(Expr::ComplexPair(Box::new(left), Box::new(right)));
+        }
+        Ok(left)
+    }
+
     fn parse_comparison(&mut self) -> Result<Expr, Diagnostic> {
-        let mut left = self.parse_additive()?;
+        let mut left = self.parse_pair()?;
         loop {
             if self.peek() == &TokenKind::Is {
                 self.advance();
@@ -79,7 +89,7 @@ impl Parser {
                 _ => break,
             };
             self.advance();
-            let right = self.parse_additive()?;
+            let right = self.parse_pair()?;
             left = Expr::BinOp(op, Box::new(left), Box::new(right));
         }
         Ok(left)
@@ -233,7 +243,6 @@ impl Parser {
     fn parse_atom(&mut self) -> Result<Expr, Diagnostic> {
         match self.peek().clone() {
             TokenKind::Number(n) => { self.advance(); Ok(Expr::Num(n)) }
-            TokenKind::Imaginary(im) => { self.advance(); Ok(Expr::Complex(0.0, im)) }
             TokenKind::BigInt(i) => { self.advance(); Ok(Expr::BigInt(i)) }
             TokenKind::Spice(n, unit) => {
                 self.advance();
