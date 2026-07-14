@@ -53,38 +53,38 @@ const DISPATCH_BUILTINS: &[&str] = &[
     "min", "max", "sum", "avg", "count", "len", "range",
 ];
 
-pub fn is_pure_numeric_body(body: &[Stmt]) -> bool {
-    body.iter().all(stmt_is_pure)
+pub fn is_pure_numeric_body(body: &[Stmt], self_name: &str) -> bool {
+    body.iter().all(|s| stmt_is_pure(s, self_name))
 }
 
-fn stmt_is_pure(s: &Stmt) -> bool {
+fn stmt_is_pure(s: &Stmt, me: &str) -> bool {
     match s {
-        Stmt::Let(_, ann, e) => ann.is_none() && expr_is_pure(e),
-        Stmt::Assign(_, e) | Stmt::Return(e) | Stmt::ExprStmt(e) => expr_is_pure(e),
-        Stmt::While(c, b) => expr_is_pure(c) && b.iter().all(stmt_is_pure),
+        Stmt::Let(_, ann, e) => ann.is_none() && expr_is_pure(e, me),
+        Stmt::Assign(_, e) | Stmt::Return(e) | Stmt::ExprStmt(e) => expr_is_pure(e, me),
+        Stmt::While(c, b) => expr_is_pure(c, me) && b.iter().all(|s| stmt_is_pure(s, me)),
         Stmt::IfElse(c, t, e) => {
-            expr_is_pure(c)
-                && t.iter().all(stmt_is_pure)
-                && e.as_ref().map_or(true, |b| b.iter().all(stmt_is_pure))
+            expr_is_pure(c, me)
+                && t.iter().all(|s| stmt_is_pure(s, me))
+                && e.as_ref().map_or(true, |b| b.iter().all(|s| stmt_is_pure(s, me)))
         }
-        Stmt::ForLoop(_, it, b) => expr_is_pure(it) && b.iter().all(stmt_is_pure),
+        Stmt::ForLoop(_, it, b) => expr_is_pure(it, me) && b.iter().all(|s| stmt_is_pure(s, me)),
         _ => false,
     }
 }
 
-fn expr_is_pure(e: &Expr) -> bool {
+fn expr_is_pure(e: &Expr, me: &str) -> bool {
     match e {
         Expr::Num(_) | Expr::Str(_) | Expr::Bool(_) | Expr::Ident(_) | Expr::BigInt(_)
         | Expr::Spice(_, _) => true,
         Expr::ComplexPair(a, b) | Expr::BinOp(_, a, b) | Expr::Index(a, b) | Expr::Range(a, b) => {
-            expr_is_pure(a) && expr_is_pure(b)
+            expr_is_pure(a, me) && expr_is_pure(b, me)
         }
-        Expr::UnaryOp(_, a) | Expr::Field(a, _) | Expr::IsCheck(a, _) => expr_is_pure(a),
-        Expr::Array(xs) => xs.iter().all(expr_is_pure),
-        Expr::Struct(fs) => fs.iter().all(|(_, v)| expr_is_pure(v)),
+        Expr::UnaryOp(_, a) | Expr::Field(a, _) | Expr::IsCheck(a, _) => expr_is_pure(a, me),
+        Expr::Array(xs) => xs.iter().all(|x| expr_is_pure(x, me)),
+        Expr::Struct(fs) => fs.iter().all(|(_, v)| expr_is_pure(v, me)),
         Expr::Call(name, args) => {
-            DISPATCH_BUILTINS.contains(&name.to_ascii_lowercase().as_str())
-                && args.iter().all(expr_is_pure)
+            (name == me || DISPATCH_BUILTINS.contains(&name.to_ascii_lowercase().as_str()))
+                && args.iter().all(|a| expr_is_pure(a, me))
         }
         _ => false,
     }
@@ -142,15 +142,20 @@ mod tests {
     fn pure_bodies_are_dispatch_candidates_and_impure_ones_are_not() {
         let pure = parse_program("fn f(x) {\n    let y = x * x\n    return sqrt(y) + 1\n}").unwrap();
         let Stmt::FnDef { body, .. } = &pure[0] else { panic!() };
-        assert!(is_pure_numeric_body(body));
+        assert!(is_pure_numeric_body(body, "f"));
 
         let impure = parse_program("fn g(x) {\n    return x + rand()\n}").unwrap();
         let Stmt::FnDef { body, .. } = &impure[0] else { panic!() };
-        assert!(!is_pure_numeric_body(body));
+        assert!(!is_pure_numeric_body(body, "g"));
 
         let via_helper = parse_program("fn h(x) {\n    return other(x)\n}").unwrap();
         let Stmt::FnDef { body, .. } = &via_helper[0] else { panic!() };
-        assert!(!is_pure_numeric_body(body));
+        assert!(!is_pure_numeric_body(body, "h"));
+
+        let recursive = parse_program("fn rec(x) {\n    if (x < 2) { return x }\n    return rec(x - 1) + rec(x - 2)\n}").unwrap();
+        let Stmt::FnDef { body, .. } = &recursive[0] else { panic!() };
+        assert!(is_pure_numeric_body(body, "rec"));
+        assert!(!is_pure_numeric_body(body, "notrec"));
     }
 
     #[test]

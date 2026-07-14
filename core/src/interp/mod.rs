@@ -90,6 +90,7 @@ pub struct Interpreter {
     pub(crate) shared: RefCell<HashMap<TypeId, Rc<dyn Any>>>,
     pub(crate) module_paths: Rc<RefCell<ModuleRegistry>>,
     pub(crate) compiled: Option<Rc<dyn jit::CompiledDispatch>>,
+    pub(crate) dispatch_safe: HashMap<String, bool>,
 }
 
 impl Interpreter {
@@ -114,6 +115,7 @@ impl Interpreter {
             shared: RefCell::new(HashMap::new()),
             module_paths: Rc::new(RefCell::new(ModuleRegistry::new())),
             compiled: None,
+            dispatch_safe: HashMap::new(),
         }
     }
 

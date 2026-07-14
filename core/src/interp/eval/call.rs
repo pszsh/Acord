@@ -50,18 +50,26 @@ impl Interpreter {
             arg_vals.push(self.eval_expr(arg, depth)?);
         }
 
-        if let Some(dispatch) = self.compiled.clone() {
-            if fdef.return_type.is_none()
-                && fdef.params.iter().all(|(_, t)| t.is_none())
-                && arg_vals.iter().all(|v| matches!(v, Value::Number(_)))
-                && crate::interp::jit::is_pure_numeric_body(&fdef.body)
-            {
+        if self.compiled.is_some() {
+            let safe = match self.dispatch_safe.get(name) {
+                Some(&s) => s,
+                None => {
+                    let s = fdef.return_type.is_none()
+                        && fdef.params.iter().all(|(_, t)| t.is_none())
+                        && crate::interp::jit::is_pure_numeric_body(&fdef.body, name);
+                    self.dispatch_safe.insert(name.to_string(), s);
+                    s
+                }
+            };
+            if safe && arg_vals.iter().all(|v| matches!(v, Value::Number(_))) {
                 let nums: Vec<f64> = arg_vals
                     .iter()
-                    .filter_map(|v| match v { Value::Number(n) => Some(*n), _ => None })
+                    .map(|v| match v { Value::Number(n) => *n, _ => 0.0 })
                     .collect();
-                if let Some(r) = dispatch.call_num(name, &nums) {
-                    return Ok(Value::Number(r));
+                if let Some(dispatch) = &self.compiled {
+                    if let Some(r) = dispatch.call_num(name, &nums) {
+                        return Ok(Value::Number(r));
+                    }
                 }
             }
         }

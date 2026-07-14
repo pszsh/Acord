@@ -9,3 +9,10 @@ crate-type = ["rlib"]
 [dependencies]
 acord-core = { path = "../core" }
 libloading = "0.8"
+
+[dev-dependencies]
+cranelift-codegen = "0.133.1"
+cranelift-frontend = "0.133.1"
+cranelift-jit = "0.133.1"
+cranelift-module = "0.133.1"
+cranelift-native = "0.133.1"
