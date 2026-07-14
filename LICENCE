@@ -1,12 +1,240 @@
-This is free to use, without conditions.
+# Acord License
 
-There is no licence here on purpose. Individuals, students, hobbyists — take what
-you need, make it yours, don't think twice. You'd flatter me.
+Version 1.0 — Effective July 13, 2026
 
-The absence of a licence is deliberate. A licence is a legal surface. Words can be
-reinterpreted, and corporations employ lawyers whose job is exactly that. Silence is
-harder to exploit than language. If a company wants to use this, the lack of explicit
-permission makes it just inconvenient enough to matter.
+Copyright © 2026 Jess Hunter, Else-if.org
+Email: jess@else-if.org
+Telephone: 3 two 1  two 0 nine  six five 0 nine
 
-This won't change the balance of power. But it shifts the weight, even slightly, away
-from the system that co-opts open work for closed profit. That's enough for me.
+---
+
+Hi. My name is Jess, and these are the terms of my license. It's hard for me to really explain why I chose to write my own. It wasn't because I think I know any better than anybody else. It certainly wasn't because I think I know anything about the law. It's actually because I know I don't know anything that scared me. If I had to pick a reason why, it would be that. I am afraid of choosing the wrong words, so I have to choose my own. At least if I have to defend my words, I'll know what I meant. I can't comprehend the other ones. While some would say I am an idiot for choosing my own license, I'd argue that either way I can't afford a lawyer. Not that joy is the purpose, but nevertheless, enjoy if nothing else:
+
+---
+
+## Statement of intent
+
+*The following recitals state the purpose of this license. They are not operative
+terms and grant or restrict nothing; the operative terms begin at Section 1. They
+govern the interpretation of any ambiguity in the terms that follow.*
+
+The principle is simple: **you give back what you take.** Take a slice for yourself
+and you're square — you took one person's worth, and that is what the software is
+out on the table for. Take a tray for your company and you have taken far more than
+yourself, so you will give back more than yourself. The obligation scales with the
+reach. It is not a restriction; it is an accounting.
+
+Let me make an analogy. Let my source code be cake. Other licenses are like an unattended cake.
+This cake - my cake - is not fenced. It is *attended.* If you've ever seen a cake be put
+out for others, you know this already: anything left on a table gets eaten,
+and a note politely asking you to share is only decoration — and I
+hold no illusion otherwise. What I can do is be present. So the deal is
+not "please be good." The deal is that the software is watched, and if your taking
+grows past yourself, you will find me before you find trouble. Eat your
+slice freely. If you are filling a tray, you are going to meet the person whose
+table it is.
+
+That meeting is the whole of the obligation. Not a fee, not a filing, not a lawyer
+— a conversation. What it produces depends on what you are doing and why.
+
+---
+
+*In the terms that follow, "I," "me," and "my" mean Jess Hunter, named above.
+"You" means the person or organization using the Software.*
+
+## 1. Free for individuals (Personal Use)
+
+You may use, copy, modify, and distribute the Software for free for **Personal
+Use**: use by a single natural person, acting solely on their own behalf, and not
+for, within, or on behalf of any organization. Personal Use includes personal
+projects, self-directed learning, and personal or independent research.
+
+This grant is worldwide, royalty-free, and non-exclusive. You must keep this
+license text and the copyright notice above in any copy or substantial portion of
+the Software. You may keep your own source closed; you are not required to
+disclose it.
+
+## 2. Everyone else must ask first (Reserved Use)
+
+No rights beyond Personal Use are granted by this license. If your use is any of
+the following ("Reserved Use"), you have no license until you obtain one directly
+from me:
+
+  (a) any use in, for, or toward a product, or for profit or commercial
+      advantage;
+
+  (b) any use by, for, or within an organization — meaning any registered or
+      unregistered legal entity (company, LLC, Inc., Ltd., non-profit,
+      cooperative, partnership, association, or equivalent), or two or more
+      persons acting in coordination toward a shared goal — including use by two
+      or more individuals who, with or without direct reference to or
+      incorporation of the Software's source or generated output, are employed at
+      or share an internal network with any such entity;
+
+  (c) it is your responsibility to verify your proprietary usage of my software while being
+      part of one of any of the several above factions or groups if you are
+      publishing or maintaining a public copy, fork, or derivative of the Software
+      that has more than one contributor, or that has been forked, starred, or
+      comparably endorsed by anyone other than you. Once others contribute to your
+      derivative or follow it, it has become a collective or public effort, and
+      that itself is the threshold.
+
+**Every license granted under this document is public.** This is a condition of
+the offer, stated here at the outset so that no one is surprised by it later. The
+signed agreement — or a public summary of its material terms, as agreed between the
+parties — will be posted at https://git.else-if.org/jess/Acord within seven (7) days of
+signing. No license is fully confidential. The existence and nature of the
+agreement, including the existence of any confidentiality provision within it, are
+never secret. Specific commercial details may be redacted by mutual agreement, but
+nothing about the agreement may be secret in its entirety. A party unwilling to
+accept public disclosure of the existence and material terms of the agreement
+should not seek a license. By seeking one, you accept this condition, and you
+accept that having read this License is expected of you.
+
+## 3. The obligation is a conversation
+
+Before any Reserved Use, the only thing required of you is to talk to me
+and agree terms. You give notice by email, you say plainly what you are doing and
+what purpose it serves, and from that conversation one of three things follows:
+
+  (a) I grant your use free and as-is, and you carry on with good
+      wishes;
+
+  (b) you and I agree to meet again to work it out; or
+
+  (c) you agree on terms.
+
+However the conversation happens, it concludes the same way: the agreed terms are
+set out in a written document, signed by both you and me, and exchanged
+by email. That signed writing is the license. No organizational or commercial use
+is licensed until it exists. A license, if granted, is granted solely at my
+discretion, and I may decline for any reason or none. The
+mechanics of giving notice, my duty to respond, and what happens if I
+do not respond, are set out in Section 4.
+
+## 4. Notice, response, and lapse
+
+4.1 **My only obligation.** Under this License my sole
+affirmative obligation is to be available for the conversation described in Section
+3 within the Response Period, and to respond to a notice given in accordance with
+this Section. I have no other affirmative duty under this License.
+
+4.2 **Notice is by email, and only email counts.** A person seeking a license for
+Reserved Use gives "First Notice" by sending an email to me at the email
+address stated above, clearly stating that they are requesting the conversation
+required by this License in order to agree terms. Email is the only channel that
+starts, advances, or satisfies any requirement or time period in this Section. No
+other method of contact is required of anyone.
+
+4.3 **The telephone is optional and does not affect the clock.** I may
+also list a telephone number. Calling it is welcome but entirely optional. A call,
+a voicemail, or the absence of either neither helps nor harms any party, and
+neither starts, extends, shortens, nor satisfies the Response Period or any notice
+requirement. Only the emails matter for the timeline.
+
+4.4 **Response Period.** The "Response Period" is the ninety-one (91) days
+following the First Notice. Wherever this License says "three months," it means
+ninety-one (91) days.
+
+4.5 **Second Notice.** If I do not reply to the First Notice, the
+person must send a "Second Notice" by email no later than the eighty-sixth (86th)
+day after the First Notice — that is, at least five (5) days before the Response
+Period ends. The subject line of the Second Notice must state: (a) that it is the
+second attempt; (b) the time elapsed since the First Notice; (c) that the person
+still seeks to discuss terms; and (d) that they have not received a reply.
+
+4.6 **A late Second Notice does not run out the clock.** A Second Notice sent on
+the eighty-seventh (87th) day after the First Notice or later is permitted, but it
+does not complete the Response Period. Instead it operates as a fresh First Notice,
+and a new Response Period of ninety-one (91) days begins from it. A person may not
+satisfy the notice requirement by sending email only in the closing days of the
+Response Period in order to run out the clock.
+
+4.7 **Lapse — interim free use.** If a person has sent both the First Notice and a
+timely Second Notice by email in accordance with this Section, and I have not
+replied by the end of the Response Period despite being reasonably reachable, that
+person may use the Software free of charge from the end of the Response Period until
+I make contact. This interim free use is a license I grant in advance, conditioned
+only on the foregoing. It is not permanent: it lasts only until we make contact, at
+which point we return to the conversation in Section 3.
+
+4.8 **I hold myself to the same standard.** Where I have
+lapsed under Section 4.7 and later make contact, any terms then agreed do not take
+effect until ninety-one (91) days after the signed writing described in Section 3
+is exchanged. I accept this delay in order to bear the same
+responsibility I ask of others: the party that went quiet extends the other party
+the same grace it would have wanted.
+
+4.9 **Form of the binding agreement.** The license that results from the
+conversation is the signed writing described in Section 3, exchanged by email. A
+clear signature by each party is what makes it binding; an electronic signature is
+sufficient. Either party may choose to require that either or both signatures
+be notarized before the agreement takes effect, but notarization is not required in
+my terms and offers no greater binding affinity.
+
+4.10 **A witness outside my own server.** I run my own servers and email, so my own
+records, by themselves, cannot prove what they say. I have not and would not doctor
+them — but I know computers and networking well enough that I can't honestly ask you
+to just take my word that I couldn't. So we don't rely on my word, or yours. When
+terms are reached and signed copies exchanged, we do two things. First, we each
+email the other our signed copy, so that a copy lives in both of our mail systems,
+where neither of us can quietly change the other's. Second, we place the signed
+agreement in a private repository that we both hold, in an organization set so that
+neither of us can rewrite history, force-push, or delete it without the other's
+agreement — and we each commit our copy signed with our own key, and both record
+the commit's identifying hash. If anyone ever claims a copy was forged or altered,
+these are what settle it: neither of us can produce the other's signed copy or
+signed commit, and neither of us can change what is already in the other's hands.
+
+## 5. Your responsibility to ask
+
+You are responsible for reading these terms and for determining, in good faith,
+when your use has become, or is about to become, Reserved Use. If you are
+approaching any threshold in Section 2 — including a fork that is gaining
+contributors or public attention — you must begin the notice process in Section 4
+before continuing. Not having read these terms is not a defense to using the
+Software outside the Personal Use grant.
+
+## 6. If your use changes
+
+If use that began as Personal Use becomes any Reserved Use, the grant in Section 1
+terminates for that use automatically, and you must begin the notice process in
+Section 4 before continuing. In that case, give First Notice within 30 days.
+
+## 7. If you are unsure
+
+If you are unsure whether your intended use is Personal Use or Reserved Use,
+contact me before using the Software. When in doubt, have the
+conversation.
+
+## 8. Termination
+
+Any breach of these terms terminates the license granted to you automatically,
+except for any interim free use in effect under Section 4.7, which ends only as
+provided there. On termination you must stop using and distributing the Software
+and destroy all copies in your possession or control.
+
+## 9. No Warranty
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
+FOR A PARTICULAR PURPOSE, AND NONINFRINGEMENT.
+
+## 10. Limitation of Liability
+
+IN NO EVENT SHALL I BE LIABLE FOR ANY CLAIM, DAMAGES, OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT, OR OTHERWISE, ARISING FROM, OUT
+OF, OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+## 11. Governing Law
+
+This license is governed by the laws of the State of Oregon, USA, without regard
+to its conflict-of-laws rules.
+
+## 12. Severability
+
+If any part of this license is held unenforceable, that part is to be limited or
+removed to the least extent necessary, and the rest of the license remains in full
+force. The failure of one term does not undo the others, and does not undo the
+Personal Use grant in Section 1.

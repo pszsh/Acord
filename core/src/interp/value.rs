@@ -2,6 +2,8 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
+use serde_json::json;
+
 use dashu::complex::CBig;
 use dashu::float::round::mode::HalfAway;
 use dashu::float::DBig;
@@ -201,10 +203,154 @@ pub(crate) fn scalar_of(v: &Value) -> f64 {
     }
 }
 
-/// Value rendering with int-annotation override.
 pub fn display_value_with_type(val: &Value, type_ann: Option<&str>) -> String {
     match (val, type_ann) {
         (Value::Number(n), Some("int")) => format!("{}", *n as i64),
         _ => val.display(),
+    }
+}
+
+impl Value {
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            Value::Number(n) => Some(*n),
+            Value::Big(Num::Complex(_, _)) => None,
+            Value::Big(n) => Some(n.to_f64()),
+            _ => None,
+        }
+    }
+
+    pub fn tower_encode(&self) -> Option<String> {
+        match self {
+            Value::Big(_) => Some(tower_to_json(self)?.to_string()),
+            _ => None,
+        }
+    }
+
+    pub fn tower_decode(s: &str) -> Option<Value> {
+        let parsed: serde_json::Value = serde_json::from_str(s).ok()?;
+        match json_to_tower(&parsed)? {
+            v @ Value::Big(_) => Some(v),
+            _ => None,
+        }
+    }
+
+    pub fn complex(re: Value, im: Value) -> Result<Value, String> {
+        super::value_tower::make_complex(re, im)
+    }
+
+    pub fn complex_parts(&self) -> Option<(Value, Value)> {
+        match self {
+            Value::Big(Num::Complex(re, im)) => Some(((**re).clone(), (**im).clone())),
+            _ => None,
+        }
+    }
+}
+
+fn tower_to_json(v: &Value) -> Option<serde_json::Value> {
+    match v {
+        Value::Number(n) => Some(json!({"t": "f64", "v": n.to_string()})),
+        Value::Array(items) => {
+            let parts: Option<Vec<serde_json::Value>> = items.iter().map(tower_to_json).collect();
+            Some(json!({"t": "array", "v": parts?}))
+        }
+        Value::Big(Num::Int(i)) => Some(json!({"t": "int", "v": i.to_string()})),
+        Value::Big(Num::Ratio(r)) => Some(json!({"t": "ratio", "v": r.to_string()})),
+        Value::Big(Num::Real(f)) => Some(json!({"t": "real", "v": f.to_string()})),
+        Value::Big(Num::Complex(re, im)) => {
+            Some(json!({"t": "complex", "re": tower_to_json(re)?, "im": tower_to_json(im)?}))
+        }
+        _ => None,
+    }
+}
+
+fn json_to_tower(j: &serde_json::Value) -> Option<Value> {
+    match j.get("t")?.as_str()? {
+        "f64" => j.get("v")?.as_str()?.parse::<f64>().ok().map(Value::Number),
+        "array" => {
+            let items: Option<Vec<Value>> = j.get("v")?.as_array()?.iter().map(json_to_tower).collect();
+            Some(Value::Array(items?))
+        }
+        "int" => Some(Value::Big(Num::Int(j.get("v")?.as_str()?.parse::<IBig>().ok()?))),
+        "ratio" => Some(Value::Big(Num::Ratio(parse_ratio(j.get("v")?.as_str()?)?))),
+        "real" => {
+            let f = j.get("v")?.as_str()?.parse::<DBig>().ok()?;
+            Some(Value::Big(Num::Real(super::value_tower::at_prec(f))))
+        }
+        "complex" => {
+            let re = json_to_tower(j.get("re")?)?;
+            let im = json_to_tower(j.get("im")?)?;
+            super::value_tower::make_complex(re, im).ok()
+        }
+        _ => None,
+    }
+}
+
+fn parse_ratio(s: &str) -> Option<RBig> {
+    match s.split_once('/') {
+        Some((n, d)) => {
+            let n = n.trim().parse::<IBig>().ok()?;
+            let d = d.trim().parse::<IBig>().ok()?;
+            if d == IBig::ZERO {
+                return None;
+            }
+            Some(RBig::from(n) / RBig::from(d))
+        }
+        None => Some(RBig::from(s.trim().parse::<IBig>().ok()?)),
+    }
+}
+
+#[cfg(test)]
+mod tower_surface_tests {
+    use super::*;
+    use crate::interp::Interpreter;
+
+    fn eval_big(src: &str) -> Value {
+        let mut i = Interpreter::new();
+        i.set_dashu_enabled(true);
+        i.eval(src).unwrap()
+    }
+
+    #[test]
+    fn as_f64_reads_reals_rejects_complex_and_nonnumbers() {
+        assert_eq!(Value::Number(3.5).as_f64(), Some(3.5));
+        assert_eq!(eval_big("big(5)").as_f64(), Some(5.0));
+        assert_eq!(eval_big("rational(1,2)").as_f64(), Some(0.5));
+        assert_eq!(eval_big("3;4").as_f64(), None);
+        assert_eq!(Value::Str("x".into()).as_f64(), None);
+    }
+
+    #[test]
+    fn tower_codec_round_trips_every_rung() {
+        for src in [
+            "big(2)^100",
+            "rational(1,3)+rational(1,6)",
+            "real(0.1)+real(0.2)",
+            "3;4",
+            "[9,7,6];[5,4,3]",
+        ] {
+            let v = eval_big(src);
+            let s = v.tower_encode().expect("encode");
+            let back = Value::tower_decode(&s).expect("decode");
+            assert_eq!(v.display(), back.display(), "round-trip of {src}");
+        }
+    }
+
+    #[test]
+    fn tower_encode_is_none_for_plain_and_decode_rejects_junk() {
+        assert_eq!(Value::Number(1.0).tower_encode(), None);
+        assert_eq!(Value::Str("x".into()).tower_encode(), None);
+        assert!(Value::tower_decode("not json").is_none());
+        assert!(Value::tower_decode("{\"t\":\"f64\",\"v\":\"1\"}").is_none());
+    }
+
+    #[test]
+    fn complex_construct_and_inspect() {
+        let c = Value::complex(Value::Number(3.0), Value::Number(4.0)).unwrap();
+        assert_eq!(c.display(), "3+4i");
+        let (re, im) = c.complex_parts().unwrap();
+        assert_eq!(re.as_f64(), Some(3.0));
+        assert_eq!(im.as_f64(), Some(4.0));
+        assert!(Value::Number(1.0).complex_parts().is_none());
     }
 }
