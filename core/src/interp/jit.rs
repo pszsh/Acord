@@ -96,6 +96,10 @@ fn expr_is_pure(e: &Expr, me: &str, is_user_fn: &dyn Fn(&str) -> bool) -> bool {
                 || DISPATCH_BUILTINS.contains(&name.to_ascii_lowercase().as_str()))
                 && args.iter().all(|a| expr_is_pure(a, me, is_user_fn))
         }
+        Expr::Path { segments, args: Some(args) } => {
+            segments.first().map(|s| s.as_str()) == Some("crate")
+                && args.iter().all(|a| expr_is_pure(a, me, is_user_fn))
+        }
         _ => false,
     }
 }

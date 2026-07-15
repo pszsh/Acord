@@ -76,15 +76,20 @@ fn crate_in_manifest(dir: &std::path::Path, name: &str) -> bool {
     })
 }
 
-pub(super) enum InstalledJit {
-    Cranelift(std::rc::Rc<acord_compile::CraneliftJit>),
-    Crate(std::rc::Rc<acord_compile::CrateJit>),
+pub(super) struct CrateJob {
+    handle: std::thread::JoinHandle<Result<PathBuf, String>>,
+    mangled: Vec<String>,
+    calls_key: u64,
 }
 
-pub(super) struct CompileJob {
-    handle: std::thread::JoinHandle<Result<PathBuf, String>>,
-    fingerprints: HashMap<String, u64>,
-    source_key: u64,
+fn crate_calls_key(calls: &[acord_compile::crate_shim::CrateCall]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for c in calls {
+        c.mangled.hash(&mut h);
+        c.arity.hash(&mut h);
+    }
+    h.finish()
 }
 
 fn fingerprint_key(fps: &HashMap<String, u64>) -> u64 {
@@ -184,7 +189,7 @@ impl super::EditorState {
             self.heavy_pending = false;
             self.maybe_trigger_compile();
         }
-        self.poll_compile();
+        self.poll_crate_compile();
         if self.render_mode != RenderMode::Live { return; }
         if self.eval_dirty && self.last_edit.elapsed().as_millis() >= EVAL_DEBOUNCE_MS {
             self.eval_dirty = false;
@@ -584,24 +589,12 @@ impl super::EditorState {
         }
 
         if let Some(jit) = &self.compiled_jit {
-            let current = self
-                .compilable_source()
-                .and_then(|src| acord_core::interp::parse_program(&src).ok())
-                .map(|stmts| acord_core::interp::definition_fingerprints(&stmts));
-            match jit {
-                InstalledJit::Cranelift(j) => {
-                    if let Some(c) = current {
-                        j.set_current(c);
-                    }
-                    eval_interp.set_compiled_dispatch(j.clone());
-                }
-                InstalledJit::Crate(j) => {
-                    if let Some(c) = current {
-                        j.set_current(c);
-                    }
-                    eval_interp.set_compiled_dispatch(j.clone());
+            if let Some(src) = self.compilable_source() {
+                if let Ok(stmts) = acord_core::interp::parse_program(&src) {
+                    jit.set_current(acord_core::interp::definition_fingerprints(&stmts));
                 }
             }
+            eval_interp.set_compiled_dispatch(jit.clone());
         }
 
         eval_interp
@@ -784,38 +777,53 @@ impl super::EditorState {
         if self.compiled_source_key == Some(key) {
             return;
         }
-        let has_crate = stmts.iter().any(|s| {
-            matches!(s, acord_core::interp::Stmt::Use(segs, _)
-                if segs.first().map(|x| x.as_str()) == Some("crate"))
-        });
-        if has_crate {
-            self.trigger_crate_compile(&src, fps, key);
-        } else if let Ok(jit) = acord_compile::CraneliftJit::build(&src) {
-            self.compiled_jit = Some(InstalledJit::Cranelift(std::rc::Rc::new(jit)));
-            self.compiled_source_key = Some(key);
+        let calls = acord_compile::crate_shim::collect_crate_calls(&stmts);
+        if calls.is_empty() {
+            if let Ok(jit) = acord_compile::CraneliftJit::build(&src) {
+                self.compiled_jit = Some(std::rc::Rc::new(jit));
+                self.compiled_source_key = Some(key);
+            }
+            return;
         }
+        let calls_key = crate_calls_key(&calls);
+        if let Some((shim, sk)) = &self.crate_shim {
+            if *sk == calls_key {
+                if let Ok(jit) = acord_compile::CraneliftJit::build_with_shim(&src, shim) {
+                    self.compiled_jit = Some(std::rc::Rc::new(jit));
+                    self.compiled_source_key = Some(key);
+                }
+                return;
+            }
+        }
+        self.trigger_shim_build(&stmts, &calls, calls_key);
     }
 
-    fn trigger_crate_compile(&mut self, src: &str, fps: HashMap<String, u64>, key: u64) {
-        if self.compile_job.is_some() {
+    fn trigger_shim_build(
+        &mut self,
+        stmts: &[acord_core::interp::Stmt],
+        calls: &[acord_compile::crate_shim::CrateCall],
+        calls_key: u64,
+    ) {
+        if self.crate_job.is_some() {
             return;
         }
-        let Ok(dec) = acord_compile::decompose_crate(src) else { return };
-        if dec.needs_dashu || dec.crate_deps.is_empty() {
+        let deps = acord_compile::crate_shim::crate_deps(stmts);
+        if deps.is_empty() {
             return;
         }
+        let shim_src = acord_compile::crate_shim::emit_shim(calls);
         let dir = self.compilercache_dir();
         let _ = std::fs::create_dir_all(dir.join("src"));
         let mut manifest = String::from(
             "[package]\nname = \"acord_compilercache\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n\n[dependencies]\n",
         );
-        for c in &dec.crate_deps {
-            manifest.push_str(&format!("{} = \"*\"\n", c));
+        for d in &deps {
+            manifest.push_str(&format!("{} = \"*\"\n", d));
         }
         if std::fs::write(dir.join("Cargo.toml"), &manifest).is_err() {
             return;
         }
-        if std::fs::write(dir.join("src").join("lib.rs"), &dec.code).is_err() {
+        if std::fs::write(dir.join("src").join("lib.rs"), &shim_src).is_err() {
             return;
         }
         let build_dir = dir.clone();
@@ -840,20 +848,21 @@ impl super::EditorState {
                 })
                 .ok_or_else(|| "no dynamic library produced".to_string())
         });
-        self.compile_job = Some(CompileJob { handle, fingerprints: fps, source_key: key });
+        let mangled: Vec<String> = calls.iter().map(|c| c.mangled.clone()).collect();
+        self.crate_job = Some(CrateJob { handle, mangled, calls_key });
     }
 
-    pub(super) fn poll_compile(&mut self) {
-        let done = self.compile_job.as_ref().is_some_and(|j| j.handle.is_finished());
+    pub(super) fn poll_crate_compile(&mut self) {
+        let done = self.crate_job.as_ref().is_some_and(|j| j.handle.is_finished());
         if !done {
             return;
         }
-        let job = self.compile_job.take().unwrap();
+        let job = self.crate_job.take().unwrap();
         if let Ok(Ok(lib_path)) = job.handle.join() {
-            if let Ok(lib) = unsafe { acord_compile::CrateLibrary::load(&lib_path) } {
-                let jit = acord_compile::CrateJit::new(lib, job.fingerprints);
-                self.compiled_jit = Some(InstalledJit::Crate(std::rc::Rc::new(jit)));
-                self.compiled_source_key = Some(job.source_key);
+            if let Ok(shim) = acord_compile::LoadedShim::load(&lib_path, &job.mangled) {
+                self.crate_shim = Some((shim, job.calls_key));
+                self.compiled_source_key = None;
+                self.heavy_pending = true;
             }
         }
     }

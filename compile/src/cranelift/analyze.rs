@@ -59,6 +59,9 @@ fn numeric_expr(e: &Expr, bool_vars: &HashSet<String>, num_fns: &HashSet<String>
         }
         Expr::UnaryOp(Op::Neg, a) => numeric_expr(a, bool_vars, num_fns),
         Expr::Call(name, _) => is_numeric_builtin(name) || num_fns.contains(name),
+        Expr::Path { segments, args: Some(_) } => {
+            segments.first().map(|s| s.as_str()) == Some("crate")
+        }
         _ => false,
     }
 }

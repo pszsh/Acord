@@ -3,7 +3,10 @@ use std::collections::HashMap;
 use acord_core::interp::{Expr, Op, Stmt};
 use cranelift_codegen::ir::condcodes::FloatCC;
 use cranelift_codegen::ir::immediates::Ieee64;
-use cranelift_codegen::ir::{types, AbiParam, Block, FuncRef, InstBuilder, Signature, UserFuncName, Value};
+use cranelift_codegen::ir::{
+    types, AbiParam, Block, FuncRef, InstBuilder, Signature, StackSlotData, StackSlotKind,
+    UserFuncName, Value,
+};
 use cranelift_codegen::Context;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_jit::JITModule;
@@ -48,6 +51,7 @@ pub fn lower_function(
     module: &mut JITModule,
     libm: &HashMap<&'static str, FuncId>,
     fn_ids: &HashMap<String, FuncId>,
+    crate_ids: &HashMap<String, FuncId>,
     id: FuncId,
     params: &[String],
     body: &[Stmt],
@@ -57,7 +61,7 @@ pub fn lower_function(
     ctx.func.signature = sig;
     ctx.func.name = UserFuncName::user(0, id.as_u32());
 
-    match lower_body(module, libm, fn_ids, &mut ctx, params, body) {
+    match lower_body(module, libm, fn_ids, crate_ids, &mut ctx, params, body) {
         Ok(()) => {
             module.define_function(id, &mut ctx).map_err(|e| e.to_string())?;
             module.clear_context(&mut ctx);
@@ -90,14 +94,17 @@ fn emit_stub(module: &mut JITModule, id: FuncId, nparams: usize) {
     module.clear_context(&mut ctx);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn lower_body(
     module: &mut JITModule,
     libm: &HashMap<&'static str, FuncId>,
     fn_ids: &HashMap<String, FuncId>,
+    crate_ids: &HashMap<String, FuncId>,
     ctx: &mut Context,
     params: &[String],
     body: &[Stmt],
 ) -> Result<(), String> {
+    let ptr_type = module.target_config().pointer_type();
     let mut fbctx = FunctionBuilderContext::new();
     let mut fb = FunctionBuilder::new(&mut ctx.func, &mut fbctx);
     let entry = fb.create_block();
@@ -113,6 +120,10 @@ fn lower_body(
     for (&sym, &bid) in libm {
         libm_refs.insert(sym, module.declare_func_in_func(bid, fb.func));
     }
+    let mut crate_refs: HashMap<String, FuncRef> = HashMap::new();
+    for (cname, &cid) in crate_ids {
+        crate_refs.insert(cname.clone(), module.declare_func_in_func(cid, fb.func));
+    }
 
     let exit = fb.create_block();
     let retval = fb.declare_var(F64);
@@ -121,6 +132,8 @@ fn lower_body(
         vars: HashMap::new(),
         user_refs,
         libm_refs,
+        crate_refs,
+        ptr_type,
         exit,
         retval,
         terminated: false,
@@ -136,6 +149,8 @@ struct Lower<'a> {
     vars: HashMap<String, Variable>,
     user_refs: HashMap<String, FuncRef>,
     libm_refs: HashMap<&'static str, FuncRef>,
+    crate_refs: HashMap<String, FuncRef>,
+    ptr_type: types::Type,
     exit: Block,
     retval: Variable,
     terminated: bool,
@@ -405,8 +420,47 @@ impl<'a> Lower<'a> {
             }
             Expr::BinOp(op, a, b) => self.lower_binop(*op, a, b),
             Expr::Call(name, args) => self.lower_call(name, args),
+            Expr::Path { segments, args: Some(args) }
+                if segments.first().map(|s| s.as_str()) == Some("crate") =>
+            {
+                let mangled = super::crate_shim::mangle(&segments[1..]);
+                let fref = *self
+                    .crate_refs
+                    .get(&mangled)
+                    .ok_or_else(|| format!("crate call {mangled} not declared"))?;
+                let arg_vals: Vec<Value> =
+                    args.iter().map(|a| self.lower_expr(a)).collect::<Result<_, _>>()?;
+                Ok(self.call_crate_shim(fref, &arg_vals))
+            }
             other => Err(format!("unsupported expression in f64 lowering: {other:?}")),
         }
+    }
+
+    fn call_crate_shim(&mut self, fref: FuncRef, arg_vals: &[Value]) -> Value {
+        use super::crate_shim::{ABI_ALIGN_SHIFT, ABI_OFF_NUM, ABI_OFF_TAG, ABI_SIZE};
+        let arity = arg_vals.len();
+        let arg_bytes = arity.max(1) as u32 * ABI_SIZE;
+        let argslot = self.fb.create_sized_stack_slot(StackSlotData::new(
+            StackSlotKind::ExplicitSlot,
+            arg_bytes,
+            ABI_ALIGN_SHIFT,
+        ));
+        let outslot = self.fb.create_sized_stack_slot(StackSlotData::new(
+            StackSlotKind::ExplicitSlot,
+            ABI_SIZE,
+            ABI_ALIGN_SHIFT,
+        ));
+        for (i, &v) in arg_vals.iter().enumerate() {
+            let base = i as i32 * ABI_SIZE as i32;
+            let tag = self.fb.ins().iconst(types::I8, 1);
+            self.fb.ins().stack_store(tag, argslot, base + ABI_OFF_TAG);
+            self.fb.ins().stack_store(v, argslot, base + ABI_OFF_NUM);
+        }
+        let out_addr = self.fb.ins().stack_addr(self.ptr_type, outslot, 0);
+        let args_addr = self.fb.ins().stack_addr(self.ptr_type, argslot, 0);
+        let n = self.fb.ins().iconst(self.ptr_type, arity as i64);
+        self.fb.ins().call(fref, &[out_addr, args_addr, n]);
+        self.fb.ins().stack_load(F64, outslot, ABI_OFF_NUM)
     }
 
     fn lower_binop(&mut self, op: Op, a: &Expr, b: &Expr) -> Result<Value, String> {

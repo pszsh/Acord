@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use acord_core::interp::{
     definition_fingerprints, is_pure_numeric_body, parse_program, CompiledDispatch, Expr, Stmt,
 };
+use cranelift_codegen::ir::AbiParam;
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{default_libcall_names, FuncId, Linkage, Module};
@@ -21,6 +22,7 @@ struct Candidate {
 
 pub struct CraneliftJit {
     _module: JITModule,
+    _lib: Option<std::rc::Rc<libloading::Library>>,
     slots: HashMap<String, (*const u8, usize)>,
     bool_names: HashSet<String>,
     compiled: HashMap<String, u64>,
@@ -29,12 +31,24 @@ pub struct CraneliftJit {
 
 impl CraneliftJit {
     pub fn build(source: &str) -> Result<Self, String> {
+        Self::build_with_crate(source, &[], None)
+    }
+
+    pub fn build_with_shim(source: &str, shim: &LoadedShim) -> Result<Self, String> {
+        Self::build_with_crate(source, &shim.symbols, Some(shim.lib.clone()))
+    }
+
+    pub fn build_with_crate(
+        source: &str,
+        crate_symbols: &[(String, *const u8)],
+        lib: Option<std::rc::Rc<libloading::Library>>,
+    ) -> Result<Self, String> {
         let stmts = parse_program(source).map_err(|e| e.to_string())?;
         let fps = definition_fingerprints(&stmts);
         let mut slots: HashMap<String, (*const u8, usize)> = HashMap::new();
         let mut bool_names: HashSet<String> = HashSet::new();
         let mut compiled: HashMap<String, u64> = HashMap::new();
-        let mut module = make_module()?;
+        let mut module = make_module(crate_symbols)?;
 
         if !crate::source_enables_dashu(&stmts) {
             let all_fns: HashSet<String> = stmts
@@ -112,6 +126,19 @@ impl CraneliftJit {
 
             let libm = declare_libm(&mut module)?;
 
+            let crate_calls = super::crate_shim::collect_crate_calls(&stmts);
+            let pt = module.target_config().pointer_type();
+            let mut crate_ids: HashMap<String, FuncId> = HashMap::new();
+            for c in &crate_calls {
+                let mut sig = module.make_signature();
+                sig.params.push(AbiParam::new(pt));
+                sig.params.push(AbiParam::new(pt));
+                sig.params.push(AbiParam::new(pt));
+                if let Ok(id) = module.declare_function(&c.mangled, Linkage::Import, &sig) {
+                    crate_ids.insert(c.mangled.clone(), id);
+                }
+            }
+
             let mut fn_ids: HashMap<String, FuncId> = HashMap::new();
             for c in &candidates {
                 let sig = cordial_signature(&module, c.params.len());
@@ -124,7 +151,9 @@ impl CraneliftJit {
             let mut succeeded: HashSet<String> = HashSet::new();
             for c in &candidates {
                 let id = fn_ids[&c.name];
-                if lower_function(&mut module, &libm, &fn_ids, id, &c.params, &c.body).is_ok() {
+                if lower_function(&mut module, &libm, &fn_ids, &crate_ids, id, &c.params, &c.body)
+                    .is_ok()
+                {
                     succeeded.insert(c.name.clone());
                 }
             }
@@ -149,6 +178,7 @@ impl CraneliftJit {
 
         Ok(CraneliftJit {
             _module: module,
+            _lib: lib,
             slots,
             bool_names,
             compiled,
@@ -161,7 +191,26 @@ impl CraneliftJit {
     }
 }
 
-fn make_module() -> Result<JITModule, String> {
+pub struct LoadedShim {
+    lib: std::rc::Rc<libloading::Library>,
+    symbols: Vec<(String, *const u8)>,
+}
+
+impl LoadedShim {
+    pub fn load(path: &std::path::Path, mangled: &[String]) -> Result<Self, String> {
+        let lib = unsafe { libloading::Library::new(path) }.map_err(|e| e.to_string())?;
+        let mut symbols = Vec::new();
+        for m in mangled {
+            let sym: libloading::Symbol<unsafe extern "C" fn()> =
+                unsafe { lib.get(m.as_bytes()) }.map_err(|e| e.to_string())?;
+            let ptr: *const u8 = unsafe { std::mem::transmute(*sym) };
+            symbols.push((m.clone(), ptr));
+        }
+        Ok(LoadedShim { lib: std::rc::Rc::new(lib), symbols })
+    }
+}
+
+fn make_module(crate_symbols: &[(String, *const u8)]) -> Result<JITModule, String> {
     let mut flags = settings::builder();
     flags.set("use_colocated_libcalls", "false").map_err(|e| e.to_string())?;
     flags.set("is_pic", "false").map_err(|e| e.to_string())?;
@@ -170,7 +219,11 @@ fn make_module() -> Result<JITModule, String> {
         .map_err(|e| e.to_string())?
         .finish(settings::Flags::new(flags))
         .map_err(|e| e.to_string())?;
-    Ok(JITModule::new(JITBuilder::with_isa(isa, default_libcall_names())))
+    let mut jb = JITBuilder::with_isa(isa, default_libcall_names());
+    for (name, ptr) in crate_symbols {
+        jb.symbol(name.clone(), *ptr);
+    }
+    Ok(JITModule::new(jb))
 }
 
 fn clean_set(candidates: &[Candidate], succeeded: HashSet<String>) -> HashSet<String> {
@@ -432,6 +485,156 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "co-compiles a shim against libm and calls it from Cranelift; run with --ignored"]
+    fn cranelift_calls_cocompiled_shim_symbol() {
+        use cranelift_codegen::ir::{types, AbiParam, InstBuilder, UserFuncName};
+        use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
+        use cranelift_module::{Linkage, Module};
+
+        let shim = "#[no_mangle]\npub extern \"C\" fn acord__libm__sin(x: f64) -> f64 {\n    std::panic::catch_unwind(|| libm::sin(x)).unwrap_or(f64::NAN)\n}\n";
+        let dir = std::env::temp_dir().join(format!("acord-shim-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"shim\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n\n[dependencies]\nlibm = \"0.2\"\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("src").join("lib.rs"), shim).unwrap();
+        let build = std::process::Command::new("cargo")
+            .args(["build", "--quiet"])
+            .current_dir(&dir)
+            .output();
+        let build = match build {
+            Ok(o) => o,
+            Err(_) => { std::fs::remove_dir_all(&dir).ok(); return; }
+        };
+        assert!(build.status.success(), "shim build failed:\n{}", String::from_utf8_lossy(&build.stderr));
+        let lib_path = std::fs::read_dir(dir.join("target").join("debug"))
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .find(|p| p.extension().and_then(|x| x.to_str()).map(|x| matches!(x, "dylib" | "so" | "dll")).unwrap_or(false))
+            .expect("no dylib");
+
+        let lib = unsafe { libloading::Library::new(&lib_path) }.expect("load");
+        let sym: libloading::Symbol<unsafe extern "C" fn(f64) -> f64> =
+            unsafe { lib.get(b"acord__libm__sin").unwrap() };
+        let ptr: *const u8 = unsafe { std::mem::transmute(*sym) };
+
+        let mut flags = settings::builder();
+        flags.set("use_colocated_libcalls", "false").unwrap();
+        flags.set("is_pic", "false").unwrap();
+        flags.set("opt_level", "speed").unwrap();
+        let isa = cranelift_native::builder().unwrap().finish(settings::Flags::new(flags)).unwrap();
+        let mut jb = JITBuilder::with_isa(isa, default_libcall_names());
+        jb.symbol("acord__libm__sin", ptr);
+        let mut module = JITModule::new(jb);
+
+        let mut isig = module.make_signature();
+        isig.params.push(AbiParam::new(types::F64));
+        isig.returns.push(AbiParam::new(types::F64));
+        let sin_id = module.declare_function("acord__libm__sin", Linkage::Import, &isig).unwrap();
+
+        let mut sig = module.make_signature();
+        sig.params.push(AbiParam::new(types::F64));
+        sig.returns.push(AbiParam::new(types::F64));
+        let s_id = module.declare_function("s", Linkage::Export, &sig).unwrap();
+        let mut ctx = module.make_context();
+        ctx.func.signature = sig;
+        ctx.func.name = UserFuncName::user(0, s_id.as_u32());
+        let mut fbctx = FunctionBuilderContext::new();
+        {
+            let mut fb = FunctionBuilder::new(&mut ctx.func, &mut fbctx);
+            let entry = fb.create_block();
+            fb.append_block_params_for_function_params(entry);
+            fb.switch_to_block(entry);
+            fb.seal_block(entry);
+            let x = fb.block_params(entry)[0];
+            let sin_ref = module.declare_func_in_func(sin_id, fb.func);
+            let call = fb.ins().call(sin_ref, &[x]);
+            let r = fb.inst_results(call)[0];
+            fb.ins().return_(&[r]);
+            fb.finalize();
+        }
+        module.define_function(s_id, &mut ctx).unwrap();
+        module.clear_context(&mut ctx);
+        module.finalize_definitions().unwrap();
+        let s: extern "C" fn(f64) -> f64 =
+            unsafe { std::mem::transmute(module.get_finalized_function(s_id)) };
+
+        let got = s(std::f64::consts::FRAC_PI_2);
+        assert!((got - 1.0).abs() < 1e-9, "cranelift-called shim sin(pi/2) = {got}");
+        drop(module);
+        drop(lib);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    #[ignore = "co-compiles a shim against libm and dispatches a crate call with no V; run with --ignored"]
+    fn crate_call_dispatches_through_shim_no_v() {
+        use acord_core::interp::Interpreter;
+        use std::rc::Rc;
+
+        let src = "use crate::libm\nfn s(x) {\n    return crate::libm::sin(x)\n}\nfn c(x) {\n    return crate::libm::cos(x)\n}";
+        let stmts = parse_program(src).unwrap();
+        let calls = crate::cranelift::crate_shim::collect_crate_calls(&stmts);
+        let deps = crate::cranelift::crate_shim::crate_deps(&stmts);
+        let shim_src = crate::cranelift::crate_shim::emit_shim(&calls);
+        assert_eq!(deps, vec!["libm".to_string()]);
+        assert!(shim_src.contains("acord__libm__sin"), "{shim_src}");
+        assert!(!shim_src.contains("V::"), "shim must not mention V: {shim_src}");
+
+        let dir = std::env::temp_dir().join(format!("acord-shimjit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let mut manifest = String::from(
+            "[package]\nname = \"shim\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n\n[dependencies]\n",
+        );
+        for d in &deps {
+            manifest.push_str(&format!("{d} = \"*\"\n"));
+        }
+        std::fs::write(dir.join("Cargo.toml"), manifest).unwrap();
+        std::fs::write(dir.join("src").join("lib.rs"), &shim_src).unwrap();
+        let build = std::process::Command::new("cargo")
+            .args(["build", "--quiet"])
+            .current_dir(&dir)
+            .output();
+        let build = match build {
+            Ok(o) => o,
+            Err(_) => { std::fs::remove_dir_all(&dir).ok(); return; }
+        };
+        assert!(build.status.success(), "shim build failed:\n{}", String::from_utf8_lossy(&build.stderr));
+        let lib_path = std::fs::read_dir(dir.join("target").join("debug"))
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .find(|p| p.extension().and_then(|x| x.to_str()).map(|x| matches!(x, "dylib" | "so" | "dll")).unwrap_or(false))
+            .expect("no dylib");
+
+        let lib = unsafe { libloading::Library::new(&lib_path) }.expect("load");
+        let mut symbols: Vec<(String, *const u8)> = Vec::new();
+        for cc in &calls {
+            let sym: libloading::Symbol<unsafe extern "C" fn()> =
+                unsafe { lib.get(cc.mangled.as_bytes()).unwrap() };
+            let ptr: *const u8 = unsafe { std::mem::transmute(*sym) };
+            symbols.push((cc.mangled.clone(), ptr));
+        }
+
+        let jit = Rc::new(CraneliftJit::build_with_crate(src, &symbols, Some(Rc::new(lib))).unwrap());
+        let round6 = |v: f64| (v * 1e6).round() / 1e6;
+        assert_eq!(jit.call_num("s", &[std::f64::consts::FRAC_PI_2]).map(round6), Some(1.0));
+        assert_eq!(jit.call_num("c", &[0.0]).map(round6), Some(1.0));
+        assert_eq!(jit.call_num("s", &[0.0]), Some(0.0));
+
+        let mut i = Interpreter::new();
+        i.exec(src).unwrap();
+        i.set_compiled_dispatch(jit);
+        let via_interp = i.eval("s(0)").unwrap().display();
+        assert_eq!(via_interp, "0", "interpreter-routed crate call: {via_interp}");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn bool_returning_fn_dispatches_as_bool() {
         let jit = CraneliftJit::build("fn positive(x) {\n    return x > 0\n}").unwrap();
         assert_eq!(jit.call_num("positive", &[5.0]), Some(1.0));
@@ -462,6 +665,107 @@ mod tests {
         b.set_compiled_dispatch(jit);
         let jit_errs = b.eval("recip(0)").is_err();
         assert!(interp_errs && jit_errs, "interp={interp_errs} jit={jit_errs}");
+    }
+
+    #[repr(C)]
+    struct AbiProbe {
+        tag: u8,
+        num: f64,
+        ptr: *const u8,
+        len: usize,
+        handle: u64,
+    }
+
+    extern "C" fn probe_shim(out: *mut AbiProbe, args: *const AbiProbe, n: usize) {
+        assert_eq!(n, 1);
+        let a = unsafe { &*args };
+        let r = a.num * 2.0;
+        unsafe {
+            (*out).tag = 4;
+            (*out).num = r;
+            (*out).ptr = std::ptr::null();
+            (*out).len = 0;
+            (*out).handle = 7;
+        }
+    }
+
+    #[test]
+    fn abi_struct_marshals_across_the_seam_via_stack_slots() {
+        use cranelift_codegen::ir::{
+            types, AbiParam, InstBuilder, StackSlotData, StackSlotKind, UserFuncName,
+        };
+        use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
+        use cranelift_module::{Linkage, Module};
+
+        const OFF_TAG: i32 = 0;
+        const OFF_NUM: i32 = 8;
+        const OFF_HANDLE: i32 = 32;
+        const ABI_SIZE: u32 = 40;
+
+        let ptr = probe_shim as *const u8;
+
+        let mut flags = settings::builder();
+        flags.set("use_colocated_libcalls", "false").unwrap();
+        flags.set("is_pic", "false").unwrap();
+        flags.set("opt_level", "speed").unwrap();
+        let isa = cranelift_native::builder().unwrap().finish(settings::Flags::new(flags)).unwrap();
+        let mut jb = JITBuilder::with_isa(isa, default_libcall_names());
+        jb.symbol("acord__probe", ptr);
+        let mut module = JITModule::new(jb);
+        let pt = module.target_config().pointer_type();
+
+        let mut isig = module.make_signature();
+        isig.params.push(AbiParam::new(pt));
+        isig.params.push(AbiParam::new(pt));
+        isig.params.push(AbiParam::new(pt));
+        let probe_id = module.declare_function("acord__probe", Linkage::Import, &isig).unwrap();
+
+        let mut sig = module.make_signature();
+        sig.params.push(AbiParam::new(types::F64));
+        sig.returns.push(AbiParam::new(types::F64));
+        let f_id = module.declare_function("f", Linkage::Export, &sig).unwrap();
+        let mut ctx = module.make_context();
+        ctx.func.signature = sig;
+        ctx.func.name = UserFuncName::user(0, f_id.as_u32());
+        let mut fbctx = FunctionBuilderContext::new();
+        {
+            let mut fb = FunctionBuilder::new(&mut ctx.func, &mut fbctx);
+            let entry = fb.create_block();
+            fb.append_block_params_for_function_params(entry);
+            fb.switch_to_block(entry);
+            fb.seal_block(entry);
+            let x = fb.block_params(entry)[0];
+
+            let argslot =
+                fb.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, ABI_SIZE, 3));
+            let outslot =
+                fb.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, ABI_SIZE, 3));
+
+            let tag1 = fb.ins().iconst(types::I8, 1);
+            fb.ins().stack_store(tag1, argslot, OFF_TAG);
+            fb.ins().stack_store(x, argslot, OFF_NUM);
+
+            let out_addr = fb.ins().stack_addr(pt, outslot, 0);
+            let arg_addr = fb.ins().stack_addr(pt, argslot, 0);
+            let n = fb.ins().iconst(pt, 1);
+
+            let probe_ref = module.declare_func_in_func(probe_id, fb.func);
+            fb.ins().call(probe_ref, &[out_addr, arg_addr, n]);
+
+            let num = fb.ins().stack_load(types::F64, outslot, OFF_NUM);
+            let handle = fb.ins().stack_load(types::I64, outslot, OFF_HANDLE);
+            let handle_f = fb.ins().fcvt_from_sint(types::F64, handle);
+            let sum = fb.ins().fadd(num, handle_f);
+            fb.ins().return_(&[sum]);
+            fb.finalize();
+        }
+        module.define_function(f_id, &mut ctx).unwrap();
+        module.clear_context(&mut ctx);
+        module.finalize_definitions().unwrap();
+        let f: extern "C" fn(f64) -> f64 =
+            unsafe { std::mem::transmute(module.get_finalized_function(f_id)) };
+
+        assert_eq!(f(21.0), 49.0);
     }
 }
 

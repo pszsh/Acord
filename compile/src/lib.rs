@@ -1,13 +1,13 @@
 //! cordial source decomposer -- produces self-contained Rust from Cordial.
 
-use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use acord_core::interp::{parse_program, read_module_source, CompiledDispatch, Expr, Op, Stmt};
+use acord_core::interp::{parse_program, read_module_source, Expr, Op, Stmt};
 
 mod cranelift;
-pub use cranelift::CraneliftJit;
+pub use cranelift::crate_shim;
+pub use cranelift::{CraneliftJit, LoadedShim};
 
 struct Ctx<'a> {
     hook: &'a dyn DecomposeHook,
@@ -94,88 +94,6 @@ pub fn decompose_module(path: &Path, hook: &dyn DecomposeHook) -> Result<Decompo
         .map_err(|e| format!("reading module '{}': {}", path.display(), e))?;
     let stmts = parse_program(&source).map_err(|e| e.to_string())?;
     decompose_stmts(&stmts, hook)
-}
-
-pub fn decompose_crate(source: &str) -> Result<Decomposed, String> {
-    let stmts = parse_program(source).map_err(|e| e.to_string())?;
-    let mut d = decompose_stmts(&stmts, &NoHook)?;
-    d.code.push_str(&emit_crate_shim(&stmts));
-    Ok(d)
-}
-
-fn emit_crate_shim(stmts: &[Stmt]) -> String {
-    let mut fns: Vec<(&str, usize)> = Vec::new();
-    for s in stmts {
-        match s {
-            Stmt::FnDef { name, params, .. } => fns.push((name, params.len())),
-            Stmt::SolveDef { name, params, .. } => fns.push((name, params.len())),
-            _ => {}
-        }
-    }
-    let mut out = String::from("\n// --- crate dispatch ---\n");
-    out.push_str("pub fn __acord_dispatch(name: &str, args: &[V]) -> V {\n    match name {\n");
-    for (name, arity) in &fns {
-        let call_args: String = (0..*arity)
-            .map(|i| format!("args.get({}).cloned().unwrap_or(V::Void)", i))
-            .collect::<Vec<_>>()
-            .join(", ");
-        out.push_str(&format!("        {:?} => {}({}),\n", name, ident(name), call_args));
-    }
-    out.push_str("        _ => V::Void,\n    }\n}\n");
-    out.push_str("#[no_mangle]\npub extern \"C\" fn acord_call_num(name_ptr: *const u8, name_len: usize, args_ptr: *const f64, args_len: usize, out: *mut f64) -> i32 {\n");
-    out.push_str("    let name = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(name_ptr, name_len)) };\n");
-    out.push_str("    let args: Vec<V> = if args_len == 0 { Vec::new() } else { unsafe { std::slice::from_raw_parts(args_ptr, args_len) }.iter().map(|n| V::Num(*n)).collect() };\n");
-    out.push_str("    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| __acord_dispatch(name, &args))) {\n");
-    out.push_str("        Ok(V::Num(n)) if n.is_finite() => { unsafe { *out = n; } 1 }\n");
-    out.push_str("        _ => 0,\n");
-    out.push_str("    }\n}\n");
-    out
-}
-
-pub struct CrateLibrary {
-    lib: libloading::Library,
-}
-
-impl CrateLibrary {
-    pub unsafe fn load(path: &Path) -> Result<Self, String> {
-        let lib = unsafe { libloading::Library::new(path) }.map_err(|e| e.to_string())?;
-        Ok(Self { lib })
-    }
-
-    pub fn call_num(&self, name: &str, args: &[f64]) -> Option<f64> {
-        type CallNum = unsafe extern "C" fn(*const u8, usize, *const f64, usize, *mut f64) -> i32;
-        let sym: libloading::Symbol<CallNum> = unsafe { self.lib.get(b"acord_call_num").ok()? };
-        let mut out = 0.0f64;
-        let ok = unsafe { sym(name.as_ptr(), name.len(), args.as_ptr(), args.len(), &mut out) };
-        if ok == 1 { Some(out) } else { None }
-    }
-}
-
-pub struct CrateJit {
-    lib: CrateLibrary,
-    compiled: HashMap<String, u64>,
-    current: RefCell<HashMap<String, u64>>,
-}
-
-impl CrateJit {
-    pub fn new(lib: CrateLibrary, compiled: HashMap<String, u64>) -> Self {
-        let current = RefCell::new(compiled.clone());
-        CrateJit { lib, compiled, current }
-    }
-
-    pub fn set_current(&self, current: HashMap<String, u64>) {
-        *self.current.borrow_mut() = current;
-    }
-}
-
-impl CompiledDispatch for CrateJit {
-    fn call_num(&self, name: &str, args: &[f64]) -> Option<f64> {
-        let baked = self.compiled.get(name)?;
-        if self.current.borrow().get(name) != Some(baked) {
-            return None;
-        }
-        self.lib.call_num(name, args)
-    }
 }
 
 pub fn decompose_stmts(stmts: &[Stmt], hook: &dyn DecomposeHook) -> Result<Decomposed, String> {
@@ -763,34 +681,16 @@ fn emit_expr(expr: &Expr, cx: &Ctx) -> Result<String, String> {
             format!("{}__{}({})", ident(type_name), ident(method), arg_list.join(", "))
         }
         Expr::Qualified(base, segment) => {
-            if base == "crate" {
-                format!("V::Num({})", ident(segment))
-            } else {
-                return Err(format!(
-                    "qualified path '{}::{}' needs a DecomposeHook to lower it",
-                    base, segment
-                ));
-            }
+            return Err(format!(
+                "qualified path '{}::{}' needs a DecomposeHook to lower it",
+                base, segment
+            ));
         }
-        Expr::Path { segments, args } => {
-            if segments.first().map(|s| s.as_str()) == Some("crate") && segments.len() >= 2 {
-                let path = segments[1..].iter().map(|s| ident(s)).collect::<Vec<_>>().join("::");
-                match args {
-                    Some(call_args) => {
-                        let native: Vec<String> = call_args
-                            .iter()
-                            .map(|a| Ok(format!("v_num(&{})", emit_expr(a, cx)?)))
-                            .collect::<Result<Vec<_>, String>>()?;
-                        format!("V::Num({}({}))", path, native.join(", "))
-                    }
-                    None => format!("V::Num({})", path),
-                }
-            } else {
-                return Err(format!(
-                    "path expression '{}' needs a DecomposeHook to lower it",
-                    segments.join("::")
-                ));
-            }
+        Expr::Path { segments, .. } => {
+            return Err(format!(
+                "path expression '{}' needs a DecomposeHook to lower it",
+                segments.join("::")
+            ));
         }
     })
 }
@@ -1835,92 +1735,6 @@ fn main() {
             Ok(_) => panic!("expected an error for an unlowered qualified path"),
         };
         assert!(err.contains("qualified path"), "unexpected error: {err}");
-    }
-
-    #[test]
-    fn crate_path_call_lowers_to_native_rust() {
-        let out = dec("use crate::rand\nfn roll() {\n    return crate::rand::random() * 6\n}");
-        assert!(out.contains("V::Num(rand::random())"), "got:\n{out}");
-    }
-
-    #[test]
-    fn crate_path_call_with_args_marshals_via_v_num() {
-        let out = dec("use crate::foo\nfn f(x) {\n    return crate::foo::bar(x, 2)\n}");
-        assert!(out.contains("V::Num(foo::bar(v_num("), "got:\n{out}");
-    }
-
-    #[test]
-    fn crate_hyphenated_name_becomes_underscore_module() {
-        let d = decompose("use crate::serde-json\nfn g() {\n    return crate::serde_json::depth()\n}");
-        let out = d.unwrap().code;
-        assert!(out.contains("serde_json::depth()"), "got:\n{out}");
-    }
-
-    #[test]
-    fn crate_decompose_emits_scalar_shim() {
-        let d = decompose_crate("use crate::libm\nfn s(x) {\n    return crate::libm::sin(x)\n}").unwrap();
-        assert_eq!(d.crate_deps, vec!["libm".to_string()]);
-        assert!(d.code.contains("pub extern \"C\" fn acord_call_num"), "{}", d.code);
-        assert!(d.code.contains("V::Num(libm::sin(v_num("), "{}", d.code);
-        assert!(d.code.contains("catch_unwind"), "{}", d.code);
-    }
-
-    #[test]
-    #[ignore = "co-compiles a note against the libm crate (needs cargo + network); run with --ignored"]
-    fn crate_note_cocompiles_and_dispatches() {
-        use acord_core::interp::definition_fingerprints;
-
-        let src = "use crate::libm\nfn s(x) {\n    return crate::libm::sin(x)\n}\nfn c(x) {\n    return crate::libm::cos(x)\n}";
-        let d = decompose_crate(src).expect("decompose");
-        assert_eq!(d.crate_deps, vec!["libm".to_string()]);
-
-        let dir = std::env::temp_dir().join(format!("acord-crate-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("src")).unwrap();
-        std::fs::write(
-            dir.join("Cargo.toml"),
-            "[package]\nname = \"acrate\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n\n[dependencies]\nlibm = \"0.2\"\n\n[profile.release]\nopt-level = 3\n",
-        )
-        .unwrap();
-        std::fs::write(dir.join("src").join("lib.rs"), &d.code).unwrap();
-
-        let build = std::process::Command::new("cargo")
-            .args(["build", "--release", "--quiet"])
-            .current_dir(&dir)
-            .output();
-        let build = match build {
-            Ok(o) => o,
-            Err(_) => { std::fs::remove_dir_all(&dir).ok(); return; }
-        };
-        if !build.status.success() {
-            let err = String::from_utf8_lossy(&build.stderr).to_string();
-            std::fs::remove_dir_all(&dir).ok();
-            panic!("crate cdylib build failed:\n{}", err);
-        }
-
-        let lib_path = std::fs::read_dir(dir.join("target").join("release"))
-            .unwrap()
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .find(|p| {
-                p.extension()
-                    .and_then(|x| x.to_str())
-                    .map(|x| matches!(x, "dylib" | "so" | "dll"))
-                    .unwrap_or(false)
-            })
-            .expect("no dynamic library produced");
-
-        let baked = definition_fingerprints(&parse_program(src).unwrap());
-        let lib = unsafe { CrateLibrary::load(&lib_path) }.expect("load");
-        let jit = CrateJit::new(lib, baked);
-
-        let half_pi = std::f64::consts::FRAC_PI_2;
-        let sin_half = jit.call_num("s", &[half_pi]).expect("s dispatched");
-        assert!((sin_half - 1.0).abs() < 1e-9, "libm sin(pi/2) = {sin_half}");
-        assert_eq!(jit.call_num("s", &[0.0]), Some(0.0));
-        let cos_zero = jit.call_num("c", &[0.0]).expect("c dispatched");
-        assert!((cos_zero - 1.0).abs() < 1e-9, "libm cos(0) = {cos_zero}");
-
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     struct QualifiedLower;

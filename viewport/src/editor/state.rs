@@ -64,8 +64,9 @@ pub struct EditorState {
     pub eval_results: Vec<InlineResult>,
     pub(super) cargo_output: HashMap<String, String>,
     pub(super) crate_warning_shown: bool,
-    pub(super) compiled_jit: Option<super::eval::InstalledJit>,
-    pub(super) compile_job: Option<super::eval::CompileJob>,
+    pub(super) compiled_jit: Option<std::rc::Rc<acord_compile::CraneliftJit>>,
+    pub(super) crate_shim: Option<(acord_compile::LoadedShim, u64)>,
+    pub(super) crate_job: Option<super::eval::CrateJob>,
     pub(super) compiled_source_key: Option<u64>,
     pub diagnostics: Vec<LineDiagnostic>,
     pub computed_tables: Vec<ComputedTable>,
@@ -163,7 +164,8 @@ impl EditorState {
             cargo_output: HashMap::new(),
             crate_warning_shown: false,
             compiled_jit: None,
-            compile_job: None,
+            crate_shim: None,
+            crate_job: None,
             compiled_source_key: None,
             diagnostics: Vec::new(),
             computed_tables: Vec::new(),
@@ -278,7 +280,7 @@ impl EditorState {
     pub fn has_pending_eval(&self) -> bool {
         self.eval_dirty
             || self.heavy_pending
-            || self.compile_job.is_some()
+            || self.crate_job.is_some()
             || self.inline_press.as_ref().is_some_and(|s| !s.fired_long_press)
             || self.layout.iter().any(|id| {
                 self.registry.get(id)
