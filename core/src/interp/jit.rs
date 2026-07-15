@@ -3,6 +3,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
 use super::ast::{Expr, Stmt};
+use super::value::Value;
 
 pub fn definition_hash(stmt: &Stmt) -> u64 {
     let mut h = DefaultHasher::new();
@@ -44,11 +45,7 @@ pub fn dirty_definitions(prev: &HashMap<String, u64>, stmts: &[Stmt]) -> Vec<Str
 }
 
 pub trait CompiledDispatch {
-    fn call_num(&self, name: &str, args: &[f64]) -> Option<f64>;
-
-    fn returns_bool(&self, _name: &str) -> bool {
-        false
-    }
+    fn call(&self, name: &str, args: &[Value]) -> Option<Value>;
 }
 
 const DISPATCH_BUILTINS: &[&str] = &[
@@ -182,9 +179,13 @@ mod tests {
 
         struct Mock;
         impl CompiledDispatch for Mock {
-            fn call_num(&self, name: &str, args: &[f64]) -> Option<f64> {
+            fn call(&self, name: &str, args: &[Value]) -> Option<Value> {
+                let a0 = match args.first() {
+                    Some(Value::Number(n)) => *n,
+                    _ => return None,
+                };
                 match name {
-                    "sq" | "ptyped" => Some(args[0] * args[0] + 1000.0),
+                    "sq" | "ptyped" => Some(Value::Number(a0 * a0 + 1000.0)),
                     _ => None,
                 }
             }

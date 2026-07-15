@@ -3,13 +3,15 @@ use std::collections::{HashMap, HashSet};
 
 use acord_core::interp::{
     definition_fingerprints, is_pure_numeric_body, parse_program, CompiledDispatch, Expr, Stmt,
+    Value,
 };
 use cranelift_codegen::ir::AbiParam;
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{default_libcall_names, FuncId, Linkage, Module};
 
-use super::lower::{cordial_signature, declare_libm, lower_function};
+use super::lower::{declare_libm, declare_str_runtime, lower_function, signature_for, FnPlan, LowerCtx};
+use super::resolve::{self, Kind};
 
 const MAX_ARITY: usize = 4;
 
@@ -23,8 +25,8 @@ struct Candidate {
 pub struct CraneliftJit {
     _module: JITModule,
     _lib: Option<std::rc::Rc<libloading::Library>>,
-    slots: HashMap<String, (*const u8, usize)>,
-    bool_names: HashSet<String>,
+    _lits: Vec<Box<str>>,
+    slots: HashMap<String, (*const u8, usize, Kind)>,
     compiled: HashMap<String, u64>,
     current: RefCell<HashMap<String, u64>>,
 }
@@ -45,9 +47,9 @@ impl CraneliftJit {
     ) -> Result<Self, String> {
         let stmts = parse_program(source).map_err(|e| e.to_string())?;
         let fps = definition_fingerprints(&stmts);
-        let mut slots: HashMap<String, (*const u8, usize)> = HashMap::new();
-        let mut bool_names: HashSet<String> = HashSet::new();
+        let mut slots: HashMap<String, (*const u8, usize, Kind)> = HashMap::new();
         let mut compiled: HashMap<String, u64> = HashMap::new();
+        let mut lits: Vec<Box<str>> = Vec::new();
         let mut module = make_module(crate_symbols)?;
 
         if !crate::source_enables_dashu(&stmts) {
@@ -85,46 +87,10 @@ impl CraneliftJit {
                 }
             }
 
-            let mut num_fns: HashSet<String> = candidates.iter().map(|c| c.name.clone()).collect();
-            loop {
-                let drop: Vec<String> = num_fns
-                    .iter()
-                    .filter(|name| {
-                        candidates.iter().find(|c| &c.name == *name).is_some_and(|c| {
-                            !super::analyze::numeric_returning(&c.params, &c.body, &num_fns)
-                        })
-                    })
-                    .cloned()
-                    .collect();
-                if drop.is_empty() {
-                    break;
-                }
-                for n in drop {
-                    num_fns.remove(&n);
-                }
-            }
-
-            let mut bool_fns: HashSet<String> = candidates.iter().map(|c| c.name.clone()).collect();
-            loop {
-                let drop: Vec<String> = bool_fns
-                    .iter()
-                    .filter(|name| {
-                        candidates
-                            .iter()
-                            .find(|c| &c.name == *name)
-                            .is_some_and(|c| !super::analyze::bool_returning(&c.body, &bool_fns))
-                    })
-                    .cloned()
-                    .collect();
-                if drop.is_empty() {
-                    break;
-                }
-                for n in drop {
-                    bool_fns.remove(&n);
-                }
-            }
+            let fn_ret = resolve_fixpoint(&candidates);
 
             let libm = declare_libm(&mut module)?;
+            let str_rt = declare_str_runtime(&mut module)?;
 
             let crate_calls = super::crate_shim::collect_crate_calls(&stmts);
             let pt = module.target_config().pointer_type();
@@ -141,19 +107,36 @@ impl CraneliftJit {
 
             let mut fn_ids: HashMap<String, FuncId> = HashMap::new();
             for c in &candidates {
-                let sig = cordial_signature(&module, c.params.len());
-                let id = module
-                    .declare_function(&c.name, Linkage::Export, &sig)
-                    .map_err(|e| e.to_string())?;
-                fn_ids.insert(c.name.clone(), id);
+                if let Some(&rk) = fn_ret.get(&c.name) {
+                    let sig = signature_for(&module, c.params.len(), rk);
+                    let id = module
+                        .declare_function(&c.name, Linkage::Export, &sig)
+                        .map_err(|e| e.to_string())?;
+                    fn_ids.insert(c.name.clone(), id);
+                }
             }
 
+            let ctx = LowerCtx {
+                libm: &libm,
+                str_rt: &str_rt,
+                fn_ids: &fn_ids,
+                crate_ids: &crate_ids,
+                fn_ret: &fn_ret,
+            };
             let mut succeeded: HashSet<String> = HashSet::new();
             for c in &candidates {
-                let id = fn_ids[&c.name];
-                if lower_function(&mut module, &libm, &fn_ids, &crate_ids, id, &c.params, &c.body)
-                    .is_ok()
-                {
+                let Some(&rk) = fn_ret.get(&c.name) else { continue };
+                let Some(resolved) = resolve::resolve(&c.params, &c.body, &fn_ret) else { continue };
+                if resolved.ret_kind != rk {
+                    continue;
+                }
+                let plan = FnPlan {
+                    var_kinds: &resolved.var_kinds,
+                    ret_kind: rk,
+                    params: &c.params,
+                    body: &c.body,
+                };
+                if lower_function(&mut module, &ctx, &plan, fn_ids[&c.name], &mut lits).is_ok() {
                     succeeded.insert(c.name.clone());
                 }
             }
@@ -161,14 +144,10 @@ impl CraneliftJit {
 
             let clean = clean_set(&candidates, succeeded);
             for c in &candidates {
-                let is_num = num_fns.contains(&c.name);
-                let is_bool = !is_num && bool_fns.contains(&c.name);
-                if clean.contains(&c.name) && (is_num || is_bool) {
+                let Some(&rk) = fn_ret.get(&c.name) else { continue };
+                if clean.contains(&c.name) {
                     let ptr = module.get_finalized_function(fn_ids[&c.name]);
-                    slots.insert(c.name.clone(), (ptr, c.params.len()));
-                    if is_bool {
-                        bool_names.insert(c.name.clone());
-                    }
+                    slots.insert(c.name.clone(), (ptr, c.params.len(), rk));
                     if let Some(&fp) = fps.get(&c.name) {
                         compiled.insert(c.name.clone(), fp);
                     }
@@ -179,8 +158,8 @@ impl CraneliftJit {
         Ok(CraneliftJit {
             _module: module,
             _lib: lib,
+            _lits: lits,
             slots,
-            bool_names,
             compiled,
             current: RefCell::new(fps),
         })
@@ -220,6 +199,9 @@ fn make_module(crate_symbols: &[(String, *const u8)]) -> Result<JITModule, Strin
         .finish(settings::Flags::new(flags))
         .map_err(|e| e.to_string())?;
     let mut jb = JITBuilder::with_isa(isa, default_libcall_names());
+    for sym in super::strrt::symbols() {
+        jb.symbol(sym.name, sym.ptr);
+    }
     for (name, ptr) in crate_symbols {
         jb.symbol(name.clone(), *ptr);
     }
@@ -293,8 +275,8 @@ fn collect_calls_expr(e: &Expr, fns: &HashSet<String>, out: &mut HashSet<String>
 }
 
 impl CompiledDispatch for CraneliftJit {
-    fn call_num(&self, name: &str, args: &[f64]) -> Option<f64> {
-        let &(ptr, arity) = self.slots.get(name)?;
+    fn call(&self, name: &str, args: &[Value]) -> Option<Value> {
+        let &(ptr, arity, ret) = self.slots.get(name)?;
         let baked = self.compiled.get(name)?;
         if self.current.borrow().get(name) != Some(baked) {
             return None;
@@ -302,13 +284,70 @@ impl CompiledDispatch for CraneliftJit {
         if args.len() != arity || arity > MAX_ARITY {
             return None;
         }
-        let r = unsafe { call_by_arity(ptr, args) };
-        r.is_finite().then_some(r)
+        let mut nums = [0.0f64; MAX_ARITY];
+        for (slot, v) in nums.iter_mut().zip(args) {
+            match v {
+                Value::Number(n) => *slot = *n,
+                _ => return None,
+            }
+        }
+        let a = &nums[..arity];
+        match ret {
+            Kind::Num => {
+                let r = unsafe { call_by_arity(ptr, a) };
+                r.is_finite().then_some(Value::Number(r))
+            }
+            Kind::Bool => {
+                let r = unsafe { call_by_arity(ptr, a) };
+                r.is_finite().then_some(Value::Bool(r != 0.0))
+            }
+            Kind::Str => {
+                super::strrt::reset();
+                let id = unsafe { call_by_arity_i64(ptr, a) };
+                super::strrt::get(id).map(Value::Str)
+            }
+        }
     }
+}
 
-    fn returns_bool(&self, name: &str) -> bool {
-        self.bool_names.contains(name)
+impl CraneliftJit {
+    #[cfg(test)]
+    fn call_num(&self, name: &str, args: &[f64]) -> Option<f64> {
+        let vs: Vec<Value> = args.iter().map(|&n| Value::Number(n)).collect();
+        match self.call(name, &vs)? {
+            Value::Number(n) => Some(n),
+            Value::Bool(b) => Some(if b { 1.0 } else { 0.0 }),
+            _ => None,
+        }
     }
+}
+
+fn resolve_fixpoint(candidates: &[Candidate]) -> HashMap<String, Kind> {
+    let mut fn_ret: HashMap<String, Kind> =
+        candidates.iter().map(|c| (c.name.clone(), Kind::Num)).collect();
+    let cap = candidates.len() + 2;
+    for _ in 0..cap {
+        let mut changed = false;
+        for c in candidates {
+            match resolve::resolve(&c.params, &c.body, &fn_ret) {
+                Some(r) => {
+                    if fn_ret.get(&c.name) != Some(&r.ret_kind) {
+                        fn_ret.insert(c.name.clone(), r.ret_kind);
+                        changed = true;
+                    }
+                }
+                None => {
+                    if fn_ret.remove(&c.name).is_some() {
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    fn_ret
 }
 
 unsafe fn call_by_arity(ptr: *const u8, args: &[f64]) -> f64 {
@@ -321,6 +360,22 @@ unsafe fn call_by_arity(ptr: *const u8, args: &[f64]) -> f64 {
                 args[0], args[1], args[2],
             ),
             _ => std::mem::transmute::<*const u8, extern "C" fn(f64, f64, f64, f64) -> f64>(ptr)(
+                args[0], args[1], args[2], args[3],
+            ),
+        }
+    }
+}
+
+unsafe fn call_by_arity_i64(ptr: *const u8, args: &[f64]) -> i64 {
+    unsafe {
+        match args.len() {
+            0 => std::mem::transmute::<*const u8, extern "C" fn() -> i64>(ptr)(),
+            1 => std::mem::transmute::<*const u8, extern "C" fn(f64) -> i64>(ptr)(args[0]),
+            2 => std::mem::transmute::<*const u8, extern "C" fn(f64, f64) -> i64>(ptr)(args[0], args[1]),
+            3 => std::mem::transmute::<*const u8, extern "C" fn(f64, f64, f64) -> i64>(ptr)(
+                args[0], args[1], args[2],
+            ),
+            _ => std::mem::transmute::<*const u8, extern "C" fn(f64, f64, f64, f64) -> i64>(ptr)(
                 args[0], args[1], args[2], args[3],
             ),
         }
@@ -639,7 +694,8 @@ mod tests {
         let jit = CraneliftJit::build("fn positive(x) {\n    return x > 0\n}").unwrap();
         assert_eq!(jit.call_num("positive", &[5.0]), Some(1.0));
         assert_eq!(jit.call_num("positive", &[-3.0]), Some(0.0));
-        assert!(jit.returns_bool("positive"));
+        assert!(matches!(jit.call("positive", &[Value::Number(5.0)]), Some(Value::Bool(true))));
+        assert!(matches!(jit.call("positive", &[Value::Number(-3.0)]), Some(Value::Bool(false))));
         jit_matches_interp("fn positive(x) {\n    return x > 0\n}", "positive(5)");
     }
 
@@ -647,7 +703,7 @@ mod tests {
     fn mixed_return_kind_declines() {
         let jit = CraneliftJit::build("fn m(x) {\n    if (x > 100) { return 1 }\n    return x > 0\n}").unwrap();
         assert_eq!(jit.call_num("m", &[5.0]), None);
-        assert!(!jit.returns_bool("m"));
+        assert!(jit.call("m", &[Value::Number(5.0)]).is_none());
     }
 
     #[test]
@@ -766,6 +822,56 @@ mod tests {
             unsafe { std::mem::transmute(module.get_finalized_function(f_id)) };
 
         assert_eq!(f(21.0), 49.0);
+    }
+
+    #[test]
+    fn string_concat_with_number_matches_interpreter() {
+        jit_matches_interp("fn label(n) {\n    return \"row \" + n\n}", "label(5)");
+    }
+
+    #[test]
+    fn number_then_string_matches_interpreter() {
+        jit_matches_interp("fn tag(n) {\n    return n + \" items\"\n}", "tag(100)");
+    }
+
+    #[test]
+    fn string_var_reassign_matches_interpreter() {
+        jit_matches_interp(
+            "fn greet(n) {\n    let s = \"hi \"\n    s = s + n\n    return s\n}",
+            "greet(3)",
+        );
+    }
+
+    #[test]
+    fn bool_coercion_in_concat_matches_interpreter() {
+        jit_matches_interp("fn d(x) {\n    return \"pos:\" + (x > 0)\n}", "d(5)");
+        jit_matches_interp("fn d(x) {\n    return \"pos:\" + (x > 0)\n}", "d(-1)");
+    }
+
+    #[test]
+    fn non_integer_number_formatting_matches_interpreter() {
+        jit_matches_interp("fn f(x) {\n    return \"n=\" + (x / 2)\n}", "f(5)");
+        jit_matches_interp("fn f(x) {\n    return \"n=\" + (x / 4)\n}", "f(3)");
+    }
+
+    #[test]
+    fn string_equality_matches_interpreter() {
+        jit_matches_interp("fn same(n) {\n    return (\"v\" + n) == \"v5\"\n}", "same(5)");
+        jit_matches_interp("fn same(n) {\n    return (\"v\" + n) == \"v5\"\n}", "same(6)");
+    }
+
+    #[test]
+    fn string_fn_returns_str_value() {
+        let jit = CraneliftJit::build("fn label(n) {\n    return \"row \" + n\n}").unwrap();
+        assert!(
+            matches!(jit.call("label", &[Value::Number(5.0)]), Some(Value::Str(ref s)) if s == "row 5")
+        );
+    }
+
+    #[test]
+    fn string_arg_declines_to_interpreter() {
+        let jit = CraneliftJit::build("fn f(n) {\n    return \"x\" + n\n}").unwrap();
+        assert!(jit.call("f", &[Value::Str("hi".to_string())]).is_none());
     }
 }
 

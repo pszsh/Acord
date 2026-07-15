@@ -65,18 +65,10 @@ impl Interpreter {
                     s
                 }
             };
-            if safe && arg_vals.iter().all(|v| matches!(v, Value::Number(_))) {
-                let nums: Vec<f64> = arg_vals
-                    .iter()
-                    .map(|v| match v { Value::Number(n) => *n, _ => 0.0 })
-                    .collect();
+            if safe {
                 if let Some(dispatch) = &self.compiled {
-                    if let Some(r) = dispatch.call_num(name, &nums) {
-                        return Ok(if dispatch.returns_bool(name) {
-                            Value::Bool(r != 0.0)
-                        } else {
-                            Value::Number(r)
-                        });
+                    if let Some(r) = dispatch.call(name, &arg_vals) {
+                        return Ok(r);
                     }
                 }
             }

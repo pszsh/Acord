@@ -1,0 +1,77 @@
+use std::cell::RefCell;
+
+thread_local! {
+    static ARENA: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+pub fn reset() {
+    ARENA.with(|a| a.borrow_mut().clear());
+}
+
+pub fn get(id: i64) -> Option<String> {
+    ARENA.with(|a| a.borrow().get(id as usize).cloned())
+}
+
+fn push(s: String) -> i64 {
+    ARENA.with(|a| {
+        let mut a = a.borrow_mut();
+        a.push(s);
+        (a.len() - 1) as i64
+    })
+}
+
+fn format_number(n: f64) -> String {
+    if n == n.trunc() && n.abs() < 1e15 {
+        format!("{}", n as i64)
+    } else {
+        let s = format!("{:.10}", n);
+        let s = s.trim_end_matches('0');
+        let s = s.trim_end_matches('.');
+        s.to_string()
+    }
+}
+
+extern "C" fn str_lit(ptr: *const u8, len: usize) -> i64 {
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+    push(String::from_utf8_lossy(bytes).into_owned())
+}
+
+extern "C" fn str_num(n: f64) -> i64 {
+    push(format_number(n))
+}
+
+extern "C" fn str_bool(b: f64) -> i64 {
+    push(if b != 0.0 { "true" } else { "false" }.to_string())
+}
+
+extern "C" fn str_concat(a: i64, b: i64) -> i64 {
+    let sa = get(a).unwrap_or_default();
+    let sb = get(b).unwrap_or_default();
+    push(format!("{}{}", sa, sb))
+}
+
+extern "C" fn str_eq(a: i64, b: i64) -> f64 {
+    if get(a) == get(b) {
+        1.0
+    } else {
+        0.0
+    }
+}
+
+pub struct RtSym {
+    pub name: &'static str,
+    pub ptr: *const u8,
+    pub int_params: usize,
+    pub float_params: usize,
+    pub returns_int: bool,
+}
+
+pub fn symbols() -> Vec<RtSym> {
+    vec![
+        RtSym { name: "acord_str_lit", ptr: str_lit as *const u8, int_params: 2, float_params: 0, returns_int: true },
+        RtSym { name: "acord_str_num", ptr: str_num as *const u8, int_params: 0, float_params: 1, returns_int: true },
+        RtSym { name: "acord_str_bool", ptr: str_bool as *const u8, int_params: 0, float_params: 1, returns_int: true },
+        RtSym { name: "acord_str_concat", ptr: str_concat as *const u8, int_params: 2, float_params: 0, returns_int: true },
+        RtSym { name: "acord_str_eq", ptr: str_eq as *const u8, int_params: 2, float_params: 0, returns_int: false },
+    ]
+}
