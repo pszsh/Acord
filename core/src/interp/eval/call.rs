@@ -56,7 +56,11 @@ impl Interpreter {
                 None => {
                     let s = fdef.return_type.is_none()
                         && fdef.params.iter().all(|(_, t)| t.is_none())
-                        && crate::interp::jit::is_pure_numeric_body(&fdef.body, name);
+                        && crate::interp::jit::is_pure_numeric_body(
+                            &fdef.body,
+                            name,
+                            &|n| self.fns.contains_key(n),
+                        );
                     self.dispatch_safe.insert(name.to_string(), s);
                     s
                 }
@@ -68,7 +72,11 @@ impl Interpreter {
                     .collect();
                 if let Some(dispatch) = &self.compiled {
                     if let Some(r) = dispatch.call_num(name, &nums) {
-                        return Ok(Value::Number(r));
+                        return Ok(if dispatch.returns_bool(name) {
+                            Value::Bool(r != 0.0)
+                        } else {
+                            Value::Number(r)
+                        });
                     }
                 }
             }

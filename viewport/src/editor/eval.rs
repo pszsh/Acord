@@ -76,8 +76,13 @@ fn crate_in_manifest(dir: &std::path::Path, name: &str) -> bool {
     })
 }
 
+pub(super) enum InstalledJit {
+    Cranelift(std::rc::Rc<acord_compile::CraneliftJit>),
+    Crate(std::rc::Rc<acord_compile::CrateJit>),
+}
+
 pub(super) struct CompileJob {
-    handle: std::thread::JoinHandle<Result<std::path::PathBuf, String>>,
+    handle: std::thread::JoinHandle<Result<PathBuf, String>>,
     fingerprints: HashMap<String, u64>,
     source_key: u64,
 }
@@ -579,12 +584,24 @@ impl super::EditorState {
         }
 
         if let Some(jit) = &self.compiled_jit {
-            if let Some(src) = self.compilable_source() {
-                if let Ok(stmts) = acord_core::interp::parse_program(&src) {
-                    jit.set_current(acord_core::interp::definition_fingerprints(&stmts));
+            let current = self
+                .compilable_source()
+                .and_then(|src| acord_core::interp::parse_program(&src).ok())
+                .map(|stmts| acord_core::interp::definition_fingerprints(&stmts));
+            match jit {
+                InstalledJit::Cranelift(j) => {
+                    if let Some(c) = current {
+                        j.set_current(c);
+                    }
+                    eval_interp.set_compiled_dispatch(j.clone());
+                }
+                InstalledJit::Crate(j) => {
+                    if let Some(c) = current {
+                        j.set_current(c);
+                    }
+                    eval_interp.set_compiled_dispatch(j.clone());
                 }
             }
-            eval_interp.set_compiled_dispatch(jit.clone());
         }
 
         eval_interp
@@ -744,7 +761,7 @@ impl super::EditorState {
             if let Some(block) = self.registry.get(&bid) {
                 if block.kind_tag() == "text" {
                     for line in block.to_md().lines() {
-                        if line.trim_start().starts_with("/=") || parse_crate_use(line).is_some() {
+                        if line.trim_start().starts_with("/=") {
                             out.push(String::new());
                         } else {
                             out.push(line.to_string());
@@ -757,9 +774,6 @@ impl super::EditorState {
     }
 
     pub(super) fn maybe_trigger_compile(&mut self) {
-        if self.compile_job.is_some() {
-            return;
-        }
         let Some(src) = self.compilable_source() else { return };
         let Ok(stmts) = acord_core::interp::parse_program(&src) else { return };
         let fps = acord_core::interp::definition_fingerprints(&stmts);
@@ -770,12 +784,37 @@ impl super::EditorState {
         if self.compiled_source_key == Some(key) {
             return;
         }
-        let Ok(dec) = acord_compile::decompose_library(&src) else { return };
-        if dec.needs_dashu || !dec.crate_deps.is_empty() {
+        let has_crate = stmts.iter().any(|s| {
+            matches!(s, acord_core::interp::Stmt::Use(segs, _)
+                if segs.first().map(|x| x.as_str()) == Some("crate"))
+        });
+        if has_crate {
+            self.trigger_crate_compile(&src, fps, key);
+        } else if let Ok(jit) = acord_compile::CraneliftJit::build(&src) {
+            self.compiled_jit = Some(InstalledJit::Cranelift(std::rc::Rc::new(jit)));
+            self.compiled_source_key = Some(key);
+        }
+    }
+
+    fn trigger_crate_compile(&mut self, src: &str, fps: HashMap<String, u64>, key: u64) {
+        if self.compile_job.is_some() {
+            return;
+        }
+        let Ok(dec) = acord_compile::decompose_crate(src) else { return };
+        if dec.needs_dashu || dec.crate_deps.is_empty() {
             return;
         }
         let dir = self.compilercache_dir();
-        ensure_compilercache(&dir);
+        let _ = std::fs::create_dir_all(dir.join("src"));
+        let mut manifest = String::from(
+            "[package]\nname = \"acord_compilercache\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n\n[dependencies]\n",
+        );
+        for c in &dec.crate_deps {
+            manifest.push_str(&format!("{} = \"*\"\n", c));
+        }
+        if std::fs::write(dir.join("Cargo.toml"), &manifest).is_err() {
+            return;
+        }
         if std::fs::write(dir.join("src").join("lib.rs"), &dec.code).is_err() {
             return;
         }
@@ -811,9 +850,9 @@ impl super::EditorState {
         }
         let job = self.compile_job.take().unwrap();
         if let Ok(Ok(lib_path)) = job.handle.join() {
-            if let Ok(lib) = unsafe { acord_compile::CompiledLibrary::load(&lib_path) } {
-                let jit = acord_compile::CompiledJit::new(lib, job.fingerprints);
-                self.compiled_jit = Some(std::rc::Rc::new(jit));
+            if let Ok(lib) = unsafe { acord_compile::CrateLibrary::load(&lib_path) } {
+                let jit = acord_compile::CrateJit::new(lib, job.fingerprints);
+                self.compiled_jit = Some(InstalledJit::Crate(std::rc::Rc::new(jit)));
                 self.compiled_source_key = Some(job.source_key);
             }
         }

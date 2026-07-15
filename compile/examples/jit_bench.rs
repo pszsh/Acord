@@ -1,5 +1,5 @@
-use acord_compile::{decompose_library, CompiledJit, CompiledLibrary};
-use acord_core::interp::{definition_fingerprints, parse_program, Interpreter};
+use acord_compile::CraneliftJit;
+use acord_core::interp::Interpreter;
 use std::rc::Rc;
 use std::time::Instant;
 
@@ -21,54 +21,23 @@ fn is_prime(n) {
     }
     return 1
 }
-let count = 0
-let i = 0
-while (i < 50000) {
-    count = count + is_prime(i)
-    i = i + 1
+fn count_primes(limit) {
+    let count = 0
+    let i = 0
+    while (i < limit) {
+        count = count + is_prime(i)
+        i = i + 1
+    }
+    return count
 }
-count
+count_primes(50000)
 "#;
 
-fn build_jit(program: &str) -> Option<Rc<CompiledJit>> {
-    let stmts = parse_program(program).ok()?;
-    let fps = definition_fingerprints(&stmts);
-    let d = decompose_library(program).ok()?;
-
-    let dir = std::env::temp_dir().join(format!("acord-jitbench-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(dir.join("src")).ok()?;
-    std::fs::write(
-        dir.join("Cargo.toml"),
-        "[package]\nname = \"jb\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n\n[profile.release]\nopt-level = 3\n",
-    )
-    .ok()?;
-    std::fs::write(dir.join("src").join("lib.rs"), &d.code).ok()?;
-
-    let status = std::process::Command::new("cargo")
-        .args(["build", "--release", "--quiet"])
-        .current_dir(&dir)
-        .status()
-        .ok()?;
-    if !status.success() {
-        return None;
-    }
-    let libpath = std::fs::read_dir(dir.join("target").join("release"))
-        .ok()?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .find(|p| {
-            p.extension()
-                .and_then(|x| x.to_str())
-                .map(|x| matches!(x, "dylib" | "so" | "dll"))
-                .unwrap_or(false)
-        })?;
-    let lib = unsafe { CompiledLibrary::load(&libpath) }.ok()?;
-    let jit = CompiledJit::new(lib, fps.clone());
-    jit.set_current(fps);
-    Some(Rc::new(jit))
+fn build_jit(program: &str) -> Option<Rc<CraneliftJit>> {
+    CraneliftJit::build(program).ok().map(Rc::new)
 }
 
-fn bench(name: &str, src: &str, jit: Option<Rc<CompiledJit>>, runs: u32) {
+fn bench(name: &str, src: &str, jit: Option<Rc<CraneliftJit>>, runs: u32) {
     let mut best = f64::INFINITY;
     let mut result = String::new();
     for _ in 0..runs {
@@ -87,6 +56,17 @@ fn bench(name: &str, src: &str, jit: Option<Rc<CompiledJit>>, runs: u32) {
         };
     }
     println!("{name:<28} {best:>12.2} ms   -> {result}");
+}
+
+fn bench_compile(name: &str, src: &str, runs: u32) {
+    let _ = CraneliftJit::build(src);
+    let mut best = f64::INFINITY;
+    for _ in 0..runs {
+        let t = Instant::now();
+        let _ = CraneliftJit::build(src);
+        best = best.min(t.elapsed().as_secs_f64() * 1000.0);
+    }
+    println!("{name:<28} {best:>12.4} ms   (in-process, no cargo)");
 }
 
 fn fib_native(n: i64) -> i64 {
@@ -134,17 +114,22 @@ fn bench_native(name: &str, f: impl Fn() -> i64, runs: u32) {
 
 fn main() {
     let runs = 3;
-    println!("Cordial interpreter vs JIT vs hand-written Rust (best of {runs})\n");
+    println!("Cordial interpreter vs Cranelift JIT vs hand-written Rust (best of {runs})\n");
 
     println!("-- fib(30) --");
     bench("  interp", FIB, None, runs);
     let fib_jit = build_jit(FIB);
-    bench("  jit", FIB, fib_jit, runs);
+    bench("  cranelift jit", FIB, fib_jit, runs);
     bench_native("  rust", || fib_native(std::hint::black_box(30)), runs);
+    bench_compile("  cranelift compile", FIB, 50);
 
     println!("\n-- count_primes(<50k) --");
     bench("  interp", PRIMES, None, runs);
     let primes_jit = build_jit(PRIMES);
-    bench("  jit", PRIMES, primes_jit, runs);
+    bench("  cranelift jit (region)", PRIMES, primes_jit, runs);
     bench_native("  rust", count_primes_native, runs);
+    bench_compile("  cranelift compile", PRIMES, 50);
+
+    println!("\nnote: count_primes now compiles as a whole and calls is_prime natively (phase 3 region codegen);");
+    println!("only the single top-level count_primes(50000) entry crosses the interpreter boundary.");
 }
