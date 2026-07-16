@@ -64,7 +64,7 @@ pub struct EditorState {
     pub eval_results: Vec<InlineResult>,
     pub(super) cargo_output: HashMap<String, String>,
     pub(super) crate_warning_shown: bool,
-    pub(super) compiled_jit: Option<std::rc::Rc<acord_compile::CraneliftJit>>,
+    pub(super) compiled_jit: Option<std::rc::Rc<acord_compile::Decomposer>>,
     pub(super) crate_shim: Option<(acord_compile::LoadedShim, u64)>,
     pub(super) crate_job: Option<super::eval::CrateJob>,
     pub(super) compiled_source_key: Option<u64>,

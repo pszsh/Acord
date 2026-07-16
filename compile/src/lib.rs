@@ -5,9 +5,9 @@ use std::path::Path;
 
 use acord_core::interp::{parse_program, read_module_source, Expr, Op, Stmt};
 
-mod cranelift;
-pub use cranelift::crate_shim;
-pub use cranelift::{CraneliftJit, ForeignHook, LoadedShim};
+mod decomposer;
+pub use decomposer::crate_shim;
+pub use decomposer::{Decomposer, ForeignHook, LoadedShim};
 
 struct Ctx<'a> {
     hook: &'a dyn DecomposeHook,

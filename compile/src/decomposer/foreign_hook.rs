@@ -123,7 +123,7 @@ impl InterpreterHook for ForeignHook {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cranelift::crate_shim::{emit_shim, ArgKind, CrateCall};
+    use crate::decomposer::crate_shim::{emit_shim, ArgKind, CrateCall};
 
     #[test]
     fn symbol_is_derived_from_kind_and_member() {

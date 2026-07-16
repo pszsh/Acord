@@ -28,7 +28,7 @@ struct CandInfo {
     body: Vec<Stmt>,
 }
 
-pub struct CraneliftJit {
+pub struct Decomposer {
     module: RefCell<JITModule>,
     _lib: Option<std::rc::Rc<libloading::Library>>,
     lits: RefCell<Vec<Box<str>>>,
@@ -46,7 +46,7 @@ pub struct CraneliftJit {
     current: RefCell<HashMap<String, u64>>,
 }
 
-impl CraneliftJit {
+impl Decomposer {
     pub fn build(source: &str) -> Result<Self, String> {
         Self::build_with_crate(source, &[], None)
     }
@@ -68,7 +68,7 @@ impl CraneliftJit {
         let fps = definition_fingerprints(&stmts);
         let module = make_module(crate_symbols)?;
 
-        let mut jit = CraneliftJit {
+        let mut jit = Decomposer {
             module: RefCell::new(module),
             _lib: lib,
             lits: RefCell::new(Vec::new()),
@@ -513,7 +513,7 @@ fn collect_calls_expr(e: &Expr, fns: &HashSet<String>, out: &mut HashSet<String>
     }
 }
 
-impl CompiledDispatch for CraneliftJit {
+impl CompiledDispatch for Decomposer {
     fn call(&self, name: &str, args: &[Value]) -> Option<Value> {
         if args.len() > MAX_ARITY {
             return None;
@@ -582,7 +582,7 @@ impl CompiledDispatch for CraneliftJit {
     }
 }
 
-impl CraneliftJit {
+impl Decomposer {
     #[cfg(test)]
     fn call_num(&self, name: &str, args: &[f64]) -> Option<f64> {
         let vs: Vec<Value> = args.iter().map(|&n| Value::Number(n)).collect();
@@ -694,7 +694,7 @@ mod tests {
 
     #[test]
     fn fib_compiles_and_is_correct() {
-        let jit = CraneliftJit::build(FIB).unwrap();
+        let jit = Decomposer::build(FIB).unwrap();
         assert_eq!(jit.call_num("fib", &[10.0]), Some(55.0));
         assert_eq!(jit.call_num("fib", &[20.0]), Some(6765.0));
         assert_eq!(jit.call_num("fib", &[30.0]), Some(832040.0));
@@ -702,7 +702,7 @@ mod tests {
 
     #[test]
     fn is_prime_while_and_mod_are_correct() {
-        let jit = CraneliftJit::build(IS_PRIME).unwrap();
+        let jit = Decomposer::build(IS_PRIME).unwrap();
         assert_eq!(jit.call_num("is_prime", &[7.0]), Some(1.0));
         assert_eq!(jit.call_num("is_prime", &[9.0]), Some(0.0));
         assert_eq!(jit.call_num("is_prime", &[97.0]), Some(1.0));
@@ -711,7 +711,7 @@ mod tests {
 
     #[test]
     fn round_is_half_away_from_zero_not_half_even() {
-        let jit = CraneliftJit::build("fn r(x) {\n    return round(x)\n}").unwrap();
+        let jit = Decomposer::build("fn r(x) {\n    return round(x)\n}").unwrap();
         assert_eq!(jit.call_num("r", &[2.5]), Some(3.0));
         assert_eq!(jit.call_num("r", &[3.5]), Some(4.0));
         assert_eq!(jit.call_num("r", &[-2.5]), Some(-3.0));
@@ -719,7 +719,7 @@ mod tests {
 
     #[test]
     fn scalar_builtins_match_std() {
-        let jit = CraneliftJit::build(
+        let jit = Decomposer::build(
             "fn f(x) {\n    return sqrt(x) + floor(x / 2) + ceil(x) + abs(0 - x) + pow(x, 3)\n}",
         )
         .unwrap();
@@ -731,7 +731,7 @@ mod tests {
 
     #[test]
     fn log_and_ln_match_interpreter_bases() {
-        let jit = CraneliftJit::build(
+        let jit = Decomposer::build(
             "fn g(x) {\n    return ln(x) + log(x) + log(x, 2)\n}",
         )
         .unwrap();
@@ -743,21 +743,21 @@ mod tests {
 
     #[test]
     fn unlowerable_body_declines_to_none() {
-        let jit = CraneliftJit::build("fn s(x) {\n    return \"hi\"\n}").unwrap();
+        let jit = Decomposer::build("fn s(x) {\n    return \"hi\"\n}").unwrap();
         assert_eq!(jit.call_num("s", &[1.0]), None);
-        let jit2 = CraneliftJit::build("fn viahelper(x) {\n    return other(x)\n}").unwrap();
+        let jit2 = Decomposer::build("fn viahelper(x) {\n    return other(x)\n}").unwrap();
         assert_eq!(jit2.call_num("viahelper", &[1.0]), None);
     }
 
     #[test]
     fn dashu_source_compiles_nothing() {
-        let jit = CraneliftJit::build("use dashu\nfn h(x) {\n    return x * x\n}").unwrap();
+        let jit = Decomposer::build("use dashu\nfn h(x) {\n    return x * x\n}").unwrap();
         assert_eq!(jit.call_num("h", &[3.0]), None);
     }
 
     #[test]
     fn stale_fingerprint_declines() {
-        let jit = CraneliftJit::build("fn k(x) {\n    return x + 1\n}").unwrap();
+        let jit = Decomposer::build("fn k(x) {\n    return x + 1\n}").unwrap();
         assert_eq!(jit.call_num("k", &[4.0]), Some(5.0));
         let newer = acord_core::interp::definition_fingerprints(
             &parse_program("fn k(x) {\n    return x + 2\n}").unwrap(),
@@ -769,7 +769,7 @@ mod tests {
     #[test]
     fn interpreter_routes_through_the_jit() {
         let src = "fn sq(x) {\n    return x * x\n}\nfn cube(x) {\n    return x * x * x\n}";
-        let jit = Rc::new(CraneliftJit::build(src).unwrap());
+        let jit = Rc::new(Decomposer::build(src).unwrap());
         let mut i = Interpreter::new();
         i.exec(src).unwrap();
         assert_eq!(i.eval("sq(7)").unwrap().display(), "49");
@@ -781,7 +781,7 @@ mod tests {
     #[test]
     fn cross_function_calls_compile() {
         let src = "fn dbl(x) {\n    return x * 2\n}\nfn quad(x) {\n    return dbl(dbl(x))\n}";
-        let jit = CraneliftJit::build(src).unwrap();
+        let jit = Decomposer::build(src).unwrap();
         assert_eq!(jit.call_num("dbl", &[5.0]), Some(10.0));
         assert_eq!(jit.call_num("quad", &[5.0]), Some(20.0));
     }
@@ -789,7 +789,7 @@ mod tests {
     #[test]
     fn mutual_recursion_compiles() {
         let src = "fn is_even(n) {\n    if (n == 0) { return 1 }\n    return is_odd(n - 1)\n}\nfn is_odd(n) {\n    if (n == 0) { return 0 }\n    return is_even(n - 1)\n}";
-        let jit = CraneliftJit::build(src).unwrap();
+        let jit = Decomposer::build(src).unwrap();
         assert_eq!(jit.call_num("is_even", &[10.0]), Some(1.0));
         assert_eq!(jit.call_num("is_even", &[7.0]), Some(0.0));
         assert_eq!(jit.call_num("is_odd", &[3.0]), Some(1.0));
@@ -798,7 +798,7 @@ mod tests {
     #[test]
     fn caller_of_stubbed_callee_declines() {
         let src = "fn bad(x) {\n    return sum(x)\n}\nfn caller(x) {\n    return bad(x) + 1\n}";
-        let jit = CraneliftJit::build(src).unwrap();
+        let jit = Decomposer::build(src).unwrap();
         assert_eq!(jit.call_num("bad", &[3.0]), None);
         assert_eq!(jit.call_num("caller", &[3.0]), None);
     }
@@ -806,19 +806,19 @@ mod tests {
     #[test]
     fn count_primes_is_fully_native_via_cross_fn() {
         let src = "fn is_prime(n) {\n    if (n < 2) { return 0 }\n    let d = 2\n    while (d * d <= n) {\n        if (n % d == 0) { return 0 }\n        d = d + 1\n    }\n    return 1\n}\nfn count_primes(limit) {\n    let count = 0\n    let i = 0\n    while (i < limit) {\n        count = count + is_prime(i)\n        i = i + 1\n    }\n    return count\n}";
-        let jit = CraneliftJit::build(src).unwrap();
+        let jit = Decomposer::build(src).unwrap();
         assert_eq!(jit.call_num("is_prime", &[97.0]), Some(1.0));
         assert_eq!(jit.call_num("count_primes", &[50000.0]), Some(5133.0));
     }
 
     #[test]
     fn user_fn_shadows_builtin_name() {
-        let jit = CraneliftJit::build("fn sin(x) {\n    return x + 1\n}").unwrap();
+        let jit = Decomposer::build("fn sin(x) {\n    return x + 1\n}").unwrap();
         assert_eq!(jit.call_num("sin", &[3.0]), Some(4.0));
     }
 
     fn jit_matches_interp(src: &str, call: &str) {
-        let jit = Rc::new(CraneliftJit::build(src).unwrap());
+        let jit = Rc::new(Decomposer::build(src).unwrap());
         let mut a = Interpreter::new();
         a.exec(src).unwrap();
         let interp = a.eval(call).unwrap().display();
@@ -933,9 +933,9 @@ mod tests {
 
         let src = "use crate::libm\nfn s(x) {\n    return crate::libm::sin(x)\n}\nfn c(x) {\n    return crate::libm::cos(x)\n}";
         let stmts = parse_program(src).unwrap();
-        let calls = crate::cranelift::crate_shim::collect_crate_calls(&stmts);
-        let deps = crate::cranelift::crate_shim::crate_deps(&stmts);
-        let shim_src = crate::cranelift::crate_shim::emit_shim(&calls);
+        let calls = crate::decomposer::crate_shim::collect_crate_calls(&stmts);
+        let deps = crate::decomposer::crate_shim::crate_deps(&stmts);
+        let shim_src = crate::decomposer::crate_shim::emit_shim(&calls);
         assert_eq!(deps, vec!["libm".to_string()]);
         assert!(shim_src.contains("acord__libm__sin"), "{shim_src}");
         assert!(!shim_src.contains("V::"), "shim must not mention V: {shim_src}");
@@ -975,7 +975,7 @@ mod tests {
             symbols.push((cc.mangled.clone(), ptr));
         }
 
-        let jit = Rc::new(CraneliftJit::build_with_crate(src, &symbols, Some(Rc::new(lib))).unwrap());
+        let jit = Rc::new(Decomposer::build_with_crate(src, &symbols, Some(Rc::new(lib))).unwrap());
         let round6 = |v: f64| (v * 1e6).round() / 1e6;
         assert_eq!(jit.call_num("s", &[std::f64::consts::FRAC_PI_2]).map(round6), Some(1.0));
         assert_eq!(jit.call_num("c", &[0.0]).map(round6), Some(1.0));
@@ -997,9 +997,9 @@ mod tests {
 
         let src = "use crate::glam\nfn v(x) {\n    return crate::glam::Vec3::splat(x)\n}";
         let stmts = parse_program(src).unwrap();
-        let calls = crate::cranelift::crate_shim::collect_crate_calls(&stmts);
-        let deps = crate::cranelift::crate_shim::crate_deps(&stmts);
-        let shim_src = crate::cranelift::crate_shim::emit_shim(&calls);
+        let calls = crate::decomposer::crate_shim::collect_crate_calls(&stmts);
+        let deps = crate::decomposer::crate_shim::crate_deps(&stmts);
+        let shim_src = crate::decomposer::crate_shim::emit_shim(&calls);
         assert!(shim_src.contains("acord__glam__Vec3__splat"), "{shim_src}");
         assert!(shim_src.contains("acord__glam__Vec3__splat__kind"), "{shim_src}");
         assert!(!shim_src.contains("V::"), "shim must not mention V");
@@ -1039,7 +1039,7 @@ mod tests {
             symbols.push((cc.mangled.clone(), ptr));
         }
 
-        let jit = CraneliftJit::build_with_crate(src, &symbols, Some(Rc::new(lib))).unwrap();
+        let jit = Decomposer::build_with_crate(src, &symbols, Some(Rc::new(lib))).unwrap();
         match jit.call("v", &[Value::Number(2.0)]) {
             Some(Value::Extern(h)) => {
                 assert!(h.kind.contains("Vec3"), "expected the real Rust type name, got {:?}", h.kind)
@@ -1052,7 +1052,7 @@ mod tests {
 
     #[test]
     fn bool_returning_fn_dispatches_as_bool() {
-        let jit = CraneliftJit::build("fn positive(x) {\n    return x > 0\n}").unwrap();
+        let jit = Decomposer::build("fn positive(x) {\n    return x > 0\n}").unwrap();
         assert_eq!(jit.call_num("positive", &[5.0]), Some(1.0));
         assert_eq!(jit.call_num("positive", &[-3.0]), Some(0.0));
         assert!(matches!(jit.call("positive", &[Value::Number(5.0)]), Some(Value::Bool(true))));
@@ -1062,7 +1062,7 @@ mod tests {
 
     #[test]
     fn mixed_return_kind_declines() {
-        let jit = CraneliftJit::build("fn m(x) {\n    if (x > 100) { return 1 }\n    return x > 0\n}").unwrap();
+        let jit = Decomposer::build("fn m(x) {\n    if (x > 100) { return 1 }\n    return x > 0\n}").unwrap();
         assert_eq!(jit.call_num("m", &[5.0]), None);
         assert!(jit.call("m", &[Value::Number(5.0)]).is_none());
     }
@@ -1070,7 +1070,7 @@ mod tests {
     #[test]
     fn division_by_zero_declines_so_interpreter_errors() {
         let src = "fn recip(x) {\n    return 1 / x\n}";
-        let jit = Rc::new(CraneliftJit::build(src).unwrap());
+        let jit = Rc::new(Decomposer::build(src).unwrap());
         assert_eq!(jit.call_num("recip", &[4.0]), Some(0.25));
         assert_eq!(jit.call_num("recip", &[0.0]), None);
 
@@ -1223,7 +1223,7 @@ mod tests {
 
     #[test]
     fn string_fn_returns_str_value() {
-        let jit = CraneliftJit::build("fn label(n) {\n    return \"row \" + n\n}").unwrap();
+        let jit = Decomposer::build("fn label(n) {\n    return \"row \" + n\n}").unwrap();
         assert!(
             matches!(jit.call("label", &[Value::Number(5.0)]), Some(Value::Str(ref s)) if s == "row 5")
         );
@@ -1231,7 +1231,7 @@ mod tests {
 
     #[test]
     fn string_param_dispatches_via_monomorphization() {
-        let jit = CraneliftJit::build("fn f(n) {\n    return \"x\" + n\n}").unwrap();
+        let jit = Decomposer::build("fn f(n) {\n    return \"x\" + n\n}").unwrap();
         assert!(
             matches!(jit.call("f", &[Value::Str("hi".to_string())]), Some(Value::Str(ref s)) if s == "xhi")
         );
@@ -1262,7 +1262,7 @@ mod tests {
 
     #[test]
     fn numeric_variant_unaffected_and_invalid_string_op_declines() {
-        let jit = CraneliftJit::build("fn f(n) {\n    return n * 2\n}").unwrap();
+        let jit = Decomposer::build("fn f(n) {\n    return n * 2\n}").unwrap();
         assert_eq!(jit.call_num("f", &[4.0]), Some(8.0));
         assert!(jit.call("f", &[Value::Str("x".to_string())]).is_none());
     }
@@ -1296,7 +1296,7 @@ mod tests {
 
     #[test]
     fn array_return_produces_array_value() {
-        let jit = CraneliftJit::build("fn make() {\n    return [1, 2, 3]\n}").unwrap();
+        let jit = Decomposer::build("fn make() {\n    return [1, 2, 3]\n}").unwrap();
         match jit.call("make", &[]) {
             Some(Value::Array(a)) => {
                 assert_eq!(a.len(), 3);
@@ -1310,7 +1310,7 @@ mod tests {
     #[test]
     fn array_out_of_bounds_declines_so_interpreter_errors() {
         let src = "fn oob() {\n    let a = [1]\n    return a[5]\n}";
-        let jit = CraneliftJit::build(src).unwrap();
+        let jit = Decomposer::build(src).unwrap();
         assert!(jit.call("oob", &[]).is_none());
         let mut a = Interpreter::new();
         a.exec(src).unwrap();
@@ -1334,7 +1334,7 @@ mod tests {
 
     #[test]
     fn array_argument_reduces() {
-        let jit = CraneliftJit::build("fn total(a) {\n    return sum(a)\n}").unwrap();
+        let jit = Decomposer::build("fn total(a) {\n    return sum(a)\n}").unwrap();
         let arr = Value::Array(vec![Value::Number(1.0), Value::Number(2.0), Value::Number(3.0)]);
         assert!(matches!(jit.call("total", &[arr]), Some(Value::Number(n)) if n == 6.0));
         assert!(jit.call("total", &[Value::Number(5.0)]).is_none());
@@ -1372,7 +1372,7 @@ mod tests {
     #[test]
     fn heterogeneous_array_declines_matches_interpreter() {
         jit_matches_interp("fn mixed() {\n    return [1, \"a\"]\n}", "mixed()");
-        let jit = CraneliftJit::build("fn mixed() {\n    return [1, \"a\"]\n}").unwrap();
+        let jit = Decomposer::build("fn mixed() {\n    return [1, \"a\"]\n}").unwrap();
         assert!(jit.call("mixed", &[]).is_none());
     }
 
@@ -1417,7 +1417,7 @@ mod tests {
     #[test]
     fn avg_of_empty_array_declines_so_interpreter_errors() {
         let src = "fn f() {\n    return avg([])\n}";
-        let jit = CraneliftJit::build(src).unwrap();
+        let jit = Decomposer::build(src).unwrap();
         assert!(jit.call("f", &[]).is_none());
         let mut a = Interpreter::new();
         a.exec(src).unwrap();
@@ -1427,7 +1427,7 @@ mod tests {
     #[test]
     fn monomorphization_num_and_str_variants_coexist() {
         let src = "fn dup(x) {\n    return x + x\n}";
-        let jit = Rc::new(CraneliftJit::build(src).unwrap());
+        let jit = Rc::new(Decomposer::build(src).unwrap());
         let mut i = Interpreter::new();
         i.exec(src).unwrap();
         i.set_compiled_dispatch(jit);
@@ -1476,7 +1476,7 @@ mod tests {
 
     #[test]
     fn struct_return_produces_struct_value() {
-        let jit = CraneliftJit::build("fn mk(x) {\n    return {x: x, y: x * 2}\n}").unwrap();
+        let jit = Decomposer::build("fn mk(x) {\n    return {x: x, y: x * 2}\n}").unwrap();
         match jit.call("mk", &[Value::Number(3.0)]) {
             Some(Value::Struct(m)) => {
                 let m = m.borrow();
@@ -1512,7 +1512,7 @@ mod tests {
     #[test]
     fn struct_monomorphizes_per_layout() {
         let src = "fn first(p) {\n    return p.a\n}";
-        let jit = Rc::new(CraneliftJit::build(src).unwrap());
+        let jit = Rc::new(Decomposer::build(src).unwrap());
         let mut i = Interpreter::new();
         i.exec(src).unwrap();
         i.set_compiled_dispatch(jit);
@@ -1543,7 +1543,7 @@ mod tests {
     #[test]
     fn struct_field_write_declines_to_interpreter() {
         let src = "fn f(x) {\n    let p = {a: x}\n    p.a = x + 1\n    return p.a\n}";
-        let jit = Rc::new(CraneliftJit::build(src).unwrap());
+        let jit = Rc::new(Decomposer::build(src).unwrap());
         assert!(jit.call("f", &[Value::Number(5.0)]).is_none());
         let mut a = Interpreter::new();
         a.exec(src).unwrap();
@@ -1557,13 +1557,13 @@ mod tests {
     #[test]
     #[ignore = "co-compiles a PROBE shim against glam and classifies each crate fn's arg kinds from the signature; run with --ignored"]
     fn probe_classifies_foreign_object_arg_kinds() {
-        use crate::cranelift::crate_shim::ArgKind;
+        use crate::decomposer::crate_shim::ArgKind;
 
         let src = "use crate::glam\nfn f(x) {\n    return crate::glam::Vec3::dot(crate::glam::Vec3::splat(x), crate::glam::Vec3::splat(x))\n}";
         let stmts = parse_program(src).unwrap();
-        let mut calls = crate::cranelift::crate_shim::collect_crate_calls(&stmts);
-        let deps = crate::cranelift::crate_shim::crate_deps(&stmts);
-        let probe_src = crate::cranelift::crate_shim::emit_probe_shim(&calls);
+        let mut calls = crate::decomposer::crate_shim::collect_crate_calls(&stmts);
+        let deps = crate::decomposer::crate_shim::crate_deps(&stmts);
+        let probe_src = crate::decomposer::crate_shim::emit_probe_shim(&calls);
 
         let dir = std::env::temp_dir().join(format!("acord-probe-argkinds-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1595,7 +1595,7 @@ mod tests {
             .expect("no dylib");
 
         let lib = unsafe { libloading::Library::new(&lib_path) }.expect("load");
-        crate::cranelift::crate_shim::classify_arg_kinds(&mut calls, &lib);
+        crate::decomposer::crate_shim::classify_arg_kinds(&mut calls, &lib);
 
         let dot = calls.iter().find(|c| c.mangled == "acord__glam__Vec3__dot").unwrap();
         assert_eq!(dot.arg_kinds, vec![ArgKind::Handle, ArgKind::Handle], "dot(Vec3, Vec3) params are foreign");
@@ -1609,19 +1609,19 @@ mod tests {
     #[test]
     #[ignore = "co-compiles a shim against glam and passes foreign objects back in as crate-call args through the full JIT; run with --ignored"]
     fn foreign_object_argument_through_full_jit() {
-        use crate::cranelift::crate_shim::ArgKind;
+        use crate::decomposer::crate_shim::ArgKind;
         use std::rc::Rc;
 
         let src = "use crate::glam\nfn f(x) {\n    return crate::glam::Vec3::dot(crate::glam::Vec3::splat(x), crate::glam::Vec3::splat(x))\n}";
         let stmts = parse_program(src).unwrap();
-        let mut calls = crate::cranelift::crate_shim::collect_crate_calls(&stmts);
+        let mut calls = crate::decomposer::crate_shim::collect_crate_calls(&stmts);
         for c in calls.iter_mut() {
             if c.mangled == "acord__glam__Vec3__dot" {
                 c.arg_kinds = vec![ArgKind::Handle; c.arity];
             }
         }
-        let deps = crate::cranelift::crate_shim::crate_deps(&stmts);
-        let shim_src = crate::cranelift::crate_shim::emit_shim(&calls);
+        let deps = crate::decomposer::crate_shim::crate_deps(&stmts);
+        let shim_src = crate::decomposer::crate_shim::emit_shim(&calls);
         assert!(shim_src.contains("acord_obj_take(s[0].handle)"), "{shim_src}");
 
         let dir = std::env::temp_dir().join(format!("acord-argjit-{}", std::process::id()));
@@ -1662,7 +1662,7 @@ mod tests {
             symbols.push((cc.mangled.clone(), ptr));
         }
 
-        let jit = CraneliftJit::build_with_crate(src, &symbols, Some(Rc::new(lib))).unwrap();
+        let jit = Decomposer::build_with_crate(src, &symbols, Some(Rc::new(lib))).unwrap();
         match jit.call("f", &[Value::Number(2.0)]) {
             Some(Value::Number(n)) => {
                 assert!((n - 12.0).abs() < 1e-4, "dot(splat(2), splat(2)) = {n} (want 12)")

@@ -605,7 +605,7 @@ impl super::EditorState {
         }
 
         if let Some((shim, _)) = &self.crate_shim {
-            let hook = acord_compile::CraneliftJit::foreign_hook_for(shim);
+            let hook = acord_compile::Decomposer::foreign_hook_for(shim);
             let _ = eval_interp.register_hook(hook);
         }
 
@@ -791,7 +791,7 @@ impl super::EditorState {
         }
         let calls = acord_compile::crate_shim::collect_crate_calls(&stmts);
         if calls.is_empty() {
-            if let Ok(jit) = acord_compile::CraneliftJit::build(&src) {
+            if let Ok(jit) = acord_compile::Decomposer::build(&src) {
                 self.compiled_jit = Some(std::rc::Rc::new(jit));
                 self.compiled_source_key = Some(key);
             }
@@ -800,7 +800,7 @@ impl super::EditorState {
         let calls_key = crate_calls_key(&calls);
         if let Some((shim, sk)) = &self.crate_shim {
             if *sk == calls_key {
-                if let Ok(jit) = acord_compile::CraneliftJit::build_with_shim(&src, shim) {
+                if let Ok(jit) = acord_compile::Decomposer::build_with_shim(&src, shim) {
                     self.compiled_jit = Some(std::rc::Rc::new(jit));
                     self.compiled_source_key = Some(key);
                 }

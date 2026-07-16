@@ -1,4 +1,4 @@
-use acord_compile::CraneliftJit;
+use acord_compile::Decomposer;
 use acord_core::interp::Interpreter;
 use std::rc::Rc;
 use std::time::Instant;
@@ -33,11 +33,11 @@ fn count_primes(limit) {
 count_primes(50000)
 "#;
 
-fn build_jit(program: &str) -> Option<Rc<CraneliftJit>> {
-    CraneliftJit::build(program).ok().map(Rc::new)
+fn build_jit(program: &str) -> Option<Rc<Decomposer>> {
+    Decomposer::build(program).ok().map(Rc::new)
 }
 
-fn bench(name: &str, src: &str, jit: Option<Rc<CraneliftJit>>, runs: u32) {
+fn bench(name: &str, src: &str, jit: Option<Rc<Decomposer>>, runs: u32) {
     let mut best = f64::INFINITY;
     let mut result = String::new();
     for _ in 0..runs {
@@ -59,11 +59,11 @@ fn bench(name: &str, src: &str, jit: Option<Rc<CraneliftJit>>, runs: u32) {
 }
 
 fn bench_compile(name: &str, src: &str, runs: u32) {
-    let _ = CraneliftJit::build(src);
+    let _ = Decomposer::build(src);
     let mut best = f64::INFINITY;
     for _ in 0..runs {
         let t = Instant::now();
-        let _ = CraneliftJit::build(src);
+        let _ = Decomposer::build(src);
         best = best.min(t.elapsed().as_secs_f64() * 1000.0);
     }
     println!("{name:<28} {best:>12.4} ms   (in-process, no cargo)");

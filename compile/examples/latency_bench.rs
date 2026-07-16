@@ -1,4 +1,4 @@
-use acord_compile::CraneliftJit;
+use acord_compile::Decomposer;
 use std::time::Instant;
 
 const PROG_A: &str = r#"
@@ -29,7 +29,7 @@ work(100)
 
 fn compile_ms(program: &str) -> f64 {
     let t = Instant::now();
-    let _ = CraneliftJit::build(program).expect("build");
+    let _ = Decomposer::build(program).expect("build");
     t.elapsed().as_secs_f64() * 1000.0
 }
 

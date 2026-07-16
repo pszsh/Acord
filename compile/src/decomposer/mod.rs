@@ -6,5 +6,5 @@ mod lower;
 mod resolve;
 mod strrt;
 
-pub use engine::{CraneliftJit, LoadedShim};
+pub use engine::{Decomposer, LoadedShim};
 pub use foreign_hook::ForeignHook;
