@@ -7,7 +7,7 @@ use acord_core::interp::{parse_program, read_module_source, Expr, Op, Stmt};
 
 mod cranelift;
 pub use cranelift::crate_shim;
-pub use cranelift::{CraneliftJit, LoadedShim};
+pub use cranelift::{CraneliftJit, ForeignHook, LoadedShim};
 
 struct Ctx<'a> {
     hook: &'a dyn DecomposeHook,

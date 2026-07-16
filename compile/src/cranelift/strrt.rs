@@ -20,6 +20,10 @@ fn push(s: String) -> i64 {
     })
 }
 
+pub fn intern(s: String) -> i64 {
+    push(s)
+}
+
 fn format_number(n: f64) -> String {
     if n == n.trunc() && n.abs() < 1e15 {
         format!("{}", n as i64)

@@ -76,10 +76,17 @@ fn crate_in_manifest(dir: &std::path::Path, name: &str) -> bool {
     })
 }
 
+pub(super) enum ShimPhase {
+    Probe,
+    Real,
+}
+
 pub(super) struct CrateJob {
     handle: std::thread::JoinHandle<Result<PathBuf, String>>,
-    mangled: Vec<String>,
+    calls: Vec<acord_compile::crate_shim::CrateCall>,
+    stmts: Vec<acord_core::interp::Stmt>,
     calls_key: u64,
+    phase: ShimPhase,
 }
 
 fn crate_calls_key(calls: &[acord_compile::crate_shim::CrateCall]) -> u64 {
@@ -597,6 +604,11 @@ impl super::EditorState {
             eval_interp.set_compiled_dispatch(jit.clone());
         }
 
+        if let Some((shim, _)) = &self.crate_shim {
+            let hook = acord_compile::CraneliftJit::foreign_hook_for(shim);
+            let _ = eval_interp.register_hook(hook);
+        }
+
         eval_interp
     }
 
@@ -798,36 +810,8 @@ impl super::EditorState {
         self.trigger_shim_build(&stmts, &calls, calls_key);
     }
 
-    fn trigger_shim_build(
-        &mut self,
-        stmts: &[acord_core::interp::Stmt],
-        calls: &[acord_compile::crate_shim::CrateCall],
-        calls_key: u64,
-    ) {
-        if self.crate_job.is_some() {
-            return;
-        }
-        let deps = acord_compile::crate_shim::crate_deps(stmts);
-        if deps.is_empty() {
-            return;
-        }
-        let shim_src = acord_compile::crate_shim::emit_shim(calls);
-        let dir = self.compilercache_dir();
-        let _ = std::fs::create_dir_all(dir.join("src"));
-        let mut manifest = String::from(
-            "[package]\nname = \"acord_compilercache\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n\n[dependencies]\n",
-        );
-        for d in &deps {
-            manifest.push_str(&format!("{} = \"*\"\n", d));
-        }
-        if std::fs::write(dir.join("Cargo.toml"), &manifest).is_err() {
-            return;
-        }
-        if std::fs::write(dir.join("src").join("lib.rs"), &shim_src).is_err() {
-            return;
-        }
-        let build_dir = dir.clone();
-        let handle = std::thread::spawn(move || -> Result<PathBuf, String> {
+    fn spawn_cargo_build(build_dir: PathBuf) -> std::thread::JoinHandle<Result<PathBuf, String>> {
+        std::thread::spawn(move || -> Result<PathBuf, String> {
             let out = std::process::Command::new("cargo")
                 .arg("build")
                 .arg("--quiet")
@@ -847,9 +831,45 @@ impl super::EditorState {
                         .unwrap_or(false)
                 })
                 .ok_or_else(|| "no dynamic library produced".to_string())
+        })
+    }
+
+    fn trigger_shim_build(
+        &mut self,
+        stmts: &[acord_core::interp::Stmt],
+        calls: &[acord_compile::crate_shim::CrateCall],
+        calls_key: u64,
+    ) {
+        if self.crate_job.is_some() {
+            return;
+        }
+        let deps = acord_compile::crate_shim::crate_deps(stmts);
+        if deps.is_empty() {
+            return;
+        }
+        let probe_src = acord_compile::crate_shim::emit_probe_shim(calls);
+        let dir = self.compilercache_dir();
+        let _ = std::fs::create_dir_all(dir.join("src"));
+        let mut manifest = String::from(
+            "[package]\nname = \"acord_compilercache\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n\n[dependencies]\n",
+        );
+        for d in &deps {
+            manifest.push_str(&format!("{} = \"*\"\n", d));
+        }
+        if std::fs::write(dir.join("Cargo.toml"), &manifest).is_err() {
+            return;
+        }
+        if std::fs::write(dir.join("src").join("lib.rs"), &probe_src).is_err() {
+            return;
+        }
+        let handle = Self::spawn_cargo_build(dir);
+        self.crate_job = Some(CrateJob {
+            handle,
+            calls: calls.to_vec(),
+            stmts: stmts.to_vec(),
+            calls_key,
+            phase: ShimPhase::Probe,
         });
-        let mangled: Vec<String> = calls.iter().map(|c| c.mangled.clone()).collect();
-        self.crate_job = Some(CrateJob { handle, mangled, calls_key });
     }
 
     pub(super) fn poll_crate_compile(&mut self) {
@@ -858,11 +878,39 @@ impl super::EditorState {
             return;
         }
         let job = self.crate_job.take().unwrap();
-        if let Ok(Ok(lib_path)) = job.handle.join() {
-            if let Ok(shim) = acord_compile::LoadedShim::load(&lib_path, &job.mangled) {
-                self.crate_shim = Some((shim, job.calls_key));
-                self.compiled_source_key = None;
-                self.heavy_pending = true;
+        let Ok(Ok(lib_path)) = job.handle.join() else {
+            return;
+        };
+        match job.phase {
+            ShimPhase::Probe => {
+                let mut calls = job.calls;
+                acord_compile::crate_shim::classify_arg_kinds_from_path(&lib_path, &mut calls);
+                let rettypes =
+                    acord_compile::crate_shim::query_rettypenames_from_path(&lib_path, &calls);
+                let methods =
+                    acord_compile::crate_shim::collect_method_wrappers(&job.stmts, &rettypes);
+                calls.extend(methods);
+                let real_src = acord_compile::crate_shim::emit_shim(&calls);
+                let dir = self.compilercache_dir();
+                if std::fs::write(dir.join("src").join("lib.rs"), &real_src).is_err() {
+                    return;
+                }
+                let handle = Self::spawn_cargo_build(dir);
+                self.crate_job = Some(CrateJob {
+                    handle,
+                    calls,
+                    stmts: job.stmts,
+                    calls_key: job.calls_key,
+                    phase: ShimPhase::Real,
+                });
+            }
+            ShimPhase::Real => {
+                let mangled: Vec<String> = job.calls.iter().map(|c| c.mangled.clone()).collect();
+                if let Ok(shim) = acord_compile::LoadedShim::load(&lib_path, &mangled) {
+                    self.crate_shim = Some((shim, job.calls_key));
+                    self.compiled_source_key = None;
+                    self.heavy_pending = true;
+                }
             }
         }
     }

@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::HashMap;
 
 use acord_core::interp::{Expr, Op, Stmt};
@@ -12,7 +13,7 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_jit::JITModule;
 use cranelift_module::{FuncId, Linkage, Module};
 
-use super::resolve::Kind;
+use super::resolve::{Kind, LayoutRegistry};
 
 pub const F64: types::Type = types::F64;
 
@@ -25,7 +26,12 @@ const TWO_ARG_LIBM: &[&str] = &["atan2", "hypot", "pow"];
 fn cl_type(k: Kind) -> types::Type {
     match k {
         Kind::Num | Kind::Bool => F64,
-        Kind::Str => types::I64,
+        Kind::Str
+        | Kind::NumArray
+        | Kind::StrArray
+        | Kind::BoolArray
+        | Kind::Handle
+        | Kind::Struct(_) => types::I64,
     }
 }
 
@@ -55,12 +61,10 @@ pub fn declare_libm(module: &mut JITModule) -> Result<HashMap<&'static str, Func
     Ok(out)
 }
 
-pub fn declare_str_runtime(
-    module: &mut JITModule,
-) -> Result<HashMap<&'static str, FuncId>, String> {
+pub fn declare_runtime(module: &mut JITModule) -> Result<HashMap<&'static str, FuncId>, String> {
     let pt = module.target_config().pointer_type();
     let mut out = HashMap::new();
-    for sym in super::strrt::symbols() {
+    for sym in super::strrt::symbols().into_iter().chain(super::arrt::symbols()) {
         let mut sig = module.make_signature();
         for _ in 0..sym.int_params {
             sig.params.push(AbiParam::new(pt));
@@ -80,10 +84,11 @@ pub fn declare_str_runtime(
 
 pub struct LowerCtx<'a> {
     pub libm: &'a HashMap<&'static str, FuncId>,
-    pub str_rt: &'a HashMap<&'static str, FuncId>,
+    pub rt: &'a HashMap<&'static str, FuncId>,
     pub fn_ids: &'a HashMap<String, FuncId>,
     pub crate_ids: &'a HashMap<String, FuncId>,
     pub fn_ret: &'a HashMap<String, Kind>,
+    pub layouts: &'a RefCell<LayoutRegistry>,
 }
 
 pub struct FnPlan<'a> {
@@ -132,7 +137,12 @@ fn emit_stub(module: &mut JITModule, id: FuncId, nparams: usize, ret: Kind) {
         fb.seal_block(entry);
         let zero = match ret {
             Kind::Num | Kind::Bool => fb.ins().f64const(Ieee64::with_float(0.0)),
-            Kind::Str => fb.ins().iconst(types::I64, 0),
+            Kind::Str
+            | Kind::NumArray
+            | Kind::StrArray
+            | Kind::BoolArray
+            | Kind::Handle
+            | Kind::Struct(_) => fb.ins().iconst(types::I64, 0),
         };
         fb.ins().return_(&[zero]);
         fb.finalize();
@@ -164,9 +174,9 @@ fn lower_body(
     for (&sym, &bid) in ctx.libm {
         libm_refs.insert(sym, module.declare_func_in_func(bid, fb.func));
     }
-    let mut str_refs: HashMap<&'static str, FuncRef> = HashMap::new();
-    for (&sym, &bid) in ctx.str_rt {
-        str_refs.insert(sym, module.declare_func_in_func(bid, fb.func));
+    let mut rt_refs: HashMap<&'static str, FuncRef> = HashMap::new();
+    for (&sym, &bid) in ctx.rt {
+        rt_refs.insert(sym, module.declare_func_in_func(bid, fb.func));
     }
     let mut crate_refs: HashMap<String, FuncRef> = HashMap::new();
     for (cname, &cid) in ctx.crate_ids {
@@ -180,9 +190,10 @@ fn lower_body(
         vars: HashMap::new(),
         var_kinds: plan.var_kinds,
         fn_ret: ctx.fn_ret,
+        layouts: ctx.layouts,
         user_refs,
         libm_refs,
-        str_refs,
+        rt_refs,
         crate_refs,
         ptr_type,
         ret_kind: plan.ret_kind,
@@ -202,9 +213,10 @@ struct Lower<'a, 'b> {
     vars: HashMap<String, Variable>,
     var_kinds: &'b HashMap<String, Kind>,
     fn_ret: &'b HashMap<String, Kind>,
+    layouts: &'b RefCell<LayoutRegistry>,
     user_refs: HashMap<String, FuncRef>,
     libm_refs: HashMap<&'static str, FuncRef>,
-    str_refs: HashMap<&'static str, FuncRef>,
+    rt_refs: HashMap<&'static str, FuncRef>,
     crate_refs: HashMap<String, FuncRef>,
     ptr_type: types::Type,
     ret_kind: Kind,
@@ -262,13 +274,28 @@ impl Lower<'_, '_> {
     fn run(&mut self, entry: Block, params: &[String], body: &[Stmt]) -> Result<(), String> {
         let args: Vec<Value> = self.fb.block_params(entry).to_vec();
         for (i, p) in params.iter().enumerate() {
-            let v = self.fb.declare_var(F64);
-            self.fb.def_var(v, args[i]);
+            let kind = self.var_kinds.get(p).copied().unwrap_or(Kind::Num);
+            let v = self.fb.declare_var(cl_type(kind));
+            let bound = match kind {
+                Kind::Num | Kind::Bool => args[i],
+                Kind::Str
+                | Kind::NumArray
+                | Kind::StrArray
+                | Kind::BoolArray
+                | Kind::Handle
+                | Kind::Struct(_) => self.fb.ins().fcvt_to_sint(types::I64, args[i]),
+            };
+            self.fb.def_var(v, bound);
             self.vars.insert(p.clone(), v);
         }
         let init = match self.ret_kind {
             Kind::Num | Kind::Bool => self.f64c(0.0),
-            Kind::Str => self.fb.ins().iconst(types::I64, 0),
+            Kind::Str
+            | Kind::NumArray
+            | Kind::StrArray
+            | Kind::BoolArray
+            | Kind::Handle
+            | Kind::Struct(_) => self.fb.ins().iconst(types::I64, 0),
         };
         self.fb.def_var(self.retval, init);
 
@@ -400,13 +427,26 @@ impl Lower<'_, '_> {
     }
 
     fn lower_for(&mut self, var: &str, iter: &Expr, body: &[Stmt]) -> Result<(), String> {
-        let (lo, hi) = match iter {
-            Expr::Range(a, b) => (self.lower_num(a)?, self.lower_num(b)?),
+        let range = match iter {
+            Expr::Range(a, b) => Some((self.lower_num(a)?, self.lower_num(b)?)),
             Expr::Call(name, args) if name == "range" && args.len() == 2 => {
-                (self.lower_num(&args[0])?, self.lower_num(&args[1])?)
+                Some((self.lower_num(&args[0])?, self.lower_num(&args[1])?))
             }
-            _ => return Err("for-loop iterable is not a numeric range".into()),
+            _ => None,
         };
+        match range {
+            Some((lo, hi)) => self.lower_for_range(var, lo, hi, body),
+            None => {
+                let (id, kind) = self.lower_expr(iter)?;
+                let elem = kind
+                    .array_elem()
+                    .ok_or_else(|| format!("for-loop iterable is {kind:?}, not a range or array"))?;
+                self.lower_for_array(var, id, elem, body)
+            }
+        }
+    }
+
+    fn lower_for_range(&mut self, var: &str, lo: Value, hi: Value, body: &[Stmt]) -> Result<(), String> {
         let iv = self.var_for(var);
         self.fb.def_var(iv, lo);
 
@@ -429,6 +469,55 @@ impl Lower<'_, '_> {
             let one = self.f64c(1.0);
             let next = self.fb.ins().fadd(cur, one);
             self.fb.def_var(iv, next);
+            self.fb.ins().jump(header, &[]);
+        }
+        self.fb.seal_block(header);
+
+        self.fb.switch_to_block(after);
+        self.fb.seal_block(after);
+        self.terminated = false;
+        Ok(())
+    }
+
+    fn lower_for_array(
+        &mut self,
+        var: &str,
+        id: Value,
+        elem_kind: Kind,
+        body: &[Stmt],
+    ) -> Result<(), String> {
+        let len = self.call_rt("acord_arr_len", &[id]);
+        let idx = self.fb.declare_var(F64);
+        let zero = self.f64c(0.0);
+        self.fb.def_var(idx, zero);
+        let elem = self.var_for(var);
+
+        let header = self.fb.create_block();
+        let body_b = self.fb.create_block();
+        let after = self.fb.create_block();
+        self.fb.ins().jump(header, &[]);
+
+        self.fb.switch_to_block(header);
+        let cur = self.fb.use_var(idx);
+        let c = self.fb.ins().fcmp(FloatCC::LessThan, cur, len);
+        self.fb.ins().brif(c, body_b, &[], after, &[]);
+
+        self.fb.switch_to_block(body_b);
+        self.fb.seal_block(body_b);
+        let cur = self.fb.use_var(idx);
+        let raw = self.call_rt("acord_arr_get", &[id, cur]);
+        let x = match elem_kind {
+            Kind::Str => self.fb.ins().fcvt_to_sint(types::I64, raw),
+            _ => raw,
+        };
+        self.fb.def_var(elem, x);
+        self.terminated = false;
+        self.lower_seq(body)?;
+        if !self.terminated {
+            let cur = self.fb.use_var(idx);
+            let one = self.f64c(1.0);
+            let next = self.fb.ins().fadd(cur, one);
+            self.fb.def_var(idx, next);
             self.fb.ins().jump(header, &[]);
         }
         self.fb.seal_block(header);
@@ -480,7 +569,12 @@ impl Lower<'_, '_> {
         let (v, k) = self.lower_expr(e)?;
         match k {
             Kind::Num | Kind::Bool => Ok(v),
-            Kind::Str => Err("string is not a numeric condition".into()),
+            Kind::Str
+            | Kind::NumArray
+            | Kind::StrArray
+            | Kind::BoolArray
+            | Kind::Handle
+            | Kind::Struct(_) => Err(format!("{k:?} is not a numeric condition")),
         }
     }
 
@@ -508,6 +602,21 @@ impl Lower<'_, '_> {
                 Ok((self.from_cond(is_zero), Kind::Bool))
             }
             Expr::BinOp(op, a, b) => self.lower_binop(*op, a, b),
+            Expr::Array(xs) => self.lower_array_lit(xs),
+            Expr::Index(a, i) => {
+                let (av, ak) = self.lower_expr(a)?;
+                let elem = ak.array_elem().ok_or_else(|| format!("index of {ak:?} declines"))?;
+                let iv = self.lower_num(i)?;
+                let raw = self.call_rt("acord_arr_get", &[av, iv]);
+                match elem {
+                    Kind::Num => Ok((raw, Kind::Num)),
+                    Kind::Bool => Ok((raw, Kind::Bool)),
+                    Kind::Str => Ok((self.fb.ins().fcvt_to_sint(types::I64, raw), Kind::Str)),
+                    _ => Err(format!("index element {elem:?} is not lowered")),
+                }
+            }
+            Expr::Struct(fields) => self.lower_struct_lit(fields),
+            Expr::Field(target, name) => self.lower_field(target, name),
             Expr::Call(name, args) => self.lower_call(name, args),
             Expr::Path { segments, args: Some(args) }
                 if segments.first().map(|s| s.as_str()) == Some("crate") =>
@@ -517,9 +626,16 @@ impl Lower<'_, '_> {
                     .crate_refs
                     .get(&mangled)
                     .ok_or_else(|| format!("crate call {mangled} not declared"))?;
-                let arg_vals: Vec<Value> =
-                    args.iter().map(|a| self.lower_num(a)).collect::<Result<_, _>>()?;
-                Ok((self.call_crate_shim(fref, &arg_vals), Kind::Num))
+                let ret = self.fn_ret.get(&mangled).copied().unwrap_or(Kind::Num);
+                let mut arg_vals: Vec<(Value, Kind)> = Vec::with_capacity(args.len());
+                for a in args {
+                    let (v, k) = self.lower_expr(a)?;
+                    match k {
+                        Kind::Num | Kind::Bool | Kind::Handle => arg_vals.push((v, k)),
+                        _ => return Err(format!("crate call argument of kind {k:?} is not marshaled")),
+                    }
+                }
+                Ok((self.call_crate_shim(fref, &arg_vals, ret), ret))
             }
             other => Err(format!("unsupported expression in lowering: {other:?}")),
         }
@@ -536,17 +652,20 @@ impl Lower<'_, '_> {
     }
 
     fn call_rt(&mut self, name: &str, args: &[Value]) -> Value {
-        let fref = self.str_refs[name];
+        let fref = self.rt_refs[name];
         let call = self.fb.ins().call(fref, args);
         self.fb.inst_results(call)[0]
     }
 
-    fn to_str(&mut self, v: Value, k: Kind) -> Value {
-        match k {
+    fn to_str(&mut self, v: Value, k: Kind) -> Result<Value, String> {
+        Ok(match k {
             Kind::Str => v,
             Kind::Num => self.call_rt("acord_str_num", &[v]),
             Kind::Bool => self.call_rt("acord_str_bool", &[v]),
-        }
+            Kind::NumArray | Kind::StrArray | Kind::BoolArray | Kind::Handle | Kind::Struct(_) => {
+                return Err(format!("{k:?} in string coercion is not lowered"))
+            }
+        })
     }
 
     fn lower_binop(&mut self, op: Op, a: &Expr, b: &Expr) -> Result<(Value, Kind), String> {
@@ -565,8 +684,8 @@ impl Lower<'_, '_> {
         let (lb, kb) = self.lower_expr(b)?;
 
         if matches!(op, Op::Add) && (ka == Kind::Str || kb == Kind::Str) {
-            let sa = self.to_str(la, ka);
-            let sb = self.to_str(lb, kb);
+            let sa = self.to_str(la, ka)?;
+            let sb = self.to_str(lb, kb)?;
             return Ok((self.call_rt("acord_str_concat", &[sa, sb]), Kind::Str));
         }
         if matches!(op, Op::Eq | Op::Neq) {
@@ -638,7 +757,103 @@ impl Lower<'_, '_> {
         if is_libm_builtin(name) {
             return Ok((self.lower_libm_builtin(name, args)?, Kind::Num));
         }
+        if let Some(v) = self.lower_reduction(name, args)? {
+            return Ok((v, Kind::Num));
+        }
         Err(format!("call to '{name}' is not lowerable"))
+    }
+
+    fn lower_array_lit(&mut self, xs: &[Expr]) -> Result<(Value, Kind), String> {
+        let id = self.call_rt("acord_arr_new", &[]);
+        let mut elem_kind = Kind::Num;
+        for (i, x) in xs.iter().enumerate() {
+            let (v, k) = self.lower_expr(x)?;
+            if i == 0 {
+                elem_kind = k;
+            } else if k != elem_kind {
+                return Err("heterogeneous array literal declines".into());
+            }
+            let slot = match k {
+                Kind::Num | Kind::Bool => v,
+                Kind::Str => self.fb.ins().fcvt_from_sint(F64, v),
+                _ => return Err(format!("array of {k:?} is not lowered")),
+            };
+            let _ = self.call_rt("acord_arr_push", &[id, slot]);
+        }
+        let ak = match elem_kind {
+            Kind::Num => Kind::NumArray,
+            Kind::Str => Kind::StrArray,
+            Kind::Bool => Kind::BoolArray,
+            _ => return Err(format!("array of {elem_kind:?} is not lowered")),
+        };
+        Ok((id, ak))
+    }
+
+    fn lower_struct_lit(&mut self, fields: &[(String, Expr)]) -> Result<(Value, Kind), String> {
+        let mut entries: Vec<(String, Value)> = Vec::with_capacity(fields.len());
+        let mut layout: Vec<(String, Kind)> = Vec::with_capacity(fields.len());
+        for (name, fe) in fields {
+            let (v, k) = self.lower_expr(fe)?;
+            let slot = match k {
+                Kind::Num | Kind::Bool => v,
+                Kind::Str | Kind::Struct(_) => self.fb.ins().fcvt_from_sint(F64, v),
+                _ => return Err(format!("struct field {name} of {k:?} is not lowered")),
+            };
+            entries.push((name.clone(), slot));
+            layout.push((name.clone(), k));
+        }
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        let lid = self.layouts.borrow_mut().intern(layout);
+        let id = self.call_rt("acord_arr_new", &[]);
+        for (_, slot) in &entries {
+            let _ = self.call_rt("acord_arr_push", &[id, *slot]);
+        }
+        Ok((id, Kind::Struct(lid)))
+    }
+
+    fn lower_field(&mut self, target: &Expr, name: &str) -> Result<(Value, Kind), String> {
+        let (tv, tk) = self.lower_expr(target)?;
+        let lid = match tk {
+            Kind::Struct(lid) => lid,
+            _ => return Err(format!("field access on {tk:?} is not a struct")),
+        };
+        let (index, fkind) = self
+            .layouts
+            .borrow()
+            .field(lid, name)
+            .ok_or_else(|| format!("struct layout has no field '{name}'"))?;
+        let idx = self.f64c(index as f64);
+        let raw = self.call_rt("acord_arr_get", &[tv, idx]);
+        Ok(match fkind {
+            Kind::Num => (raw, Kind::Num),
+            Kind::Bool => (raw, Kind::Bool),
+            Kind::Str => (self.fb.ins().fcvt_to_sint(types::I64, raw), Kind::Str),
+            Kind::Struct(_) => (self.fb.ins().fcvt_to_sint(types::I64, raw), fkind),
+            _ => return Err(format!("struct field '{name}' of {fkind:?} is not lowered")),
+        })
+    }
+
+    fn lower_reduction(&mut self, name: &str, args: &[Expr]) -> Result<Option<Value>, String> {
+        let sym = match name {
+            "sum" => "acord_arr_sum",
+            "avg" => "acord_arr_avg",
+            "min" => "acord_arr_min",
+            "max" => "acord_arr_max",
+            "count" | "len" => "acord_arr_len",
+            _ => return Ok(None),
+        };
+        if args.len() != 1 {
+            return Ok(None);
+        }
+        let (id, kind) = self.lower_expr(&args[0])?;
+        let ok = match name {
+            "count" | "len" => matches!(kind, Kind::NumArray | Kind::StrArray),
+            _ => kind == Kind::NumArray,
+        };
+        if !ok {
+            return Err(format!("{name}() on {kind:?} declines"));
+        }
+        Ok(Some(self.call_rt(sym, &[id])))
     }
 
     fn lower_native_builtin(&mut self, name: &str, args: &[Expr]) -> Result<Value, String> {
@@ -741,8 +956,8 @@ impl Lower<'_, '_> {
         Ok(self.fb.inst_results(call)[0])
     }
 
-    fn call_crate_shim(&mut self, fref: FuncRef, arg_vals: &[Value]) -> Value {
-        use super::crate_shim::{ABI_ALIGN_SHIFT, ABI_OFF_NUM, ABI_OFF_TAG, ABI_SIZE};
+    fn call_crate_shim(&mut self, fref: FuncRef, arg_vals: &[(Value, Kind)], ret: Kind) -> Value {
+        use super::crate_shim::{ABI_ALIGN_SHIFT, ABI_OFF_HANDLE, ABI_OFF_NUM, ABI_OFF_TAG, ABI_SIZE};
         let arity = arg_vals.len();
         let arg_bytes = arity.max(1) as u32 * ABI_SIZE;
         let argslot = self.fb.create_sized_stack_slot(StackSlotData::new(
@@ -755,16 +970,24 @@ impl Lower<'_, '_> {
             ABI_SIZE,
             ABI_ALIGN_SHIFT,
         ));
-        for (i, &v) in arg_vals.iter().enumerate() {
+        for (i, &(v, k)) in arg_vals.iter().enumerate() {
             let base = i as i32 * ABI_SIZE as i32;
-            let tag = self.fb.ins().iconst(types::I8, 1);
+            let (tag_val, off) = match k {
+                Kind::Handle => (4, ABI_OFF_HANDLE),
+                Kind::Bool => (2, ABI_OFF_NUM),
+                _ => (1, ABI_OFF_NUM),
+            };
+            let tag = self.fb.ins().iconst(types::I8, tag_val);
             self.fb.ins().stack_store(tag, argslot, base + ABI_OFF_TAG);
-            self.fb.ins().stack_store(v, argslot, base + ABI_OFF_NUM);
+            self.fb.ins().stack_store(v, argslot, base + off);
         }
         let out_addr = self.fb.ins().stack_addr(self.ptr_type, outslot, 0);
         let args_addr = self.fb.ins().stack_addr(self.ptr_type, argslot, 0);
         let n = self.fb.ins().iconst(self.ptr_type, arity as i64);
         self.fb.ins().call(fref, &[out_addr, args_addr, n]);
-        self.fb.ins().stack_load(F64, outslot, ABI_OFF_NUM)
+        match ret {
+            Kind::Handle => self.fb.ins().stack_load(types::I64, outslot, ABI_OFF_HANDLE),
+            _ => self.fb.ins().stack_load(F64, outslot, ABI_OFF_NUM),
+        }
     }
 }

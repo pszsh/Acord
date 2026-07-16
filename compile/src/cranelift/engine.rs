@@ -1,17 +1,18 @@
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::rc::Rc;
 
 use acord_core::interp::{
-    definition_fingerprints, is_pure_numeric_body, parse_program, CompiledDispatch, Expr, Stmt,
-    Value,
+    definition_fingerprints, is_pure_numeric_body, parse_program, CompiledDispatch, ExternHandle,
+    Expr, Stmt, Value,
 };
 use cranelift_codegen::ir::AbiParam;
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{default_libcall_names, FuncId, Linkage, Module};
 
-use super::lower::{declare_libm, declare_str_runtime, lower_function, signature_for, FnPlan, LowerCtx};
-use super::resolve::{self, Kind};
+use super::lower::{declare_libm, declare_runtime, lower_function, signature_for, FnPlan, LowerCtx};
+use super::resolve::{self, Kind, LayoutRegistry};
 
 const MAX_ARITY: usize = 4;
 
@@ -22,11 +23,25 @@ struct Candidate {
     callees: HashSet<String>,
 }
 
+struct CandInfo {
+    params: Vec<String>,
+    body: Vec<Stmt>,
+}
+
 pub struct CraneliftJit {
-    _module: JITModule,
+    module: RefCell<JITModule>,
     _lib: Option<std::rc::Rc<libloading::Library>>,
-    _lits: Vec<Box<str>>,
-    slots: HashMap<String, (*const u8, usize, Kind)>,
+    lits: RefCell<Vec<Box<str>>>,
+    candidates: HashMap<String, CandInfo>,
+    fn_ret: HashMap<String, Kind>,
+    base_fn_ids: HashMap<String, FuncId>,
+    libm: HashMap<&'static str, FuncId>,
+    rt: HashMap<&'static str, FuncId>,
+    crate_ids: HashMap<String, FuncId>,
+    name_counter: RefCell<u32>,
+    slots: RefCell<HashMap<(String, Vec<Kind>), (*const u8, Kind)>>,
+    failed: RefCell<HashSet<(String, Vec<Kind>)>>,
+    layouts: RefCell<LayoutRegistry>,
     compiled: HashMap<String, u64>,
     current: RefCell<HashMap<String, u64>>,
 }
@@ -40,6 +55,10 @@ impl CraneliftJit {
         Self::build_with_crate(source, &shim.symbols, Some(shim.lib.clone()))
     }
 
+    pub fn foreign_hook_for(shim: &LoadedShim) -> std::rc::Rc<super::foreign_hook::ForeignHook> {
+        std::rc::Rc::new(super::foreign_hook::ForeignHook::new(shim.lib.clone()))
+    }
+
     pub fn build_with_crate(
         source: &str,
         crate_symbols: &[(String, *const u8)],
@@ -47,65 +66,88 @@ impl CraneliftJit {
     ) -> Result<Self, String> {
         let stmts = parse_program(source).map_err(|e| e.to_string())?;
         let fps = definition_fingerprints(&stmts);
-        let mut slots: HashMap<String, (*const u8, usize, Kind)> = HashMap::new();
-        let mut compiled: HashMap<String, u64> = HashMap::new();
-        let mut lits: Vec<Box<str>> = Vec::new();
-        let mut module = make_module(crate_symbols)?;
+        let module = make_module(crate_symbols)?;
 
-        if !crate::source_enables_dashu(&stmts) {
-            let all_fns: HashSet<String> = stmts
-                .iter()
-                .filter_map(|s| match s {
-                    Stmt::FnDef { name, .. } => Some(name.clone()),
-                    _ => None,
-                })
-                .collect();
-            let is_user_fn = |n: &str| all_fns.contains(n);
+        let mut jit = CraneliftJit {
+            module: RefCell::new(module),
+            _lib: lib,
+            lits: RefCell::new(Vec::new()),
+            candidates: HashMap::new(),
+            fn_ret: HashMap::new(),
+            base_fn_ids: HashMap::new(),
+            libm: HashMap::new(),
+            rt: HashMap::new(),
+            crate_ids: HashMap::new(),
+            name_counter: RefCell::new(0),
+            slots: RefCell::new(HashMap::new()),
+            failed: RefCell::new(HashSet::new()),
+            layouts: RefCell::new(LayoutRegistry::default()),
+            compiled: HashMap::new(),
+            current: RefCell::new(fps.clone()),
+        };
 
-            let mut candidates: Vec<Candidate> = Vec::new();
-            for s in &stmts {
-                if let Stmt::FnDef { name, params, return_type, body } = s {
-                    if return_type.is_some() || params.len() > MAX_ARITY {
-                        continue;
-                    }
-                    if params.iter().any(|(_, t)| t.is_some()) {
-                        continue;
-                    }
-                    if !is_pure_numeric_body(body, name, &is_user_fn) {
-                        continue;
-                    }
-                    let mut callees = HashSet::new();
-                    for stmt in body {
-                        collect_calls_stmt(stmt, &all_fns, &mut callees);
-                    }
-                    candidates.push(Candidate {
-                        name: name.clone(),
-                        params: params.iter().map(|(p, _)| p.clone()).collect(),
-                        body: body.clone(),
-                        callees,
-                    });
+        if crate::source_enables_dashu(&stmts) {
+            return Ok(jit);
+        }
+
+        let all_fns: HashSet<String> = stmts
+            .iter()
+            .filter_map(|s| match s {
+                Stmt::FnDef { name, .. } => Some(name.clone()),
+                _ => None,
+            })
+            .collect();
+        let is_user_fn = |n: &str| all_fns.contains(n);
+
+        let mut candidates: Vec<Candidate> = Vec::new();
+        for s in &stmts {
+            if let Stmt::FnDef { name, params, return_type, body } = s {
+                if return_type.is_some() || params.len() > MAX_ARITY {
+                    continue;
                 }
+                if params.iter().any(|(_, t)| t.is_some()) {
+                    continue;
+                }
+                if !is_pure_numeric_body(body, name, &is_user_fn) {
+                    continue;
+                }
+                let mut callees = HashSet::new();
+                for stmt in body {
+                    collect_calls_stmt(stmt, &all_fns, &mut callees);
+                }
+                candidates.push(Candidate {
+                    name: name.clone(),
+                    params: params.iter().map(|(p, _)| p.clone()).collect(),
+                    body: body.clone(),
+                    callees,
+                });
             }
+        }
 
-            let fn_ret = resolve_fixpoint(&candidates);
+        let crate_calls = super::crate_shim::collect_crate_calls(&stmts);
+        let crate_kinds = query_crate_kinds(&crate_calls, &jit._lib);
+        let fn_ret = resolve_fixpoint(&candidates, &crate_kinds, &jit.layouts);
 
-            let libm = declare_libm(&mut module)?;
-            let str_rt = declare_str_runtime(&mut module)?;
-
-            let crate_calls = super::crate_shim::collect_crate_calls(&stmts);
+        {
+            let mut module = jit.module.borrow_mut();
+            jit.libm = declare_libm(&mut module)?;
+            jit.rt = declare_runtime(&mut module)?;
             let pt = module.target_config().pointer_type();
-            let mut crate_ids: HashMap<String, FuncId> = HashMap::new();
             for c in &crate_calls {
                 let mut sig = module.make_signature();
                 sig.params.push(AbiParam::new(pt));
                 sig.params.push(AbiParam::new(pt));
                 sig.params.push(AbiParam::new(pt));
                 if let Ok(id) = module.declare_function(&c.mangled, Linkage::Import, &sig) {
-                    crate_ids.insert(c.mangled.clone(), id);
+                    jit.crate_ids.insert(c.mangled.clone(), id);
                 }
             }
+        }
 
-            let mut fn_ids: HashMap<String, FuncId> = HashMap::new();
+        let mut fn_ids: HashMap<String, FuncId> = HashMap::new();
+        let clean: HashSet<String>;
+        {
+            let mut module = jit.module.borrow_mut();
             for c in &candidates {
                 if let Some(&rk) = fn_ret.get(&c.name) {
                     let sig = signature_for(&module, c.params.len(), rk);
@@ -117,56 +159,253 @@ impl CraneliftJit {
             }
 
             let ctx = LowerCtx {
-                libm: &libm,
-                str_rt: &str_rt,
+                libm: &jit.libm,
+                rt: &jit.rt,
                 fn_ids: &fn_ids,
-                crate_ids: &crate_ids,
+                crate_ids: &jit.crate_ids,
                 fn_ret: &fn_ret,
+                layouts: &jit.layouts,
             };
             let mut succeeded: HashSet<String> = HashSet::new();
-            for c in &candidates {
-                let Some(&rk) = fn_ret.get(&c.name) else { continue };
-                let Some(resolved) = resolve::resolve(&c.params, &c.body, &fn_ret) else { continue };
-                if resolved.ret_kind != rk {
-                    continue;
-                }
-                let plan = FnPlan {
-                    var_kinds: &resolved.var_kinds,
-                    ret_kind: rk,
-                    params: &c.params,
-                    body: &c.body,
-                };
-                if lower_function(&mut module, &ctx, &plan, fn_ids[&c.name], &mut lits).is_ok() {
-                    succeeded.insert(c.name.clone());
+            {
+                let mut lits = jit.lits.borrow_mut();
+                for c in &candidates {
+                    let Some(&rk) = fn_ret.get(&c.name) else { continue };
+                    let Some(resolved) = resolve::resolve(&c.params, &c.body, &fn_ret, &jit.layouts)
+                    else {
+                        continue;
+                    };
+                    if resolved.ret_kind != rk {
+                        continue;
+                    }
+                    let plan = FnPlan {
+                        var_kinds: &resolved.var_kinds,
+                        ret_kind: rk,
+                        params: &c.params,
+                        body: &c.body,
+                    };
+                    if lower_function(&mut module, &ctx, &plan, fn_ids[&c.name], &mut lits).is_ok() {
+                        succeeded.insert(c.name.clone());
+                    }
                 }
             }
             module.finalize_definitions().map_err(|e| e.to_string())?;
 
-            let clean = clean_set(&candidates, succeeded);
+            clean = clean_set(&candidates, succeeded);
             for c in &candidates {
                 let Some(&rk) = fn_ret.get(&c.name) else { continue };
                 if clean.contains(&c.name) {
                     let ptr = module.get_finalized_function(fn_ids[&c.name]);
-                    slots.insert(c.name.clone(), (ptr, c.params.len(), rk));
-                    if let Some(&fp) = fps.get(&c.name) {
-                        compiled.insert(c.name.clone(), fp);
-                    }
+                    let key = (c.name.clone(), vec![Kind::Num; c.params.len()]);
+                    jit.slots.borrow_mut().insert(key, (ptr, rk));
                 }
             }
         }
 
-        Ok(CraneliftJit {
-            _module: module,
-            _lib: lib,
-            _lits: lits,
-            slots,
-            compiled,
-            current: RefCell::new(fps),
-        })
+        for c in candidates {
+            if clean.contains(&c.name) {
+                jit.base_fn_ids.insert(c.name.clone(), fn_ids[&c.name]);
+            }
+            if let Some(&fp) = fps.get(&c.name) {
+                jit.compiled.insert(c.name.clone(), fp);
+            }
+            jit.candidates.insert(c.name.clone(), CandInfo { params: c.params, body: c.body });
+        }
+        jit.fn_ret = fn_ret;
+
+        Ok(jit)
+    }
+
+    fn variant(&self, name: &str, arg_kinds: &[Kind]) -> Option<(*const u8, Kind)> {
+        let key = (name.to_string(), arg_kinds.to_vec());
+        if let Some(&s) = self.slots.borrow().get(&key) {
+            return Some(s);
+        }
+        if self.failed.borrow().contains(&key) {
+            return None;
+        }
+        match self.compile_variant(name, arg_kinds) {
+            Some(s) => {
+                self.slots.borrow_mut().insert(key, s);
+                Some(s)
+            }
+            None => {
+                self.failed.borrow_mut().insert(key);
+                None
+            }
+        }
+    }
+
+    fn compile_variant(&self, name: &str, arg_kinds: &[Kind]) -> Option<(*const u8, Kind)> {
+        let cand = self.candidates.get(name)?;
+        if arg_kinds.len() != cand.params.len() {
+            return None;
+        }
+        let resolved =
+            resolve::resolve_with(&cand.params, arg_kinds, &cand.body, &self.fn_ret, &self.layouts)?;
+
+        let mut module = self.module.borrow_mut();
+        let variant_name = {
+            let mut c = self.name_counter.borrow_mut();
+            *c += 1;
+            format!("{name}${}", *c)
+        };
+        let sig = signature_for(&module, cand.params.len(), resolved.ret_kind);
+        let id = module.declare_function(&variant_name, Linkage::Export, &sig).ok()?;
+        let ctx = LowerCtx {
+            libm: &self.libm,
+            rt: &self.rt,
+            fn_ids: &self.base_fn_ids,
+            crate_ids: &self.crate_ids,
+            fn_ret: &self.fn_ret,
+            layouts: &self.layouts,
+        };
+        let plan = FnPlan {
+            var_kinds: &resolved.var_kinds,
+            ret_kind: resolved.ret_kind,
+            params: &cand.params,
+            body: &cand.body,
+        };
+        let ok = {
+            let mut lits = self.lits.borrow_mut();
+            lower_function(&mut module, &ctx, &plan, id, &mut lits).is_ok()
+        };
+        module.finalize_definitions().ok()?;
+        if !ok {
+            return None;
+        }
+        Some((module.get_finalized_function(id), resolved.ret_kind))
     }
 
     pub fn set_current(&self, current: HashMap<String, u64>) {
         *self.current.borrow_mut() = current;
+    }
+
+    fn value_kind(&self, v: &Value) -> Option<Kind> {
+        match v {
+            Value::Number(_) => Some(Kind::Num),
+            Value::Bool(_) => Some(Kind::Bool),
+            Value::Str(_) => Some(Kind::Str),
+            Value::Array(items) => match items.first() {
+                Some(Value::Str(_)) => Some(Kind::StrArray),
+                Some(Value::Bool(_)) => Some(Kind::BoolArray),
+                Some(Value::Number(_)) | None => Some(Kind::NumArray),
+                _ => None,
+            },
+            Value::Struct(map) => {
+                let m = map.borrow();
+                let mut layout = Vec::with_capacity(m.len());
+                for (name, fv) in m.iter() {
+                    let k = self.value_kind(fv)?;
+                    match k {
+                        Kind::Num | Kind::Bool | Kind::Str | Kind::Struct(_) => {}
+                        _ => return None,
+                    }
+                    layout.push((name.clone(), k));
+                }
+                Some(Kind::Struct(self.layouts.borrow_mut().intern(layout)))
+            }
+            _ => None,
+        }
+    }
+
+    fn marshal_value(&self, v: &Value) -> Option<f64> {
+        Some(match v {
+            Value::Number(n) => *n,
+            Value::Bool(b) => {
+                if *b {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+            Value::Str(s) => super::strrt::intern(s.clone()) as f64,
+            Value::Array(items) => {
+                let mut nums = Vec::with_capacity(items.len());
+                match items.first() {
+                    Some(Value::Str(_)) => {
+                        for it in items {
+                            match it {
+                                Value::Str(s) => nums.push(super::strrt::intern(s.clone()) as f64),
+                                _ => return None,
+                            }
+                        }
+                    }
+                    Some(Value::Bool(_)) => {
+                        for it in items {
+                            match it {
+                                Value::Bool(b) => nums.push(if *b { 1.0 } else { 0.0 }),
+                                _ => return None,
+                            }
+                        }
+                    }
+                    _ => {
+                        for it in items {
+                            match it {
+                                Value::Number(n) => nums.push(*n),
+                                _ => return None,
+                            }
+                        }
+                    }
+                }
+                super::arrt::intern(nums) as f64
+            }
+            Value::Struct(map) => {
+                let m = map.borrow();
+                let mut slots = Vec::with_capacity(m.len());
+                for (_, fv) in m.iter() {
+                    slots.push(self.marshal_value(fv)?);
+                }
+                super::arrt::intern(slots) as f64
+            }
+            _ => return None,
+        })
+    }
+
+    fn rebuild_value(&self, k: Kind, slot: f64) -> Option<Value> {
+        match k {
+            Kind::Num => Some(Value::Number(slot)),
+            Kind::Bool => Some(Value::Bool(slot != 0.0)),
+            Kind::Str => super::strrt::get(slot as i64).map(Value::Str),
+            Kind::Struct(lid) => self.rebuild_struct(lid, slot as i64),
+            _ => None,
+        }
+    }
+
+    fn rebuild_struct(&self, lid: u32, id: i64) -> Option<Value> {
+        let slots = super::arrt::get(id)?;
+        let layout: Vec<(String, Kind)> = self.layouts.borrow().fields(lid).to_vec();
+        if slots.len() != layout.len() {
+            return None;
+        }
+        let mut map = BTreeMap::new();
+        for ((name, k), slot) in layout.iter().zip(slots) {
+            map.insert(name.clone(), self.rebuild_value(*k, slot)?);
+        }
+        Some(Value::Struct(Rc::new(RefCell::new(map))))
+    }
+
+    fn query_obj_typename(&self, id: i64) -> Option<String> {
+        #[repr(C)]
+        struct AbiBuf {
+            tag: u8,
+            num: f64,
+            ptr: *const u8,
+            len: usize,
+            handle: u64,
+        }
+        let lib = self._lib.as_ref()?;
+        let f = unsafe {
+            lib.get::<unsafe extern "C" fn(u64, *mut AbiBuf)>(b"acord__obj_typename")
+        }
+        .ok()?;
+        let mut out = AbiBuf { tag: 0, num: 0.0, ptr: std::ptr::null(), len: 0, handle: 0 };
+        unsafe { f(id as u64, &mut out) };
+        if out.ptr.is_null() || out.len == 0 {
+            return None;
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(out.ptr, out.len) };
+        Some(String::from_utf8_lossy(bytes).into_owned())
     }
 }
 
@@ -199,7 +438,7 @@ fn make_module(crate_symbols: &[(String, *const u8)]) -> Result<JITModule, Strin
         .finish(settings::Flags::new(flags))
         .map_err(|e| e.to_string())?;
     let mut jb = JITBuilder::with_isa(isa, default_libcall_names());
-    for sym in super::strrt::symbols() {
+    for sym in super::strrt::symbols().into_iter().chain(super::arrt::symbols()) {
         jb.symbol(sym.name, sym.ptr);
     }
     for (name, ptr) in crate_symbols {
@@ -276,22 +515,27 @@ fn collect_calls_expr(e: &Expr, fns: &HashSet<String>, out: &mut HashSet<String>
 
 impl CompiledDispatch for CraneliftJit {
     fn call(&self, name: &str, args: &[Value]) -> Option<Value> {
-        let &(ptr, arity, ret) = self.slots.get(name)?;
+        if args.len() > MAX_ARITY {
+            return None;
+        }
         let baked = self.compiled.get(name)?;
         if self.current.borrow().get(name) != Some(baked) {
             return None;
         }
-        if args.len() != arity || arity > MAX_ARITY {
-            return None;
+        let mut arg_kinds = [Kind::Num; MAX_ARITY];
+        for (slot, v) in arg_kinds.iter_mut().zip(args) {
+            *slot = self.value_kind(v)?;
         }
-        let mut nums = [0.0f64; MAX_ARITY];
-        for (slot, v) in nums.iter_mut().zip(args) {
-            match v {
-                Value::Number(n) => *slot = *n,
-                _ => return None,
-            }
+        let ak = &arg_kinds[..args.len()];
+        let (ptr, ret) = self.variant(name, ak)?;
+
+        super::strrt::reset();
+        super::arrt::reset();
+        let mut fargs = [0.0f64; MAX_ARITY];
+        for (slot, v) in fargs.iter_mut().zip(args) {
+            *slot = self.marshal_value(v)?;
         }
-        let a = &nums[..arity];
+        let a = &fargs[..args.len()];
         match ret {
             Kind::Num => {
                 let r = unsafe { call_by_arity(ptr, a) };
@@ -302,9 +546,37 @@ impl CompiledDispatch for CraneliftJit {
                 r.is_finite().then_some(Value::Bool(r != 0.0))
             }
             Kind::Str => {
-                super::strrt::reset();
                 let id = unsafe { call_by_arity_i64(ptr, a) };
                 super::strrt::get(id).map(Value::Str)
+            }
+            Kind::NumArray => {
+                let id = unsafe { call_by_arity_i64(ptr, a) };
+                super::arrt::get(id)
+                    .map(|v| Value::Array(v.into_iter().map(Value::Number).collect()))
+            }
+            Kind::StrArray => {
+                let id = unsafe { call_by_arity_i64(ptr, a) };
+                super::arrt::get(id).map(|v| {
+                    Value::Array(
+                        v.into_iter()
+                            .map(|f| Value::Str(super::strrt::get(f as i64).unwrap_or_default()))
+                            .collect(),
+                    )
+                })
+            }
+            Kind::BoolArray => {
+                let id = unsafe { call_by_arity_i64(ptr, a) };
+                super::arrt::get(id)
+                    .map(|v| Value::Array(v.into_iter().map(|f| Value::Bool(f != 0.0)).collect()))
+            }
+            Kind::Handle => {
+                let id = unsafe { call_by_arity_i64(ptr, a) };
+                let kind = self.query_obj_typename(id).unwrap_or_else(|| "crate".to_string());
+                Some(Value::Extern(ExternHandle { kind, id: id as u64 }))
+            }
+            Kind::Struct(lid) => {
+                let id = unsafe { call_by_arity_i64(ptr, a) };
+                self.rebuild_struct(lid, id)
             }
         }
     }
@@ -322,14 +594,43 @@ impl CraneliftJit {
     }
 }
 
-fn resolve_fixpoint(candidates: &[Candidate]) -> HashMap<String, Kind> {
-    let mut fn_ret: HashMap<String, Kind> =
-        candidates.iter().map(|c| (c.name.clone(), Kind::Num)).collect();
+fn query_crate_kinds(
+    calls: &[super::crate_shim::CrateCall],
+    lib: &Option<std::rc::Rc<libloading::Library>>,
+) -> HashMap<String, Kind> {
+    let mut out = HashMap::new();
+    let Some(lib) = lib else {
+        return out;
+    };
+    for c in calls {
+        let sym = format!("{}__kind", c.mangled);
+        if let Ok(f) = unsafe { lib.get::<unsafe extern "C" fn() -> u8>(sym.as_bytes()) } {
+            let tag = unsafe { f() };
+            let k = match tag {
+                2 => Kind::Bool,
+                4 => Kind::Handle,
+                _ => Kind::Num,
+            };
+            out.insert(c.mangled.clone(), k);
+        }
+    }
+    out
+}
+
+fn resolve_fixpoint(
+    candidates: &[Candidate],
+    crate_kinds: &HashMap<String, Kind>,
+    layouts: &RefCell<LayoutRegistry>,
+) -> HashMap<String, Kind> {
+    let mut fn_ret: HashMap<String, Kind> = crate_kinds.clone();
+    for c in candidates {
+        fn_ret.insert(c.name.clone(), Kind::Num);
+    }
     let cap = candidates.len() + 2;
     for _ in 0..cap {
         let mut changed = false;
         for c in candidates {
-            match resolve::resolve(&c.params, &c.body, &fn_ret) {
+            match resolve::resolve(&c.params, &c.body, &fn_ret, layouts) {
                 Some(r) => {
                     if fn_ret.get(&c.name) != Some(&r.ret_kind) {
                         fn_ret.insert(c.name.clone(), r.ret_kind);
@@ -496,7 +797,7 @@ mod tests {
 
     #[test]
     fn caller_of_stubbed_callee_declines() {
-        let src = "fn bad(x) {\n    let a = [x]\n    return a[0]\n}\nfn caller(x) {\n    return bad(x) + 1\n}";
+        let src = "fn bad(x) {\n    return sum(x)\n}\nfn caller(x) {\n    return bad(x) + 1\n}";
         let jit = CraneliftJit::build(src).unwrap();
         assert_eq!(jit.call_num("bad", &[3.0]), None);
         assert_eq!(jit.call_num("caller", &[3.0]), None);
@@ -690,6 +991,66 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "co-compiles a shim against glam and returns a foreign object as Value::Extern; run with --ignored"]
+    fn foreign_object_crate_return_is_extern_handle() {
+        use std::rc::Rc;
+
+        let src = "use crate::glam\nfn v(x) {\n    return crate::glam::Vec3::splat(x)\n}";
+        let stmts = parse_program(src).unwrap();
+        let calls = crate::cranelift::crate_shim::collect_crate_calls(&stmts);
+        let deps = crate::cranelift::crate_shim::crate_deps(&stmts);
+        let shim_src = crate::cranelift::crate_shim::emit_shim(&calls);
+        assert!(shim_src.contains("acord__glam__Vec3__splat"), "{shim_src}");
+        assert!(shim_src.contains("acord__glam__Vec3__splat__kind"), "{shim_src}");
+        assert!(!shim_src.contains("V::"), "shim must not mention V");
+
+        let dir = std::env::temp_dir().join(format!("acord-handle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let mut manifest = String::from(
+            "[package]\nname = \"shim\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n\n[dependencies]\n",
+        );
+        for d in &deps {
+            manifest.push_str(&format!("{d} = \"*\"\n"));
+        }
+        std::fs::write(dir.join("Cargo.toml"), manifest).unwrap();
+        std::fs::write(dir.join("src").join("lib.rs"), &shim_src).unwrap();
+        let build = std::process::Command::new("cargo")
+            .args(["build", "--quiet"])
+            .current_dir(&dir)
+            .output();
+        let build = match build {
+            Ok(o) => o,
+            Err(_) => { std::fs::remove_dir_all(&dir).ok(); return; }
+        };
+        assert!(build.status.success(), "shim build failed:\n{}", String::from_utf8_lossy(&build.stderr));
+        let lib_path = std::fs::read_dir(dir.join("target").join("debug"))
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .find(|p| p.extension().and_then(|x| x.to_str()).map(|x| matches!(x, "dylib" | "so" | "dll")).unwrap_or(false))
+            .expect("no dylib");
+
+        let lib = unsafe { libloading::Library::new(&lib_path) }.expect("load");
+        let mut symbols: Vec<(String, *const u8)> = Vec::new();
+        for cc in &calls {
+            let sym: libloading::Symbol<unsafe extern "C" fn()> =
+                unsafe { lib.get(cc.mangled.as_bytes()).unwrap() };
+            let ptr: *const u8 = unsafe { std::mem::transmute(*sym) };
+            symbols.push((cc.mangled.clone(), ptr));
+        }
+
+        let jit = CraneliftJit::build_with_crate(src, &symbols, Some(Rc::new(lib))).unwrap();
+        match jit.call("v", &[Value::Number(2.0)]) {
+            Some(Value::Extern(h)) => {
+                assert!(h.kind.contains("Vec3"), "expected the real Rust type name, got {:?}", h.kind)
+            }
+            other => panic!("expected a foreign handle, got {other:?}"),
+        }
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn bool_returning_fn_dispatches_as_bool() {
         let jit = CraneliftJit::build("fn positive(x) {\n    return x > 0\n}").unwrap();
         assert_eq!(jit.call_num("positive", &[5.0]), Some(1.0));
@@ -869,9 +1230,447 @@ mod tests {
     }
 
     #[test]
-    fn string_arg_declines_to_interpreter() {
+    fn string_param_dispatches_via_monomorphization() {
         let jit = CraneliftJit::build("fn f(n) {\n    return \"x\" + n\n}").unwrap();
-        assert!(jit.call("f", &[Value::Str("hi".to_string())]).is_none());
+        assert!(
+            matches!(jit.call("f", &[Value::Str("hi".to_string())]), Some(Value::Str(ref s)) if s == "xhi")
+        );
+        assert!(
+            matches!(jit.call("f", &[Value::Number(5.0)]), Some(Value::Str(ref s)) if s == "x5")
+        );
+    }
+
+    #[test]
+    fn string_param_matches_interpreter() {
+        let src = "fn greet(name) {\n    return \"hi \" + name\n}";
+        jit_matches_interp(src, "greet(\"bob\")");
+        jit_matches_interp(src, "greet(42)");
+    }
+
+    #[test]
+    fn string_param_concat_both_sides_matches_interpreter() {
+        let src = "fn wrap(s) {\n    return \"[\" + s + \"]\"\n}";
+        jit_matches_interp(src, "wrap(\"x\")");
+    }
+
+    #[test]
+    fn string_equality_on_param_matches_interpreter() {
+        let src = "fn is_hi(s) {\n    return s == \"hi\"\n}";
+        jit_matches_interp(src, "is_hi(\"hi\")");
+        jit_matches_interp(src, "is_hi(\"bye\")");
+    }
+
+    #[test]
+    fn numeric_variant_unaffected_and_invalid_string_op_declines() {
+        let jit = CraneliftJit::build("fn f(n) {\n    return n * 2\n}").unwrap();
+        assert_eq!(jit.call_num("f", &[4.0]), Some(8.0));
+        assert!(jit.call("f", &[Value::Str("x".to_string())]).is_none());
+    }
+
+    #[test]
+    fn array_reductions_match_interpreter() {
+        jit_matches_interp("fn f() {\n    let a = [1, 2, 3]\n    return sum(a)\n}", "f()");
+        jit_matches_interp("fn f() {\n    let a = [2, 4, 6]\n    return avg(a)\n}", "f()");
+        jit_matches_interp("fn f() {\n    return len([1, 2, 3])\n}", "f()");
+        jit_matches_interp("fn g() {\n    let a = [3, 1, 2]\n    return min(a) + max(a)\n}", "g()");
+    }
+
+    #[test]
+    fn array_index_matches_interpreter() {
+        jit_matches_interp("fn f() {\n    let a = [10, 20, 30]\n    return a[1]\n}", "f()");
+        jit_matches_interp("fn f() {\n    let a = [10, 20, 30]\n    return a[0 - 1]\n}", "f()");
+    }
+
+    #[test]
+    fn array_for_iteration_matches_interpreter() {
+        jit_matches_interp(
+            "fn f() {\n    let s = 0\n    for x in [1, 2, 3, 4] {\n        s = s + x\n    }\n    return s\n}",
+            "f()",
+        );
+    }
+
+    #[test]
+    fn array_built_from_params_matches_interpreter() {
+        jit_matches_interp("fn f(x) {\n    let a = [x, x * 2, x * 3]\n    return sum(a)\n}", "f(5)");
+    }
+
+    #[test]
+    fn array_return_produces_array_value() {
+        let jit = CraneliftJit::build("fn make() {\n    return [1, 2, 3]\n}").unwrap();
+        match jit.call("make", &[]) {
+            Some(Value::Array(a)) => {
+                assert_eq!(a.len(), 3);
+                assert!(matches!(a[1], Value::Number(n) if n == 2.0));
+            }
+            other => panic!("expected array, got {other:?}"),
+        }
+        jit_matches_interp("fn make() {\n    return [1, 2, 3]\n}", "make()");
+    }
+
+    #[test]
+    fn array_out_of_bounds_declines_so_interpreter_errors() {
+        let src = "fn oob() {\n    let a = [1]\n    return a[5]\n}";
+        let jit = CraneliftJit::build(src).unwrap();
+        assert!(jit.call("oob", &[]).is_none());
+        let mut a = Interpreter::new();
+        a.exec(src).unwrap();
+        assert!(a.eval("oob()").is_err());
+    }
+
+    #[test]
+    fn array_argument_matches_interpreter() {
+        jit_matches_interp("fn total(a) {\n    return sum(a)\n}", "total([1, 2, 3])");
+        jit_matches_interp("fn mean(a) {\n    return avg(a)\n}", "mean([2, 4, 6])");
+        jit_matches_interp("fn first(a) {\n    return a[0]\n}", "first([10, 20, 30])");
+    }
+
+    #[test]
+    fn array_argument_iterated_matches_interpreter() {
+        jit_matches_interp(
+            "fn f(a) {\n    let s = 0\n    for x in a {\n        s = s + x\n    }\n    return s\n}",
+            "f([1, 2, 3, 4])",
+        );
+    }
+
+    #[test]
+    fn array_argument_reduces() {
+        let jit = CraneliftJit::build("fn total(a) {\n    return sum(a)\n}").unwrap();
+        let arr = Value::Array(vec![Value::Number(1.0), Value::Number(2.0), Value::Number(3.0)]);
+        assert!(matches!(jit.call("total", &[arr]), Some(Value::Number(n)) if n == 6.0));
+        assert!(jit.call("total", &[Value::Number(5.0)]).is_none());
+    }
+
+    #[test]
+    fn string_array_return_and_index_match_interpreter() {
+        jit_matches_interp("fn labels() {\n    return [\"a\", \"b\", \"c\"]\n}", "labels()");
+        jit_matches_interp("fn first(a) {\n    return a[0]\n}", "first([\"x\", \"y\", \"z\"])");
+        jit_matches_interp("fn second(a) {\n    return a[1]\n}", "second([\"x\", \"y\", \"z\"])");
+    }
+
+    #[test]
+    fn string_array_concat_and_len_match_interpreter() {
+        jit_matches_interp("fn j(a) {\n    return a[0] + a[1]\n}", "j([\"foo\", \"bar\"])");
+        jit_matches_interp("fn n(a) {\n    return len(a)\n}", "n([\"a\", \"b\", \"c\"])");
+    }
+
+    #[test]
+    fn string_array_iteration_matches_interpreter() {
+        jit_matches_interp(
+            "fn cat(a) {\n    let s = \"\"\n    for x in a {\n        s = s + x\n    }\n    return s\n}",
+            "cat([\"a\", \"b\", \"c\"])",
+        );
+    }
+
+    #[test]
+    fn string_array_built_from_params_matches_interpreter() {
+        jit_matches_interp(
+            "fn pair(x, y) {\n    let a = [x, y]\n    return a[1]\n}",
+            "pair(\"hello\", \"world\")",
+        );
+    }
+
+    #[test]
+    fn heterogeneous_array_declines_matches_interpreter() {
+        jit_matches_interp("fn mixed() {\n    return [1, \"a\"]\n}", "mixed()");
+        let jit = CraneliftJit::build("fn mixed() {\n    return [1, \"a\"]\n}").unwrap();
+        assert!(jit.call("mixed", &[]).is_none());
+    }
+
+    #[test]
+    fn bool_array_return_index_len_match_interpreter() {
+        jit_matches_interp("fn flags() {\n    return [true, false, true]\n}", "flags()");
+        jit_matches_interp("fn f(a) {\n    return a[0]\n}", "f([true, false])");
+        jit_matches_interp("fn n(a) {\n    return len(a)\n}", "n([true, false, true])");
+    }
+
+    #[test]
+    fn bool_array_iteration_matches_interpreter() {
+        let src = "fn any(a) {\n    let r = false\n    for x in a {\n        r = r or x\n    }\n    return r\n}";
+        jit_matches_interp(src, "any([false, false, true])");
+        jit_matches_interp(src, "any([false, false, false])");
+    }
+
+    #[test]
+    fn empty_and_single_array_edge_cases_match_interpreter() {
+        jit_matches_interp("fn f() {\n    return sum([])\n}", "f()");
+        jit_matches_interp("fn f() {\n    return len([])\n}", "f()");
+        jit_matches_interp("fn f() {\n    return [42]\n}", "f()");
+        jit_matches_interp("fn f() {\n    return sum([42])\n}", "f()");
+    }
+
+    #[test]
+    fn negative_index_wrap_matches_interpreter() {
+        jit_matches_interp("fn f() {\n    let a = [1, 2, 3, 4, 5]\n    return a[0 - 2]\n}", "f()");
+        jit_matches_interp("fn f() {\n    let a = [1, 2, 3, 4, 5]\n    return a[0 - 5]\n}", "f()");
+    }
+
+    #[test]
+    fn computed_array_elements_match_interpreter() {
+        jit_matches_interp("fn f(n) {\n    return [n, n + 1, n + 2]\n}", "f(10)");
+        jit_matches_interp("fn f() {\n    return sum([1 * 2, 3 * 4, 5 * 6])\n}", "f()");
+        jit_matches_interp(
+            "fn f() {\n    let a = [\"x\" + 1, \"y\" + 2]\n    return a[1]\n}",
+            "f()",
+        );
+    }
+
+    #[test]
+    fn avg_of_empty_array_declines_so_interpreter_errors() {
+        let src = "fn f() {\n    return avg([])\n}";
+        let jit = CraneliftJit::build(src).unwrap();
+        assert!(jit.call("f", &[]).is_none());
+        let mut a = Interpreter::new();
+        a.exec(src).unwrap();
+        assert!(a.eval("f()").is_err());
+    }
+
+    #[test]
+    fn monomorphization_num_and_str_variants_coexist() {
+        let src = "fn dup(x) {\n    return x + x\n}";
+        let jit = Rc::new(CraneliftJit::build(src).unwrap());
+        let mut i = Interpreter::new();
+        i.exec(src).unwrap();
+        i.set_compiled_dispatch(jit);
+        assert_eq!(i.eval("dup(5)").unwrap().display(), "10");
+        assert_eq!(i.eval("dup(\"a\")").unwrap().display(), "aa");
+        assert_eq!(i.eval("dup(5)").unwrap().display(), "10");
+        assert_eq!(i.eval("dup(\"b\")").unwrap().display(), "bb");
+    }
+
+    #[test]
+    fn mixed_param_kinds_match_interpreter() {
+        jit_matches_interp("fn tag(label, n) {\n    return label + \": \" + n\n}", "tag(\"x\", 5)");
+        jit_matches_interp("fn g(a, b) {\n    return a + b > 10\n}", "g(4, 9)");
+    }
+
+    #[test]
+    fn deeply_nested_numeric_matches_interpreter() {
+        jit_matches_interp("fn f(x) {\n    return sqrt(abs(0 - x) + 1) * 2\n}", "f(15)");
+        jit_matches_interp(
+            "fn f(x) {\n    let y = 0\n    for i in range(0, x) {\n        y = y + i * i\n    }\n    return y\n}",
+            "f(20)",
+        );
+    }
+
+    #[test]
+    fn struct_literal_field_read_matches_interpreter() {
+        jit_matches_interp("fn f(x) {\n    let p = {a: x, b: x + 1}\n    return p.a\n}", "f(5)");
+        jit_matches_interp("fn f(x) {\n    let p = {a: x, b: x + 1}\n    return p.b\n}", "f(5)");
+    }
+
+    #[test]
+    fn struct_mixed_field_kinds_match_interpreter() {
+        let src = "fn f(x) {\n    let p = {n: x, label: \"v\" + x, big: x > 0}\n    return p.label\n}";
+        jit_matches_interp(src, "f(7)");
+        let src = "fn f(x) {\n    let p = {n: x, label: \"v\" + x, big: x > 0}\n    return p.big\n}";
+        jit_matches_interp(src, "f(7)");
+        let src = "fn f(x) {\n    let p = {n: x, label: \"v\" + x, big: x > 0}\n    return p.n\n}";
+        jit_matches_interp(src, "f(-2)");
+    }
+
+    #[test]
+    fn struct_field_order_independent_of_source_order() {
+        jit_matches_interp("fn f(x) {\n    let p = {y: x + 1, x: x}\n    return p.x\n}", "f(5)");
+        jit_matches_interp("fn f(x) {\n    let p = {y: x + 1, x: x}\n    return p.y\n}", "f(5)");
+    }
+
+    #[test]
+    fn struct_return_produces_struct_value() {
+        let jit = CraneliftJit::build("fn mk(x) {\n    return {x: x, y: x * 2}\n}").unwrap();
+        match jit.call("mk", &[Value::Number(3.0)]) {
+            Some(Value::Struct(m)) => {
+                let m = m.borrow();
+                assert!(matches!(m.get("x"), Some(Value::Number(n)) if *n == 3.0));
+                assert!(matches!(m.get("y"), Some(Value::Number(n)) if *n == 6.0));
+            }
+            other => panic!("expected struct, got {other:?}"),
+        }
+        jit_matches_interp("fn mk(x) {\n    return {x: x, y: x * 2}\n}", "mk(3)");
+    }
+
+    #[test]
+    fn struct_argument_field_read_matches_interpreter() {
+        jit_matches_interp("fn getx(p) {\n    return p.x\n}", "getx({x: 10, y: 20})");
+        jit_matches_interp("fn gety(p) {\n    return p.y\n}", "gety({x: 10, y: 20})");
+        jit_matches_interp("fn tag(p) {\n    return p.label\n}", "tag({label: \"hi\", n: 3})");
+    }
+
+    #[test]
+    fn nested_struct_field_read_matches_interpreter() {
+        let src = "fn f(x) {\n    let n = {pos: {x: x, y: x + 1}, r: x * 10}\n    return n.pos.y\n}";
+        jit_matches_interp(src, "f(4)");
+        let src = "fn f(x) {\n    let n = {pos: {x: x, y: x + 1}, r: x * 10}\n    return n.r\n}";
+        jit_matches_interp(src, "f(4)");
+    }
+
+    #[test]
+    fn nested_struct_return_and_arg_match_interpreter() {
+        jit_matches_interp("fn mk(x) {\n    return {pos: {x: x, y: x}, tag: \"pt\"}\n}", "mk(9)");
+        jit_matches_interp("fn depth(p) {\n    return p.pos.x\n}", "depth({pos: {x: 7, y: 8}, r: 1})");
+    }
+
+    #[test]
+    fn struct_monomorphizes_per_layout() {
+        let src = "fn first(p) {\n    return p.a\n}";
+        let jit = Rc::new(CraneliftJit::build(src).unwrap());
+        let mut i = Interpreter::new();
+        i.exec(src).unwrap();
+        i.set_compiled_dispatch(jit);
+        assert_eq!(i.eval("first({a: 5, b: 6})").unwrap().display(), "5");
+        assert_eq!(i.eval("first({a: \"hi\", z: 1})").unwrap().display(), "hi");
+        assert_eq!(i.eval("first({a: 5, b: 6})").unwrap().display(), "5");
+        assert_eq!(i.eval("first({a: true, b: 0})").unwrap().display(), "true");
+    }
+
+    #[test]
+    fn struct_typed_tag_field_matches_interpreter() {
+        jit_matches_interp("fn mk(c) {\n    return {__type: \"Money\", cents: c}\n}", "mk(500)");
+        jit_matches_interp("fn kind(p) {\n    return p.__type\n}", "kind({__type: \"Money\", cents: 5})");
+    }
+
+    #[test]
+    fn struct_field_used_in_arithmetic_matches_interpreter() {
+        jit_matches_interp(
+            "fn area(p) {\n    return p.w * p.h\n}",
+            "area({w: 4, h: 5})",
+        );
+        jit_matches_interp(
+            "fn f(x) {\n    let p = {a: x, b: x + 1}\n    return p.a + p.b\n}",
+            "f(10)",
+        );
+    }
+
+    #[test]
+    fn struct_field_write_declines_to_interpreter() {
+        let src = "fn f(x) {\n    let p = {a: x}\n    p.a = x + 1\n    return p.a\n}";
+        let jit = Rc::new(CraneliftJit::build(src).unwrap());
+        assert!(jit.call("f", &[Value::Number(5.0)]).is_none());
+        let mut a = Interpreter::new();
+        a.exec(src).unwrap();
+        let interp = a.eval("f(5)").unwrap().display();
+        let mut b = Interpreter::new();
+        b.exec(src).unwrap();
+        b.set_compiled_dispatch(jit);
+        assert_eq!(interp, b.eval("f(5)").unwrap().display());
+    }
+
+    #[test]
+    #[ignore = "co-compiles a PROBE shim against glam and classifies each crate fn's arg kinds from the signature; run with --ignored"]
+    fn probe_classifies_foreign_object_arg_kinds() {
+        use crate::cranelift::crate_shim::ArgKind;
+
+        let src = "use crate::glam\nfn f(x) {\n    return crate::glam::Vec3::dot(crate::glam::Vec3::splat(x), crate::glam::Vec3::splat(x))\n}";
+        let stmts = parse_program(src).unwrap();
+        let mut calls = crate::cranelift::crate_shim::collect_crate_calls(&stmts);
+        let deps = crate::cranelift::crate_shim::crate_deps(&stmts);
+        let probe_src = crate::cranelift::crate_shim::emit_probe_shim(&calls);
+
+        let dir = std::env::temp_dir().join(format!("acord-probe-argkinds-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let mut manifest = String::from(
+            "[package]\nname = \"shim\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n\n[dependencies]\n",
+        );
+        for d in &deps {
+            manifest.push_str(&format!("{d} = \"*\"\n"));
+        }
+        std::fs::write(dir.join("Cargo.toml"), manifest).unwrap();
+        std::fs::write(dir.join("src").join("lib.rs"), &probe_src).unwrap();
+        let build = std::process::Command::new("cargo")
+            .args(["build", "--quiet"])
+            .current_dir(&dir)
+            .output();
+        let build = match build {
+            Ok(o) => o,
+            Err(_) => {
+                std::fs::remove_dir_all(&dir).ok();
+                return;
+            }
+        };
+        assert!(build.status.success(), "probe shim build failed:\n{}", String::from_utf8_lossy(&build.stderr));
+        let lib_path = std::fs::read_dir(dir.join("target").join("debug"))
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .find(|p| p.extension().and_then(|x| x.to_str()).map(|x| matches!(x, "dylib" | "so" | "dll")).unwrap_or(false))
+            .expect("no dylib");
+
+        let lib = unsafe { libloading::Library::new(&lib_path) }.expect("load");
+        crate::cranelift::crate_shim::classify_arg_kinds(&mut calls, &lib);
+
+        let dot = calls.iter().find(|c| c.mangled == "acord__glam__Vec3__dot").unwrap();
+        assert_eq!(dot.arg_kinds, vec![ArgKind::Handle, ArgKind::Handle], "dot(Vec3, Vec3) params are foreign");
+        let splat = calls.iter().find(|c| c.mangled == "acord__glam__Vec3__splat").unwrap();
+        assert_eq!(splat.arg_kinds, vec![ArgKind::Scalar], "splat(f32) param is scalar");
+
+        drop(lib);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    #[ignore = "co-compiles a shim against glam and passes foreign objects back in as crate-call args through the full JIT; run with --ignored"]
+    fn foreign_object_argument_through_full_jit() {
+        use crate::cranelift::crate_shim::ArgKind;
+        use std::rc::Rc;
+
+        let src = "use crate::glam\nfn f(x) {\n    return crate::glam::Vec3::dot(crate::glam::Vec3::splat(x), crate::glam::Vec3::splat(x))\n}";
+        let stmts = parse_program(src).unwrap();
+        let mut calls = crate::cranelift::crate_shim::collect_crate_calls(&stmts);
+        for c in calls.iter_mut() {
+            if c.mangled == "acord__glam__Vec3__dot" {
+                c.arg_kinds = vec![ArgKind::Handle; c.arity];
+            }
+        }
+        let deps = crate::cranelift::crate_shim::crate_deps(&stmts);
+        let shim_src = crate::cranelift::crate_shim::emit_shim(&calls);
+        assert!(shim_src.contains("acord_obj_take(s[0].handle)"), "{shim_src}");
+
+        let dir = std::env::temp_dir().join(format!("acord-argjit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let mut manifest = String::from(
+            "[package]\nname = \"shim\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n\n[dependencies]\n",
+        );
+        for d in &deps {
+            manifest.push_str(&format!("{d} = \"*\"\n"));
+        }
+        std::fs::write(dir.join("Cargo.toml"), manifest).unwrap();
+        std::fs::write(dir.join("src").join("lib.rs"), &shim_src).unwrap();
+        let build = std::process::Command::new("cargo")
+            .args(["build", "--quiet"])
+            .current_dir(&dir)
+            .output();
+        let build = match build {
+            Ok(o) => o,
+            Err(_) => {
+                std::fs::remove_dir_all(&dir).ok();
+                return;
+            }
+        };
+        assert!(build.status.success(), "shim build failed:\n{}", String::from_utf8_lossy(&build.stderr));
+        let lib_path = std::fs::read_dir(dir.join("target").join("debug"))
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .find(|p| p.extension().and_then(|x| x.to_str()).map(|x| matches!(x, "dylib" | "so" | "dll")).unwrap_or(false))
+            .expect("no dylib");
+
+        let lib = unsafe { libloading::Library::new(&lib_path) }.expect("load");
+        let mut symbols: Vec<(String, *const u8)> = Vec::new();
+        for cc in &calls {
+            let sym: libloading::Symbol<unsafe extern "C" fn()> =
+                unsafe { lib.get(cc.mangled.as_bytes()).unwrap() };
+            let ptr: *const u8 = unsafe { std::mem::transmute(*sym) };
+            symbols.push((cc.mangled.clone(), ptr));
+        }
+
+        let jit = CraneliftJit::build_with_crate(src, &symbols, Some(Rc::new(lib))).unwrap();
+        match jit.call("f", &[Value::Number(2.0)]) {
+            Some(Value::Number(n)) => {
+                assert!((n - 12.0).abs() < 1e-4, "dot(splat(2), splat(2)) = {n} (want 12)")
+            }
+            other => panic!("expected 12.0, got {other:?}"),
+        }
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
 
