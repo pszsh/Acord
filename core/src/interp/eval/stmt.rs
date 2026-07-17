@@ -163,6 +163,7 @@ impl Interpreter {
                     return_type: return_type.clone(),
                     body: body.clone(),
                 });
+                self.dispatch_safe.clear();
                 Ok(Value::Void)
             }
             Stmt::Return(expr) => {

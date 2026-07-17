@@ -305,6 +305,10 @@ impl Decomposer {
                 }
                 Some(Kind::Struct(self.layouts.borrow_mut().intern(layout)))
             }
+            Value::Extern(h) => {
+                (self.query_obj_typename(h.id as i64).as_deref() == Some(h.kind.as_str()))
+                    .then_some(Kind::Handle)
+            }
             _ => None,
         }
     }
@@ -358,6 +362,7 @@ impl Decomposer {
                 }
                 super::arrt::intern(slots) as f64
             }
+            Value::Extern(h) => h.id as f64,
             _ => return None,
         })
     }
@@ -383,6 +388,14 @@ impl Decomposer {
             map.insert(name.clone(), self.rebuild_value(*k, slot)?);
         }
         Some(Value::Struct(Rc::new(RefCell::new(map))))
+    }
+
+    fn reset_shim_retbuf(&self) {
+        if let Some(lib) = self._lib.as_ref() {
+            if let Ok(f) = unsafe { lib.get::<unsafe extern "C" fn()>(b"acord__retbuf_reset") } {
+                unsafe { f() };
+            }
+        }
     }
 
     fn query_obj_typename(&self, id: i64) -> Option<String> {
@@ -531,6 +544,7 @@ impl CompiledDispatch for Decomposer {
 
         super::strrt::reset();
         super::arrt::reset();
+        self.reset_shim_retbuf();
         let mut fargs = [0.0f64; MAX_ARITY];
         for (slot, v) in fargs.iter_mut().zip(args) {
             *slot = self.marshal_value(v)?;
@@ -609,6 +623,7 @@ fn query_crate_kinds(
             let k = match tag {
                 2 => Kind::Bool,
                 4 => Kind::Handle,
+                5 => Kind::NumArray,
                 _ => Kind::Num,
             };
             out.insert(c.mangled.clone(), k);
@@ -1047,6 +1062,140 @@ mod tests {
             other => panic!("expected a foreign handle, got {other:?}"),
         }
 
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    #[ignore = "co-compiles a shim against glam and passes a Value::Extern INTO a JIT fn (R1); run with --ignored"]
+    fn extern_argument_into_jit_dispatches_and_calls_crate() {
+        use crate::decomposer::crate_shim::ArgKind;
+        use std::rc::Rc;
+
+        let src = "use crate::glam\nfn mk(x) {\n    return crate::glam::Vec3::splat(x)\n}\nfn lensq(p) {\n    return crate::glam::Vec3::length_squared(p)\n}";
+        let stmts = parse_program(src).unwrap();
+        let mut calls = crate::decomposer::crate_shim::collect_crate_calls(&stmts);
+        for c in calls.iter_mut() {
+            if c.mangled == "acord__glam__Vec3__length_squared" {
+                c.arg_kinds = vec![ArgKind::Handle];
+            }
+        }
+        let deps = crate::decomposer::crate_shim::crate_deps(&stmts);
+        let shim_src = crate::decomposer::crate_shim::emit_shim(&calls);
+
+        let dir = std::env::temp_dir().join(format!("acord-externarg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let mut manifest = String::from(
+            "[package]\nname = \"shim\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n\n[dependencies]\n",
+        );
+        for d in &deps {
+            manifest.push_str(&format!("{d} = \"*\"\n"));
+        }
+        std::fs::write(dir.join("Cargo.toml"), manifest).unwrap();
+        std::fs::write(dir.join("src").join("lib.rs"), &shim_src).unwrap();
+        let build = std::process::Command::new("cargo")
+            .args(["build", "--quiet"])
+            .current_dir(&dir)
+            .output();
+        let build = match build {
+            Ok(o) => o,
+            Err(_) => { std::fs::remove_dir_all(&dir).ok(); return; }
+        };
+        assert!(build.status.success(), "shim build failed:\n{}", String::from_utf8_lossy(&build.stderr));
+        let lib_path = std::fs::read_dir(dir.join("target").join("debug"))
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .find(|p| p.extension().and_then(|x| x.to_str()).map(|x| matches!(x, "dylib" | "so" | "dll")).unwrap_or(false))
+            .expect("no dylib");
+
+        let lib = unsafe { libloading::Library::new(&lib_path) }.expect("load");
+        let mut symbols: Vec<(String, *const u8)> = Vec::new();
+        for cc in &calls {
+            let sym: libloading::Symbol<unsafe extern "C" fn()> =
+                unsafe { lib.get(cc.mangled.as_bytes()).unwrap() };
+            let ptr: *const u8 = unsafe { std::mem::transmute(*sym) };
+            symbols.push((cc.mangled.clone(), ptr));
+        }
+
+        let jit = Decomposer::build_with_crate(src, &symbols, Some(Rc::new(lib))).unwrap();
+        let handle = match jit.call("mk", &[Value::Number(2.0)]) {
+            Some(v @ Value::Extern(_)) => v,
+            other => panic!("mk should return a foreign handle, got {other:?}"),
+        };
+        match jit.call("lensq", &[handle]) {
+            Some(Value::Number(n)) => {
+                assert!((n - 12.0).abs() < 1e-4, "lensq(splat(2)) = {n} (want 12)")
+            }
+            other => panic!("Extern arg should dispatch through the JIT to 12, got {other:?}"),
+        }
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    #[ignore = "rustc-compiles a cdylib and crosses Vec<f64> both ways through the JIT (R2 array parity); run with --ignored"]
+    fn crate_call_returning_array_drains_through_jit() {
+        use std::rc::Rc;
+
+        let src = "fn drain() {\n    return crate::provider::take()\n}\nfn sum(p) {\n    return crate::provider::total(p)\n}";
+        let stmts = parse_program(src).unwrap();
+        let calls = crate::decomposer::crate_shim::collect_crate_calls(&stmts);
+        let shim = crate::decomposer::crate_shim::emit_shim(&calls);
+        let lib_src = format!(
+            "{shim}\npub mod provider {{\n    pub fn take() -> Vec<f64> {{ vec![1.0, 2.0, 3.0] }}\n    pub fn total(v: Vec<f64>) -> f64 {{ v.iter().sum() }}\n}}\n"
+        );
+
+        let dir = std::env::temp_dir().join(format!("acord-arrret-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let srcfile = dir.join("lib.rs");
+        std::fs::write(&srcfile, lib_src).unwrap();
+        let out_lib = dir.join(if cfg!(target_os = "macos") {
+            "libprov.dylib"
+        } else if cfg!(target_os = "windows") {
+            "prov.dll"
+        } else {
+            "libprov.so"
+        });
+        let build = std::process::Command::new("rustc")
+            .args(["--crate-name", "prov", "--crate-type", "cdylib", "--edition", "2021", "-O"])
+            .arg(&srcfile)
+            .arg("-o")
+            .arg(&out_lib)
+            .output();
+        let build = match build {
+            Ok(o) => o,
+            Err(_) => { std::fs::remove_dir_all(&dir).ok(); return; }
+        };
+        assert!(build.status.success(), "cdylib build failed:\n{}", String::from_utf8_lossy(&build.stderr));
+
+        let lib = Rc::new(unsafe { libloading::Library::new(&out_lib) }.expect("load"));
+        let mut symbols: Vec<(String, *const u8)> = Vec::new();
+        for cc in &calls {
+            let sym: libloading::Symbol<unsafe extern "C" fn()> =
+                unsafe { lib.get(cc.mangled.as_bytes()).unwrap() };
+            let ptr: *const u8 = unsafe { std::mem::transmute(*sym) };
+            symbols.push((cc.mangled.clone(), ptr));
+        }
+
+        let jit = Decomposer::build_with_crate(src, &symbols, Some(lib.clone())).unwrap();
+        match jit.call("drain", &[]) {
+            Some(Value::Array(a)) => {
+                assert_eq!(a.len(), 3, "drain should return 3 elements, got {a:?}");
+                assert!(matches!(a[0], Value::Number(n) if n == 1.0), "{a:?}");
+                assert!(matches!(a[1], Value::Number(n) if n == 2.0), "{a:?}");
+                assert!(matches!(a[2], Value::Number(n) if n == 3.0), "{a:?}");
+            }
+            other => panic!("bulk array should drain through the JIT to [1,2,3], got {other:?}"),
+        }
+        let arr = Value::Array(vec![Value::Number(10.0), Value::Number(20.0), Value::Number(30.0)]);
+        match jit.call("sum", &[arr]) {
+            Some(Value::Number(n)) => assert!((n - 60.0).abs() < 1e-9, "sum = {n}"),
+            other => panic!("array arg should cross to the shim and sum to 60, got {other:?}"),
+        }
+
+        drop(jit);
+        drop(lib);
         std::fs::remove_dir_all(&dir).ok();
     }
 

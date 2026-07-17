@@ -50,6 +50,27 @@ macro_rules! acord_int_abi {
 }
 acord_int_abi!(i8, i16, i32, i64, isize, u8, u16, u32, u64, usize);
 
+impl IntoAbi for Vec<f64> {
+    #[inline]
+    fn into_abi(self) -> Abi {
+        RETBUF.with(|r| {
+            let mut r = r.borrow_mut();
+            r.push(self);
+            let v = r.last().unwrap();
+            Abi { tag: 5, num: f64::NAN, ptr: v.as_ptr() as *const u8, len: v.len(), handle: 0 }
+        })
+    }
+}
+impl FromAbi for Vec<f64> {
+    #[inline]
+    fn from_abi(a: &Abi) -> Vec<f64> {
+        if a.ptr.is_null() || a.len == 0 {
+            return Vec::new();
+        }
+        unsafe { std::slice::from_raw_parts(a.ptr as *const f64, a.len).to_vec() }
+    }
+}
+
 impl Abi {
     #[inline]
     pub fn handle(h: u64) -> Abi { Abi { tag: 4, num: f64::NAN, ptr: std::ptr::null(), len: 0, handle: h } }
@@ -59,12 +80,18 @@ thread_local! {
     static OBJECTS: std::cell::RefCell<Vec<Option<(Box<dyn std::any::Any>, &'static str)>>> =
         const { std::cell::RefCell::new(Vec::new()) };
     static FREELIST: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+    static RETBUF: std::cell::RefCell<Vec<Vec<f64>>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 #[no_mangle]
 pub extern "C" fn acord__obj_reset() {
     OBJECTS.with(|o| o.borrow_mut().clear());
     FREELIST.with(|f| f.borrow_mut().clear());
+}
+
+#[no_mangle]
+pub extern "C" fn acord__retbuf_reset() {
+    RETBUF.with(|r| r.borrow_mut().clear());
 }
 
 fn acord_obj_store(o: Box<dyn std::any::Any>, ty: &'static str) -> u64 {
@@ -125,6 +152,7 @@ pub trait AbiTag {
 impl AbiTag for f64 { const TAG: u8 = 1; }
 impl AbiTag for f32 { const TAG: u8 = 1; }
 impl AbiTag for bool { const TAG: u8 = 2; }
+impl AbiTag for Vec<f64> { const TAG: u8 = 5; }
 macro_rules! acord_int_tag {
     ($($t:ty),*) => { $( impl AbiTag for $t { const TAG: u8 = 1; } )* };
 }

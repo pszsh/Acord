@@ -1,5 +1,5 @@
-use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
 use super::ast::{Expr, Stmt};
@@ -11,13 +11,27 @@ pub fn definition_hash(stmt: &Stmt) -> u64 {
     h.finish()
 }
 
-pub fn definition_name(stmt: &Stmt) -> Option<&str> {
+pub fn definition_name(stmt: &Stmt) -> Option<String> {
     match stmt {
-        Stmt::FnDef { name, .. } => Some(name),
-        Stmt::SolveDef { name, .. } => Some(name),
-        Stmt::StructDef { name, .. } => Some(name),
-        Stmt::TraitDef { name, .. } => Some(name),
-        Stmt::ImplBlock { type_name, .. } => Some(type_name),
+        Stmt::FnDef { name, .. } => Some(name.clone()),
+        Stmt::SolveDef { name, .. } => Some(name.clone()),
+        Stmt::StructDef { name, .. } => Some(name.clone()),
+        Stmt::TraitDef { name, .. } => Some(name.clone()),
+        Stmt::ImplBlock { type_name, trait_name, methods } => {
+            let mut names: Vec<&str> = methods
+                .iter()
+                .filter_map(|m| match m {
+                    Stmt::FnDef { name, .. } => Some(name.as_str()),
+                    _ => None,
+                })
+                .collect();
+            names.sort_unstable();
+            Some(format!(
+                "impl\u{0}{type_name}\u{0}{}\u{0}{}",
+                trait_name.as_deref().unwrap_or(""),
+                names.join(",")
+            ))
+        }
         _ => None,
     }
 }
@@ -26,7 +40,7 @@ pub fn definition_fingerprints(stmts: &[Stmt]) -> HashMap<String, u64> {
     let mut out = HashMap::new();
     for s in stmts {
         if let Some(name) = definition_name(s) {
-            out.insert(name.to_string(), definition_hash(s));
+            out.insert(name, definition_hash(s));
         }
     }
     out
@@ -34,11 +48,18 @@ pub fn definition_fingerprints(stmts: &[Stmt]) -> HashMap<String, u64> {
 
 pub fn dirty_definitions(prev: &HashMap<String, u64>, stmts: &[Stmt]) -> Vec<String> {
     let mut dirty = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
     for s in stmts {
         if let Some(name) = definition_name(s) {
-            if prev.get(name) != Some(&definition_hash(s)) {
-                dirty.push(name.to_string());
+            if prev.get(&name) != Some(&definition_hash(s)) {
+                dirty.push(name.clone());
             }
+            seen.insert(name);
+        }
+    }
+    for name in prev.keys() {
+        if !seen.contains(name) {
+            dirty.push(name.clone());
         }
     }
     dirty
@@ -134,11 +155,20 @@ mod tests {
     }
 
     #[test]
-    fn a_rename_reads_as_a_new_definition() {
+    fn a_rename_reads_as_a_new_definition_and_a_deletion() {
         let before = "fn f(x) {\n    return x\n}";
         let after = "fn g(x) {\n    return x\n}";
         let prev = hashes(before);
-        assert_eq!(dirty_definitions(&prev, &parse_program(after).unwrap()), vec!["g".to_string()]);
+        let mut dirty = dirty_definitions(&prev, &parse_program(after).unwrap());
+        dirty.sort();
+        assert_eq!(dirty, vec!["f".to_string(), "g".to_string()]);
+    }
+
+    #[test]
+    fn two_impl_blocks_on_one_type_do_not_collide() {
+        let src = "impl Foo {\n    fn a(self) {\n        return 1\n    }\n}\nimpl Foo {\n    fn b(self) {\n        return 2\n    }\n}";
+        let fps = hashes(src);
+        assert_eq!(fps.len(), 2, "distinct impl blocks need distinct fingerprints: {fps:?}");
     }
 
     #[test]
@@ -204,5 +234,25 @@ mod tests {
 
         i.clear_compiled_dispatch();
         assert_eq!(i.eval("sq(3)").unwrap().display(), "9");
+    }
+
+    #[test]
+    fn redefining_a_function_reclears_dispatch_safe() {
+        use crate::interp::Interpreter;
+        use std::rc::Rc;
+
+        struct Sentinel;
+        impl CompiledDispatch for Sentinel {
+            fn call(&self, name: &str, _args: &[Value]) -> Option<Value> {
+                if name == "f" { Some(Value::Number(777.0)) } else { None }
+            }
+        }
+
+        let mut i = Interpreter::new();
+        i.set_compiled_dispatch(Rc::new(Sentinel));
+        i.exec("fn f(x) {\n    return g(x)\n}").unwrap();
+        assert!(i.eval("f(1)").is_err());
+        i.exec("fn g(x) {\n    return x + 1\n}").unwrap();
+        assert_eq!(i.eval("f(1)").unwrap().display(), "777");
     }
 }

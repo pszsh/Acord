@@ -70,6 +70,19 @@ extern "C" fn arr_max(id: i64) -> f64 {
         .unwrap_or(f64::NAN)
 }
 
+extern "C" fn arr_ptr(id: i64) -> i64 {
+    ARENA.with(|a| a.borrow().get(id as usize).map(|v| v.as_ptr() as i64).unwrap_or(0))
+}
+
+extern "C" fn arr_from_raw(ptr: i64, len: i64) -> i64 {
+    let n = len.max(0) as usize;
+    if ptr == 0 || n == 0 {
+        return intern(Vec::new());
+    }
+    let slice = unsafe { std::slice::from_raw_parts(ptr as *const f64, n) };
+    intern(slice.to_vec())
+}
+
 pub fn get(id: i64) -> Option<Vec<f64>> {
     with_arr(id, |v| v.clone())
 }
@@ -94,5 +107,7 @@ pub fn symbols() -> Vec<RtSym> {
         RtSym { name: "acord_arr_avg", ptr: arr_avg as *const u8, int_params: 1, float_params: 0, returns_int: false },
         RtSym { name: "acord_arr_min", ptr: arr_min as *const u8, int_params: 1, float_params: 0, returns_int: false },
         RtSym { name: "acord_arr_max", ptr: arr_max as *const u8, int_params: 1, float_params: 0, returns_int: false },
+        RtSym { name: "acord_arr_from_raw", ptr: arr_from_raw as *const u8, int_params: 2, float_params: 0, returns_int: true },
+        RtSym { name: "acord_arr_ptr", ptr: arr_ptr as *const u8, int_params: 1, float_params: 0, returns_int: true },
     ]
 }

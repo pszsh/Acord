@@ -631,7 +631,9 @@ impl Lower<'_, '_> {
                 for a in args {
                     let (v, k) = self.lower_expr(a)?;
                     match k {
-                        Kind::Num | Kind::Bool | Kind::Handle => arg_vals.push((v, k)),
+                        Kind::Num | Kind::Bool | Kind::Handle | Kind::NumArray => {
+                            arg_vals.push((v, k))
+                        }
                         _ => return Err(format!("crate call argument of kind {k:?} is not marshaled")),
                     }
                 }
@@ -957,7 +959,10 @@ impl Lower<'_, '_> {
     }
 
     fn call_crate_shim(&mut self, fref: FuncRef, arg_vals: &[(Value, Kind)], ret: Kind) -> Value {
-        use super::crate_shim::{ABI_ALIGN_SHIFT, ABI_OFF_HANDLE, ABI_OFF_NUM, ABI_OFF_TAG, ABI_SIZE};
+        use super::crate_shim::{
+            ABI_ALIGN_SHIFT, ABI_OFF_HANDLE, ABI_OFF_LEN, ABI_OFF_NUM, ABI_OFF_PTR, ABI_OFF_TAG,
+            ABI_SIZE,
+        };
         let arity = arg_vals.len();
         let arg_bytes = arity.max(1) as u32 * ABI_SIZE;
         let argslot = self.fb.create_sized_stack_slot(StackSlotData::new(
@@ -972,6 +977,16 @@ impl Lower<'_, '_> {
         ));
         for (i, &(v, k)) in arg_vals.iter().enumerate() {
             let base = i as i32 * ABI_SIZE as i32;
+            if k == Kind::NumArray {
+                let ptr = self.call_rt("acord_arr_ptr", &[v]);
+                let lenf = self.call_rt("acord_arr_len", &[v]);
+                let len = self.fb.ins().fcvt_to_sint(types::I64, lenf);
+                let tag = self.fb.ins().iconst(types::I8, 5);
+                self.fb.ins().stack_store(tag, argslot, base + ABI_OFF_TAG);
+                self.fb.ins().stack_store(ptr, argslot, base + ABI_OFF_PTR);
+                self.fb.ins().stack_store(len, argslot, base + ABI_OFF_LEN);
+                continue;
+            }
             let (tag_val, off) = match k {
                 Kind::Handle => (4, ABI_OFF_HANDLE),
                 Kind::Bool => (2, ABI_OFF_NUM),
@@ -987,6 +1002,11 @@ impl Lower<'_, '_> {
         self.fb.ins().call(fref, &[out_addr, args_addr, n]);
         match ret {
             Kind::Handle => self.fb.ins().stack_load(types::I64, outslot, ABI_OFF_HANDLE),
+            Kind::NumArray => {
+                let ptr = self.fb.ins().stack_load(self.ptr_type, outslot, ABI_OFF_PTR);
+                let len = self.fb.ins().stack_load(types::I64, outslot, ABI_OFF_LEN);
+                self.call_rt("acord_arr_from_raw", &[ptr, len])
+            }
             _ => self.fb.ins().stack_load(F64, outslot, ABI_OFF_NUM),
         }
     }
