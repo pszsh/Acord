@@ -1,9 +1,15 @@
 
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::Instant;
 
-use acord_compile::{crate_shim, Decomposer, LoadedShim};
+use acord_compile::{crate_shim, Decomposer};
 use acord_core::interp::{parse_program, CompiledDispatch, Value};
+
+#[inline(always)]
+fn op_inline(a: f64, b: f64) -> f64 {
+    a * 0.5 + b
+}
 
 fn best_ms(runs: usize, mut f: impl FnMut() -> Value) -> (f64, Value) {
     let mut best = f64::INFINITY;
@@ -32,14 +38,14 @@ fn best_ms_native(runs: usize, mut f: impl FnMut() -> f64) -> f64 {
     best
 }
 
-fn build_shim(dir: &PathBuf, calls: &[crate_shim::CrateCall]) -> Option<LoadedShim> {
+fn build_shim(dir: &PathBuf, calls: &[crate_shim::CrateCall]) -> Option<PathBuf> {
     let shim = crate_shim::emit_shim(calls);
     let lib_src = format!(
         "{shim}\npub mod bench {{\n\
-         \x20   pub fn op(a: f64, b: f64) -> f64 {{ a * b + 1.0 }}\n\
+         \x20   pub fn op(a: f64, b: f64) -> f64 {{ a * 0.5 + b }}\n\
          \x20   pub fn take_n(k: f64) -> Vec<f64> {{ (0..k as usize).map(|i| i as f64).collect() }}\n\
          \x20   pub fn sum(v: Vec<f64>) -> f64 {{ v.iter().sum() }}\n\
-         }}\n"
+         }}\n#[no_mangle]\npub extern \"C\" fn bench_op_ffi(a: f64, b: f64) -> f64 {{ a * 0.5 + b }}\n"
     );
     let _ = std::fs::remove_dir_all(dir);
     std::fs::create_dir_all(dir).ok()?;
@@ -63,8 +69,7 @@ fn build_shim(dir: &PathBuf, calls: &[crate_shim::CrateCall]) -> Option<LoadedSh
         eprintln!("shim build failed:\n{}", String::from_utf8_lossy(&build.stderr));
         return None;
     }
-    let mangled: Vec<String> = calls.iter().map(|c| c.mangled.clone()).collect();
-    LoadedShim::load(&out, &mangled).ok()
+    Some(out)
 }
 
 fn num(v: Value) -> f64 {
@@ -76,19 +81,28 @@ fn num(v: Value) -> f64 {
 
 fn main() {
     let src = "\
-fn viashim(n) {\n    let s = 0\n    let i = 0\n    while (i < n) {\n        s = s + crate::bench::op(i, i)\n        i = i + 1\n    }\n    return s\n}\n\
-fn inline(n) {\n    let s = 0\n    let i = 0\n    while (i < n) {\n        s = s + (i * i + 1)\n        i = i + 1\n    }\n    return s\n}\n\
+fn viashim(n) {\n    let s = 0\n    let i = 0\n    while (i < n) {\n        s = crate::bench::op(s, i)\n        i = i + 1\n    }\n    return s\n}\n\
+fn inline(n) {\n    let s = 0\n    let i = 0\n    while (i < n) {\n        s = s * 0.5 + i\n        i = i + 1\n    }\n    return s\n}\n\
 fn drain(k) {\n    return crate::bench::take_n(k)\n}\n\
 fn arrsum(v) {\n    return crate::bench::sum(v)\n}";
 
     let stmts = parse_program(src).expect("parse");
     let calls = crate_shim::collect_crate_calls(&stmts);
     let dir = std::env::temp_dir().join("acord-shim-bench");
-    let Some(shim) = build_shim(&dir, &calls) else {
+    let Some(path) = build_shim(&dir, &calls) else {
         eprintln!("could not co-compile the shim (no rustc?); skipping");
         return;
     };
-    let jit = Decomposer::build_with_shim(src, &shim).expect("build jit");
+    let lib = Rc::new(unsafe { libloading::Library::new(&path) }.expect("load"));
+    let mut symbols: Vec<(String, *const u8)> = Vec::new();
+    for cc in &calls {
+        let sym: libloading::Symbol<unsafe extern "C" fn()> =
+            unsafe { lib.get(cc.mangled.as_bytes()) }.unwrap();
+        symbols.push((cc.mangled.clone(), unsafe { std::mem::transmute::<_, *const u8>(*sym) }));
+    }
+    let ffi: libloading::Symbol<unsafe extern "C" fn(f64, f64) -> f64> =
+        unsafe { lib.get(b"bench_op_ffi") }.unwrap();
+    let jit = Decomposer::build_with_crate(src, &symbols, Some(lib.clone())).expect("build jit");
 
     for name in ["viashim", "inline", "drain", "arrsum"] {
         let arg = if name == "arrsum" {
@@ -108,22 +122,36 @@ fn arrsum(v) {\n    return crate::bench::sum(v)\n}";
     let (viashim, r1) = best_ms(5, || jit.call("viashim", &[Value::Number(N)]).unwrap());
     let (inline, r2) = best_ms(5, || jit.call("inline", &[Value::Number(N)]).unwrap());
     assert_eq!(num(r1.clone()), num(r2.clone()), "shim and inline must agree");
-    let native = best_ms_native(5, || {
+    let native_inline = best_ms_native(5, || {
+        let mut s = std::hint::black_box(0.0f64);
+        let mut i = 0.0f64;
+        while i < N {
+            s = op_inline(s, i);
+            i += 1.0;
+        }
+        std::hint::black_box(s)
+    });
+    let native_ffi = best_ms_native(5, || {
         let mut s = 0.0f64;
         let mut i = 0.0f64;
         while i < N {
-            s = std::hint::black_box(s + (i * i + 1.0));
+            s = unsafe { ffi(s, i) };
             i += 1.0;
         }
-        s
+        std::hint::black_box(s)
     });
-    let per_call_ns = ((viashim - inline) / N * 1e6).max(0.0);
-    println!("-- scalar crate call, {} iterations --", N as u64);
-    println!("  jit, calling crate::bench::op   {viashim:9.2} ms");
-    println!("  jit, same math inlined          {inline:9.2} ms");
-    println!("  native rust loop                {native:9.2} ms");
-    println!("  => shim crossing overhead       {per_call_ns:9.2} ns / call");
-    println!("     ({:.2} ns/call all-in through the shim)\n", viashim / N * 1e6);
+    let per = |ms: f64| ms / N * 1e6;
+    println!("-- scalar op `s = op(s, i)`, {} iterations --", N as u64);
+    println!("  native Rust, crate INLINED (the normal case)  {native_inline:8.2} ms   {:6.2} ns/call", per(native_inline));
+    println!("  JIT, op inlined (no crate crossing)           {inline:8.2} ms   {:6.2} ns/call", per(inline));
+    println!("  native Rust, op via C FFI (dylib boundary)    {native_ffi:8.2} ms   {:6.2} ns/call", per(native_ffi));
+    println!("  JIT, op via the Abi shim (crate crossing)     {viashim:8.2} ms   {:6.2} ns/call", per(viashim));
+    println!(
+        "  => shim call is {:.2}x native-inlined ({:+.2} ns/call), {:.2}x native-FFI\n",
+        viashim / native_inline,
+        per(viashim) - per(native_inline),
+        viashim / native_ffi
+    );
 
     const K: f64 = 1_000_000.0;
     let (drain_ms, dv) = best_ms(5, || jit.call("drain", &[Value::Number(K)]).unwrap());
