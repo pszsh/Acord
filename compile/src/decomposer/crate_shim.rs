@@ -25,6 +25,8 @@ impl Abi {
     #[inline]
     pub fn void() -> Abi { Abi { tag: 0, num: f64::NAN, ptr: std::ptr::null(), len: 0, handle: 0 } }
     #[inline]
+    pub fn unit() -> Abi { Abi { tag: 6, num: 0.0, ptr: std::ptr::null(), len: 0, handle: 0 } }
+    #[inline]
     pub fn num(n: f64) -> Abi { Abi { tag: 1, num: n, ptr: std::ptr::null(), len: 0, handle: 0 } }
     #[inline]
     pub fn boolean(b: bool) -> Abi { Abi { tag: 2, num: if b { 1.0 } else { 0.0 }, ptr: std::ptr::null(), len: 0, handle: 0 } }
@@ -34,6 +36,7 @@ pub trait IntoAbi { fn into_abi(self) -> Abi; }
 impl IntoAbi for f64 { #[inline] fn into_abi(self) -> Abi { Abi::num(self) } }
 impl IntoAbi for f32 { #[inline] fn into_abi(self) -> Abi { Abi::num(self as f64) } }
 impl IntoAbi for bool { #[inline] fn into_abi(self) -> Abi { Abi::boolean(self) } }
+impl IntoAbi for () { #[inline] fn into_abi(self) -> Abi { Abi::unit() } }
 
 pub trait FromAbi { fn from_abi(a: &Abi) -> Self; }
 impl FromAbi for f64 { #[inline] fn from_abi(a: &Abi) -> f64 { a.num } }
@@ -71,6 +74,29 @@ impl FromAbi for Vec<f64> {
     }
 }
 
+fn acord_str_abi(s: String) -> Abi {
+    STRBUF.with(|b| {
+        let mut b = b.borrow_mut();
+        b.push(s);
+        let s = b.last().unwrap();
+        Abi { tag: 3, num: f64::NAN, ptr: s.as_ptr(), len: s.len(), handle: 0 }
+    })
+}
+impl IntoAbi for String {
+    #[inline]
+    fn into_abi(self) -> Abi { acord_str_abi(self) }
+}
+impl FromAbi for String {
+    #[inline]
+    fn from_abi(a: &Abi) -> String {
+        if a.ptr.is_null() || a.len == 0 {
+            return String::new();
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(a.ptr, a.len) };
+        String::from_utf8_lossy(bytes).into_owned()
+    }
+}
+
 impl Abi {
     #[inline]
     pub fn handle(h: u64) -> Abi { Abi { tag: 4, num: f64::NAN, ptr: std::ptr::null(), len: 0, handle: h } }
@@ -81,6 +107,7 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
     static FREELIST: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
     static RETBUF: std::cell::RefCell<Vec<Vec<f64>>> = const { std::cell::RefCell::new(Vec::new()) };
+    static STRBUF: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 #[no_mangle]
@@ -92,6 +119,11 @@ pub extern "C" fn acord__obj_reset() {
 #[no_mangle]
 pub extern "C" fn acord__retbuf_reset() {
     RETBUF.with(|r| r.borrow_mut().clear());
+}
+
+#[no_mangle]
+pub extern "C" fn acord__strbuf_reset() {
+    STRBUF.with(|s| s.borrow_mut().clear());
 }
 
 fn acord_obj_store(o: Box<dyn std::any::Any>, ty: &'static str) -> u64 {
@@ -152,6 +184,8 @@ pub trait AbiTag {
 impl AbiTag for f64 { const TAG: u8 = 1; }
 impl AbiTag for f32 { const TAG: u8 = 1; }
 impl AbiTag for bool { const TAG: u8 = 2; }
+impl AbiTag for () { const TAG: u8 = 6; }
+impl AbiTag for String { const TAG: u8 = 3; }
 impl AbiTag for Vec<f64> { const TAG: u8 = 5; }
 macro_rules! acord_int_tag {
     ($($t:ty),*) => { $( impl AbiTag for $t { const TAG: u8 = 1; } )* };

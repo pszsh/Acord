@@ -62,6 +62,23 @@ extern "C" fn str_eq(a: i64, b: i64) -> f64 {
     }
 }
 
+extern "C" fn str_ptr(id: i64) -> i64 {
+    ARENA.with(|a| a.borrow().get(id as usize).map(|s| s.as_ptr() as i64).unwrap_or(0))
+}
+
+extern "C" fn str_len(id: i64) -> i64 {
+    ARENA.with(|a| a.borrow().get(id as usize).map(|s| s.len() as i64).unwrap_or(0))
+}
+
+extern "C" fn str_from_raw(ptr: i64, len: i64) -> i64 {
+    let n = len.max(0) as usize;
+    if ptr == 0 || n == 0 {
+        return push(String::new());
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, n) };
+    push(String::from_utf8_lossy(bytes).into_owned())
+}
+
 pub struct RtSym {
     pub name: &'static str,
     pub ptr: *const u8,
@@ -77,5 +94,8 @@ pub fn symbols() -> Vec<RtSym> {
         RtSym { name: "acord_str_bool", ptr: str_bool as *const u8, int_params: 0, float_params: 1, returns_int: true },
         RtSym { name: "acord_str_concat", ptr: str_concat as *const u8, int_params: 2, float_params: 0, returns_int: true },
         RtSym { name: "acord_str_eq", ptr: str_eq as *const u8, int_params: 2, float_params: 0, returns_int: false },
+        RtSym { name: "acord_str_ptr", ptr: str_ptr as *const u8, int_params: 1, float_params: 0, returns_int: true },
+        RtSym { name: "acord_str_len", ptr: str_len as *const u8, int_params: 1, float_params: 0, returns_int: true },
+        RtSym { name: "acord_str_from_raw", ptr: str_from_raw as *const u8, int_params: 2, float_params: 0, returns_int: true },
     ]
 }

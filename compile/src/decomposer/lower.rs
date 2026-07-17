@@ -25,7 +25,7 @@ const TWO_ARG_LIBM: &[&str] = &["atan2", "hypot", "pow"];
 
 fn cl_type(k: Kind) -> types::Type {
     match k {
-        Kind::Num | Kind::Bool => F64,
+        Kind::Num | Kind::Bool | Kind::Unit => F64,
         Kind::Str
         | Kind::NumArray
         | Kind::StrArray
@@ -136,7 +136,7 @@ fn emit_stub(module: &mut JITModule, id: FuncId, nparams: usize, ret: Kind) {
         fb.switch_to_block(entry);
         fb.seal_block(entry);
         let zero = match ret {
-            Kind::Num | Kind::Bool => fb.ins().f64const(Ieee64::with_float(0.0)),
+            Kind::Num | Kind::Bool | Kind::Unit => fb.ins().f64const(Ieee64::with_float(0.0)),
             Kind::Str
             | Kind::NumArray
             | Kind::StrArray
@@ -277,7 +277,7 @@ impl Lower<'_, '_> {
             let kind = self.var_kinds.get(p).copied().unwrap_or(Kind::Num);
             let v = self.fb.declare_var(cl_type(kind));
             let bound = match kind {
-                Kind::Num | Kind::Bool => args[i],
+                Kind::Num | Kind::Bool | Kind::Unit => args[i],
                 Kind::Str
                 | Kind::NumArray
                 | Kind::StrArray
@@ -289,7 +289,7 @@ impl Lower<'_, '_> {
             self.vars.insert(p.clone(), v);
         }
         let init = match self.ret_kind {
-            Kind::Num | Kind::Bool => self.f64c(0.0),
+            Kind::Num | Kind::Bool | Kind::Unit => self.f64c(0.0),
             Kind::Str
             | Kind::NumArray
             | Kind::StrArray
@@ -574,7 +574,8 @@ impl Lower<'_, '_> {
             | Kind::StrArray
             | Kind::BoolArray
             | Kind::Handle
-            | Kind::Struct(_) => Err(format!("{k:?} is not a numeric condition")),
+            | Kind::Struct(_)
+            | Kind::Unit => Err(format!("{k:?} is not a numeric condition")),
         }
     }
 
@@ -631,7 +632,7 @@ impl Lower<'_, '_> {
                 for a in args {
                     let (v, k) = self.lower_expr(a)?;
                     match k {
-                        Kind::Num | Kind::Bool | Kind::Handle | Kind::NumArray => {
+                        Kind::Num | Kind::Bool | Kind::Handle | Kind::NumArray | Kind::Str => {
                             arg_vals.push((v, k))
                         }
                         _ => return Err(format!("crate call argument of kind {k:?} is not marshaled")),
@@ -664,9 +665,12 @@ impl Lower<'_, '_> {
             Kind::Str => v,
             Kind::Num => self.call_rt("acord_str_num", &[v]),
             Kind::Bool => self.call_rt("acord_str_bool", &[v]),
-            Kind::NumArray | Kind::StrArray | Kind::BoolArray | Kind::Handle | Kind::Struct(_) => {
-                return Err(format!("{k:?} in string coercion is not lowered"))
-            }
+            Kind::NumArray
+            | Kind::StrArray
+            | Kind::BoolArray
+            | Kind::Handle
+            | Kind::Struct(_)
+            | Kind::Unit => return Err(format!("{k:?} in string coercion is not lowered")),
         })
     }
 
@@ -987,6 +991,15 @@ impl Lower<'_, '_> {
                 self.fb.ins().stack_store(len, argslot, base + ABI_OFF_LEN);
                 continue;
             }
+            if k == Kind::Str {
+                let ptr = self.call_rt("acord_str_ptr", &[v]);
+                let len = self.call_rt("acord_str_len", &[v]);
+                let tag = self.fb.ins().iconst(types::I8, 3);
+                self.fb.ins().stack_store(tag, argslot, base + ABI_OFF_TAG);
+                self.fb.ins().stack_store(ptr, argslot, base + ABI_OFF_PTR);
+                self.fb.ins().stack_store(len, argslot, base + ABI_OFF_LEN);
+                continue;
+            }
             let (tag_val, off) = match k {
                 Kind::Handle => (4, ABI_OFF_HANDLE),
                 Kind::Bool => (2, ABI_OFF_NUM),
@@ -1006,6 +1019,11 @@ impl Lower<'_, '_> {
                 let ptr = self.fb.ins().stack_load(self.ptr_type, outslot, ABI_OFF_PTR);
                 let len = self.fb.ins().stack_load(types::I64, outslot, ABI_OFF_LEN);
                 self.call_rt("acord_arr_from_raw", &[ptr, len])
+            }
+            Kind::Str => {
+                let ptr = self.fb.ins().stack_load(self.ptr_type, outslot, ABI_OFF_PTR);
+                let len = self.fb.ins().stack_load(types::I64, outslot, ABI_OFF_LEN);
+                self.call_rt("acord_str_from_raw", &[ptr, len])
             }
             _ => self.fb.ins().stack_load(F64, outslot, ABI_OFF_NUM),
         }

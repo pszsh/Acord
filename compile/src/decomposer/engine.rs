@@ -395,6 +395,9 @@ impl Decomposer {
             if let Ok(f) = unsafe { lib.get::<unsafe extern "C" fn()>(b"acord__retbuf_reset") } {
                 unsafe { f() };
             }
+            if let Ok(f) = unsafe { lib.get::<unsafe extern "C" fn()>(b"acord__strbuf_reset") } {
+                unsafe { f() };
+            }
         }
     }
 
@@ -592,6 +595,10 @@ impl CompiledDispatch for Decomposer {
                 let id = unsafe { call_by_arity_i64(ptr, a) };
                 self.rebuild_struct(lid, id)
             }
+            Kind::Unit => {
+                let r = unsafe { call_by_arity(ptr, a) };
+                r.is_finite().then_some(Value::Void)
+            }
         }
     }
 }
@@ -622,8 +629,10 @@ fn query_crate_kinds(
             let tag = unsafe { f() };
             let k = match tag {
                 2 => Kind::Bool,
+                3 => Kind::Str,
                 4 => Kind::Handle,
                 5 => Kind::NumArray,
+                6 => Kind::Unit,
                 _ => Kind::Num,
             };
             out.insert(c.mangled.clone(), k);
@@ -1192,6 +1201,128 @@ mod tests {
         match jit.call("sum", &[arr]) {
             Some(Value::Number(n)) => assert!((n - 60.0).abs() < 1e-9, "sum = {n}"),
             other => panic!("array arg should cross to the shim and sum to 60, got {other:?}"),
+        }
+
+        drop(jit);
+        drop(lib);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    #[ignore = "rustc-compiles a cdylib whose verb returns () and confirms a unit crate call runs once and yields Value::Void, not a leaked handle; run with --ignored"]
+    fn unit_returning_crate_call_runs_once_and_yields_void() {
+        use std::rc::Rc;
+
+        let src = "fn redraw(n) {\n    crate::prov::tick()\n    crate::prov::tick()\n    crate::prov::tick()\n}\nfn ticks(n) {\n    return crate::prov::count()\n}";
+        let stmts = parse_program(src).unwrap();
+        let calls = crate::decomposer::crate_shim::collect_crate_calls(&stmts);
+        let shim = crate::decomposer::crate_shim::emit_shim(&calls);
+        let lib_src = format!(
+            "{shim}\npub mod prov {{\n    use std::cell::Cell;\n    thread_local! {{ static TICKS: Cell<u64> = const {{ Cell::new(0) }}; }}\n    pub fn tick() {{ TICKS.with(|t| t.set(t.get() + 1)); }}\n    pub fn count() -> f64 {{ TICKS.with(|t| t.get()) as f64 }}\n}}\n"
+        );
+
+        let dir = std::env::temp_dir().join(format!("acord-unitret-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let srcfile = dir.join("lib.rs");
+        std::fs::write(&srcfile, lib_src).unwrap();
+        let out_lib = dir.join(if cfg!(target_os = "macos") {
+            "libprov.dylib"
+        } else if cfg!(target_os = "windows") {
+            "prov.dll"
+        } else {
+            "libprov.so"
+        });
+        let build = std::process::Command::new("rustc")
+            .args(["--crate-name", "prov", "--crate-type", "cdylib", "--edition", "2021", "-O"])
+            .arg(&srcfile)
+            .arg("-o")
+            .arg(&out_lib)
+            .output();
+        let build = match build {
+            Ok(o) => o,
+            Err(_) => { std::fs::remove_dir_all(&dir).ok(); return; }
+        };
+        assert!(build.status.success(), "cdylib build failed:\n{}", String::from_utf8_lossy(&build.stderr));
+
+        let lib = Rc::new(unsafe { libloading::Library::new(&out_lib) }.expect("load"));
+        let mut symbols: Vec<(String, *const u8)> = Vec::new();
+        for cc in &calls {
+            let sym: libloading::Symbol<unsafe extern "C" fn()> =
+                unsafe { lib.get(cc.mangled.as_bytes()).unwrap() };
+            let ptr: *const u8 = unsafe { std::mem::transmute(*sym) };
+            symbols.push((cc.mangled.clone(), ptr));
+        }
+
+        let jit = Decomposer::build_with_crate(src, &symbols, Some(lib.clone())).unwrap();
+        match jit.call("redraw", &[Value::Number(0.0)]) {
+            Some(Value::Void) => {}
+            other => panic!("a unit-returning side-effecting verb must yield Value::Void, got {other:?}"),
+        }
+        match jit.call("ticks", &[Value::Number(0.0)]) {
+            Some(Value::Number(n)) => assert_eq!(n, 3.0, "redraw ran its three verbs exactly once"),
+            other => panic!("count() should read back 3 ticks, got {other:?}"),
+        }
+
+        drop(jit);
+        drop(lib);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    #[ignore = "rustc-compiles a cdylib and crosses String both ways through the JIT (R2 string parity); run with --ignored"]
+    fn crate_call_crosses_strings_both_ways() {
+        use std::rc::Rc;
+
+        let src = "fn greet() {\n    return crate::prov::hello()\n}\nfn shout(s) {\n    return crate::prov::upper(s)\n}";
+        let stmts = parse_program(src).unwrap();
+        let calls = crate::decomposer::crate_shim::collect_crate_calls(&stmts);
+        let shim = crate::decomposer::crate_shim::emit_shim(&calls);
+        let lib_src = format!(
+            "{shim}\npub mod prov {{\n    pub fn hello() -> String {{ \"hi\".to_string() }}\n    pub fn upper(s: String) -> String {{ s.to_uppercase() }}\n}}\n"
+        );
+
+        let dir = std::env::temp_dir().join(format!("acord-strboth-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let srcfile = dir.join("lib.rs");
+        std::fs::write(&srcfile, lib_src).unwrap();
+        let out_lib = dir.join(if cfg!(target_os = "macos") {
+            "libprov.dylib"
+        } else if cfg!(target_os = "windows") {
+            "prov.dll"
+        } else {
+            "libprov.so"
+        });
+        let build = std::process::Command::new("rustc")
+            .args(["--crate-name", "prov", "--crate-type", "cdylib", "--edition", "2021", "-O"])
+            .arg(&srcfile)
+            .arg("-o")
+            .arg(&out_lib)
+            .output();
+        let build = match build {
+            Ok(o) => o,
+            Err(_) => { std::fs::remove_dir_all(&dir).ok(); return; }
+        };
+        assert!(build.status.success(), "cdylib build failed:\n{}", String::from_utf8_lossy(&build.stderr));
+
+        let lib = Rc::new(unsafe { libloading::Library::new(&out_lib) }.expect("load"));
+        let mut symbols: Vec<(String, *const u8)> = Vec::new();
+        for cc in &calls {
+            let sym: libloading::Symbol<unsafe extern "C" fn()> =
+                unsafe { lib.get(cc.mangled.as_bytes()).unwrap() };
+            let ptr: *const u8 = unsafe { std::mem::transmute(*sym) };
+            symbols.push((cc.mangled.clone(), ptr));
+        }
+
+        let jit = Decomposer::build_with_crate(src, &symbols, Some(lib.clone())).unwrap();
+        match jit.call("greet", &[]) {
+            Some(Value::Str(s)) => assert_eq!(s, "hi", "String return should cross to Value::Str"),
+            other => panic!("String return should cross the shim to Value::Str(\"hi\"), got {other:?}"),
+        }
+        match jit.call("shout", &[Value::Str("abc".to_string())]) {
+            Some(Value::Str(s)) => assert_eq!(s, "ABC", "String arg should cross in and upcase"),
+            other => panic!("String arg should cross to the shim and upcase to ABC, got {other:?}"),
         }
 
         drop(jit);

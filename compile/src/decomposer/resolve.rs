@@ -15,6 +15,7 @@ pub enum Kind {
     BoolArray,
     Handle,
     Struct(u32),
+    Unit,
 }
 
 impl Kind {
