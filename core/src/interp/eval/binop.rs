@@ -1,7 +1,7 @@
 use crate::interp::ast::{Expr, Op};
 use crate::interp::spice::{
     combine_unit_additive, combine_unit_div, combine_unit_mul, combine_unit_pow,
-    retag_spice, unwrap_spice,
+    retag_spice, temperature_to_kelvin, unwrap_spice,
 };
 use crate::interp::value::{format_number, type_name, Value};
 use crate::interp::Interpreter;
@@ -33,6 +33,19 @@ impl Interpreter {
         let had_unit = l_unit.is_some() || r_unit.is_some();
         let la = l_unit.unwrap_or_default();
         let ra = r_unit.unwrap_or_default();
+
+        if matches!(op, Op::Mul) {
+            let affine = if la.is_empty() {
+                temperature_to_kelvin(&ra).map(|aff| (&l, aff))
+            } else if ra.is_empty() {
+                temperature_to_kelvin(&la).map(|aff| (&r, aff))
+            } else {
+                None
+            };
+            if let Some((Value::Number(reading), (scale, offset))) = affine {
+                return Ok(Value::Spice(reading * scale + offset, "K".to_string()));
+            }
+        }
         let unit_after: Option<String> = if !had_unit {
             None
         } else {

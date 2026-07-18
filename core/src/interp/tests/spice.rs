@@ -31,7 +31,7 @@ use super::helpers::*;
         let mut i = Interpreter::new();
         i.exec("use spice").unwrap();
         let v = i.eval("100nF").unwrap();
-        assert_eq!(v.display(), "100NF");
+        assert_eq!(v.display(), "100nF");
     }
 
     #[test]
@@ -47,7 +47,7 @@ use super::helpers::*;
         let mut i = Interpreter::new();
         i.exec("use spice").unwrap();
         let v = i.eval("10µF").unwrap();
-        assert_eq!(v.display(), "10UF");
+        assert_eq!(v.display(), "10µF");
     }
 
     #[test]
@@ -55,7 +55,7 @@ use super::helpers::*;
         let mut i = Interpreter::new();
         i.exec("use spice").unwrap();
         let v = i.eval("100nF + 1nF").unwrap();
-        assert_eq!(v.display(), "101NF");
+        assert_eq!(v.display(), "101nF");
     }
 
     #[test]
@@ -63,7 +63,7 @@ use super::helpers::*;
         let mut i = Interpreter::new();
         i.exec("use spice").unwrap();
         let v = i.eval("2500nF").unwrap();
-        assert_eq!(v.display(), "2.5UF");
+        assert_eq!(v.display(), "2.5µF");
     }
 
     #[test]
@@ -71,7 +71,7 @@ use super::helpers::*;
         let mut i = Interpreter::new();
         i.exec("use spice").unwrap();
         let v = i.eval("100nF * 2").unwrap();
-        assert_eq!(v.display(), "200NF");
+        assert_eq!(v.display(), "200nF");
     }
 
     #[test]
@@ -116,7 +116,7 @@ use super::helpers::*;
         let mut i = Interpreter::new();
         i.exec("use spice").unwrap();
         let v = i.eval("-100nF").unwrap();
-        assert_eq!(v.display(), "-100NF");
+        assert_eq!(v.display(), "-100nF");
     }
 
     #[test]
@@ -175,7 +175,7 @@ use super::helpers::*;
         i.exec("use spice").unwrap();
         i.exec("let x: F = 22n").unwrap();
         let v = i.eval("x").unwrap();
-        assert_eq!(v.display(), "22NF");
+        assert_eq!(v.display(), "22nF");
     }
 
     #[test]
@@ -183,7 +183,7 @@ use super::helpers::*;
         let mut i = Interpreter::new();
         i.exec("use spice").unwrap();
         i.exec("let x: F = 22nH").unwrap();
-        assert_eq!(i.eval("x").unwrap().display(), "22NF");
+        assert_eq!(i.eval("x").unwrap().display(), "22nF");
     }
 
     #[test]
@@ -265,6 +265,65 @@ use super::helpers::*;
     }
 
     #[test]
+    fn spice_micro_and_nano_use_proper_si_signs() {
+        assert_eq!(Value::Spice(5e-6, "m".into()).display(), "5µm");
+        assert_eq!(Value::Spice(3e-9, "m".into()).display(), "3nm");
+        assert_eq!(Value::Spice(2.2e-6, "F".into()).display(), "2.2µF");
+    }
+
+    #[test]
+    fn spice_milliohm_and_megaohm_are_distinguishable() {
+        assert_eq!(Value::Spice(5e-3, "ohm".into()).display(), "5mohm");
+        assert_eq!(Value::Spice(5e6, "ohm".into()).display(), "5Mohm");
+    }
+
+    #[test]
+    fn si_celsius_converts_to_kelvin() {
+        let mut i = Interpreter::new();
+        i.exec("use SI").unwrap();
+        let mut k = |src: &str| match i.eval(src).unwrap() {
+            Value::Spice(n, u) => {
+                assert_eq!(u, "K", "temperature must land in kelvin");
+                n
+            }
+            other => panic!("expected kelvin, got {:?}", other),
+        };
+        assert!(approx(k("0degC"), 273.15));
+        assert!(approx(k("100degC"), 373.15));
+        assert!(approx(k("20degC"), 293.15));
+    }
+
+    #[test]
+    fn si_fahrenheit_converts_to_kelvin() {
+        let mut i = Interpreter::new();
+        i.exec("use SI").unwrap();
+        let mut k = |src: &str| match i.eval(src).unwrap() {
+            Value::Spice(n, u) => {
+                assert_eq!(u, "K");
+                n
+            }
+            other => panic!("expected kelvin, got {:?}", other),
+        };
+        assert!(approx(k("32degF"), 273.15));
+        assert!(approx(k("212degF"), 373.15));
+        assert!(approx(k("68degF"), 293.15));
+    }
+
+    #[test]
+    fn si_temperature_scales_interoperate() {
+        let mut i = Interpreter::new();
+        i.exec("use SI").unwrap();
+        match i.eval("100degC - 212degF").unwrap() {
+            Value::Spice(n, u) => {
+                assert!(approx(n, 0.0), "100C and 212F are the same temperature, got {}", n);
+                assert_eq!(u, "K");
+            }
+            Value::Number(n) => assert!(approx(n, 0.0), "got {}", n),
+            other => panic!("unexpected {:?}", other),
+        }
+    }
+
+    #[test]
     fn spice_lc_tank_use_case() {
         let mut i = Interpreter::new();
         i.exec("use spice").unwrap();
@@ -282,4 +341,20 @@ use super::helpers::*;
         let pi = std::f64::consts::PI;
         let want = 1.0 / (4.0 * pi * pi * 2600.0 * 2600.0 * 1e-9);
         assert!((n - want).abs() / want < 1e-6, "got {}, want {}", n, want);
+    }
+
+    #[test]
+    fn si_negative_temperatures_and_the_minus_40_crossover() {
+        let mut i = Interpreter::new();
+        i.exec("use SI").unwrap();
+        let c = match i.eval("-40degC").unwrap() {
+            Value::Spice(n, _) => n,
+            o => panic!("{:?}", o),
+        };
+        let f = match i.eval("-40degF").unwrap() {
+            Value::Spice(n, _) => n,
+            o => panic!("{:?}", o),
+        };
+        assert!(approx(c, 233.15), "-40C -> {}", c);
+        assert!(approx(f, 233.15), "-40F -> {}", f);
     }

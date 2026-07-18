@@ -62,7 +62,7 @@ use super::helpers::*;
     #[test]
     fn display_spice_value_uses_unit_form() {
         let v = Value::Spice(1e-9, "F".into());
-        assert_eq!(v.display(), "1NF");
+        assert_eq!(v.display(), "1nF");
     }
 
     #[test]

@@ -7,7 +7,11 @@ pub(crate) fn format_spice(n: f64, unit: &str) -> String {
         return format!("{}{}", n, unit);
     }
     let abs_n = n.abs();
-    let (prefix, scale): (&str, f64) = if abs_n >= 1e12 {
+    let (prefix, scale): (&str, f64) = if abs_n >= 1e18 {
+        ("E", 1e18)
+    } else if abs_n >= 1e15 {
+        ("P", 1e15)
+    } else if abs_n >= 1e12 {
         ("T", 1e12)
     } else if abs_n >= 1e9 {
         ("G", 1e9)
@@ -20,11 +24,15 @@ pub(crate) fn format_spice(n: f64, unit: &str) -> String {
     } else if abs_n >= 1e-3 {
         ("m", 1e-3)
     } else if abs_n >= 1e-6 {
-        ("U", 1e-6)
+        ("µ", 1e-6)
     } else if abs_n >= 1e-9 {
-        ("N", 1e-9)
-    } else {
+        ("n", 1e-9)
+    } else if abs_n >= 1e-12 {
         ("p", 1e-12)
+    } else if abs_n >= 1e-15 {
+        ("f", 1e-15)
+    } else {
+        ("a", 1e-18)
     };
     let mantissa = n / scale;
     let mag = mantissa.abs().log10().floor() as i32;

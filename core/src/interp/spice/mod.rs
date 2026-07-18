@@ -11,4 +11,4 @@ pub(crate) use algebra::{
 };
 pub(crate) use format::format_spice;
 pub(crate) use literal::parse_spice_suffix;
-pub(crate) use si::{si_unit, source_enables_si};
+pub(crate) use si::{si_unit, source_enables_si, temperature_to_kelvin};

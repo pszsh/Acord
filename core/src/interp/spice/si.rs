@@ -96,7 +96,20 @@ const CONVERSIONS: &[(&str, f64, &str)] = &[
     ("deg", 1.0, "deg"),
     ("°", 1.0, "deg"),
     ("grad", 1.0, "grad"),
+    ("degC", 1.0, "degC"),
+    ("°C", 1.0, "degC"),
+    ("degF", 1.0, "degF"),
+    ("°F", 1.0, "degF"),
+    ("degR", 5.0 / 9.0, "K"),
 ];
+
+pub(crate) fn temperature_to_kelvin(label: &str) -> Option<(f64, f64)> {
+    match label {
+        "degC" => Some((1.0, 273.15)),
+        "degF" => Some((5.0 / 9.0, 273.15 - 32.0 * 5.0 / 9.0)),
+        _ => None,
+    }
+}
 
 fn table() -> &'static HashMap<String, (f64, &'static str)> {
     static TABLE: OnceLock<HashMap<String, (f64, &'static str)>> = OnceLock::new();
