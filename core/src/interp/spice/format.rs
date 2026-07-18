@@ -7,7 +7,15 @@ pub(crate) fn format_spice(n: f64, unit: &str) -> String {
         return format!("{}{}", n, unit);
     }
     let abs_n = n.abs();
-    let (prefix, scale): (&str, f64) = if abs_n >= 1.0 {
+    let (prefix, scale): (&str, f64) = if abs_n >= 1e12 {
+        ("T", 1e12)
+    } else if abs_n >= 1e9 {
+        ("G", 1e9)
+    } else if abs_n >= 1e6 {
+        ("M", 1e6)
+    } else if abs_n >= 1e3 {
+        ("k", 1e3)
+    } else if abs_n >= 1.0 {
         ("", 1.0)
     } else if abs_n >= 1e-3 {
         ("m", 1e-3)

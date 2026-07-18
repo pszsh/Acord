@@ -2,6 +2,7 @@ mod activation;
 mod algebra;
 mod format;
 mod literal;
+mod si;
 
 pub(crate) use activation::source_enables_spice;
 pub(crate) use algebra::{
@@ -10,3 +11,4 @@ pub(crate) use algebra::{
 };
 pub(crate) use format::format_spice;
 pub(crate) use literal::parse_spice_suffix;
+pub(crate) use si::{si_unit, source_enables_si};

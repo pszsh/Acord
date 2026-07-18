@@ -194,6 +194,77 @@ use super::helpers::*;
     }
 
     #[test]
+    fn si_off_by_default() {
+        let mut i = Interpreter::new();
+        assert!(i.eval("2km").is_err());
+    }
+
+    #[test]
+    fn si_enables_metric_units() {
+        let mut i = Interpreter::new();
+        i.exec("use SI").unwrap();
+        assert_eq!(i.eval("2km").unwrap().display(), "2km");
+        assert_eq!(i.eval("2cm - 3mm").unwrap().display(), "17mm");
+    }
+
+    #[test]
+    fn si_bare_symbol_is_the_unit_not_a_spice_prefix() {
+        let mut i = Interpreter::new();
+        i.exec("use SI").unwrap();
+        match i.eval("5m").unwrap() {
+            Value::Spice(n, u) => {
+                assert!(approx(n, 5.0), "5m must be five metres, got {}", n);
+                assert_eq!(u, "m");
+            }
+            other => panic!("expected a spice quantity, got {:?}", other),
+        }
+        match i.eval("9.8N").unwrap() {
+            Value::Spice(n, u) => {
+                assert!(approx(n, 9.8), "9.8N must be 9.8 newtons, got {}", n);
+                assert_eq!(u, "N");
+            }
+            other => panic!("expected a spice quantity, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn si_derived_and_prefixed_units_display() {
+        let mut i = Interpreter::new();
+        i.exec("use SI").unwrap();
+        assert_eq!(i.eval("5kN").unwrap().display(), "5kN");
+        assert_eq!(i.eval("100kPa").unwrap().display(), "100kPa");
+        assert_eq!(i.eval("2.5kg").unwrap().display(), "2.5kg");
+    }
+
+    #[test]
+    fn si_conversions_render_in_metric() {
+        let mut i = Interpreter::new();
+        i.exec("use SI").unwrap();
+        assert_eq!(i.eval("1inch").unwrap().display(), "25.4mm");
+    }
+
+    #[test]
+    fn si_metric_alias_is_equivalent() {
+        let mut i = Interpreter::new();
+        i.exec("use metric").unwrap();
+        assert_eq!(i.eval("3km").unwrap().display(), "3km");
+    }
+
+    #[test]
+    fn si_user_binding_shadows_a_unit() {
+        let mut i = Interpreter::new();
+        i.exec("use SI").unwrap();
+        i.exec("let m = 5").unwrap();
+        assert_eq!(i.eval("m").unwrap().display(), "5");
+    }
+
+    #[test]
+    fn spice_display_upscales_large_magnitudes() {
+        assert_eq!(Value::Spice(2000.0, "m".into()).display(), "2km");
+        assert_eq!(Value::Spice(4.7e6, "ohm".into()).display(), "4.7Mohm");
+    }
+
+    #[test]
     fn spice_lc_tank_use_case() {
         let mut i = Interpreter::new();
         i.exec("use spice").unwrap();

@@ -644,10 +644,10 @@ impl super::EditorState {
         interp.exports()
     }
 
-    /// flags use targets the language handles internally.
     pub(super) fn is_builtin_use(module: &str) -> bool {
         module == "spice" || module.starts_with("spice::")
             || module == "ring" || module.starts_with("ring::")
+            || matches!(module, "SI" | "si" | "metric" | "Metric" | "METRIC")
     }
 
     /// merges a single use decl's exports into the given interpreter.

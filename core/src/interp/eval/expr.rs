@@ -41,6 +41,11 @@ impl Interpreter {
                         return self.read_cell(None, None, col, row);
                     }
                 }
+                if self.si_enabled {
+                    if let Some(v) = crate::interp::spice::si_unit(name) {
+                        return Ok(v);
+                    }
+                }
                 let hooks_snapshot = self.hooks.hooks.clone();
                 for hook in &hooks_snapshot {
                     if let Some(r) = hook.resolve_ident(self, name) {
