@@ -24,7 +24,6 @@ class DocumentBrowserController {
         )
         window.title = "Documents"
         window.backgroundColor = Theme.current.base
-        window.contentView = view
         window.setFrameAutosaveName("AcordBrowser")
         window.center()
         window.isReleasedWhenClosed = false
@@ -42,7 +41,11 @@ class DocumentBrowserController {
         if window.isVisible {
             window.orderOut(nil)
         } else {
-            view.refresh()
+            if window.contentView !== view {
+                window.contentView = view
+            } else {
+                view.refresh()
+            }
             window.makeKeyAndOrderFront(nil)
         }
     }

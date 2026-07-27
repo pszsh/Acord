@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, TryRecvError};
 
 use iced_wgpu::core::keyboard::Modifiers;
 use iced_wgpu::core::Point;
@@ -21,8 +22,8 @@ pub struct BrowserState {
     pub drag: Option<DragState>,
     pub current_modifiers: Modifiers,
     pub cursor_pos: Point,
-    /// staged clipboard writes the shell drains each frame.
     pub pending_copy: Vec<String>,
+    pending_scan: Option<Receiver<(PathBuf, Vec<BrowserItem>)>>,
 }
 
 /// pixels the cursor has to move past the press point before a drag activates.
@@ -97,8 +98,8 @@ pub enum BrowserMessage {
 impl BrowserState {
     pub fn new(root: PathBuf) -> Self {
         let current = root.clone();
-        let items = model::scan_directory(&current);
-        Self {
+        let items = model::load_cache_entry(&current);
+        let mut state = Self {
             root,
             current,
             items,
@@ -113,23 +114,72 @@ impl BrowserState {
             current_modifiers: Modifiers::empty(),
             cursor_pos: Point::ORIGIN,
             pending_copy: Vec::new(),
-        }
+            pending_scan: None,
+        };
+        state.begin_scan();
+        state
     }
 
     pub fn refresh(&mut self) {
+        self.pending_scan = None;
         self.items = model::scan_directory(&self.current);
         self.prune_selection();
+        model::save_cache_entry(&self.current, &self.items);
+    }
+
+    pub fn reload_async(&mut self) {
+        self.begin_scan();
+    }
+
+    fn begin_scan(&mut self) {
+        let dir = self.current.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let items = model::scan_directory(&dir);
+            let _ = tx.send((dir, items));
+        });
+        self.pending_scan = Some(rx);
+    }
+
+    pub fn poll_scan(&mut self) -> bool {
+        let result = match self.pending_scan.as_ref() {
+            Some(rx) => rx.try_recv(),
+            None => return false,
+        };
+        match result {
+            Ok((dir, items)) => {
+                self.pending_scan = None;
+                if dir == self.current {
+                    self.items = items;
+                    self.prune_selection();
+                    model::save_cache_entry(&self.current, &self.items);
+                    true
+                } else {
+                    false
+                }
+            }
+            Err(TryRecvError::Empty) => false,
+            Err(TryRecvError::Disconnected) => {
+                self.pending_scan = None;
+                false
+            }
+        }
+    }
+
+    fn navigate_to(&mut self, dir: PathBuf) {
+        self.current = dir;
+        self.items = model::load_cache_entry(&self.current);
+        self.begin_scan();
     }
 
     pub fn update(&mut self, msg: BrowserMessage) {
         match msg {
             BrowserMessage::NavigateTo(path) => {
-                self.current = path;
                 self.selected.clear();
                 self.selection_anchor = None;
                 self.renaming = None;
                 self.context_menu = None;
-                self.refresh();
+                self.navigate_to(path);
             }
             BrowserMessage::Open(path) => {
                 self.pending_open = Some(path);
@@ -245,10 +295,9 @@ impl BrowserState {
                 self.context_menu = None;
                 if let Some(path) = self.single_selected() {
                     if path.is_dir() {
-                        self.current = path;
                         self.selected.clear();
                         self.selection_anchor = None;
-                        self.refresh();
+                        self.navigate_to(path);
                     } else {
                         self.pending_open = Some(path);
                     }

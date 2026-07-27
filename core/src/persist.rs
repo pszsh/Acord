@@ -60,7 +60,7 @@ fn acord_dir() -> PathBuf {
     PathBuf::from(home).join(".acord")
 }
 
-fn cache_dir() -> PathBuf {
+pub fn cache_dir() -> PathBuf {
     acord_dir().join("cache")
 }
 

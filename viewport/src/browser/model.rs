@@ -1,10 +1,12 @@
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use serde::{Deserialize, Serialize};
+
 use super::preview::{highlight_preview, PreviewLine};
 
 const SUPPORTED_EXTS: &[&str] = &["md", "txt", "markdown", "mdown"];
-const PREVIEW_LINES: usize = 32;
+const PREVIEW_LINES: usize = 16;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BrowserItemKind {
@@ -121,7 +123,101 @@ pub fn folder_summary(dir: &Path) -> String {
     if parts.is_empty() { "Empty".to_string() } else { parts.join(", ") }
 }
 
-/// Cuts the file at the start of the embedded base64 archive comment.
+#[derive(Serialize, Deserialize)]
+struct CachedLine {
+    text: String,
+    spans: Vec<(usize, usize, u8)>,
+    heading: Option<u8>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct CachedItem {
+    path: PathBuf,
+    name: String,
+    is_file: bool,
+    modified: u64,
+    preview: String,
+    lines: Vec<CachedLine>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct BrowserCache {
+    dirs: std::collections::HashMap<PathBuf, Vec<CachedItem>>,
+}
+
+fn cache_file() -> PathBuf {
+    acord_core::persist::cache_dir().join("browser.json")
+}
+
+fn to_cached(item: &BrowserItem) -> CachedItem {
+    CachedItem {
+        path: item.path.clone(),
+        name: item.name.clone(),
+        is_file: item.kind == BrowserItemKind::File,
+        modified: item
+            .modified
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+        preview: item.preview.clone(),
+        lines: item
+            .preview_lines
+            .iter()
+            .map(|l| CachedLine {
+                text: l.text.clone(),
+                spans: l.spans.iter().map(|(r, k)| (r.start, r.end, *k)).collect(),
+                heading: l.heading,
+            })
+            .collect(),
+    }
+}
+
+fn from_cached(c: &CachedItem) -> BrowserItem {
+    let kind = if c.is_file { BrowserItemKind::File } else { BrowserItemKind::Folder };
+    let preview_lines = c
+        .lines
+        .iter()
+        .map(|l| PreviewLine {
+            text: l.text.clone(),
+            spans: l.spans.iter().map(|(s, e, k)| (*s..*e, *k)).collect(),
+            heading: l.heading,
+        })
+        .collect();
+    BrowserItem {
+        path: c.path.clone(),
+        name: c.name.clone(),
+        kind,
+        modified: SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(c.modified),
+        preview: c.preview.clone(),
+        preview_lines,
+    }
+}
+
+pub fn load_cache_entry(dir: &Path) -> Vec<BrowserItem> {
+    let Ok(data) = std::fs::read_to_string(cache_file()) else { return Vec::new() };
+    let Ok(cache) = serde_json::from_str::<BrowserCache>(&data) else { return Vec::new() };
+    match cache.dirs.get(dir) {
+        Some(items) => items.iter().map(from_cached).collect(),
+        None => Vec::new(),
+    }
+}
+
+pub fn save_cache_entry(dir: &Path, items: &[BrowserItem]) {
+    let mut cache: BrowserCache = std::fs::read_to_string(cache_file())
+        .ok()
+        .and_then(|d| serde_json::from_str(&d).ok())
+        .unwrap_or_default();
+    cache.dirs.insert(dir.to_path_buf(), items.iter().map(to_cached).collect());
+    cache.dirs.retain(|d, _| d.exists());
+    let file = cache_file();
+    if let Some(parent) = file.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(data) = serde_json::to_string(&cache) {
+        let _ = std::fs::write(&file, data);
+    }
+}
+
 fn strip_sidecar_archive(text: &str) -> &str {
     match text.find("<!-- acord-archive") {
         Some(idx) => &text[..idx],

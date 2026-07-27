@@ -43,10 +43,11 @@ pub fn view(state: &BrowserState) -> Element<'_, BrowserMessage, Theme, iced_wgp
     .height(Length::Fill)
     .into();
 
-    let layered: Element<_, _, _> = match state.context_menu.as_ref() {
-        Some(menu) => stack![main, context_menu_overlay(state, menu)].into(),
-        None => main,
+    let overlay: Element<_, _, _> = match state.context_menu.as_ref() {
+        Some(menu) => context_menu_overlay(state, menu),
+        None => Space::new().width(Length::Shrink).height(Length::Shrink).into(),
     };
+    let layered: Element<_, _, _> = stack![main, overlay].into();
 
     container(layered)
         .style(move |_t: &Theme| container::Style {

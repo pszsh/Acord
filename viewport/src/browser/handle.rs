@@ -94,7 +94,12 @@ fn is_copy_chord(ev: &Event) -> bool {
     false
 }
 
-/// creates the wgpu surface, iced renderer, and browser state from raw window handles.
+fn profiling() -> bool {
+    use std::sync::OnceLock;
+    static P: OnceLock<bool> = OnceLock::new();
+    *P.get_or_init(|| std::env::var("ACORD_BROWSER_PROFILE").is_ok())
+}
+
 pub fn create(
     raw_display: RawDisplayHandle,
     raw_window: RawWindowHandle,
@@ -111,6 +116,7 @@ pub fn create(
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     let backends = wgpu::Backends::VULKAN | wgpu::Backends::GL;
 
+    let prof_t = std::time::Instant::now();
     let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
         backends,
         ..Default::default()
@@ -149,6 +155,9 @@ pub fn create(
                 return None;
             }
         };
+    if profiling() {
+        eprintln!("browser create: adapter+device {:?}", prof_t.elapsed());
+    }
 
     let phys_w = (width * scale) as u32;
     let phys_h = (height * scale) as u32;
@@ -183,6 +192,14 @@ pub fn create(
     let engine = Engine::new(&adapter, device.clone(), queue.clone(), format, None, Shell::headless());
     let renderer = iced_wgpu::Renderer::new(engine, Font::DEFAULT, Pixels(13.0));
     let viewport = Viewport::with_physical_size(Size::new(phys_w.max(1), phys_h.max(1)), scale);
+    if profiling() {
+        eprintln!("browser create: +engine+renderer {:?}", prof_t.elapsed());
+    }
+
+    let state = BrowserState::new(notes_dir);
+    if profiling() {
+        eprintln!("browser create: total {:?}", prof_t.elapsed());
+    }
 
     Some(BrowserHandle {
         surface,
@@ -195,7 +212,7 @@ pub fn create(
         renderer,
         viewport,
         cache: user_interface::Cache::new(),
-        state: BrowserState::new(notes_dir),
+        state,
         events: Vec::new(),
         cursor: mouse::Cursor::Available(Point::new(0.0, 0.0)),
         needs_redraw: true,
@@ -204,10 +221,14 @@ pub fn create(
 
 /// drains pending events into messages, applies state updates, and redraws.
 pub fn render(handle: &mut BrowserHandle) {
+    if handle.state.poll_scan() {
+        handle.needs_redraw = true;
+    }
     let pending = !handle.events.is_empty();
     if !handle.needs_redraw && !pending {
         return;
     }
+    let prof_t = std::time::Instant::now();
 
     let frame = match handle.surface.get_current_texture() {
         Ok(f) => f,
@@ -260,31 +281,38 @@ pub fn render(handle: &mut BrowserHandle) {
     );
     handle.events.clear();
 
-    let cache = ui.into_cache();
-
-    for msg in messages.drain(..) {
-        handle.state.update(msg);
-    }
-
-    // Second UI build draws against post-message state.
-    let mut ui = UserInterface::build(
-        ui::view(&handle.state),
-        Size::new(logical_size.width, logical_size.height),
-        cache,
-        &mut handle.renderer,
-    );
-
     let theme = Theme::Dark;
     let style = Style { text_color: Color::WHITE };
 
-    ui.draw(&mut handle.renderer, &theme, &style, handle.cursor);
-    handle.cache = ui.into_cache();
+    if messages.is_empty() {
+        ui.draw(&mut handle.renderer, &theme, &style, handle.cursor);
+        handle.cache = ui.into_cache();
+    } else {
+        let cache = ui.into_cache();
+        for msg in messages.drain(..) {
+            handle.state.update(msg);
+        }
+        let mut ui = UserInterface::build(
+            ui::view(&handle.state),
+            Size::new(logical_size.width, logical_size.height),
+            cache,
+            &mut handle.renderer,
+        );
+        ui.draw(&mut handle.renderer, &theme, &style, handle.cursor);
+        handle.cache = ui.into_cache();
+    }
 
     handle
         .renderer
         .present(Some(palette::current().base), handle.format, &view, &handle.viewport);
 
     frame.present();
+    if profiling() {
+        let e = prof_t.elapsed();
+        if e.as_millis() >= 4 {
+            eprintln!("browser frame: {:?}", e);
+        }
+    }
     handle.needs_redraw = false;
 }
 
@@ -317,8 +345,11 @@ pub fn resize(handle: &mut BrowserHandle, width: f32, height: f32, scale: f32) {
 pub fn push_mouse_move(handle: &mut BrowserHandle, x: f32, y: f32) {
     let position = Point::new(x, y);
     handle.cursor = mouse::Cursor::Available(position);
-    handle.events.push(Event::Mouse(mouse::Event::CursorMoved { position }));
-    handle.needs_redraw = true;
+    handle.state.cursor_pos = position;
+    if handle.state.drag.is_some() || handle.state.context_menu.is_some() {
+        handle.events.push(Event::Mouse(mouse::Event::CursorMoved { position }));
+        handle.needs_redraw = true;
+    }
 }
 
 pub fn push_mouse_button(handle: &mut BrowserHandle, button: u8, pressed: bool) {
@@ -354,7 +385,7 @@ pub fn take_pending_open(handle: &mut BrowserHandle) -> Option<PathBuf> {
 }
 
 pub fn refresh(handle: &mut BrowserHandle) {
-    handle.state.refresh();
+    handle.state.reload_async();
     handle.needs_redraw = true;
 }
 
