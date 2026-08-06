@@ -8,6 +8,21 @@ use crate::interp::types::value_is_kind;
 use crate::interp::value::{builtin_constant, type_name, Value};
 use crate::interp::{Interpreter, MAX_ITERATIONS};
 
+fn integer_index(v: &Value) -> Option<i64> {
+    match v {
+        Value::Number(n) => Some(*n as i64),
+        Value::Big(crate::interp::value::Num::Int(i)) => i64::try_from(i).ok(),
+        _ => None,
+    }
+}
+
+fn counter_value(n: i64, exact: bool) -> Value {
+    match exact {
+        true => Value::Big(crate::interp::value::Num::Int(dashu::integer::IBig::from(n))),
+        false => Value::Number(n as f64),
+    }
+}
+
 impl Interpreter {
     pub fn eval_expr(&mut self, expr: &Expr, depth: u32) -> Result<Value, String> {
         match expr {
@@ -18,6 +33,7 @@ impl Interpreter {
                 }
                 Ok(Value::Big(crate::interp::value::Num::Int(i.clone())))
             }
+            Expr::Rational(r) => Ok(Value::Big(crate::interp::value::Num::Ratio(r.clone()))),
             Expr::ComplexPair(l, r) => {
                 if !self.dashu_enabled {
                     return Err("`;` builds a complex number — add `use dashu` (or `use complex`) first".into());
@@ -137,23 +153,20 @@ impl Interpreter {
             Expr::Index(target, index) => {
                 let target_val = self.eval_expr(target, depth)?;
                 let index_val = self.eval_expr(index, depth)?;
-                match (&target_val, &index_val) {
-                    (Value::Array(arr), Value::Number(n)) => {
-                        let i = *n as i64;
+                match (&target_val, integer_index(&index_val)) {
+                    (Value::Array(arr), Some(i)) => {
                         let idx = if i < 0 { (arr.len() as i64 + i) as usize } else { i as usize };
                         arr.get(idx).cloned().ok_or_else(|| format!("index {} out of bounds (len {})", i, arr.len()))
                     }
-                    (Value::Str(s), Value::Number(n)) => {
-                        let i = *n as i64;
+                    (Value::Str(s), Some(i)) => {
                         let chars: Vec<char> = s.chars().collect();
                         let idx = if i < 0 { (chars.len() as i64 + i) as usize } else { i as usize };
                         chars.get(idx).map(|c| Value::Str(c.to_string()))
                             .ok_or_else(|| format!("index {} out of bounds (len {})", i, chars.len()))
                     }
-                    (Value::Big(crate::interp::value::Num::Complex(re, im)), Value::Number(n)) => {
+                    (Value::Big(crate::interp::value::Num::Complex(re, im)), Some(i)) => {
                         match (&**re, &**im) {
                             (Value::Array(rs), Value::Array(is)) => {
-                                let i = *n as i64;
                                 let idx = if i < 0 { (rs.len() as i64 + i) as usize } else { i as usize };
                                 match (rs.get(idx), is.get(idx)) {
                                     (Some(r), Some(m)) => crate::interp::value_tower::make_complex(r.clone(), m.clone()),
@@ -217,11 +230,10 @@ impl Interpreter {
             Expr::Range(start, end) => {
                 let sv = self.eval_expr(start, depth)?;
                 let ev = self.eval_expr(end, depth)?;
-                match (&sv, &ev) {
-                    (Value::Number(a), Value::Number(b)) => {
-                        let a = *a as i64;
-                        let b = *b as i64;
-                        let items: Vec<Value> = (a..b).map(|n| Value::Number(n as f64)).collect();
+                match (integer_index(&sv), integer_index(&ev)) {
+                    (Some(a), Some(b)) => {
+                        let exact = self.dashu_enabled;
+                        let items: Vec<Value> = (a..b).map(|n| counter_value(n, exact)).collect();
                         if items.len() > MAX_ITERATIONS {
                             return Err(format!("range too large ({} elements)", items.len()));
                         }

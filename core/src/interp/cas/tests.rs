@@ -23,10 +23,9 @@ fn eval_num(src: &str, bindings: &[(&str, f64)]) -> f64 {
     for (k, v) in bindings {
         i.set_var(k, Value::Number(*v));
     }
-    match i.eval(src).unwrap() {
-        Value::Number(n) => n,
-        other => panic!("expected number from `{}`, got {}", src, other.display()),
-    }
+    let v = i.eval(src).unwrap();
+    v.as_f64()
+        .unwrap_or_else(|| panic!("expected number from `{}`, got {}", src, v.display()))
 }
 
 fn re_im(v: &Value) -> (f64, f64) {

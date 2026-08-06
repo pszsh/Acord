@@ -93,12 +93,12 @@ fn call_binary(
     }
     let v = interp.eval_expr(&args[0], depth)?;
     let (raw, unit) = unwrap_spice(&v);
-    if matches!(&raw, Value::Big(_)) {
-        let second = if args.len() == 2 {
-            Some(unwrap_spice(&interp.eval_expr(&args[1], depth)?).0)
-        } else {
-            None
-        };
+    let second = if args.len() == 2 {
+        Some(unwrap_spice(&interp.eval_expr(&args[1], depth)?).0)
+    } else {
+        None
+    };
+    if matches!(&raw, Value::Big(_)) || matches!(&second, Some(Value::Big(_))) {
         return match name {
             "pow" => {
                 let exp = second.unwrap_or(Value::Number(2.0));
@@ -117,9 +117,7 @@ fn call_binary(
         Value::Number(n) => n,
         _ => return Err(format!("{}() expects a number", name)),
     };
-    let b = if args.len() == 2 {
-        let v2 = interp.eval_expr(&args[1], depth)?;
-        let (raw2, _) = unwrap_spice(&v2);
+    let b = if let Some(raw2) = second {
         match raw2 {
             Value::Number(n) => n,
             _ => return Err(format!("{}() expects a number", name)),

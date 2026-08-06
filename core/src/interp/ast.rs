@@ -1,4 +1,5 @@
 use dashu::integer::IBig;
+use dashu::rational::RBig;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Op {
@@ -90,6 +91,7 @@ pub enum Expr {
     Num(f64),
     ComplexPair(Box<Expr>, Box<Expr>),
     BigInt(IBig),
+    Rational(RBig),
     Spice(f64, String),
     Str(String),
     Bool(bool),

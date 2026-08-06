@@ -220,6 +220,7 @@ fn emit_inner(e: &Expr) -> Result<String, String> {
         Expr::Num(n) => fmt_num(*n),
         Expr::ComplexPair(l, r) => Ok(format!("{} ; {}", emit(l, 1)?, emit(r, 1)?)),
         Expr::BigInt(i) => Ok(i.to_string()),
+        Expr::Rational(r) => Ok(r.to_string()),
         Expr::Spice(n, unit) => spice_literal(*n, unit),
         Expr::Str(s) => Ok(escape_str(s)),
         Expr::Bool(b) => Ok(b.to_string()),

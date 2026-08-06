@@ -134,10 +134,7 @@ impl Parser {
         }
         let type_ann = if self.peek() == &TokenKind::Colon {
             self.advance();
-            match self.advance() {
-                TokenKind::Ident(t) => Some(t),
-                t => return self.err_prev(format!("expected type name after ':', got {:?}", t)),
-            }
+            Some(self.parse_type_name()?)
         } else {
             None
         };
@@ -423,10 +420,7 @@ impl Parser {
         self.expect(&TokenKind::RParen)?;
         let return_type = if self.peek() == &TokenKind::Arrow {
             self.advance();
-            match self.advance() {
-                TokenKind::Ident(t) => Some(t),
-                t => return self.err_prev(format!("expected return type after '->', got {:?}", t)),
-            }
+            Some(self.parse_type_name()?)
         } else {
             None
         };
@@ -442,10 +436,7 @@ impl Parser {
         };
         let ty = if self.peek() == &TokenKind::Colon {
             self.advance();
-            match self.advance() {
-                TokenKind::Ident(t) => Some(t),
-                t => return self.err_prev(format!("expected type after ':', got {:?}", t)),
-            }
+            Some(self.parse_type_name()?)
         } else {
             None
         };

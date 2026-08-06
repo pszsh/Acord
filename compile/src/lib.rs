@@ -532,6 +532,13 @@ fn emit_expr(expr: &Expr, cx: &Ctx) -> Result<String, String> {
                 return Err("big-integer literals require `use dashu`".into());
             }
         }
+        Expr::Rational(r) => {
+            if cx.dashu {
+                format!("V::Big(Num::Ratio(RBig::from_str({:?}).unwrap()))", r.to_string())
+            } else {
+                return Err("exact decimal literals require `use dashu`".into());
+            }
+        }
         Expr::Spice(n, unit) => format!("V::Spice({}, {:?}.into())", fmt_num(*n), unit),
         Expr::Bool(b) => format!("V::Bool({})", b),
         Expr::Str(s) => format!("V::Str({:?}.into())", s),

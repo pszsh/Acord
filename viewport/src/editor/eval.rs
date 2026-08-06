@@ -376,7 +376,7 @@ impl super::EditorState {
         interp: &mut acord_core::interp::Interpreter,
         table_index: &TableIndex,
     ) {
-        use acord_core::interp::{parse_formula_with_spice, ParsedFormula, Value};
+        use acord_core::interp::{parse_formula_with, ParsedFormula, Value};
 
         struct Cell {
             table_key: String,
@@ -403,7 +403,7 @@ impl super::EditorState {
                 for (c, cell) in row.iter().enumerate() {
                     let trimmed = cell.trim_start();
                     let Some(body) = trimmed.strip_prefix("/=") else { continue };
-                    match parse_formula_with_spice(body, interp.spice_enabled()) {
+                    match parse_formula_with(body, interp.spice_enabled(), interp.dashu_enabled()) {
                         Ok(ast) => formulas.push(Cell {
                             table_key: canonical.clone(),
                             col: c as u32,

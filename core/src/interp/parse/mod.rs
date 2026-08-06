@@ -64,6 +64,18 @@ impl Parser {
         }
     }
 
+    pub(super) fn parse_type_name(&mut self) -> Result<String, Diagnostic> {
+        match self.advance() {
+            TokenKind::Ident(t) => Ok(t),
+            TokenKind::Slash => Ok("/".to_string()),
+            TokenKind::Minus if self.peek() == &TokenKind::Slash => {
+                self.advance();
+                Ok("-/".to_string())
+            }
+            t => self.err_prev(format!("expected type name, got {:?}", t)),
+        }
+    }
+
     pub fn skip_newlines(&mut self) {
         while self.peek() == &TokenKind::Newline {
             self.advance();
@@ -106,7 +118,8 @@ pub fn parse_program(source: &str) -> Result<Vec<Stmt>, Diagnostic> {
         return Ok(Vec::new());
     }
     let spice = super::spice::source_enables_spice(trimmed);
-    let tokens = tokenize(trimmed, spice)?;
+    let exact = super::value_tower::source_enables_dashu(trimmed);
+    let tokens = tokenize(trimmed, spice, exact)?;
     let mut parser = Parser::new(tokens);
     parser.parse_program()
 }

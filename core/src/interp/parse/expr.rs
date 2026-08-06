@@ -244,6 +244,7 @@ impl Parser {
         match self.peek().clone() {
             TokenKind::Number(n) => { self.advance(); Ok(Expr::Num(n)) }
             TokenKind::BigInt(i) => { self.advance(); Ok(Expr::BigInt(i)) }
+            TokenKind::Rational(r) => { self.advance(); Ok(Expr::Rational(r)) }
             TokenKind::Spice(n, unit) => {
                 self.advance();
                 Ok(Expr::Spice(n, unit))

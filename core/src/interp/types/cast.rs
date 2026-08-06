@@ -91,6 +91,14 @@ pub(crate) fn try_cast(v: &Value, target: &str) -> Option<Value> {
         ("float", Value::Big(n)) => Some(Value::Number(n.to_f64())),
         ("str", Value::Big(n)) => Some(Value::Str(n.display())),
 
+        ("rational", Value::Big(Num::Int(i))) => Some(Value::Big(Num::Ratio(RBig::from(i.clone())))),
+        ("real", Value::Big(Num::Int(_) | Num::Ratio(_))) => {
+            crate::interp::value_tower::value_to_dbig(v).ok().map(|d| Value::Big(Num::Real(d)))
+        }
+        ("complex", Value::Big(Num::Int(_) | Num::Ratio(_) | Num::Real(_))) => {
+            crate::interp::value_tower::make_complex(v.clone(), Value::Number(0.0)).ok()
+        }
+
         _ => None,
     }
 }
@@ -134,6 +142,9 @@ pub(crate) fn coerce_to(val: &Value, target: &str) -> Result<Value, String> {
         Value::Number(_) => "float",
         Value::Bool(_) => "bool",
         Value::Str(_) => "str",
+        Value::Big(Num::Int(_)) => "bigint",
+        Value::Big(Num::Ratio(_)) => "rational",
+        Value::Big(Num::Real(_)) => "real",
         _ => {
             return Err(format!(
                 "cannot coerce {} to {}",

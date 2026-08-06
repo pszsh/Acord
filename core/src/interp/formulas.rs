@@ -15,15 +15,15 @@ pub struct ParsedFormula {
 }
 
 pub fn parse_formula(text: &str) -> Result<ParsedFormula, String> {
-    parse_formula_with_spice(text, false)
+    parse_formula_with(text, false, false)
 }
 
-pub fn parse_formula_with_spice(text: &str, spice: bool) -> Result<ParsedFormula, String> {
+pub fn parse_formula_with(text: &str, spice: bool, exact: bool) -> Result<ParsedFormula, String> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return Err("empty formula".into());
     }
-    let tokens = tokenize(trimmed, spice).map_err(|d| d.to_string())?;
+    let tokens = tokenize(trimmed, spice, exact).map_err(|d| d.to_string())?;
     let mut parser = Parser::new(tokens);
     let ast = parser.parse_expr().map_err(|d| d.to_string())?;
     Ok(ParsedFormula { ast })
@@ -130,7 +130,7 @@ fn collect_formula_refs(expr: &Expr, current_table: &str, out: &mut Vec<FormulaR
             collect_formula_refs(r, current_table, out);
         }
         Expr::Qualified(_, _)
-        | Expr::Num(_) | Expr::BigInt(_) | Expr::Spice(_, _)
+        | Expr::Num(_) | Expr::BigInt(_) | Expr::Rational(_) | Expr::Spice(_, _)
         | Expr::Str(_) | Expr::Bool(_) | Expr::SolveMacro { .. } => {}
     }
 }

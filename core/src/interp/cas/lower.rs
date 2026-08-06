@@ -10,6 +10,7 @@ pub(crate) fn to_term(e: &Expr, tab: &mut OpaqueTable) -> Term {
     match e {
         Expr::Num(n) => Term::con(*n),
         Expr::BigInt(i) => Term::con_rat(RBig::from(i.clone())),
+        Expr::Rational(r) => Term::con_rat(r.clone()),
         Expr::Ident(s) => Term::Var(s.clone()),
         Expr::BinOp(op, l, r) => {
             let lt = to_term(l, tab);

@@ -27,7 +27,7 @@ pub(crate) mod value_tower;
 pub use ast::{CellRefTarget, Expr, Op, Stmt};
 pub use builtins::seed_rng;
 pub use diagnostic::{Diagnostic, Span};
-pub use formulas::{parse_formula, parse_formula_with_spice, FormulaRef, ParsedFormula};
+pub use formulas::{parse_formula, parse_formula_with, FormulaRef, ParsedFormula};
 pub use hooks::{DisplayFormat, InterpreterHook};
 pub use jit::{
     definition_fingerprints, definition_hash, definition_name, dirty_definitions,
@@ -352,7 +352,7 @@ impl Interpreter {
         if !self.si_enabled && source_enables_si(trimmed) {
             self.si_enabled = true;
         }
-        let mut tokens = tokenize(trimmed, self.spice_enabled)?;
+        let mut tokens = tokenize(trimmed, self.spice_enabled, self.dashu_enabled)?;
         let hooks_snapshot = self.hooks.hooks.clone();
         for hook in &hooks_snapshot {
             hook.rewrite_tokens(&mut tokens);
@@ -379,7 +379,7 @@ impl Interpreter {
         if trimmed.is_empty() {
             return Err("empty expression".into());
         }
-        let mut tokens = tokenize(trimmed, self.spice_enabled)?;
+        let mut tokens = tokenize(trimmed, self.spice_enabled, self.dashu_enabled)?;
         let hooks_snapshot = self.hooks.hooks.clone();
         for hook in &hooks_snapshot {
             hook.rewrite_tokens(&mut tokens);

@@ -1,6 +1,7 @@
 use std::str::FromStr;
 
-use dashu::integer::IBig;
+use dashu::integer::{IBig, UBig};
+use dashu::rational::RBig;
 
 use super::diagnostic::{Diagnostic, Span};
 use super::spice::parse_spice_suffix;
@@ -9,6 +10,7 @@ use super::spice::parse_spice_suffix;
 pub enum TokenKind {
     Number(f64),
     BigInt(IBig),
+    Rational(RBig),
     Spice(f64, String),
     Semicolon,
     Str(String),
@@ -77,18 +79,32 @@ impl Token {
     }
 }
 
-fn try_consume_exponent(chars: &[char], i: &mut usize) -> f64 {
+fn try_consume_exponent(chars: &[char], i: &mut usize) -> Option<i32> {
     let len = chars.len();
-    if *i >= len { return 1.0; }
-    if chars[*i] != 'e' && chars[*i] != 'E' { return 1.0; }
+    if *i >= len { return None; }
+    if chars[*i] != 'e' && chars[*i] != 'E' { return None; }
     let mut j = *i + 1;
     if j < len && (chars[j] == '+' || chars[j] == '-') { j += 1; }
-    if j >= len || !chars[j].is_ascii_digit() { return 1.0; }
+    if j >= len || !chars[j].is_ascii_digit() { return None; }
     while j < len && chars[j].is_ascii_digit() { j += 1; }
     let exp: i32 = chars[*i + 1..j].iter().collect::<String>()
         .parse().unwrap_or(0);
     *i = j;
-    10f64.powi(exp)
+    Some(exp)
+}
+
+fn exact_literal(digits: &str, exp: i32) -> Option<TokenKind> {
+    let (int_part, frac_part) = digits.split_once('.').unwrap_or((digits, ""));
+    let mantissa = IBig::from_str(&format!("{}{}", int_part, frac_part)).ok()?;
+    let scale = exp - frac_part.len() as i32;
+    if scale >= 0 {
+        return Some(TokenKind::BigInt(mantissa * IBig::from(10).pow(scale as usize)));
+    }
+    let ratio = RBig::from_parts(mantissa, UBig::from(10u8).pow((-scale) as usize));
+    Some(match ratio.denominator() == &UBig::ONE {
+        true => TokenKind::BigInt(ratio.numerator().clone()),
+        false => TokenKind::Rational(ratio),
+    })
 }
 
 fn finalize_number(
@@ -97,13 +113,15 @@ fn finalize_number(
     chars: &[char],
     i: &mut usize,
     spice: bool,
+    exact: bool,
     num_start: usize,
     byte_offsets: &[usize],
 ) {
     let digits: String = chars[num_start..*i].iter().collect();
     let exp_follows = *i < chars.len() && (chars[*i] == 'e' || chars[*i] == 'E');
 
-    value *= try_consume_exponent(chars, i);
+    let exponent = try_consume_exponent(chars, i);
+    value *= 10f64.powi(exponent.unwrap_or(0));
     let len = chars.len();
 
     let run_start = *i;
@@ -134,6 +152,13 @@ fn finalize_number(
             return;
         }
     }
+    if exact && !spice {
+        if let Some(kind) = exact_literal(&digits, exponent.unwrap_or(0)) {
+            tokens.push(Token::new(kind, Span::new(byte_offsets[num_start], byte_offsets[*i])));
+            push_implicit_star(tokens, chars, *i, byte_offsets);
+            return;
+        }
+    }
     if !spice && !exp_follows && !digits.contains('.') && value.abs() >= 2f64.powi(53) {
         if let Ok(int_value) = IBig::from_str(&digits) {
             tokens.push(Token::new(
@@ -160,7 +185,7 @@ fn push_implicit_star(tokens: &mut Vec<Token>, chars: &[char], i: usize, byte_of
     }
 }
 
-pub fn tokenize(input: &str, spice: bool) -> Result<Vec<Token>, Diagnostic> {
+pub fn tokenize(input: &str, spice: bool, exact: bool) -> Result<Vec<Token>, Diagnostic> {
     let mut tokens = Vec::new();
     let chars: Vec<char> = input.chars().collect();
     let len = chars.len();
@@ -211,7 +236,7 @@ pub fn tokenize(input: &str, spice: bool) -> Result<Vec<Token>, Diagnostic> {
                         }
                         let s: String = chars[start..i].iter().collect();
                         let n: f64 = s.parse().map_err(|_| Diagnostic::spanned(format!("invalid number: {}", s), span(start, i)))?;
-                        finalize_number(&mut tokens, n, &chars, &mut i, spice, start, &byte_offsets);
+                        finalize_number(&mut tokens, n, &chars, &mut i, spice, exact, start, &byte_offsets);
                     } else {
                         tokens.push(Token::new(TokenKind::Minus, span(start, start + 1)));
                         i += 1;
@@ -327,7 +352,7 @@ pub fn tokenize(input: &str, spice: bool) -> Result<Vec<Token>, Diagnostic> {
                 }
                 let s: String = chars[start..i].iter().collect();
                 let n: f64 = s.parse().map_err(|_| Diagnostic::spanned(format!("invalid number: {}", s), span(start, i)))?;
-                finalize_number(&mut tokens, n, &chars, &mut i, spice, start, &byte_offsets);
+                finalize_number(&mut tokens, n, &chars, &mut i, spice, exact, start, &byte_offsets);
             }
             _ if c.is_alphabetic() || c == '_' => {
                 while i < len && (chars[i].is_alphanumeric() || chars[i] == '_') {

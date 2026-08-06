@@ -8,9 +8,10 @@ use crate::interp::*;
 
     #[test]
     fn f64_fast_path_unchanged() {
-        let mut i = tower_interp();
+        let mut i = Interpreter::new();
         assert_eq!(i.eval("2 + 3").unwrap().display(), "5");
         assert_eq!(i.eval("10 / 4").unwrap().display(), "2.5");
+        assert_eq!(i.eval("0.1 + 0.2 == 0.3").unwrap().display(), "false");
     }
 
     #[test]
@@ -154,10 +155,11 @@ use crate::interp::*;
     }
 
     #[test]
-    fn small_int_literal_stays_f64() {
+    fn small_int_literal_is_exact() {
         let mut i = tower_interp();
         assert_eq!(i.eval("2 + 3").unwrap().display(), "5");
-        assert_eq!(i.eval("(2 + 3) is float").unwrap().display(), "true");
+        assert_eq!(i.eval("(2 + 3) is int").unwrap().display(), "true");
+        assert_eq!(i.eval("(2 + 3) is float").unwrap().display(), "false");
     }
 
     #[test]
@@ -166,7 +168,7 @@ use crate::interp::*;
         assert_eq!(i.eval("big(5) is bigint").unwrap().display(), "true");
         assert_eq!(i.eval("big(5) is int").unwrap().display(), "true");
         assert_eq!(i.eval("big(5) is number").unwrap().display(), "true");
-        assert_eq!(i.eval("5 is bigint").unwrap().display(), "false");
+        assert_eq!(i.eval("5 is bigint").unwrap().display(), "true");
         assert_eq!(i.eval("rational(1, 2) is rational").unwrap().display(), "true");
         assert_eq!(i.eval("rational(1, 2) is number").unwrap().display(), "true");
         assert_eq!(i.eval("real(3.5) is real").unwrap().display(), "true");
@@ -217,6 +219,183 @@ use crate::interp::*;
         assert!(i.eval("complex(0, 1)").is_err());
         assert!(i.eval("rational(1, 2)").is_err());
         assert!(i.eval("3;4").is_err());
+    }
+
+    fn exact_100_factorial() -> String {
+        let mut acc = dashu::integer::IBig::from(1);
+        for k in 2..=100u32 {
+            acc *= dashu::integer::IBig::from(k);
+        }
+        acc.to_string()
+    }
+
+    const FACT: &str = "fn fact(k) {\n let acc = 1\n let i = 2\n while (i <= k) {\n acc = acc * i\n i = i + 1\n }\n return acc\n}\n";
+
+    #[test]
+    fn arithmetic_is_exact_past_f64() {
+        let mut i = tower_interp();
+        assert_eq!(i.exec("1/10 + 2/10 == 3/10").unwrap().unwrap().display(), "true");
+        assert_eq!(i.exec("0.1 + 0.2 == 0.3").unwrap().unwrap().display(), "true");
+        assert_eq!(i.exec("(1 / 3) * 3 == 1").unwrap().unwrap().display(), "true");
+        assert_eq!(
+            i.exec(&format!("{FACT}fact(100)")).unwrap().unwrap().display(),
+            exact_100_factorial()
+        );
+    }
+
+    #[test]
+    fn powers_promote_instead_of_overflowing() {
+        let mut i = tower_interp();
+        assert_eq!(i.exec("len(\"\" + 10 ^ 999)").unwrap().unwrap().display(), "1000");
+        assert_eq!(
+            i.exec("let a = 1\nlet k = 0\nwhile (k < 30) {\na = a * 10\nk = k + 1\n}\na")
+                .unwrap().unwrap().display(),
+            "1000000000000000000000000000000"
+        );
+    }
+
+    #[test]
+    fn exact_values_sit_on_the_lowest_rung() {
+        let mut i = tower_interp();
+        assert_eq!(i.eval("4 / 2 == 2").unwrap().display(), "true");
+        assert_eq!(i.eval("(4 / 2) is int").unwrap().display(), "true");
+        assert_eq!(i.eval("(4 / 2) is rational").unwrap().display(), "false");
+        assert_eq!(i.eval("big(2)").unwrap().display(), i.eval("2").unwrap().display());
+    }
+
+    #[test]
+    fn roots_stay_exact_only_when_they_are() {
+        let mut i = tower_interp();
+        assert_eq!(i.eval("sqrt(4) == 2").unwrap().display(), "true");
+        assert_eq!(i.eval("sqrt(4) is int").unwrap().display(), "true");
+        assert_eq!(i.eval("sqrt(4 / 9) == 2 / 3").unwrap().display(), "true");
+        assert_eq!(i.eval("sqrt(2) is real").unwrap().display(), "true");
+    }
+
+    #[test]
+    fn inexact_operands_contaminate() {
+        let mut i = tower_interp();
+        assert_eq!(i.eval("(1 / 3 + 0.5f) is real").unwrap().display(), "true");
+        assert_eq!(i.eval("(2 * sin(1)) is real").unwrap().display(), "true");
+        assert_eq!(i.eval("(sqrt(2) * sqrt(2)) is real").unwrap().display(), "true");
+        assert_eq!(i.eval("(1 / 3 + 0.5) is rational").unwrap().display(), "true");
+    }
+
+    #[test]
+    fn decimal_literals_read_as_exact_rationals() {
+        let mut i = tower_interp();
+        assert_eq!(i.eval("0.1 is rational").unwrap().display(), "true");
+        assert_eq!(i.eval("1.5e-3 == 3 / 2000").unwrap().display(), "true");
+        assert_eq!(i.eval("len(\"\" + 1e300)").unwrap().display(), "301");
+        assert_eq!(i.eval("9007199254740993").unwrap().display(), "9007199254740993");
+        assert_eq!(i.eval("0.1f is float").unwrap().display(), "true");
+    }
+
+    #[test]
+    fn strings_and_arrays_keep_their_own_plus() {
+        let mut i = tower_interp();
+        assert_eq!(i.eval("\"row \" + 5").unwrap().display(), "row 5");
+        assert_eq!(i.eval("5 + \" items\"").unwrap().display(), "5 items");
+        assert_eq!(i.eval("[1, 2] + 3").unwrap().display(), "[1, 2, 3]");
+    }
+
+    #[test]
+    fn loops_and_indexing_read_the_same_on_both_paths() {
+        let body = "let s = 0\nfor i in 0..5 { s = s + i }\nlet a = [10, 20, 30]\n\"\" + s + a[1] + a[-1] + (17 % 5) + sort([3,1,2])";
+        let mut plain = Interpreter::new();
+        let mut exact = Interpreter::new();
+        assert_eq!(
+            plain.exec(body).unwrap().unwrap().display(),
+            exact.exec(&format!("use dashu\n{body}")).unwrap().unwrap().display()
+        );
+    }
+
+    #[test]
+    fn loop_counters_are_exact_under_the_directive() {
+        let mut i = tower_interp();
+        assert_eq!(
+            i.exec("let out = true\nfor k in 0..3 { out = out and (k is int) }\nout")
+                .unwrap().unwrap().display(),
+            "true"
+        );
+    }
+
+    #[test]
+    fn slash_annotation_asks_for_fractional_form() {
+        let mut i = tower_interp();
+        assert_eq!(i.exec("let x: / = 0.75\nx").unwrap().unwrap().display(), "3/4");
+        assert_eq!(i.exec("let x: / = 1 / 3\nx").unwrap().unwrap().display(), "1/3");
+        assert_eq!(i.exec("let x: / = 0.5f\nx").unwrap().unwrap().display(), "1/2");
+        assert_eq!(i.exec("let x: / = 2\nx").unwrap().unwrap().display(), "2");
+        assert_eq!(i.exec("let x: / = 0.75\nx is rational").unwrap().unwrap().display(), "true");
+    }
+
+    #[test]
+    fn negative_slash_annotation_inverts_into_fractional_form() {
+        let mut i = tower_interp();
+        assert_eq!(i.exec("let x: -/ = 3\nx").unwrap().unwrap().display(), "1/3");
+        assert_eq!(i.exec("let x: -/ = 3 / 4\nx").unwrap().unwrap().display(), "4/3");
+        assert_eq!(i.exec("let x: -/ = 0.25\nx").unwrap().unwrap().display(), "4");
+        assert_eq!(
+            i.exec("let r: -/ = 1 / 220 + 1 / 470\nr").unwrap().unwrap().display(),
+            "10340/69"
+        );
+        assert!(i.exec("let x: -/ = 0\nx").is_err());
+    }
+
+    #[test]
+    fn slash_annotations_spell_out_as_words_too() {
+        let mut i = tower_interp();
+        for word in ["fraction", "frac", "ratio", "rational"] {
+            assert_eq!(
+                i.exec(&format!("let x: {word} = 0.75\nx")).unwrap().unwrap().display(),
+                "3/4",
+                "spelling {word}"
+            );
+        }
+        for word in ["recip", "reciprocal", "inverse"] {
+            assert_eq!(
+                i.exec(&format!("let x: {word} = 4\nx")).unwrap().unwrap().display(),
+                "1/4",
+                "spelling {word}"
+            );
+        }
+    }
+
+    #[test]
+    fn slash_annotations_work_on_params_and_returns() {
+        let mut i = tower_interp();
+        assert_eq!(
+            i.exec("fn half(n: /) { return n / 2 }\nhalf(1)").unwrap().unwrap().display(),
+            "1/2"
+        );
+        assert_eq!(
+            i.exec("fn inv(n) -> -/ { return n }\ninv(8)").unwrap().unwrap().display(),
+            "1/8"
+        );
+    }
+
+    #[test]
+    fn a_fraction_with_no_exact_form_is_refused() {
+        let mut i = tower_interp();
+        assert!(i.exec("let x: / = sin(1)\nx").is_err());
+    }
+
+    #[test]
+    fn division_by_zero_errors_rather_than_yielding_infinity() {
+        let mut i = tower_interp();
+        assert!(i.eval("1 / 0").is_err());
+        assert!(i.eval("1 / (2 - 2)").is_err());
+    }
+
+    #[test]
+    fn without_the_directive_nothing_moved() {
+        let mut i = Interpreter::new();
+        assert_eq!(i.eval("0.1 + 0.2 == 0.3").unwrap().display(), "false");
+        assert_eq!(i.eval("10 / 4").unwrap().display(), "2.5");
+        assert_eq!(i.eval("3 ^ 40").unwrap().display(), "12157665459056928768");
+        assert_eq!(i.eval("0.1 is float").unwrap().display(), "true");
+        assert!(i.eval("9007199254740993").is_err());
     }
 
     #[test]

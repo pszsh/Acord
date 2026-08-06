@@ -1,5 +1,6 @@
 use std::str::FromStr;
 
+use dashu::base::SquareRootRem;
 use dashu::float::round::mode::HalfAway;
 use dashu::float::DBig;
 use dashu::integer::{IBig, UBig};
@@ -104,18 +105,38 @@ pub(crate) fn is_tower(v: &Value) -> bool {
     matches!(v, Value::Big(_))
 }
 
+pub(crate) fn is_numeric(v: &Value) -> bool {
+    matches!(v, Value::Number(_) | Value::Big(_))
+}
+
 pub(crate) fn value_to_num(v: &Value) -> Num {
     match v {
         Value::Number(n) => {
             if n.fract() == 0.0 && n.is_finite() {
                 Num::Int(IBig::try_from(*n).unwrap_or(IBig::ZERO))
             } else {
-                Num::Ratio(RBig::simplest_from_f64(*n).unwrap_or(RBig::ZERO))
+                Num::Real(f64_to_dbig(*n).unwrap_or(DBig::ZERO))
             }
         }
         Value::Big(n) => n.clone(),
         _ => Num::Int(IBig::ZERO),
     }
+}
+
+pub(crate) fn normalize(n: Num) -> Num {
+    match n {
+        Num::Ratio(r) if r.denominator() == &UBig::ONE => Num::Int(r.numerator().clone()),
+        other => other,
+    }
+}
+
+fn exact_usqrt(u: &UBig) -> Option<UBig> {
+    let (root, rem) = u.sqrt_rem();
+    (rem == UBig::ZERO).then_some(root)
+}
+
+fn exact_isqrt(i: &IBig) -> Option<IBig> {
+    exact_usqrt(&UBig::try_from(i.clone()).ok()?).map(IBig::from)
 }
 
 fn rank(n: &Num) -> u8 {
@@ -260,7 +281,18 @@ fn part_eq(a: &Value, b: &Value) -> bool {
     crate::interp::value::values_equal(a, b)
 }
 
+fn reject_non_finite(v: &Value) -> Result<(), String> {
+    match v {
+        Value::Number(n) if !n.is_finite() => {
+            Err(format!("{} has no exact value and cannot enter the number tower", n))
+        }
+        _ => Ok(()),
+    }
+}
+
 pub(crate) fn eval_binop_tower(op: Op, l: &Value, r: &Value) -> Result<Value, String> {
+    reject_non_finite(l)?;
+    reject_non_finite(r)?;
     if is_complex(l) || is_complex(r) {
         return complex_binop(op, l, r);
     }
@@ -296,54 +328,62 @@ pub(crate) fn eval_binop_tower(op: Op, l: &Value, r: &Value) -> Result<Value, St
 }
 
 fn num_add(x: Num, y: Num) -> Num {
-    match (x, y) {
+    normalize(match (x, y) {
         (Num::Int(a), Num::Int(b)) => Num::Int(a + b),
         (Num::Ratio(a), Num::Ratio(b)) => Num::Ratio(a + b),
         (Num::Real(a), Num::Real(b)) => Num::Real(a + b),
         _ => unreachable!("promote_pair keeps variants equal"),
-    }
+    })
 }
 
 fn num_sub(x: Num, y: Num) -> Num {
-    match (x, y) {
+    normalize(match (x, y) {
         (Num::Int(a), Num::Int(b)) => Num::Int(a - b),
         (Num::Ratio(a), Num::Ratio(b)) => Num::Ratio(a - b),
         (Num::Real(a), Num::Real(b)) => Num::Real(a - b),
         _ => unreachable!("promote_pair keeps variants equal"),
-    }
+    })
 }
 
 fn num_mul(x: Num, y: Num) -> Num {
-    match (x, y) {
+    normalize(match (x, y) {
         (Num::Int(a), Num::Int(b)) => Num::Int(a * b),
         (Num::Ratio(a), Num::Ratio(b)) => Num::Ratio(a * b),
         (Num::Real(a), Num::Real(b)) => Num::Real(a * b),
         _ => unreachable!("promote_pair keeps variants equal"),
-    }
+    })
 }
 
 fn num_div(x: Num, y: Num) -> Result<Num, String> {
     if y.is_zero() {
         return Err("division by zero".into());
     }
-    Ok(match (x, y) {
+    Ok(normalize(match (x, y) {
         (Num::Int(a), Num::Int(b)) => Num::Ratio(RBig::from(a) / RBig::from(b)),
         (Num::Ratio(a), Num::Ratio(b)) => Num::Ratio(a / b),
         (Num::Real(a), Num::Real(b)) => {
             Num::Real(a.with_precision(PREC).value() / b.with_precision(PREC).value())
         }
         _ => unreachable!("promote_pair keeps variants equal"),
-    })
+    }))
 }
 
 fn num_mod(x: Num, y: Num) -> Result<Num, String> {
     if y.is_zero() {
         return Err("modulo by zero".into());
     }
-    match (x, y) {
-        (Num::Int(a), Num::Int(b)) => Ok(Num::Int(a % b)),
-        _ => Err("modulo is only defined for integers".into()),
-    }
+    Ok(normalize(match (x, y) {
+        (Num::Int(a), Num::Int(b)) => Num::Int(a % b),
+        (Num::Ratio(a), Num::Ratio(b)) => {
+            let whole = RBig::from((&a / &b).trunc());
+            Num::Ratio(a - b * whole)
+        }
+        (Num::Real(a), Num::Real(b)) => {
+            let whole = (a.clone() / b.clone()).trunc();
+            Num::Real(a - b * whole)
+        }
+        _ => unreachable!("promote_pair keeps variants equal"),
+    }))
 }
 
 pub(crate) fn compare_values(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
@@ -429,7 +469,7 @@ fn integer_pow(base: Num, e: i32) -> Result<Num, String> {
         let (x, y) = promote_pair(Num::Int(IBig::ONE), result);
         num_div(x, y)
     } else {
-        Ok(result)
+        Ok(normalize(result))
     }
 }
 
@@ -488,6 +528,14 @@ pub(crate) fn num_sqrt(n: &Num) -> Num {
     match n {
         Num::Complex(re, im) => complex_transcend(re, im, |c| c.sqrt()),
         real if num_is_negative(real) => cbig_to_num(&Cplx::from(num_to_dbig(real)).sqrt()),
+        Num::Int(i) => match exact_isqrt(i) {
+            Some(root) => Num::Int(root),
+            None => Num::Real(at_prec(DBig::from(i.clone())).sqrt()),
+        },
+        Num::Ratio(r) => match (exact_isqrt(r.numerator()), exact_usqrt(r.denominator())) {
+            (Some(num), Some(den)) => normalize(Num::Ratio(RBig::from_parts(num, den))),
+            _ => Num::Real(ratio_to_real(r).sqrt()),
+        },
         real => Num::Real(num_to_dbig(real).sqrt()),
     }
 }

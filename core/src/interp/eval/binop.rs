@@ -66,7 +66,11 @@ impl Interpreter {
             }
         };
 
-        if crate::interp::value_tower::is_tower(&l) || crate::interp::value_tower::is_tower(&r) {
+        let tower_op = (crate::interp::value_tower::is_tower(&l)
+            || crate::interp::value_tower::is_tower(&r))
+            && crate::interp::value_tower::is_numeric(&l)
+            && crate::interp::value_tower::is_numeric(&r);
+        if tower_op {
             let out = crate::interp::value_tower::eval_binop_tower(*op, &l, &r)?;
             if let (Some(u), Value::Big(_)) = (&unit_after, &out) {
                 if !u.is_empty() {

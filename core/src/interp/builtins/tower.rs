@@ -52,7 +52,9 @@ fn as_dbig(v: Value, who: &str) -> Result<DBig, String> {
             .map(crate::interp::value_tower::at_prec)
             .map_err(|_| format!("{}(): '{}' is not a number", who, s)),
         Value::Big(Num::Int(i)) => Ok(crate::interp::value_tower::at_prec(DBig::from(i))),
-        Value::Big(Num::Real(f)) => Ok(f),
+        Value::Big(Num::Ratio(_)) | Value::Big(Num::Real(_)) => {
+            crate::interp::value_tower::value_to_dbig(&v)
+        }
         other => Err(format!("{}() expects a real number, got {}", who, type_name(&other))),
     }
 }
