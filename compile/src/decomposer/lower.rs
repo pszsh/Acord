@@ -13,15 +13,16 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_jit::JITModule;
 use cranelift_module::{FuncId, Linkage, Module};
 
+use super::integral::{Integrality, EXACT_INT_LIMIT};
 use super::resolve::{Kind, LayoutRegistry};
 
 pub const F64: types::Type = types::F64;
 
 pub const LIBM: &[&str] = &[
     "sin", "cos", "tan", "asin", "acos", "atan", "cbrt", "log", "log10", "round", "atan2", "hypot",
-    "pow",
+    "pow", "fmod",
 ];
-const TWO_ARG_LIBM: &[&str] = &["atan2", "hypot", "pow"];
+const TWO_ARG_LIBM: &[&str] = &["atan2", "hypot", "pow", "fmod"];
 
 fn cl_type(k: Kind) -> types::Type {
     match k {
@@ -89,9 +90,12 @@ pub struct LowerCtx<'a> {
     pub crate_ids: &'a HashMap<String, FuncId>,
     pub fn_ret: &'a HashMap<String, Kind>,
     pub layouts: &'a RefCell<LayoutRegistry>,
+    pub integral: &'a Integrality,
+    pub disasm: Option<&'a RefCell<Vec<(String, String)>>>,
 }
 
 pub struct FnPlan<'a> {
+    pub name: &'a str,
     pub var_kinds: &'a HashMap<String, Kind>,
     pub ret_kind: Kind,
     pub params: &'a [String],
@@ -109,10 +113,18 @@ pub fn lower_function(
     let mut fctx = module.make_context();
     fctx.func.signature = sig;
     fctx.func.name = UserFuncName::user(0, id.as_u32());
+    if ctx.disasm.is_some() {
+        fctx.set_disasm(true);
+    }
 
     match lower_body(module, ctx, plan, &mut fctx, lits) {
         Ok(()) => {
             module.define_function(id, &mut fctx).map_err(|e| e.to_string())?;
+            if let (Some(sink), Some(code)) = (ctx.disasm, fctx.compiled_code()) {
+                if let Some(text) = &code.vcode {
+                    sink.borrow_mut().push((plan.name.to_string(), text.clone()));
+                }
+            }
             module.clear_context(&mut fctx);
             Ok(())
         }
@@ -188,6 +200,9 @@ fn lower_body(
     let mut lower = Lower {
         fb,
         vars: HashMap::new(),
+        integral: ctx.integral,
+        fn_name: plan.name,
+        fn_params: plan.params,
         var_kinds: plan.var_kinds,
         fn_ret: ctx.fn_ret,
         layouts: ctx.layouts,
@@ -211,6 +226,9 @@ fn lower_body(
 struct Lower<'a, 'b> {
     fb: FunctionBuilder<'a>,
     vars: HashMap<String, Variable>,
+    integral: &'b Integrality,
+    fn_name: &'b str,
+    fn_params: &'b [String],
     var_kinds: &'b HashMap<String, Kind>,
     fn_ret: &'b HashMap<String, Kind>,
     layouts: &'b RefCell<LayoutRegistry>,
@@ -224,6 +242,17 @@ struct Lower<'a, 'b> {
     retval: Variable,
     terminated: bool,
     lits: &'b mut Vec<Box<str>>,
+}
+
+fn recip_pow2(d: f64) -> Option<f64> {
+    if !d.is_finite() || d == 0.0 {
+        return None;
+    }
+    if d.to_bits() & 0x000F_FFFF_FFFF_FFFF != 0 {
+        return None;
+    }
+    let r = 1.0 / d;
+    r.is_normal().then_some(r)
 }
 
 fn float_cc(op: &Op) -> Option<FloatCC> {
@@ -528,7 +557,58 @@ impl Lower<'_, '_> {
         Ok(())
     }
 
+    fn fold_pow(&mut self, base: Value, exp: &Expr) -> Option<Value> {
+        let Expr::Num(e) = exp else { return None };
+        match *e {
+            e if e == 0.0 => Some(self.f64c(1.0)),
+            1.0 => Some(base),
+            2.0 => Some(self.fb.ins().fmul(base, base)),
+            -1.0 => {
+                let one = self.f64c(1.0);
+                Some(self.fb.ins().fdiv(one, base))
+            }
+            _ => None,
+        }
+    }
+
+    fn divides_evenly(&mut self, e: &Expr) -> Result<Option<Value>, String> {
+        let Expr::BinOp(op @ (Op::Eq | Op::Neq), lhs, rhs) = e else { return Ok(None) };
+        if !matches!(**rhs, Expr::Num(z) if z == 0.0) {
+            return Ok(None);
+        }
+        let Expr::BinOp(Op::Mod, num, den) = &**lhs else { return Ok(None) };
+        let pow2 = match **den {
+            Expr::Num(d) => recip_pow2(d),
+            _ => None,
+        };
+        let seam_checked = self.statically_integral(Some(num))
+            && self.statically_integral(Some(den))
+            && self.integral.param_is_bounded(self.fn_name, self.fn_params, num);
+        if pow2.is_none() && !seam_checked {
+            return Ok(None);
+        }
+        let x = self.lower_num(num)?;
+        let q = match pow2 {
+            Some(recip) => {
+                let rc = self.f64c(recip);
+                self.fb.ins().fmul(x, rc)
+            }
+            None => {
+                let d = self.lower_num(den)?;
+                self.fb.ins().fdiv(x, d)
+            }
+        };
+        let qt = self.fb.ins().trunc(q);
+        let frac = self.fb.ins().fsub(q, qt);
+        let zero = self.f64c(0.0);
+        let cc = if matches!(op, Op::Eq) { FloatCC::Equal } else { FloatCC::NotEqual };
+        Ok(Some(self.fb.ins().fcmp(cc, frac, zero)))
+    }
+
     fn lower_cond(&mut self, e: &Expr) -> Result<Value, String> {
+        if let Some(v) = self.divides_evenly(e)? {
+            return Ok(v);
+        }
         if let Expr::BinOp(op, a, b) = e {
             if float_cc(op).is_some() {
                 let (la, ka) = self.lower_expr(a)?;
@@ -705,13 +785,16 @@ impl Lower<'_, '_> {
             Op::Add => (self.fb.ins().fadd(la, lb), Kind::Num),
             Op::Sub => (self.fb.ins().fsub(la, lb), Kind::Num),
             Op::Mul => (self.fb.ins().fmul(la, lb), Kind::Num),
-            Op::Div => (self.fb.ins().fdiv(la, lb), Kind::Num),
-            Op::Mod => (self.trunc_rem(la, lb), Kind::Num),
-            Op::Pow => {
-                let pow = *self.libm_refs.get("pow").ok_or("pow unavailable")?;
-                let call = self.fb.ins().call(pow, &[la, lb]);
-                (self.fb.inst_results(call)[0], Kind::Num)
-            }
+            Op::Div => (self.div(la, lb, Some(b)), Kind::Num),
+            Op::Mod => (self.trunc_rem(la, lb, Some(a), Some(b)), Kind::Num),
+            Op::Pow => match self.fold_pow(la, b) {
+                Some(v) => (v, Kind::Num),
+                None => {
+                    let pow = *self.libm_refs.get("pow").ok_or("pow unavailable")?;
+                    let call = self.fb.ins().call(pow, &[la, lb]);
+                    (self.fb.inst_results(call)[0], Kind::Num)
+                }
+            },
             _ if float_cc(&op).is_some() => {
                 let c = self.fb.ins().fcmp(float_cc(&op).unwrap(), la, lb);
                 (self.from_cond(c), Kind::Bool)
@@ -741,11 +824,91 @@ impl Lower<'_, '_> {
         }
     }
 
-    fn trunc_rem(&mut self, a: Value, b: Value) -> Value {
-        let q = self.fb.ins().fdiv(a, b);
+    fn div(&mut self, a: Value, b: Value, divisor: Option<&Expr>) -> Value {
+        if let Some(Expr::Num(d)) = divisor {
+            if let Some(r) = recip_pow2(*d) {
+                let rc = self.f64c(r);
+                return self.fb.ins().fmul(a, rc);
+            }
+        }
+        self.fb.ins().fdiv(a, b)
+    }
+
+    fn inline_rem(&mut self, a: Value, b: Value, divisor: Option<&Expr>) -> Value {
+        let q = self.div(a, b, divisor);
         let qt = self.fb.ins().trunc(q);
         let prod = self.fb.ins().fmul(qt, b);
-        self.fb.ins().fsub(a, prod)
+        let r = self.fb.ins().fsub(a, prod);
+        self.fb.ins().fcopysign(r, a)
+    }
+
+    fn call_fmod(&mut self, a: Value, b: Value) -> Value {
+        let fmod = self.libm_refs.get("fmod").copied().expect("fmod unavailable");
+        let call = self.fb.ins().call(fmod, &[a, b]);
+        self.fb.inst_results(call)[0]
+    }
+
+    fn statically_integral(&self, e: Option<&Expr>) -> bool {
+        match e {
+            Some(e) => self.integral.expr_is_integral(e, self.fn_name, self.fn_params),
+            None => false,
+        }
+    }
+
+    fn trunc_rem(
+        &mut self,
+        a: Value,
+        b: Value,
+        numerator: Option<&Expr>,
+        divisor: Option<&Expr>,
+    ) -> Value {
+        if matches!(divisor, Some(Expr::Num(d)) if recip_pow2(*d).is_some()) {
+            return self.inline_rem(a, b, divisor);
+        }
+
+        let known_ints =
+            self.statically_integral(numerator) && self.statically_integral(divisor);
+        let seam_checked = known_ints
+            && numerator
+                .map(|n| self.integral.param_is_bounded(self.fn_name, self.fn_params, n))
+                .unwrap_or(false);
+        if seam_checked {
+            return self.inline_rem(a, b, divisor);
+        }
+
+        let abs_a = self.fb.ins().fabs(a);
+        let lim = self.f64c(EXACT_INT_LIMIT);
+        let small = self.fb.ins().fcmp(FloatCC::LessThan, abs_a, lim);
+        let exact = if known_ints {
+            small
+        } else {
+            let ta = self.fb.ins().trunc(a);
+            let a_int = self.fb.ins().fcmp(FloatCC::Equal, a, ta);
+            let tb = self.fb.ins().trunc(b);
+            let b_int = self.fb.ins().fcmp(FloatCC::Equal, b, tb);
+            let ints = self.fb.ins().band(a_int, b_int);
+            self.fb.ins().band(ints, small)
+        };
+
+        let fast_b = self.fb.create_block();
+        let slow_b = self.fb.create_block();
+        let merge_b = self.fb.create_block();
+        self.fb.append_block_param(merge_b, F64);
+        self.fb.ins().brif(exact, fast_b, &[], slow_b, &[]);
+
+        self.fb.switch_to_block(fast_b);
+        self.fb.seal_block(fast_b);
+        let fast = self.inline_rem(a, b, divisor);
+        self.fb.ins().jump(merge_b, &[fast.into()]);
+
+        self.fb.switch_to_block(slow_b);
+        self.fb.seal_block(slow_b);
+        let slow = self.call_fmod(a, b);
+        self.fb.ins().jump(merge_b, &[slow.into()]);
+
+        self.fb.switch_to_block(merge_b);
+        self.fb.seal_block(merge_b);
+        self.fb.block_params(merge_b)[0]
     }
 
     fn lower_call(&mut self, name: &str, args: &[Expr]) -> Result<(Value, Kind), String> {
@@ -893,7 +1056,7 @@ impl Lower<'_, '_> {
                     2 => self.lower_num(&args[1])?,
                     n => return Err(format!("fmod() with {n} args declines")),
                 };
-                Ok(self.trunc_rem(a, b))
+                Ok(self.trunc_rem(a, b, args.first(), args.get(1)))
             }
             _ => Err(format!("native builtin {name} unhandled")),
         }
@@ -925,11 +1088,16 @@ impl Lower<'_, '_> {
             }
             "pow" => {
                 let a = self.lower_num(&args[0])?;
-                let b = match args.len() {
-                    1 => self.f64c(2.0),
-                    2 => self.lower_num(&args[1])?,
+                let squared = Expr::Num(2.0);
+                let exp = match args.len() {
+                    1 => &squared,
+                    2 => &args[1],
                     n => return Err(format!("pow() with {n} args declines")),
                 };
+                if let Some(v) = self.fold_pow(a, exp) {
+                    return Ok(v);
+                }
+                let b = self.lower_num(exp)?;
                 self.call_libm("pow", &[a, b])
             }
             "log" => {
@@ -937,9 +1105,14 @@ impl Lower<'_, '_> {
                 match args.len() {
                     1 => self.call_libm("log10", &[a]),
                     2 => {
-                        let b = self.lower_num(&args[1])?;
                         let num = self.call_libm("log", &[a])?;
-                        let den = self.call_libm("log", &[b])?;
+                        let den = match args[1] {
+                            Expr::Num(b) => self.f64c(b.ln()),
+                            _ => {
+                                let lb = self.lower_num(&args[1])?;
+                                self.call_libm("log", &[lb])?
+                            }
+                        };
                         Ok(self.fb.ins().fdiv(num, den))
                     }
                     n => Err(format!("log() with {n} args declines")),
@@ -1027,5 +1200,47 @@ impl Lower<'_, '_> {
             }
             _ => self.fb.ins().stack_load(F64, outslot, ABI_OFF_NUM),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::recip_pow2;
+
+    #[test]
+    fn div_by_power_of_two_is_bit_identical() {
+        for d in [2.0, 4.0, 8.0, 1024.0, 0.5, 0.25, -2.0, -16.0, 1.0] {
+            let r = recip_pow2(d).expect("power of two");
+            for x in [
+                0.0,
+                -0.0,
+                1.0,
+                -1.0,
+                3.0,
+                1e300,
+                -1e300,
+                5e-324,
+                f64::MIN_POSITIVE,
+                f64::MAX,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+            ] {
+                assert_eq!((x / d).to_bits(), (x * r).to_bits(), "x={x} d={d}");
+            }
+            assert!((f64::NAN / d).is_nan() && (f64::NAN * r).is_nan());
+        }
+    }
+
+    #[test]
+    fn non_powers_of_two_are_left_alone() {
+        for d in [3.0, 10.0, 7.0, 0.1, 0.0, -0.0, f64::INFINITY, f64::NAN, 8.98846567431158e307] {
+            assert!(recip_pow2(d).is_none(), "d={d} must not reduce");
+        }
+    }
+
+    #[test]
+    fn subnormal_divisors_are_left_alone() {
+        assert!(recip_pow2(5e-324).is_none());
+        assert!(recip_pow2(f64::MIN_POSITIVE / 2.0).is_none());
     }
 }

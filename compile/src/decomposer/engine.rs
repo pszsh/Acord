@@ -11,6 +11,7 @@ use cranelift_codegen::settings::{self, Configurable};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{default_libcall_names, FuncId, Linkage, Module};
 
+use super::integral::Integrality;
 use super::lower::{declare_libm, declare_runtime, lower_function, signature_for, FnPlan, LowerCtx};
 use super::resolve::{self, Kind, LayoutRegistry};
 
@@ -42,6 +43,7 @@ pub struct Decomposer {
     slots: RefCell<HashMap<(String, Vec<Kind>), (*const u8, Kind)>>,
     failed: RefCell<HashSet<(String, Vec<Kind>)>>,
     layouts: RefCell<LayoutRegistry>,
+    integral: Integrality,
     compiled: HashMap<String, u64>,
     current: RefCell<HashMap<String, u64>>,
 }
@@ -59,10 +61,29 @@ impl Decomposer {
         std::rc::Rc::new(super::foreign_hook::ForeignHook::new(shim.lib.clone()))
     }
 
+    pub fn disassemble(source: &str) -> Result<String, String> {
+        let sink: RefCell<Vec<(String, String)>> = RefCell::new(Vec::new());
+        Self::compile_source(source, &[], None, Some(&sink))?;
+        let mut out = String::new();
+        for (name, text) in sink.borrow().iter() {
+            out.push_str(&format!("== {name} ==\n{text}\n"));
+        }
+        Ok(out)
+    }
+
     pub fn build_with_crate(
         source: &str,
         crate_symbols: &[(String, *const u8)],
         lib: Option<std::rc::Rc<libloading::Library>>,
+    ) -> Result<Self, String> {
+        Self::compile_source(source, crate_symbols, lib, None)
+    }
+
+    fn compile_source(
+        source: &str,
+        crate_symbols: &[(String, *const u8)],
+        lib: Option<std::rc::Rc<libloading::Library>>,
+        disasm: Option<&RefCell<Vec<(String, String)>>>,
     ) -> Result<Self, String> {
         let stmts = parse_program(source).map_err(|e| e.to_string())?;
         let fps = definition_fingerprints(&stmts);
@@ -82,6 +103,7 @@ impl Decomposer {
             slots: RefCell::new(HashMap::new()),
             failed: RefCell::new(HashSet::new()),
             layouts: RefCell::new(LayoutRegistry::default()),
+            integral: Integrality::default(),
             compiled: HashMap::new(),
             current: RefCell::new(fps.clone()),
         };
@@ -128,6 +150,12 @@ impl Decomposer {
         let crate_kinds = query_crate_kinds(&crate_calls, &jit._lib);
         let fn_ret = resolve_fixpoint(&candidates, &crate_kinds, &jit.layouts);
 
+        let integral_view: Vec<(&str, &[String], &[Stmt])> = candidates
+            .iter()
+            .map(|c| (c.name.as_str(), c.params.as_slice(), c.body.as_slice()))
+            .collect();
+        jit.integral = Integrality::analyze(&integral_view);
+
         {
             let mut module = jit.module.borrow_mut();
             jit.libm = declare_libm(&mut module)?;
@@ -165,6 +193,8 @@ impl Decomposer {
                 crate_ids: &jit.crate_ids,
                 fn_ret: &fn_ret,
                 layouts: &jit.layouts,
+                integral: &jit.integral,
+                disasm,
             };
             let mut succeeded: HashSet<String> = HashSet::new();
             {
@@ -179,6 +209,7 @@ impl Decomposer {
                         continue;
                     }
                     let plan = FnPlan {
+                        name: &c.name,
                         var_kinds: &resolved.var_kinds,
                         ret_kind: rk,
                         params: &c.params,
@@ -259,8 +290,11 @@ impl Decomposer {
             crate_ids: &self.crate_ids,
             fn_ret: &self.fn_ret,
             layouts: &self.layouts,
+            integral: &self.integral,
+            disasm: None,
         };
         let plan = FnPlan {
+            name,
             var_kinds: &resolved.var_kinds,
             ret_kind: resolved.ret_kind,
             params: &cand.params,
@@ -444,6 +478,22 @@ impl LoadedShim {
     }
 }
 
+fn is_bounded_integer(v: &Value) -> bool {
+    match v {
+        Value::Number(n) => n.abs() < super::integral::EXACT_INT_LIMIT && is_exact_integer(v),
+        Value::Bool(_) => true,
+        _ => false,
+    }
+}
+
+fn is_exact_integer(v: &Value) -> bool {
+    match v {
+        Value::Number(n) => n.is_finite() && *n == n.trunc(),
+        Value::Bool(_) => true,
+        _ => false,
+    }
+}
+
 fn make_module(crate_symbols: &[(String, *const u8)]) -> Result<JITModule, String> {
     let mut flags = settings::builder();
     flags.set("use_colocated_libcalls", "false").map_err(|e| e.to_string())?;
@@ -537,6 +587,16 @@ impl CompiledDispatch for Decomposer {
         let baked = self.compiled.get(name)?;
         if self.current.borrow().get(name) != Some(baked) {
             return None;
+        }
+        for (needs_int, v) in self.integral.integral_params(name).iter().zip(args) {
+            if *needs_int && !is_exact_integer(v) {
+                return None;
+            }
+        }
+        for (needs_bound, v) in self.integral.bounded_params(name).iter().zip(args) {
+            if *needs_bound && !is_bounded_integer(v) {
+                return None;
+            }
         }
         let mut arg_kinds = [Kind::Num; MAX_ARITY];
         for (slot, v) in arg_kinds.iter_mut().zip(args) {
@@ -851,6 +911,89 @@ mod tests {
         b.set_compiled_dispatch(jit);
         let jitted = b.eval(call).unwrap().display();
         assert_eq!(interp, jitted, "src={src:?} call={call:?} interp={interp} jit={jitted}");
+    }
+
+    #[test]
+    fn squaring_matches_the_interpreter() {
+        for call in ["s(3)", "s(-7)", "s(0)", "s(0.1)", "s(1e150)", "s(1e-200)", "s(-0.0)"] {
+            jit_matches_interp("fn s(x) {\n    return x ^ 2\n}", call);
+        }
+        jit_matches_interp("fn c(x) {\n    return x ^ 3\n}", "c(7)");
+        jit_matches_interp("fn r(x) {\n    return x ^ 0.5\n}", "r(2)");
+    }
+
+    #[test]
+    fn folded_exponents_match_the_interpreter() {
+        for src in [
+            "fn f(x) {\n    return x ^ 1\n}",
+            "fn f(x) {\n    return x ^ 0\n}",
+            "fn f(x) {\n    return x ^ -1\n}",
+            "fn f(x) {\n    return pow(x)\n}",
+            "fn f(x) {\n    return pow(x, 2)\n}",
+            "fn f(x) {\n    return pow(x, 1)\n}",
+        ] {
+            for call in ["f(3)", "f(-7)", "f(0.25)", "f(1e150)", "f(-0.5)"] {
+                jit_matches_interp(src, call);
+            }
+        }
+    }
+
+    #[test]
+    fn log_with_a_constant_base_matches_the_interpreter() {
+        for base in ["2", "10", "2.5"] {
+            let src = format!("fn f(x) {{\n    return log(x, {base})\n}}");
+            for call in ["f(8)", "f(1000)", "f(0.5)", "f(1)"] {
+                jit_matches_interp(&src, call);
+            }
+        }
+        jit_matches_interp("fn f(x, b) {\n    return log(x, b)\n}", "f(8, 2)");
+    }
+
+    #[test]
+    fn an_oversized_argument_declines_to_the_interpreter() {
+        let src = "fn m(n) {\n    let d = 3\n    return n % d\n}";
+        jit_matches_interp(src, "m(100)");
+        jit_matches_interp(src, "m(1e17)");
+        jit_matches_interp(src, "m(1e16 + 1)");
+        jit_matches_interp("fn p(n) {\n    let d = 3\n    return n % d == 0\n}", "p(1e17)");
+    }
+
+    #[test]
+    fn a_fractional_argument_declines_to_the_interpreter() {
+        let src = "fn m(n) {\n    let d = 3\n    return n % d\n}";
+        jit_matches_interp(src, "m(7.5)");
+        jit_matches_interp("fn p(n) {\n    let d = 3\n    return n % d == 0\n}", "p(7.5)");
+    }
+
+    #[test]
+    fn modulo_of_large_values_matches_interpreter() {
+        jit_matches_interp("fn m(a) {\n    return a % 3\n}", "m(1e17)");
+        jit_matches_interp("fn m(a) {\n    return a % 7\n}", "m(1e16)");
+        jit_matches_interp("fn m(a) {\n    return a % 3\n}", "m(1e15)");
+    }
+
+    #[test]
+    fn division_by_a_power_of_two_matches_interpreter() {
+        jit_matches_interp("fn h(x) {\n    return x / 2\n}", "h(7)");
+        jit_matches_interp("fn q(x) {\n    return x / 4\n}", "q(-9)");
+        jit_matches_interp("fn e(x) {\n    return x / 0.25\n}", "e(3)");
+        jit_matches_interp("fn n(x) {\n    return x / -2\n}", "n(5)");
+        jit_matches_interp("fn t(x) {\n    return x / 3\n}", "t(7)");
+    }
+
+    #[test]
+    fn modulo_by_a_power_of_two_matches_interpreter() {
+        jit_matches_interp("fn p(x) {\n    return x % 2\n}", "p(7)");
+        jit_matches_interp("fn p(x) {\n    return x % 2\n}", "p(-7)");
+        jit_matches_interp("fn p(x) {\n    return x % 8\n}", "p(100)");
+        jit_matches_interp("fn p(x) {\n    return x % 3\n}", "p(100)");
+    }
+
+    #[test]
+    fn halving_loop_matches_interpreter() {
+        let src = "fn collatz(n) {\n    let x = n\n    let steps = 0\n    while (x > 1) {\n        if (x % 2 == 0) { x = x / 2 } else { x = 3 * x + 1 }\n        steps = steps + 1\n    }\n    return steps\n}";
+        jit_matches_interp(src, "collatz(27)");
+        jit_matches_interp(src, "collatz(97)");
     }
 
     #[test]
