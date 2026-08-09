@@ -7,7 +7,7 @@ use std::rc::Rc;
 use super::ast::Stmt;
 use super::diagnostic::{Diagnostic, Span};
 use super::hooks::InterpreterHook;
-use super::token::{tokenize, Token, TokenKind};
+use super::token::{tokenize, Lexicon, Token, TokenKind};
 
 static EOF_KIND: TokenKind = TokenKind::Eof;
 
@@ -117,9 +117,11 @@ pub fn parse_program(source: &str) -> Result<Vec<Stmt>, Diagnostic> {
     if trimmed.is_empty() {
         return Ok(Vec::new());
     }
-    let spice = super::spice::source_enables_spice(trimmed);
-    let exact = super::value_tower::source_enables_dashu(trimmed);
-    let tokens = tokenize(trimmed, spice, exact)?;
+    let lex = Lexicon {
+        spice: super::spice::source_enables_spice(trimmed),
+        exact: super::value_tower::source_enables_dashu(trimmed),
+    };
+    let tokens = tokenize(trimmed, lex)?;
     let mut parser = Parser::new(tokens);
     parser.parse_program()
 }

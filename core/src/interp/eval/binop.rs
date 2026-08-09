@@ -87,7 +87,9 @@ impl Interpreter {
             (Op::Div, Value::Number(_), Value::Number(b)) if *b == 0.0 => Err("division by zero".into()),
             (Op::Div, Value::Number(a), Value::Number(b)) => Ok(Value::Number(a / b)),
             (Op::Mod, Value::Number(a), Value::Number(b)) => Ok(Value::Number(a % b)),
-            (Op::Pow, Value::Number(a), Value::Number(b)) => Ok(Value::Number(a.powf(*b))),
+            (Op::Pow, Value::Number(a), Value::Number(b)) => {
+                Ok(Value::Number(crate::interp::powi::pow_f64(*a, *b)))
+            }
 
             (Op::Add, Value::Str(a), Value::Str(b)) => Ok(Value::Str(format!("{}{}", a, b))),
             (Op::Add, Value::Str(a), Value::Number(b)) => Ok(Value::Str(format!("{}{}", a, format_number(*b)))),

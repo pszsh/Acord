@@ -2,6 +2,8 @@ mod arrt;
 pub mod crate_shim;
 mod engine;
 mod integral;
+mod mathrt;
+mod memort;
 pub mod foreign_hook;
 mod lower;
 mod resolve;

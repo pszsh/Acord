@@ -133,7 +133,7 @@ fn call_binary(
     let result = match name {
         "atan2" => a.atan2(b),
         "hypot" => a.hypot(b),
-        "pow" => a.powf(b),
+        "pow" => crate::interp::powi::pow_f64(a, b),
         // log10 keeps full precision for the implicit base.
         "log" => if args.len() == 2 { a.log(b) } else { a.log10() },
         "copysign" => a.copysign(b),

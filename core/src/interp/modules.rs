@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use crate::interp::ast::Stmt;
 use crate::interp::parse::Parser;
-use crate::interp::token::tokenize;
+use crate::interp::token::{tokenize, Lexicon};
 use crate::interp::value::Value;
 use crate::interp::{FnDef, Interpreter, SolvedFnDef};
 
@@ -93,7 +93,7 @@ pub fn extract_use_declarations(text: &str) -> Vec<UseDecl> {
         if !trimmed.starts_with("use ") {
             continue;
         }
-        let Ok(tokens) = tokenize(trimmed, false, false) else { continue };
+        let Ok(tokens) = tokenize(trimmed, Lexicon::default()) else { continue };
         let mut parser = Parser::new(tokens);
         if let Ok(Stmt::Use(segments, wildcard)) = parser.parse_use() {
             decls.push(UseDecl { segments, wildcard });

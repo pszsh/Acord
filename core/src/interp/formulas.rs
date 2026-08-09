@@ -1,7 +1,7 @@
 use crate::interp::ast::{CellRefTarget, Expr};
 use crate::interp::parse::Parser;
 use crate::interp::tables::parse_cell_address;
-use crate::interp::token::tokenize;
+use crate::interp::token::{tokenize, Lexicon};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct FormulaRef {
@@ -15,15 +15,15 @@ pub struct ParsedFormula {
 }
 
 pub fn parse_formula(text: &str) -> Result<ParsedFormula, String> {
-    parse_formula_with(text, false, false)
+    parse_formula_with(text, Lexicon::default())
 }
 
-pub fn parse_formula_with(text: &str, spice: bool, exact: bool) -> Result<ParsedFormula, String> {
+pub fn parse_formula_with(text: &str, lex: Lexicon) -> Result<ParsedFormula, String> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return Err("empty formula".into());
     }
-    let tokens = tokenize(trimmed, spice, exact).map_err(|d| d.to_string())?;
+    let tokens = tokenize(trimmed, lex).map_err(|d| d.to_string())?;
     let mut parser = Parser::new(tokens);
     let ast = parser.parse_expr().map_err(|d| d.to_string())?;
     Ok(ParsedFormula { ast })

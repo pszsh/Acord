@@ -13,6 +13,8 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_jit::JITModule;
 use cranelift_module::{FuncId, Linkage, Module};
 
+use acord_core::interp::powi::integer_exponent;
+
 use super::integral::{Integrality, EXACT_INT_LIMIT};
 use super::resolve::{Kind, LayoutRegistry};
 
@@ -65,7 +67,12 @@ pub fn declare_libm(module: &mut JITModule) -> Result<HashMap<&'static str, Func
 pub fn declare_runtime(module: &mut JITModule) -> Result<HashMap<&'static str, FuncId>, String> {
     let pt = module.target_config().pointer_type();
     let mut out = HashMap::new();
-    for sym in super::strrt::symbols().into_iter().chain(super::arrt::symbols()) {
+    for sym in super::strrt::symbols()
+        .into_iter()
+        .chain(super::arrt::symbols())
+        .chain(super::mathrt::symbols())
+        .chain(super::memort::symbols())
+    {
         let mut sig = module.make_signature();
         for _ in 0..sym.int_params {
             sig.params.push(AbiParam::new(pt));
@@ -94,8 +101,76 @@ pub struct LowerCtx<'a> {
     pub disasm: Option<&'a RefCell<Vec<(String, String)>>>,
 }
 
+pub fn self_call_count(body: &[Stmt], name: &str) -> usize {
+    fn in_expr(e: &Expr, name: &str, n: &mut usize) {
+        match e {
+            Expr::Call(callee, args) => {
+                if callee == name {
+                    *n += 1;
+                }
+                for a in args {
+                    in_expr(a, name, n);
+                }
+            }
+            Expr::BinOp(_, a, b) | Expr::Range(a, b) | Expr::Index(a, b) => {
+                in_expr(a, name, n);
+                in_expr(b, name, n);
+            }
+            Expr::UnaryOp(_, a) => in_expr(a, name, n),
+            Expr::Array(items) => {
+                for i in items {
+                    in_expr(i, name, n);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn in_stmts(body: &[Stmt], name: &str, n: &mut usize) {
+        for s in body {
+            match s {
+                Stmt::Let(_, _, e) | Stmt::Assign(_, e) | Stmt::Return(e) | Stmt::ExprStmt(e) => {
+                    in_expr(e, name, n)
+                }
+                Stmt::While(c, b) => {
+                    in_expr(c, name, n);
+                    in_stmts(b, name, n);
+                }
+                Stmt::ForLoop(_, it, b) => {
+                    in_expr(it, name, n);
+                    in_stmts(b, name, n);
+                }
+                Stmt::IfElse(c, t, e) => {
+                    in_expr(c, name, n);
+                    in_stmts(t, name, n);
+                    if let Some(e) = e {
+                        in_stmts(e, name, n);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut n = 0;
+    in_stmts(body, name, &mut n);
+    n
+}
+
+#[cfg(test)]
+pub fn self_call_count_for_test(src: &str, name: &str) -> usize {
+    let stmts = acord_core::interp::parse_program(src).expect("parse");
+    for s in &stmts {
+        if let Stmt::FnDef { name: n, body, .. } = s {
+            if n == name {
+                return self_call_count(body, name);
+            }
+        }
+    }
+    0
+}
+
 pub struct FnPlan<'a> {
     pub name: &'a str,
+    pub memo: Option<u32>,
     pub var_kinds: &'a HashMap<String, Kind>,
     pub ret_kind: Kind,
     pub params: &'a [String],
@@ -201,6 +276,7 @@ fn lower_body(
         fb,
         vars: HashMap::new(),
         integral: ctx.integral,
+        memo: plan.memo,
         fn_name: plan.name,
         fn_params: plan.params,
         var_kinds: plan.var_kinds,
@@ -227,6 +303,7 @@ struct Lower<'a, 'b> {
     fb: FunctionBuilder<'a>,
     vars: HashMap<String, Variable>,
     integral: &'b Integrality,
+    memo: Option<u32>,
     fn_name: &'b str,
     fn_params: &'b [String],
     var_kinds: &'b HashMap<String, Kind>,
@@ -328,6 +405,11 @@ impl Lower<'_, '_> {
         };
         self.fb.def_var(self.retval, init);
 
+        let memo_key = match self.memo {
+            Some(slot) => Some(self.emit_memo_probe(slot, args[0])),
+            None => None,
+        };
+
         if let Some((last, prefix)) = body.split_last() {
             self.lower_seq(prefix)?;
             if !self.terminated {
@@ -346,8 +428,32 @@ impl Lower<'_, '_> {
         self.fb.switch_to_block(self.exit);
         self.fb.seal_block(self.exit);
         let rv = self.fb.use_var(self.retval);
+        if let (Some(slot), Some(key)) = (self.memo, memo_key) {
+            let id = self.fb.ins().iconst(types::I64, slot as i64);
+            let _ = self.call_rt("acord_memo_store", &[id, key, rv]);
+        }
         self.fb.ins().return_(&[rv]);
         Ok(())
+    }
+
+    fn emit_memo_probe(&mut self, slot: u32, arg: Value) -> Value {
+        let out = self.fb.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3));
+        let addr = self.fb.ins().stack_addr(self.ptr_type, out, 0);
+        let id = self.fb.ins().iconst(types::I64, slot as i64);
+        let hit = self.call_rt("acord_memo_lookup", &[id, addr, arg]);
+
+        let cached_b = self.fb.create_block();
+        let compute_b = self.fb.create_block();
+        self.fb.ins().brif(hit, cached_b, &[], compute_b, &[]);
+
+        self.fb.switch_to_block(cached_b);
+        self.fb.seal_block(cached_b);
+        let cached = self.fb.ins().stack_load(F64, out, 0);
+        self.fb.ins().return_(&[cached]);
+
+        self.fb.switch_to_block(compute_b);
+        self.fb.seal_block(compute_b);
+        arg
     }
 
     fn lower_seq(&mut self, stmts: &[Stmt]) -> Result<(), String> {
@@ -567,8 +673,47 @@ impl Lower<'_, '_> {
                 let one = self.f64c(1.0);
                 Some(self.fb.ins().fdiv(one, base))
             }
-            _ => None,
+            n => integer_exponent(n).map(|k| self.compensated_powi(base, k)),
         }
+    }
+
+    fn two_prod(&mut self, a: Value, b: Value) -> (Value, Value) {
+        let p = self.fb.ins().fmul(a, b);
+        let neg = self.fb.ins().fneg(p);
+        (p, self.fb.ins().fma(a, b, neg))
+    }
+
+    fn compensated_powi(&mut self, x: Value, n: u32) -> Value {
+        let zero = self.f64c(0.0);
+        let two = self.f64c(2.0);
+        let (mut acc, mut acc_err) = (self.f64c(1.0), zero);
+        let (mut sq, mut sq_err) = (x, zero);
+        let mut k = n;
+        while k > 0 {
+            if k & 1 == 1 {
+                let (p, e) = self.two_prod(acc, sq);
+                let l = self.fb.ins().fmul(acc, sq_err);
+                let r = self.fb.ins().fmul(acc_err, sq);
+                let cross = self.fb.ins().fadd(l, r);
+                acc_err = self.fb.ins().fadd(e, cross);
+                acc = p;
+            }
+            k >>= 1;
+            if k > 0 {
+                let (p, e) = self.two_prod(sq, sq);
+                let twice = self.fb.ins().fmul(two, sq);
+                let carried = self.fb.ins().fmul(twice, sq_err);
+                sq_err = self.fb.ins().fadd(e, carried);
+                sq = p;
+            }
+        }
+        let mag = self.fb.ins().fabs(acc);
+        let above = self.fb.ins().fcmp(FloatCC::GreaterThan, mag, zero);
+        let inf = self.f64c(f64::INFINITY);
+        let below = self.fb.ins().fcmp(FloatCC::LessThan, mag, inf);
+        let usable = self.fb.ins().band(above, below);
+        let corrected = self.fb.ins().fadd(acc, acc_err);
+        self.fb.ins().select(usable, corrected, acc)
     }
 
     fn divides_evenly(&mut self, e: &Expr) -> Result<Option<Value>, String> {
@@ -789,11 +934,7 @@ impl Lower<'_, '_> {
             Op::Mod => (self.trunc_rem(la, lb, Some(a), Some(b)), Kind::Num),
             Op::Pow => match self.fold_pow(la, b) {
                 Some(v) => (v, Kind::Num),
-                None => {
-                    let pow = *self.libm_refs.get("pow").ok_or("pow unavailable")?;
-                    let call = self.fb.ins().call(pow, &[la, lb]);
-                    (self.fb.inst_results(call)[0], Kind::Num)
-                }
+                None => (self.call_rt("acord_pow", &[la, lb]), Kind::Num),
             },
             _ if float_cc(&op).is_some() => {
                 let c = self.fb.ins().fcmp(float_cc(&op).unwrap(), la, lb);
@@ -1098,7 +1239,7 @@ impl Lower<'_, '_> {
                     return Ok(v);
                 }
                 let b = self.lower_num(exp)?;
-                self.call_libm("pow", &[a, b])
+                Ok(self.call_rt("acord_pow", &[a, b]))
             }
             "log" => {
                 let a = self.lower_num(&args[0])?;

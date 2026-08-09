@@ -63,6 +63,12 @@ pub enum TokenKind {
     Eof,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Lexicon {
+    pub spice: bool,
+    pub exact: bool,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Token {
     pub kind: TokenKind,
@@ -185,7 +191,8 @@ fn push_implicit_star(tokens: &mut Vec<Token>, chars: &[char], i: usize, byte_of
     }
 }
 
-pub fn tokenize(input: &str, spice: bool, exact: bool) -> Result<Vec<Token>, Diagnostic> {
+pub fn tokenize(input: &str, lex: Lexicon) -> Result<Vec<Token>, Diagnostic> {
+    let Lexicon { spice, exact } = lex;
     let mut tokens = Vec::new();
     let chars: Vec<char> = input.chars().collect();
     let len = chars.len();

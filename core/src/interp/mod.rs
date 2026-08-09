@@ -15,6 +15,7 @@ pub(crate) mod methods;
 pub(crate) mod module_paths;
 pub(crate) mod modules;
 pub(crate) mod parse;
+pub mod powi;
 pub(crate) mod ring;
 pub(crate) mod spice;
 pub(crate) mod tables;
@@ -36,9 +37,10 @@ pub use jit::{
 pub use module_paths::ModuleRegistry;
 pub use modules::{extract_use_declarations, read_module_source, ModuleExports, UseDecl};
 pub use parse::{parse_program, Parser};
+pub use powi::pow_f64;
 pub use ring::RingBuf;
 pub use tables::{display_addr, parse_cell_address};
-pub use token::{tokenize, Token, TokenKind};
+pub use token::{tokenize, Lexicon, Token, TokenKind};
 pub use value::{display_value_with_type, ExternHandle, Value};
 
 use hooks::HookList;
@@ -352,7 +354,7 @@ impl Interpreter {
         if !self.si_enabled && source_enables_si(trimmed) {
             self.si_enabled = true;
         }
-        let mut tokens = tokenize(trimmed, self.spice_enabled, self.dashu_enabled)?;
+        let mut tokens = tokenize(trimmed, self.lexicon())?;
         let hooks_snapshot = self.hooks.hooks.clone();
         for hook in &hooks_snapshot {
             hook.rewrite_tokens(&mut tokens);
@@ -379,7 +381,7 @@ impl Interpreter {
         if trimmed.is_empty() {
             return Err("empty expression".into());
         }
-        let mut tokens = tokenize(trimmed, self.spice_enabled, self.dashu_enabled)?;
+        let mut tokens = tokenize(trimmed, self.lexicon())?;
         let hooks_snapshot = self.hooks.hooks.clone();
         for hook in &hooks_snapshot {
             hook.rewrite_tokens(&mut tokens);
@@ -387,6 +389,10 @@ impl Interpreter {
         let mut parser = parse::Parser::with_hooks(tokens, hooks_snapshot);
         let e = parser.parse_expr()?;
         self.eval_expr(&e, 0).map_err(|msg| Diagnostic::spanned(msg, Span::new(0, trimmed.len())))
+    }
+
+    pub fn lexicon(&self) -> token::Lexicon {
+        token::Lexicon { spice: self.spice_enabled, exact: self.dashu_enabled }
     }
 
     pub fn set_spice_enabled(&mut self, on: bool) {

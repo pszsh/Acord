@@ -26,9 +26,36 @@ fn parse_cargo_eval(line: &str) -> Option<String> {
     }
 }
 
+const CARGO_BIN: &str = if cfg!(windows) { "cargo.exe" } else { "cargo" };
+
+fn cargo_home() -> Option<PathBuf> {
+    if let Some(explicit) = std::env::var_os("CARGO_HOME") {
+        return Some(PathBuf::from(explicit));
+    }
+    let user = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
+    Some(PathBuf::from(user).join(".cargo"))
+}
+
+fn cargo_path() -> PathBuf {
+    if let Some(explicit) = std::env::var_os("CARGO") {
+        return PathBuf::from(explicit);
+    }
+    if let Some(shim) = cargo_home().map(|h| h.join("bin").join(CARGO_BIN)) {
+        if shim.exists() {
+            return shim;
+        }
+    }
+    if let Some(built_with) = option_env!("CARGO").map(PathBuf::from) {
+        if built_with.exists() {
+            return built_with;
+        }
+    }
+    PathBuf::from(CARGO_BIN)
+}
+
 fn run_cargo(dir: &std::path::Path, cmd: &str) -> String {
     let args: Vec<&str> = cmd.split_whitespace().skip(1).collect();
-    match std::process::Command::new("cargo").args(&args).current_dir(dir).output() {
+    match std::process::Command::new(cargo_path()).args(&args).current_dir(dir).output() {
         Ok(o) => {
             let mut s = String::new();
             s.push_str(&String::from_utf8_lossy(&o.stdout));
@@ -403,7 +430,7 @@ impl super::EditorState {
                 for (c, cell) in row.iter().enumerate() {
                     let trimmed = cell.trim_start();
                     let Some(body) = trimmed.strip_prefix("/=") else { continue };
-                    match parse_formula_with(body, interp.spice_enabled(), interp.dashu_enabled()) {
+                    match parse_formula_with(body, interp.lexicon()) {
                         Ok(ast) => formulas.push(Cell {
                             table_key: canonical.clone(),
                             col: c as u32,
@@ -812,7 +839,7 @@ impl super::EditorState {
 
     fn spawn_cargo_build(build_dir: PathBuf) -> std::thread::JoinHandle<Result<PathBuf, String>> {
         std::thread::spawn(move || -> Result<PathBuf, String> {
-            let out = std::process::Command::new("cargo")
+            let out = std::process::Command::new(cargo_path())
                 .arg("build")
                 .arg("--quiet")
                 .current_dir(&build_dir)

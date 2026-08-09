@@ -121,10 +121,20 @@ impl Decomposer {
             .collect();
         let is_user_fn = |n: &str| all_fns.contains(n);
 
+        let mut definition_counts: HashMap<&str, usize> = HashMap::new();
+        for s in &stmts {
+            if let Stmt::FnDef { name, .. } = s {
+                *definition_counts.entry(name.as_str()).or_default() += 1;
+            }
+        }
+
         let mut candidates: Vec<Candidate> = Vec::new();
         for s in &stmts {
             if let Stmt::FnDef { name, params, return_type, body } = s {
                 if return_type.is_some() || params.len() > MAX_ARITY {
+                    continue;
+                }
+                if definition_counts.get(name.as_str()).copied().unwrap_or(0) > 1 {
                     continue;
                 }
                 if params.iter().any(|(_, t)| t.is_some()) {
@@ -199,7 +209,7 @@ impl Decomposer {
             let mut succeeded: HashSet<String> = HashSet::new();
             {
                 let mut lits = jit.lits.borrow_mut();
-                for c in &candidates {
+                for (ci, c) in candidates.iter().enumerate() {
                     let Some(&rk) = fn_ret.get(&c.name) else { continue };
                     let Some(resolved) = resolve::resolve(&c.params, &c.body, &fn_ret, &jit.layouts)
                     else {
@@ -210,6 +220,7 @@ impl Decomposer {
                     }
                     let plan = FnPlan {
                         name: &c.name,
+                        memo: memo_slot(c, rk, ci),
                         var_kinds: &resolved.var_kinds,
                         ret_kind: rk,
                         params: &c.params,
@@ -295,6 +306,7 @@ impl Decomposer {
         };
         let plan = FnPlan {
             name,
+            memo: None,
             var_kinds: &resolved.var_kinds,
             ret_kind: resolved.ret_kind,
             params: &cand.params,
@@ -478,6 +490,11 @@ impl LoadedShim {
     }
 }
 
+fn memo_slot(c: &Candidate, ret: Kind, index: usize) -> Option<u32> {
+    let branching = super::lower::self_call_count(&c.body, &c.name) >= 2;
+    (branching && ret == Kind::Num && c.params.len() == 1).then_some(index as u32)
+}
+
 fn is_bounded_integer(v: &Value) -> bool {
     match v {
         Value::Number(n) => n.abs() < super::integral::EXACT_INT_LIMIT && is_exact_integer(v),
@@ -504,7 +521,12 @@ fn make_module(crate_symbols: &[(String, *const u8)]) -> Result<JITModule, Strin
         .finish(settings::Flags::new(flags))
         .map_err(|e| e.to_string())?;
     let mut jb = JITBuilder::with_isa(isa, default_libcall_names());
-    for sym in super::strrt::symbols().into_iter().chain(super::arrt::symbols()) {
+    for sym in super::strrt::symbols()
+        .into_iter()
+        .chain(super::arrt::symbols())
+        .chain(super::mathrt::symbols())
+        .chain(super::memort::symbols())
+    {
         jb.symbol(sym.name, sym.ptr);
     }
     for (name, ptr) in crate_symbols {
@@ -607,6 +629,7 @@ impl CompiledDispatch for Decomposer {
 
         super::strrt::reset();
         super::arrt::reset();
+        super::memort::reset();
         self.reset_shim_retbuf();
         let mut fargs = [0.0f64; MAX_ARITY];
         for (slot, v) in fargs.iter_mut().zip(args) {
@@ -920,6 +943,85 @@ mod tests {
         }
         jit_matches_interp("fn c(x) {\n    return x ^ 3\n}", "c(7)");
         jit_matches_interp("fn r(x) {\n    return x ^ 0.5\n}", "r(2)");
+    }
+
+    #[test]
+    fn a_redefined_function_is_never_served_from_the_first_body() {
+        let src = "fn f(n) { return n * 2 }\nlet a = f(5)\nfn f(n) { return n * 3 }\nlet b = f(5)\na * 1000 + b\n";
+        let jit = Rc::new(Decomposer::build(src).unwrap());
+        let mut plain = Interpreter::new();
+        let mut jitted = Interpreter::new();
+        jitted.set_compiled_dispatch(jit);
+        assert_eq!(plain.exec(src).unwrap().unwrap().display(), "10015");
+        assert_eq!(jitted.exec(src).unwrap().unwrap().display(), "10015");
+    }
+
+    #[test]
+    fn redefinition_invalidates_through_callers() {
+        let src = "fn f(n) { return n * 2 }\nfn g(n) { return f(n) + 1 }\nlet a = g(5)\nfn f(n) { return n * 3 }\nlet b = g(5)\na * 1000 + b\n";
+        let jit = Rc::new(Decomposer::build(src).unwrap());
+        let mut plain = Interpreter::new();
+        let mut jitted = Interpreter::new();
+        jitted.set_compiled_dispatch(jit);
+        let want = plain.exec(src).unwrap().unwrap().display();
+        assert_eq!(want, "11016");
+        assert_eq!(jitted.exec(src).unwrap().unwrap().display(), want);
+    }
+
+    #[test]
+    fn a_redefined_memoized_function_does_not_serve_stale_results() {
+        let src = "fn h(n) {\n if (n < 2) { return n }\n return h(n - 1) + h(n - 2)\n}\nlet a = h(10)\nfn h(n) {\n if (n < 2) { return n * 10 }\n return h(n - 1) + h(n - 2)\n}\nlet b = h(10)\na * 1000 + b\n";
+        let jit = Rc::new(Decomposer::build(src).unwrap());
+        let mut plain = Interpreter::new();
+        let mut jitted = Interpreter::new();
+        jitted.set_compiled_dispatch(jit);
+        let want = plain.exec(src).unwrap().unwrap().display();
+        assert_eq!(jitted.exec(src).unwrap().unwrap().display(), want);
+    }
+
+    #[test]
+    fn tree_recursion_memoizes_and_matches_the_interpreter() {
+        let fib = "fn fib(n) {\n    if (n < 2) { return n }\n    return fib(n - 1) + fib(n - 2)\n}";
+        for call in ["fib(0)", "fib(1)", "fib(10)", "fib(25)", "fib(30)"] {
+            jit_matches_interp(fib, call);
+        }
+        let trib = "fn t(n) {\n    if (n < 3) { return 1 }\n    return t(n - 1) + t(n - 2) + t(n - 3)\n}";
+        jit_matches_interp(trib, "t(20)");
+    }
+
+    #[test]
+    fn memo_keys_on_bits_so_signed_zero_stays_distinct() {
+        let src = "fn f(n) {\n    if (n > 0) { return 1 }\n    return f(n + 1) + copysign(1, n)\n}";
+        jit_matches_interp(src, "f(0)");
+        jit_matches_interp(src, "f(-0.0)");
+    }
+
+    #[test]
+    fn linear_recursion_is_not_memoized() {
+        let fact = "fn fact(n) {\n    if (n < 2) { return 1 }\n    return n * fact(n - 1)\n}";
+        assert_eq!(super::super::lower::self_call_count_for_test(fact, "fact"), 1);
+        for call in ["fact(1)", "fact(10)", "fact(20)"] {
+            jit_matches_interp(fact, call);
+        }
+    }
+
+    #[test]
+    fn integer_exponents_match_the_interpreter() {
+        for n in [3, 4, 5, 7, 8, 9, 16, 31, 32, 64] {
+            let src = format!("fn f(x) {{\n    return x ^ {n}\n}}");
+            for call in ["f(3)", "f(-2.5)", "f(1.0000001)", "f(0)", "f(-0.0)", "f(1e40)"] {
+                jit_matches_interp(&src, call);
+            }
+        }
+    }
+
+    #[test]
+    fn a_variable_exponent_matches_the_interpreter() {
+        let src = "fn f(x, n) {\n    return x ^ n\n}";
+        for call in ["f(3, 8)", "f(1.0000001, 16)", "f(2, 0.5)", "f(2, -3)", "f(7, 3)"] {
+            jit_matches_interp(src, call);
+        }
+        jit_matches_interp("fn f(x, n) {\n    return pow(x, n)\n}", "f(1.0000001, 16)");
     }
 
     #[test]

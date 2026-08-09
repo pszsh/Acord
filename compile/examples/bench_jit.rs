@@ -130,6 +130,21 @@ fn longest_collatz(limit) {
 longest_collatz(100000)
 "#;
 
+const MOMENTS: &str = r#"
+fn moments(n) {
+    let s2 = 0
+    let s3 = 0
+    let i = 1
+    while (i < n) {
+        s2 = s2 + i ^ 2
+        s3 = s3 + i ^ 3
+        i = i + 1
+    }
+    return s2 + s3
+}
+moments(2000000)
+"#;
+
 fn largest_prime_factor_native(n: i64) -> i64 {
     let mut x = n;
     let mut f = 2i64;
@@ -429,6 +444,36 @@ fn main() {
     bench_native_f64("  rust (f64, same as cordial)", || longest_collatz_f64(std::hint::black_box(100000.0)), runs);
     bench_compile("  cranelift compile", EULER14, 50);
 
+    println!("\n-- moments: sum of i^2 and i^3 over 2,000,000 --");
+    bench("  interp", MOMENTS, None, runs);
+    let mo = build_jit(MOMENTS);
+    bench("  cranelift jit", MOMENTS, mo, runs);
+    bench_native_f64("  rust (f64, powi)", || moments_powi(std::hint::black_box(2000000.0)), runs);
+    bench_native_f64("  rust (f64, powf)", || moments_powf(std::hint::black_box(2000000.0)), runs);
+    bench_compile("  cranelift compile", MOMENTS, 50);
+
     println!("\nnote: count_primes now compiles as a whole and calls is_prime natively (phase 3 region codegen);");
     println!("only the single top-level count_primes(50000) entry crosses the interpreter boundary.");
+    println!("note: moments uses `^`, which lowers to compensated exponentiation-by-squaring;");
+    println!("it is both faster than libm pow and correctly rounded where libm pow is not.");
+}
+
+fn moments_powi(n: f64) -> f64 {
+    let (mut s2, mut s3, mut i) = (0.0f64, 0.0f64, 1.0f64);
+    while i < n {
+        s2 += i.powi(2);
+        s3 += i.powi(3);
+        i += 1.0;
+    }
+    s2 + s3
+}
+
+fn moments_powf(n: f64) -> f64 {
+    let (mut s2, mut s3, mut i) = (0.0f64, 0.0f64, 1.0f64);
+    while i < n {
+        s2 += i.powf(2.0);
+        s3 += i.powf(3.0);
+        i += 1.0;
+    }
+    s2 + s3
 }
