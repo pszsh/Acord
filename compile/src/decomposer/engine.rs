@@ -85,8 +85,9 @@ impl Decomposer {
         lib: Option<std::rc::Rc<libloading::Library>>,
         disasm: Option<&RefCell<Vec<(String, String)>>>,
     ) -> Result<Self, String> {
-        let stmts = parse_program(source).map_err(|e| e.to_string())?;
+        let mut stmts = parse_program(source).map_err(|e| e.to_string())?;
         let fps = definition_fingerprints(&stmts);
+        super::crate_shim::resolve_crate_aliases(&mut stmts);
         let module = make_module(crate_symbols)?;
 
         let mut jit = Decomposer {
@@ -1129,6 +1130,7 @@ mod tests {
         let build = std::process::Command::new("cargo")
             .args(["build", "--quiet"])
             .current_dir(&dir)
+            .env_remove("CARGO_TARGET_DIR")
             .output();
         let build = match build {
             Ok(o) => o,
@@ -1223,6 +1225,7 @@ mod tests {
         let build = std::process::Command::new("cargo")
             .args(["build", "--quiet"])
             .current_dir(&dir)
+            .env_remove("CARGO_TARGET_DIR")
             .output();
         let build = match build {
             Ok(o) => o,
@@ -1287,6 +1290,7 @@ mod tests {
         let build = std::process::Command::new("cargo")
             .args(["build", "--quiet"])
             .current_dir(&dir)
+            .env_remove("CARGO_TARGET_DIR")
             .output();
         let build = match build {
             Ok(o) => o,
@@ -1350,6 +1354,7 @@ mod tests {
         let build = std::process::Command::new("cargo")
             .args(["build", "--quiet"])
             .current_dir(&dir)
+            .env_remove("CARGO_TARGET_DIR")
             .output();
         let build = match build {
             Ok(o) => o,
@@ -2104,6 +2109,7 @@ mod tests {
         let build = std::process::Command::new("cargo")
             .args(["build", "--quiet"])
             .current_dir(&dir)
+            .env_remove("CARGO_TARGET_DIR")
             .output();
         let build = match build {
             Ok(o) => o,
@@ -2163,6 +2169,7 @@ mod tests {
         let build = std::process::Command::new("cargo")
             .args(["build", "--quiet"])
             .current_dir(&dir)
+            .env_remove("CARGO_TARGET_DIR")
             .output();
         let build = match build {
             Ok(o) => o,

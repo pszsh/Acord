@@ -200,9 +200,103 @@ fn two_segment_stays_qualified_and_static() {
 }
 
 #[test]
-fn call_on_path_errors_for_now() {
+fn call_on_path_errors_without_a_claiming_hook() {
     let mut i = Interpreter::new();
     i.register_hook(Rc::new(ResolveHook)).unwrap();
     let e = i.eval("sitter::guitar::formations(1)").unwrap_err().to_string();
     assert!(e.contains("call-on-path"));
+}
+
+struct CratePathHook;
+
+impl InterpreterHook for CratePathHook {
+    fn name(&self) -> &str { "crate_path_hook" }
+
+    fn call_path(&self, _i: &mut Interpreter, segments: &[&str], args: &[Value], _depth: u32)
+        -> Option<Result<Value, String>>
+    {
+        if segments.first() != Some(&"crate") {
+            return None;
+        }
+        Some(Ok(Value::Str(format!("{}/{}", segments.join("::"), args.len()))))
+    }
+}
+
+fn crate_interp() -> Interpreter {
+    let mut i = Interpreter::new();
+    i.register_hook(Rc::new(CratePathHook)).unwrap();
+    i
+}
+
+fn dispatched(i: &mut Interpreter, src: &str) -> String {
+    match i.eval(src).unwrap() {
+        Value::Str(s) => s,
+        other => panic!("expected the hook's Str, got {other:?}"),
+    }
+}
+
+#[test]
+fn crate_path_call_reaches_the_hook() {
+    let mut i = crate_interp();
+    assert_eq!(dispatched(&mut i, "crate::glam::Vec3::splat(2)"), "crate::glam::Vec3::splat/1");
+}
+
+#[test]
+fn crate_path_call_works_at_top_level_in_a_let() {
+    let mut i = crate_interp();
+    i.exec("let v = crate::glam::Vec3::splat(2)").unwrap();
+    assert_eq!(dispatched(&mut i, "v"), "crate::glam::Vec3::splat/1");
+}
+
+#[test]
+fn use_binds_the_type_name_for_static_calls() {
+    let mut i = crate_interp();
+    i.exec("use crate::glam::Vec3").unwrap();
+    assert_eq!(dispatched(&mut i, "Vec3::splat(2)"), "crate::glam::Vec3::splat/1");
+}
+
+#[test]
+fn use_binds_the_crate_name_for_longer_paths() {
+    let mut i = crate_interp();
+    i.exec("use crate::glam").unwrap();
+    assert_eq!(dispatched(&mut i, "glam::Vec3::splat(2)"), "crate::glam::Vec3::splat/1");
+}
+
+#[test]
+fn use_binds_a_bare_function_name() {
+    let mut i = crate_interp();
+    i.exec("use crate::libm::expm1").unwrap();
+    assert_eq!(dispatched(&mut i, "expm1(2)"), "crate::libm::expm1/1");
+}
+
+#[test]
+fn a_builtin_is_not_shadowed_by_a_use() {
+    let mut i = crate_interp();
+    i.exec("use crate::libm::sin").unwrap();
+    let v = i.eval("sin(0)").unwrap();
+    assert!(matches!(v, Value::Number(n) if n.abs() < 1e-12), "builtin sin should win: {v:?}");
+}
+
+#[test]
+fn a_user_static_method_is_not_shadowed_by_a_use() {
+    let mut i = crate_interp();
+    i.exec("impl Vec3 {\n    fn splat(n) {\n        return 7\n    }\n}").unwrap();
+    i.exec("use crate::glam::Vec3").unwrap();
+    let v = i.eval("Vec3::splat(2)").unwrap();
+    assert!(matches!(v, Value::Number(n) if n == 7.0), "user impl should win: {v:?}");
+}
+
+#[test]
+fn an_unbound_static_call_still_errors() {
+    let mut i = crate_interp();
+    let e = i.eval("Rng::from_entropy()").unwrap_err().to_string();
+    assert!(e.contains("no static method"), "unexpected error: {e}");
+}
+
+#[test]
+fn use_crate_never_touches_the_module_registry() {
+    let mut i = crate_interp();
+    i.add_module_path("crate", "/tmp/nonexistent-module-root");
+    i.exec("use crate::glam").unwrap();
+    assert_eq!(dispatched(&mut i, "glam::Vec3::splat(2)"), "crate::glam::Vec3::splat/1");
 }

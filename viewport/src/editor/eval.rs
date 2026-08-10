@@ -53,17 +53,23 @@ fn cargo_path() -> PathBuf {
     PathBuf::from(CARGO_BIN)
 }
 
-fn run_cargo(dir: &std::path::Path, cmd: &str) -> String {
+fn run_cargo(dir: &std::path::Path, cmd: &str) -> (bool, String) {
     let args: Vec<&str> = cmd.split_whitespace().skip(1).collect();
-    match std::process::Command::new(cargo_path()).args(&args).current_dir(dir).output() {
+    match std::process::Command::new(cargo_path())
+        .args(&args)
+        .current_dir(dir)
+        .env_remove("CARGO_TARGET_DIR")
+        .output()
+    {
         Ok(o) => {
             let mut s = String::new();
             s.push_str(&String::from_utf8_lossy(&o.stdout));
             s.push_str(&String::from_utf8_lossy(&o.stderr));
             let s = s.trim_end().to_string();
-            if s.is_empty() { format!("$ {} — ok", cmd) } else { s }
+            let text = if s.is_empty() { format!("$ {} — ok", cmd) } else { s };
+            (o.status.success(), text)
         }
-        Err(e) => format!("$ {} — cargo unavailable: {}", cmd, e),
+        Err(e) => (false, format!("$ {} — cargo unavailable: {}", cmd, e)),
     }
 }
 
@@ -95,12 +101,30 @@ fn ensure_compilercache(dir: &std::path::Path) {
 }
 
 fn crate_in_manifest(dir: &std::path::Path, name: &str) -> bool {
-    let Ok(toml) = std::fs::read_to_string(dir.join("Cargo.toml")) else { return false };
-    toml.lines().any(|l| {
-        let l = l.trim();
-        l.strip_prefix(name)
-            .is_some_and(|after| after.trim_start().starts_with('=') || after.trim_start().starts_with('.'))
-    })
+    manifest_deps(dir).iter().any(|d| d == name)
+}
+
+fn manifest_deps(dir: &std::path::Path) -> Vec<String> {
+    let Ok(toml) = std::fs::read_to_string(dir.join("Cargo.toml")) else { return Vec::new() };
+    let mut out: Vec<String> = Vec::new();
+    let mut in_deps = false;
+    for line in toml.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_deps = line == "[dependencies]";
+            continue;
+        }
+        if !in_deps || line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((name, _)) = line.split_once('=') {
+            let name = name.trim();
+            if !name.is_empty() {
+                out.push(name.to_string());
+            }
+        }
+    }
+    out
 }
 
 pub(super) enum ShimPhase {
@@ -113,6 +137,7 @@ pub(super) struct CrateJob {
     calls: Vec<acord_compile::crate_shim::CrateCall>,
     stmts: Vec<acord_core::interp::Stmt>,
     calls_key: u64,
+    failure_key: u64,
     phase: ShimPhase,
 }
 
@@ -123,6 +148,24 @@ fn crate_calls_key(calls: &[acord_compile::crate_shim::CrateCall]) -> u64 {
         c.mangled.hash(&mut h);
         c.arity.hash(&mut h);
     }
+    h.finish()
+}
+
+fn shim_failure_key(calls_key: u64, deps: &[String]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    calls_key.hash(&mut h);
+    for d in deps {
+        d.hash(&mut h);
+    }
+    h.finish()
+}
+
+fn source_key(fps: &HashMap<String, u64>, calls_key: u64) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    fingerprint_key(fps).hash(&mut h);
+    calls_key.hash(&mut h);
     h.finish()
 }
 
@@ -685,6 +728,13 @@ impl super::EditorState {
         target: &mut acord_core::interp::Interpreter,
     ) {
         let root = decl.root();
+        if root == "crate" {
+            if !decl.wildcard && decl.segments.len() >= 2 {
+                let last = decl.segments[decl.segments.len() - 1].clone();
+                target.add_crate_alias(&last, decl.segments.clone());
+            }
+            return;
+        }
         if Self::is_builtin_use(root) { return; }
 
         if let Some(local) = self.modules.iter().find(|m| m.name == root) {
@@ -805,18 +855,54 @@ impl super::EditorState {
         Some(out.join("\n"))
     }
 
+    fn display_line_stmts(&self) -> Vec<acord_core::interp::Stmt> {
+        let Some(&focused_id) = self.layout.get(self.focused_block) else { return Vec::new() };
+        let Some(module) = self.modules.iter().find(|m| m.block_ids.contains(&focused_id)) else {
+            return Vec::new();
+        };
+        let mut out: Vec<acord_core::interp::Stmt> = Vec::new();
+        for &bid in &module.block_ids {
+            let Some(block) = self.registry.get(&bid) else { continue };
+            if block.kind_tag() != "text" {
+                continue;
+            }
+            for line in block.to_md().lines() {
+                let trimmed = line.trim_start();
+                let Some(body) = trimmed.strip_prefix("/=") else { continue };
+                let body = body.trim();
+                if body.is_empty() || parse_cargo_eval(trimmed).is_some() {
+                    continue;
+                }
+                if let Ok(stmts) = acord_core::interp::parse_program(body) {
+                    out.extend(stmts);
+                }
+            }
+        }
+        out
+    }
+
+    fn crate_call_stmts(&self, body: &[acord_core::interp::Stmt]) -> Vec<acord_core::interp::Stmt> {
+        let mut stmts = body.to_vec();
+        stmts.extend(self.display_line_stmts());
+        acord_compile::crate_shim::resolve_crate_aliases(&mut stmts);
+        stmts
+    }
+
     pub(super) fn maybe_trigger_compile(&mut self) {
         let Some(src) = self.compilable_source() else { return };
         let Ok(stmts) = acord_core::interp::parse_program(&src) else { return };
         let fps = acord_core::interp::definition_fingerprints(&stmts);
-        if fps.is_empty() {
+
+        let call_stmts = self.crate_call_stmts(&stmts);
+        let calls = acord_compile::crate_shim::collect_crate_calls(&call_stmts);
+        if fps.is_empty() && calls.is_empty() {
             return;
         }
-        let key = fingerprint_key(&fps);
+        let calls_key = crate_calls_key(&calls);
+        let key = source_key(&fps, calls_key);
         if self.compiled_source_key == Some(key) {
             return;
         }
-        let calls = acord_compile::crate_shim::collect_crate_calls(&stmts);
         if calls.is_empty() {
             if let Ok(jit) = acord_compile::Decomposer::build(&src) {
                 self.compiled_jit = Some(std::rc::Rc::new(jit));
@@ -824,9 +910,12 @@ impl super::EditorState {
             }
             return;
         }
-        let calls_key = crate_calls_key(&calls);
         if let Some((shim, sk)) = &self.crate_shim {
             if *sk == calls_key {
+                if fps.is_empty() {
+                    self.compiled_source_key = Some(key);
+                    return;
+                }
                 if let Ok(jit) = acord_compile::Decomposer::build_with_shim(&src, shim) {
                     self.compiled_jit = Some(std::rc::Rc::new(jit));
                     self.compiled_source_key = Some(key);
@@ -834,7 +923,7 @@ impl super::EditorState {
                 return;
             }
         }
-        self.trigger_shim_build(&stmts, &calls, calls_key);
+        self.trigger_shim_build(&call_stmts, &calls, calls_key);
     }
 
     fn spawn_cargo_build(build_dir: PathBuf) -> std::thread::JoinHandle<Result<PathBuf, String>> {
@@ -843,6 +932,7 @@ impl super::EditorState {
                 .arg("build")
                 .arg("--quiet")
                 .current_dir(&build_dir)
+                .env_remove("CARGO_TARGET_DIR")
                 .output()
                 .map_err(|e| e.to_string())?;
             if !out.status.success() {
@@ -874,18 +964,13 @@ impl super::EditorState {
         if deps.is_empty() {
             return;
         }
-        let probe_src = acord_compile::crate_shim::emit_probe_shim(calls);
-        let dir = self.compilercache_dir();
-        let _ = std::fs::create_dir_all(dir.join("src"));
-        let mut manifest = String::from(
-            "[package]\nname = \"acord_compilercache\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n\n[dependencies]\n",
-        );
-        for d in &deps {
-            manifest.push_str(&format!("{} = \"*\"\n", d));
-        }
-        if std::fs::write(dir.join("Cargo.toml"), &manifest).is_err() {
+        let failure_key = shim_failure_key(calls_key, &deps);
+        if self.crate_failed_key == Some(failure_key) {
             return;
         }
+        let probe_src = acord_compile::crate_shim::emit_probe_shim(calls);
+        let dir = self.compilercache_dir();
+        ensure_compilercache(&dir);
         if std::fs::write(dir.join("src").join("lib.rs"), &probe_src).is_err() {
             return;
         }
@@ -895,6 +980,7 @@ impl super::EditorState {
             calls: calls.to_vec(),
             stmts: stmts.to_vec(),
             calls_key,
+            failure_key,
             phase: ShimPhase::Probe,
         });
     }
@@ -905,8 +991,21 @@ impl super::EditorState {
             return;
         }
         let job = self.crate_job.take().unwrap();
-        let Ok(Ok(lib_path)) = job.handle.join() else {
-            return;
+        let built = match job.handle.join() {
+            Ok(built) => built,
+            Err(_) => {
+                self.crate_failed_key = Some(job.failure_key);
+                return;
+            }
+        };
+        let lib_path = match built {
+            Ok(path) => path,
+            Err(message) => {
+                self.crate_error = Some(message);
+                self.crate_failed_key = Some(job.failure_key);
+                self.eval_dirty = true;
+                return;
+            }
         };
         match job.phase {
             ShimPhase::Probe => {
@@ -928,6 +1027,7 @@ impl super::EditorState {
                     calls,
                     stmts: job.stmts,
                     calls_key: job.calls_key,
+                    failure_key: job.failure_key,
                     phase: ShimPhase::Real,
                 });
             }
@@ -936,7 +1036,10 @@ impl super::EditorState {
                 if let Ok(shim) = acord_compile::LoadedShim::load(&lib_path, &mangled) {
                     self.crate_shim = Some((shim, job.calls_key));
                     self.compiled_source_key = None;
+                    self.crate_error = None;
+                    self.crate_failed_key = None;
                     self.heavy_pending = true;
+                    self.eval_dirty = true;
                 }
             }
         }
@@ -973,7 +1076,7 @@ impl super::EditorState {
                             kept.push(String::new());
                         } else if let Some(name) = parse_crate_use(line) {
                             crate_uses.push((cumulative + li, name));
-                            kept.push(String::new());
+                            kept.push(line.to_string());
                         } else {
                             kept.push(line.to_string());
                         }
@@ -1092,40 +1195,68 @@ impl super::EditorState {
                 let out = run_cargo(&cache_dir, &cmd);
                 self.cargo_output.insert(cmd.clone(), out);
             }
-            let output = self.cargo_output.get(&cmd).cloned().unwrap_or_default();
+            let (ok, output) = self.cargo_output.get(&cmd).cloned().unwrap_or((true, String::new()));
             let anchor = Self::map_line_to_anchor(&boundaries, line);
             self.eval_results.push(InlineResult {
                 anchor,
                 text: output,
-                is_error: false,
-                is_warning: true,
+                is_error: !ok,
+                is_warning: ok,
             });
         }
 
-        for (line, name) in crate_uses {
+        if !crate_uses.is_empty() {
+            self.prune_undeclared_crates(&cache_dir, &crate_uses);
+        }
+
+        for (line, name) in &crate_uses {
             let key = format!("crate:{}", name);
             if !self.cargo_output.contains_key(&key) {
-                let text = if crate_in_manifest(&cache_dir, &name) {
-                    format!("crate `{}` already added", name)
+                let entry = if crate_in_manifest(&cache_dir, name) {
+                    (true, format!("crate `{}` already added", name))
                 } else {
-                    let out = run_cargo(&cache_dir, &format!("cargo add {}", name));
-                    if self.crate_warning_shown {
-                        out
+                    let (ok, out) = run_cargo(&cache_dir, &format!("cargo add {}", name));
+                    if self.crate_warning_shown || !ok {
+                        (ok, out)
                     } else {
                         self.crate_warning_shown = true;
-                        format!("{}\n\n{}", CRATE_WARNING, out)
+                        (ok, format!("{}\n\n{}", CRATE_WARNING, out))
                     }
                 };
-                self.cargo_output.insert(key.clone(), text);
+                self.cargo_output.insert(key.clone(), entry);
             }
-            let output = self.cargo_output.get(&key).cloned().unwrap_or_default();
-            let anchor = Self::map_line_to_anchor(&boundaries, line);
+            let (ok, output) = self.cargo_output.get(&key).cloned().unwrap_or((true, String::new()));
+            let anchor = Self::map_line_to_anchor(&boundaries, *line);
             self.eval_results.push(InlineResult {
                 anchor,
                 text: output,
-                is_error: false,
-                is_warning: true,
+                is_error: !ok,
+                is_warning: ok,
             });
+        }
+
+        if let (Some(error), Some((line, _))) = (self.crate_error.clone(), crate_uses.first()) {
+            let anchor = Self::map_line_to_anchor(&boundaries, *line);
+            self.eval_results.push(InlineResult {
+                anchor,
+                text: error,
+                is_error: true,
+                is_warning: false,
+            });
+        }
+    }
+
+    fn prune_undeclared_crates(&mut self, cache_dir: &std::path::Path, crate_uses: &[(usize, String)]) {
+        for stale in manifest_deps(cache_dir) {
+            if crate_uses.iter().any(|(_, name)| *name == stale) {
+                continue;
+            }
+            let (ok, _) = run_cargo(cache_dir, &format!("cargo remove {}", stale));
+            if ok {
+                self.cargo_output.remove(&format!("crate:{}", stale));
+                self.crate_failed_key = None;
+                self.crate_error = None;
+            }
         }
     }
 

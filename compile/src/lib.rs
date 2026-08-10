@@ -1269,6 +1269,7 @@ fn cmul() {\n    return (big(1);big(2)) * (big(3);big(4))\n}";
             .arg("run")
             .arg("--quiet")
             .current_dir(&dir)
+            .env_remove("CARGO_TARGET_DIR")
             .output();
         let run = match run {
             Ok(o) => o,

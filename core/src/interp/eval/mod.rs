@@ -17,6 +17,51 @@ impl Interpreter {
         stacker::maybe_grow(64 * 1024, 2 * 1024 * 1024, || self.eval_call_inner(name, args, depth))
     }
 
+    pub(crate) fn expand_crate_alias(&self, segments: &[String]) -> Option<Vec<String>> {
+        let head = segments.first()?;
+        if head == "crate" {
+            return None;
+        }
+        let alias = self.crate_aliases.get(head)?;
+        let mut out = alias.clone();
+        out.extend_from_slice(&segments[1..]);
+        Some(out)
+    }
+
+    pub(crate) fn call_path(
+        &mut self,
+        segments: &[String],
+        args: &[Expr],
+        depth: u32,
+    ) -> Result<Value, String> {
+        let mut arg_vals = Vec::with_capacity(args.len());
+        for a in args {
+            arg_vals.push(self.eval_expr(a, depth)?);
+        }
+        self.call_path_values(segments, arg_vals, depth)
+    }
+
+    pub(crate) fn call_path_values(
+        &mut self,
+        segments: &[String],
+        args: Vec<Value>,
+        depth: u32,
+    ) -> Result<Value, String> {
+        let expanded = self.expand_crate_alias(segments);
+        let path: &[String] = expanded.as_deref().unwrap_or(segments);
+        let seg_refs: Vec<&str> = path.iter().map(|s| s.as_str()).collect();
+        let hooks_snapshot: Vec<Rc<dyn InterpreterHook>> = self.hooks.hooks.clone();
+        for hook in &hooks_snapshot {
+            if let Some(result) = hook.call_path(self, &seg_refs, &args, depth) {
+                return result;
+            }
+        }
+        Err(format!(
+            "call-on-path '{}(...)' is not supported",
+            seg_refs.join("::")
+        ))
+    }
+
     fn eval_call_inner(&mut self, name: &str, args: &[Expr], depth: u32) -> Result<Value, String> {
         if depth >= MAX_CALL_DEPTH {
             return Err("maximum call depth exceeded".into());
@@ -44,10 +89,14 @@ impl Interpreter {
             }
         }
 
-        // case-insensitive hardcoded builtin lookup
         let canon = name.to_ascii_lowercase();
         if let Some(r) = builtins::dispatch(self, &canon, args, depth) {
             return r;
+        }
+
+        if self.crate_aliases.contains_key(name) {
+            let segments = vec![name.to_string()];
+            return self.call_path(&segments, args, depth);
         }
 
         Err(format!("undefined function '{}'", name))

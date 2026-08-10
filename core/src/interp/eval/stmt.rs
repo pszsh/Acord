@@ -175,6 +175,13 @@ impl Interpreter {
                 if segments.is_empty() {
                     return Ok(Value::Void);
                 }
+                if segments[0] == "crate" {
+                    if segments.len() >= 2 && !*wildcard {
+                        let last = segments[segments.len() - 1].clone();
+                        self.crate_aliases.insert(last, segments.clone());
+                    }
+                    return Ok(Value::Void);
+                }
                 let segs: Vec<&str> = segments.iter().map(|s| s.as_str()).collect();
                 if *wildcard {
                     if self.resolve_module_path(&segs).is_some() {

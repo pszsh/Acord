@@ -45,6 +45,8 @@ pub trait InterpreterHook {
         -> Option<Result<Value, String>> { None }
     fn resolve_path(&self, _i: &Interpreter, _segments: &[&str])
         -> Option<Result<Value, String>> { None }
+    fn call_path(&self, _i: &mut Interpreter, _segments: &[&str], _args: &[Value], _depth: u32)
+        -> Option<Result<Value, String>> { None }
 
     /// line-classification override: None defers, true = Cordial, false = Markdown.
     fn classify_line(&self, _trimmed: &str) -> Option<bool> { None }

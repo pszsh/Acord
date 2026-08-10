@@ -259,6 +259,123 @@ fn rust_path(segments_after_crate: &[String]) -> String {
         .join("::")
 }
 
+pub fn crate_aliases(stmts: &[Stmt]) -> HashMap<String, Vec<String>> {
+    let mut out = HashMap::new();
+    for s in stmts {
+        if let Stmt::Use(segs, false) = s {
+            if segs.first().map(|s| s.as_str()) == Some("crate") && segs.len() >= 2 {
+                out.insert(segs[segs.len() - 1].clone(), segs.clone());
+            }
+        }
+    }
+    out
+}
+
+pub fn resolve_crate_aliases(stmts: &mut [Stmt]) {
+    let aliases = crate_aliases(stmts);
+    if aliases.is_empty() {
+        return;
+    }
+    for s in stmts.iter_mut() {
+        rewrite_stmt(s, &aliases);
+    }
+}
+
+type Aliases = HashMap<String, Vec<String>>;
+
+fn expand_head(segments: &[String], aliases: &Aliases) -> Option<Vec<String>> {
+    let head = segments.first()?;
+    if head == "crate" {
+        return None;
+    }
+    let alias = aliases.get(head)?;
+    let mut out = alias.clone();
+    out.extend_from_slice(&segments[1..]);
+    Some(out)
+}
+
+fn rewrite_stmt(s: &mut Stmt, aliases: &Aliases) {
+    match s {
+        Stmt::Let(_, _, e)
+        | Stmt::Assign(_, e)
+        | Stmt::Return(e)
+        | Stmt::ExprStmt(e)
+        | Stmt::CellAssign { value: e, .. } => rewrite_expr(e, aliases),
+        Stmt::PathAssign(t, e) => {
+            rewrite_expr(t, aliases);
+            rewrite_expr(e, aliases);
+        }
+        Stmt::While(c, b) => {
+            rewrite_expr(c, aliases);
+            b.iter_mut().for_each(|s| rewrite_stmt(s, aliases));
+        }
+        Stmt::IfElse(c, t, e) => {
+            rewrite_expr(c, aliases);
+            t.iter_mut().for_each(|s| rewrite_stmt(s, aliases));
+            if let Some(e) = e {
+                e.iter_mut().for_each(|s| rewrite_stmt(s, aliases));
+            }
+        }
+        Stmt::ForLoop(_, it, b) => {
+            rewrite_expr(it, aliases);
+            b.iter_mut().for_each(|s| rewrite_stmt(s, aliases));
+        }
+        Stmt::FnDef { body, .. } => body.iter_mut().for_each(|s| rewrite_stmt(s, aliases)),
+        Stmt::ImplBlock { methods, .. } => {
+            methods.iter_mut().for_each(|s| rewrite_stmt(s, aliases))
+        }
+        Stmt::Use(..) | Stmt::SolveDef { .. } | Stmt::TraitDef { .. } | Stmt::StructDef { .. } => {}
+    }
+}
+
+fn rewrite_expr(e: &mut Expr, aliases: &Aliases) {
+    match e {
+        Expr::StaticCall(base, member, args) => {
+            args.iter_mut().for_each(|a| rewrite_expr(a, aliases));
+            if let Some(segments) = expand_head(&[base.clone(), member.clone()], aliases) {
+                *e = Expr::Path { segments, args: Some(std::mem::take(args)) };
+            }
+        }
+        Expr::Call(name, args) => {
+            args.iter_mut().for_each(|a| rewrite_expr(a, aliases));
+            if let Some(segments) = expand_head(std::slice::from_ref(name), aliases) {
+                *e = Expr::Path { segments, args: Some(std::mem::take(args)) };
+            }
+        }
+        Expr::Path { segments, args } => {
+            if let Some(a) = args {
+                a.iter_mut().for_each(|x| rewrite_expr(x, aliases));
+            }
+            if args.is_some() {
+                if let Some(expanded) = expand_head(segments, aliases) {
+                    *segments = expanded;
+                }
+            }
+        }
+        Expr::MethodCall(recv, _, args) => {
+            rewrite_expr(recv, aliases);
+            args.iter_mut().for_each(|a| rewrite_expr(a, aliases));
+        }
+        Expr::BinOp(_, a, b) | Expr::Index(a, b) | Expr::Range(a, b) | Expr::ComplexPair(a, b) => {
+            rewrite_expr(a, aliases);
+            rewrite_expr(b, aliases);
+        }
+        Expr::UnaryOp(_, a) | Expr::IsCheck(a, _) | Expr::Field(a, _) => rewrite_expr(a, aliases),
+        Expr::Array(xs) => xs.iter_mut().for_each(|x| rewrite_expr(x, aliases)),
+        Expr::Struct(fs) => fs.iter_mut().for_each(|(_, v)| rewrite_expr(v, aliases)),
+        Expr::Num(_)
+        | Expr::BigInt(_)
+        | Expr::Rational(_)
+        | Expr::Spice(_, _)
+        | Expr::Str(_)
+        | Expr::Bool(_)
+        | Expr::Ident(_)
+        | Expr::Qualified(_, _)
+        | Expr::CellRef { .. }
+        | Expr::SolveMacro { .. } => {}
+    }
+}
+
 pub fn collect_crate_calls(stmts: &[Stmt]) -> Vec<CrateCall> {
     let mut out: Vec<CrateCall> = Vec::new();
     for s in stmts {
@@ -702,6 +819,78 @@ mod tests {
         assert!(!shim.contains("acord_obj_take(s["), "scalar wrapper must not extract a handle: {shim}");
     }
 
+    fn calls_of(src: &str) -> Vec<CrateCall> {
+        let mut stmts = acord_core::interp::parse_program(src).unwrap();
+        resolve_crate_aliases(&mut stmts);
+        collect_crate_calls(&stmts)
+    }
+
+    #[test]
+    fn a_used_type_name_collects_as_its_full_crate_path() {
+        let calls = calls_of("use crate::glam::Vec3\nfn f(x) {\n    return Vec3::splat(x)\n}");
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(calls[0].mangled, "acord__glam__Vec3__splat");
+        assert_eq!(calls[0].rust_path, "glam::Vec3::splat");
+    }
+
+    #[test]
+    fn a_used_crate_name_collects_a_path_rooted_at_it() {
+        let calls = calls_of("use crate::glam\nfn f(x) {\n    return glam::Vec3::splat(x)\n}");
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(calls[0].rust_path, "glam::Vec3::splat");
+    }
+
+    #[test]
+    fn a_used_function_name_collects_as_a_bare_call() {
+        let calls = calls_of("use crate::libm::expm1\nfn f(x) {\n    return expm1(x)\n}");
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(calls[0].mangled, "acord__libm__expm1");
+        assert_eq!(calls[0].rust_path, "libm::expm1");
+        assert_eq!(calls[0].arity, 1);
+    }
+
+    #[test]
+    fn the_full_path_still_collects_unchanged() {
+        let calls = calls_of("use crate::glam\nfn f(x) {\n    return crate::glam::Vec3::splat(x)\n}");
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(calls[0].rust_path, "glam::Vec3::splat");
+    }
+
+    #[test]
+    fn an_unused_name_is_left_alone() {
+        let calls = calls_of("fn f(x) {\n    return Vec3::splat(x)\n}");
+        assert!(calls.is_empty(), "{calls:?}");
+    }
+
+    #[test]
+    fn aliases_resolve_inside_nested_expressions_and_bodies() {
+        let src = "use crate::glam::Vec3\nfn f(x) {\n    let a = [Vec3::splat(x)]\n    for i in 0..2 {\n        a = push(a, Vec3::splat(i))\n    }\n    return Vec3::dot(a[0], a[1])\n}";
+        let calls = calls_of(src);
+        let names: HashSet<&str> = calls.iter().map(|c| c.rust_path.as_str()).collect();
+        assert!(names.contains("glam::Vec3::splat"), "{calls:?}");
+        assert!(names.contains("glam::Vec3::dot"), "{calls:?}");
+    }
+
+    #[test]
+    fn a_sugared_receiver_still_collects_its_method_wrapper() {
+        let mut stmts = acord_core::interp::parse_program(
+            "use crate::glam::Vec3\nfn f(x) {\n    let v = Vec3::splat(x)\n    return v.length()\n}",
+        )
+        .unwrap();
+        resolve_crate_aliases(&mut stmts);
+        let mut rettypes = HashMap::new();
+        rettypes.insert("acord__glam__Vec3__splat".to_string(), "glam::Vec3".to_string());
+        let wrappers = collect_method_wrappers(&stmts, &rettypes);
+        assert_eq!(wrappers.len(), 1, "{wrappers:?}");
+        assert_eq!(wrappers[0].mangled, "acord__glam__Vec3__length");
+    }
+
+    #[test]
+    fn deps_come_from_the_use_line_whatever_its_depth() {
+        let stmts = acord_core::interp::parse_program("use crate::glam::Vec3\nuse crate::libm").unwrap();
+        assert_eq!(crate_deps(&stmts), vec!["glam".to_string(), "libm".to_string()]);
+    }
+
     #[test]
     fn collects_method_wrappers_named_from_the_type_name() {
         let src = "use crate::glam\nfn f(x) {\n    let v = crate::glam::Vec3::splat(x)\n    return v.length()\n}";
@@ -869,6 +1058,7 @@ mod tests {
         let build = std::process::Command::new("cargo")
             .args(["build", "--quiet"])
             .current_dir(&dir)
+            .env_remove("CARGO_TARGET_DIR")
             .output();
         let build = match build {
             Ok(o) => o,

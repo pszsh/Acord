@@ -94,6 +94,7 @@ pub struct Interpreter {
     pub(crate) module_paths: Rc<RefCell<ModuleRegistry>>,
     pub(crate) compiled: Option<Rc<dyn jit::CompiledDispatch>>,
     pub(crate) dispatch_safe: HashMap<String, bool>,
+    pub(crate) crate_aliases: HashMap<String, Vec<String>>,
 }
 
 impl Interpreter {
@@ -120,7 +121,16 @@ impl Interpreter {
             module_paths: Rc::new(RefCell::new(ModuleRegistry::new())),
             compiled: None,
             dispatch_safe: HashMap::new(),
+            crate_aliases: HashMap::new(),
         }
+    }
+
+    pub fn add_crate_alias(&mut self, name: &str, path: Vec<String>) {
+        self.crate_aliases.insert(name.to_string(), path);
+    }
+
+    pub fn crate_alias(&self, name: &str) -> Option<&[String]> {
+        self.crate_aliases.get(name).map(|v| v.as_slice())
     }
 
     pub fn set_compiled_dispatch(&mut self, dispatch: Rc<dyn jit::CompiledDispatch>) {

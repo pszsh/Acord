@@ -80,11 +80,8 @@ impl Interpreter {
                 Err(format!("unresolved path '{}::{}'", base, segment))
             }
             Expr::Path { segments, args } => {
-                if args.is_some() {
-                    return Err(format!(
-                        "call-on-path '{}(...)' is not supported",
-                        segments.join("::")
-                    ));
+                if let Some(args) = args {
+                    return self.call_path(segments, args, depth);
                 }
                 let seg_refs: Vec<&str> = segments.iter().map(|s| s.as_str()).collect();
                 let hooks_snapshot = self.hooks.hooks.clone();
@@ -218,9 +215,14 @@ impl Interpreter {
                 self.eval_method_call(receiver, method, args, depth)
             }
             Expr::StaticCall(type_name_str, method, args) => {
-                let fndef = self.methods.get(&(type_name_str.clone(), method.clone()))
-                    .cloned()
-                    .ok_or_else(|| format!("no static method '{}::{}' ", type_name_str, method))?;
+                let fndef = self.methods.get(&(type_name_str.clone(), method.clone())).cloned();
+                let Some(fndef) = fndef else {
+                    if self.crate_aliases.contains_key(type_name_str) {
+                        let segments = vec![type_name_str.clone(), method.clone()];
+                        return self.call_path(&segments, args, depth);
+                    }
+                    return Err(format!("no static method '{}::{}' ", type_name_str, method));
+                };
                 let mut eval_args = Vec::new();
                 for a in args {
                     eval_args.push(self.eval_expr(a, depth)?);
