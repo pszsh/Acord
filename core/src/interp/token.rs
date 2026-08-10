@@ -69,6 +69,15 @@ pub struct Lexicon {
     pub exact: bool,
 }
 
+impl Lexicon {
+    pub fn for_source(src: &str) -> Self {
+        Lexicon {
+            spice: super::spice::source_enables_spice(src),
+            exact: super::value_tower::source_enables_dashu(src),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Token {
     pub kind: TokenKind,

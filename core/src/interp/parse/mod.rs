@@ -117,11 +117,7 @@ pub fn parse_program(source: &str) -> Result<Vec<Stmt>, Diagnostic> {
     if trimmed.is_empty() {
         return Ok(Vec::new());
     }
-    let lex = Lexicon {
-        spice: super::spice::source_enables_spice(trimmed),
-        exact: super::value_tower::source_enables_dashu(trimmed),
-    };
-    let tokens = tokenize(trimmed, lex)?;
+    let tokens = tokenize(trimmed, Lexicon::for_source(trimmed))?;
     let mut parser = Parser::new(tokens);
     parser.parse_program()
 }
