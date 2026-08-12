@@ -186,7 +186,7 @@ impl InterpreterHook for ForeignHook {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::decomposer::crate_shim::{emit_shim, ArgKind, CrateCall};
+    use crate::decomposer::crate_shim::{emit_shim, ArgKind, CrateCall, Member};
 
     #[test]
     fn symbol_is_derived_from_kind_and_member() {
@@ -225,12 +225,14 @@ mod tests {
             rust_path: "double".into(),
             arity: 1,
             arg_kinds: vec![ArgKind::Scalar],
+            member: Member::Path,
         };
         let shout = CrateCall {
             mangled: "acord__shimlib__shout".into(),
             rust_path: "shout".into(),
             arity: 1,
             arg_kinds: vec![ArgKind::Scalar],
+            member: Member::Path,
         };
         let shim = emit_shim(&[double, shout]);
         let lib_src = format!(
@@ -303,12 +305,14 @@ mod tests {
             rust_path: "Thing::new".into(),
             arity: 1,
             arg_kinds: vec![ArgKind::Scalar],
+            member: Member::Path,
         };
         let measure = CrateCall {
             mangled: "acord__shimlib__Thing__measure".into(),
             rust_path: "Thing::measure".into(),
             arity: 1,
             arg_kinds: vec![ArgKind::HandleRef],
+            member: Member::Method,
         };
         let shim = emit_shim(&[make, measure]);
         let lib_src = format!(

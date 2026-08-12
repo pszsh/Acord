@@ -76,6 +76,17 @@ fn run_cargo(dir: &std::path::Path, cmd: &str) -> (bool, String) {
 const CRATE_WARNING: &str =
     "⚠ external crate added — this note now depends on it and is no longer self-contained. cargo output:";
 
+const CRATE_OUTPUT_LINES: usize = 12;
+const CRATE_POLL_MS: u128 = 100;
+const CRATE_READY: &str = "✓";
+const CRATE_WORKING: &str = "…";
+
+fn tail_lines(text: &str, n: usize) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let start = lines.len().saturating_sub(n);
+    lines[start..].join("\n")
+}
+
 fn parse_crate_use(line: &str) -> Option<String> {
     let rest = line.trim().strip_prefix("use ")?.trim_start().strip_prefix("crate::")?;
     let name: String = rest
@@ -267,6 +278,10 @@ impl super::EditorState {
             self.maybe_trigger_compile();
         }
         self.poll_crate_compile();
+        if self.crate_job.is_some() && self.crate_polled.elapsed().as_millis() >= CRATE_POLL_MS {
+            self.crate_polled = Instant::now();
+            self.eval_dirty = true;
+        }
         if self.render_mode != RenderMode::Live { return; }
         if self.eval_dirty && self.last_edit.elapsed().as_millis() >= EVAL_DEBOUNCE_MS {
             self.eval_dirty = false;
@@ -832,23 +847,23 @@ impl super::EditorState {
     }
 
     pub(super) fn compilercache_dir(&self) -> PathBuf {
-        self.notes_dir().join("compilercache")
+        match &self.crate_cache_dir {
+            Some(dir) => dir.clone(),
+            None => self.notes_dir().join("compilercache"),
+        }
     }
 
     fn compilable_source(&self) -> Option<String> {
         let focused_id = *self.layout.get(self.focused_block)?;
         let module = self.modules.iter().find(|m| m.block_ids.contains(&focused_id))?;
+        let interp = self.new_eval_interpreter();
         let mut out: Vec<String> = Vec::new();
         for &bid in &module.block_ids {
             if let Some(block) = self.registry.get(&bid) {
                 if block.kind_tag() == "text" {
-                    for line in block.to_md().lines() {
-                        if line.trim_start().starts_with("/=") {
-                            out.push(String::new());
-                        } else {
-                            out.push(line.to_string());
-                        }
-                    }
+                    out.push(acord_core::doc::cordial_source_with(&block.to_md(), |line| {
+                        interp.hook_classify_line(line)
+                    }));
                 }
             }
         }
@@ -1192,8 +1207,8 @@ impl super::EditorState {
 
         for (line, cmd) in cargo_lines {
             if !self.cargo_output.contains_key(&cmd) {
-                let out = run_cargo(&cache_dir, &cmd);
-                self.cargo_output.insert(cmd.clone(), out);
+                let (ok, out) = run_cargo(&cache_dir, &cmd);
+                self.cargo_output.insert(cmd.clone(), (ok, tail_lines(&out, CRATE_OUTPUT_LINES)));
             }
             let (ok, output) = self.cargo_output.get(&cmd).cloned().unwrap_or((true, String::new()));
             let anchor = Self::map_line_to_anchor(&boundaries, line);
@@ -1209,29 +1224,40 @@ impl super::EditorState {
             self.prune_undeclared_crates(&cache_dir, &crate_uses);
         }
 
+        let declared: Vec<String> = crate_uses.iter().map(|(_, n)| n.clone()).collect();
+        if declared != self.declared_crates {
+            self.declared_crates = declared;
+            self.crate_failed_key = None;
+            self.crate_error = None;
+        }
+
+        let building = self.crate_job.is_some();
         for (line, name) in &crate_uses {
             let key = format!("crate:{}", name);
             if !self.cargo_output.contains_key(&key) {
                 let entry = if crate_in_manifest(&cache_dir, name) {
-                    (true, format!("crate `{}` already added", name))
+                    (true, CRATE_READY.to_string())
                 } else {
                     let (ok, out) = run_cargo(&cache_dir, &format!("cargo add {}", name));
-                    if self.crate_warning_shown || !ok {
-                        (ok, out)
+                    if !ok {
+                        (false, tail_lines(&out, CRATE_OUTPUT_LINES))
+                    } else if self.crate_warning_shown {
+                        (true, CRATE_READY.to_string())
                     } else {
                         self.crate_warning_shown = true;
-                        (ok, format!("{}\n\n{}", CRATE_WARNING, out))
+                        (true, format!("{}\n{}", CRATE_WARNING, CRATE_READY))
                     }
                 };
                 self.cargo_output.insert(key.clone(), entry);
             }
             let (ok, output) = self.cargo_output.get(&key).cloned().unwrap_or((true, String::new()));
+            let text = if ok && building { CRATE_WORKING.to_string() } else { output };
             let anchor = Self::map_line_to_anchor(&boundaries, *line);
             self.eval_results.push(InlineResult {
                 anchor,
-                text: output,
+                text,
                 is_error: !ok,
-                is_warning: ok,
+                is_warning: false,
             });
         }
 
@@ -1239,7 +1265,7 @@ impl super::EditorState {
             let anchor = Self::map_line_to_anchor(&boundaries, *line);
             self.eval_results.push(InlineResult {
                 anchor,
-                text: error,
+                text: tail_lines(&error, CRATE_OUTPUT_LINES),
                 is_error: true,
                 is_warning: false,
             });
@@ -1251,6 +1277,7 @@ impl super::EditorState {
             if crate_uses.iter().any(|(_, name)| *name == stale) {
                 continue;
             }
+            let _ = run_cargo(cache_dir, &format!("cargo clean -p {}", stale));
             let (ok, _) = run_cargo(cache_dir, &format!("cargo remove {}", stale));
             if ok {
                 self.cargo_output.remove(&format!("crate:{}", stale));

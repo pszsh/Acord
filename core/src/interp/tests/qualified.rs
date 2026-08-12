@@ -270,11 +270,27 @@ fn use_binds_a_bare_function_name() {
 }
 
 #[test]
-fn a_builtin_is_not_shadowed_by_a_use() {
+fn an_explicit_use_wins_over_a_builtin_of_the_same_name() {
+    let mut i = crate_interp();
+    assert!(
+        matches!(i.eval("sin(0)").unwrap(), Value::Number(_)),
+        "sin is a builtin before any use"
+    );
+    i.exec("use crate::libm::sin").unwrap();
+    assert_eq!(
+        dispatched(&mut i, "sin(0)"),
+        "crate::libm::sin/1",
+        "an explicit use must not be silently replaced by the builtin"
+    );
+}
+
+#[test]
+fn a_builtin_shadowed_by_a_use_is_still_reachable_under_its_own_name() {
     let mut i = crate_interp();
     i.exec("use crate::libm::sin").unwrap();
-    let v = i.eval("sin(0)").unwrap();
-    assert!(matches!(v, Value::Number(n) if n.abs() < 1e-12), "builtin sin should win: {v:?}");
+    assert_eq!(dispatched(&mut i, "crate::libm::sin(0)"), "crate::libm::sin/1");
+    let v = i.eval("cos(0)").unwrap();
+    assert!(matches!(v, Value::Number(n) if (n - 1.0).abs() < 1e-12), "cos is untouched: {v:?}");
 }
 
 #[test]

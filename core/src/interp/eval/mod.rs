@@ -82,6 +82,11 @@ impl Interpreter {
             return self.call_solved_fn(name, args, depth);
         }
 
+        if self.crate_aliases.contains_key(name) {
+            let segments = vec![name.to_string()];
+            return self.call_path(&segments, args, depth);
+        }
+
         let hooks_snapshot: Vec<Rc<dyn InterpreterHook>> = self.hooks.hooks.clone();
         for hook in &hooks_snapshot {
             if let Some(result) = hook.try_call(self, name, args, depth) {
@@ -92,11 +97,6 @@ impl Interpreter {
         let canon = name.to_ascii_lowercase();
         if let Some(r) = builtins::dispatch(self, &canon, args, depth) {
             return r;
-        }
-
-        if self.crate_aliases.contains_key(name) {
-            let segments = vec![name.to_string()];
-            return self.call_path(&segments, args, depth);
         }
 
         Err(format!("undefined function '{}'", name))

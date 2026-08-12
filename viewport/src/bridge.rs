@@ -1,7 +1,6 @@
 use iced_wgpu::core::keyboard::{self, key};
 use iced_wgpu::core::mouse;
-use iced_wgpu::core::{Event, Point};
-use smol_str::SmolStr;
+use iced_wgpu::core::{Event, Point, SmolStr};
 
 use crate::ViewportHandle;
 

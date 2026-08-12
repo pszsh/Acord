@@ -157,7 +157,7 @@ fn lang_def(lang_id: &str) -> Option<LangDef> {
             locals: "",
         },
         "yaml" => LangDef {
-            language: tree_sitter_yaml::language(),
+            language: tree_sitter_yaml::LANGUAGE.into(),
             highlights: &[tree_sitter_yaml::HIGHLIGHTS_QUERY],
             injections: "",
             locals: "",

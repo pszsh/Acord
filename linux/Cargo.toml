@@ -19,7 +19,7 @@ acord-viewport = { path = "../viewport" }
 # rwh_06 enables raw-window-handle 0.6 trait impls.
 winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
 arboard = "3"
-rfd = "0.15"
+rfd = "0.17"
 raw-window-handle = "0.6"
 wgpu = "27"
 iced_wgpu = "0.14"

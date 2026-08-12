@@ -67,7 +67,7 @@ fn main() {
         let r2 = fb.inst_results(c2)[0];
         let sum = fb.ins().iadd(r1, r2);
         fb.ins().return_(&[sum]);
-        fb.finalize();
+        fb.finalize(module.target_config());
     }
     module.define_function(fib_id, &mut ctx).unwrap();
     module.clear_context(&mut ctx);
@@ -101,7 +101,7 @@ fn main() {
         let x = fb.block_params(entry)[0];
         let r = fb.ins().imul(x, x);
         fb.ins().return_(&[r]);
-        fb.finalize();
+        fb.finalize(module.target_config());
     }
     module.define_function(sq_id, &mut ctx2).unwrap();
     module.clear_context(&mut ctx2);

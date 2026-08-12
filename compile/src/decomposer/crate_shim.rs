@@ -216,12 +216,21 @@ pub enum ArgKind {
     HandleRef,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Member {
+    #[default]
+    Path,
+    Method,
+    Field,
+}
+
 #[derive(Clone, Debug)]
 pub struct CrateCall {
     pub mangled: String,
     pub rust_path: String,
     pub arity: usize,
     pub arg_kinds: Vec<ArgKind>,
+    pub member: Member,
 }
 
 pub fn classify_arg_kinds(calls: &mut [CrateCall], lib: &libloading::Library) {
@@ -427,7 +436,7 @@ impl MethodCollect<'_> {
         }
     }
 
-    fn emit(&mut self, ty_segs: &[String], type_name: &str, member: &str, nargs: usize) {
+    fn emit(&mut self, ty_segs: &[String], type_name: &str, member: &str, nargs: usize, kind: Member) {
         let mangled = format!("{}__{}", mangle_type_name(type_name), member);
         if !self.seen.insert(mangled.clone()) {
             return;
@@ -439,6 +448,7 @@ impl MethodCollect<'_> {
             rust_path: format!("{}::{}", ty_segs.join("::"), member),
             arity: 1 + nargs,
             arg_kinds,
+            member: kind,
         });
     }
 
@@ -483,13 +493,13 @@ impl MethodCollect<'_> {
                     self.walk_expr(a);
                 }
                 if let Some((segs, tn)) = self.foreign_type(recv) {
-                    self.emit(&segs, &tn, method, args.len());
+                    self.emit(&segs, &tn, method, args.len(), Member::Method);
                 }
             }
             Expr::Field(recv, field) => {
                 self.walk_expr(recv);
                 if let Some((segs, tn)) = self.foreign_type(recv) {
-                    self.emit(&segs, &tn, field, 0);
+                    self.emit(&segs, &tn, field, 0, Member::Field);
                 }
             }
             Expr::Path { args: Some(args), .. } => args.iter().for_each(|a| self.walk_expr(a)),
@@ -636,7 +646,10 @@ fn emit_wrapper(c: &CrateCall) -> String {
         mangled = c.mangled,
         inner = inner,
     );
-    format!("{wrapper}\n{}", emit_kind_probe(c))
+    match c.member {
+        Member::Path => format!("{wrapper}\n{}", emit_kind_probe(c)),
+        _ => wrapper,
+    }
 }
 
 fn emit_wrapper_flat(c: &CrateCall) -> String {
@@ -663,6 +676,14 @@ fn emit_wrapper_flat(c: &CrateCall) -> String {
     )
 }
 
+fn recv_type(rust_path: &str) -> &str {
+    rust_path.rsplit_once("::").map(|(ty, _)| ty).unwrap_or(rust_path)
+}
+
+fn member_name(rust_path: &str) -> &str {
+    rust_path.rsplit_once("::").map(|(_, m)| m).unwrap_or(rust_path)
+}
+
 fn emit_wrapper_byref(c: &CrateCall) -> String {
     let mut pre = String::from("        let s = unsafe { std::slice::from_raw_parts(args, n) };\n");
     for (i, k) in c.arg_kinds.iter().enumerate() {
@@ -674,6 +695,7 @@ fn emit_wrapper_byref(c: &CrateCall) -> String {
         .arg_kinds
         .iter()
         .enumerate()
+        .skip(1)
         .map(|(i, k)| match k {
             ArgKind::Scalar => format!("FromAbi::from_abi(&s[{i}])"),
             ArgKind::Handle => format!("__hv{i}"),
@@ -682,11 +704,20 @@ fn emit_wrapper_byref(c: &CrateCall) -> String {
             }
         })
         .collect();
+    let recv = format!(
+        "__b[s[0].handle as usize].as_ref().unwrap().0.downcast_ref::<{ty}>().unwrap().clone()",
+        ty = recv_type(&c.rust_path),
+    );
+    let target = match c.member {
+        Member::Field => format!("({recv}).{member}", member = member_name(&c.rust_path)),
+        _ => format!(
+            "({recv}).{member}({args})",
+            member = member_name(&c.rust_path),
+            args = call_args.join(", "),
+        ),
+    };
     format!(
-        "{pre}        OBJECTS.with(|__t| {{\n            let __b = __t.borrow();\n            (&Wrap({path}({args}))).to_abi()\n        }})\n",
-        pre = pre,
-        path = c.rust_path,
-        args = call_args.join(", "),
+        "{pre}        OBJECTS.with(|__t| {{\n            let __b = __t.borrow();\n            (&Wrap({target})).to_abi()\n        }})\n",
     )
 }
 
@@ -701,6 +732,7 @@ fn crate_call(e: &Expr) -> Option<CrateCall> {
         rust_path: rust_path(rest),
         arity: args.len(),
         arg_kinds: vec![ArgKind::Scalar; args.len()],
+        member: Member::Path,
     })
 }
 
@@ -798,6 +830,7 @@ mod tests {
             rust_path: "glam::Vec3::dot".into(),
             arity: 2,
             arg_kinds: vec![ArgKind::Handle, ArgKind::Handle],
+            member: Member::Path,
         };
         let shim = emit_shim(std::slice::from_ref(&call));
         assert!(shim.contains("acord_obj_take(s[0].handle)"), "{shim}");
@@ -813,6 +846,7 @@ mod tests {
             rust_path: "libm::sin".into(),
             arity: 1,
             arg_kinds: vec![ArgKind::Scalar],
+            member: Member::Path,
         };
         let shim = emit_shim(std::slice::from_ref(&call));
         assert!(shim.contains("FromAbi::from_abi(&s[0])"), "{shim}");
@@ -926,16 +960,119 @@ mod tests {
     }
 
     #[test]
+    fn a_member_is_reached_through_the_receiver_so_rust_picks_self_or_ref_self() {
+        let length = CrateCall {
+            mangled: "acord__glam__Vec3__length".into(),
+            rust_path: "glam::Vec3::length".into(),
+            arity: 1,
+            arg_kinds: vec![ArgKind::HandleRef],
+            member: Member::Method,
+        };
+        let shim = emit_shim(std::slice::from_ref(&length));
+        assert!(shim.contains("downcast_ref::<glam::Vec3>()"), "receiver needs an explicit type: {shim}");
+        assert!(shim.contains(".clone()).length()"), "method must be called on the receiver: {shim}");
+        assert!(
+            !shim.contains("glam::Vec3::length("),
+            "a path call cannot satisfy a by-value `self` receiver: {shim}"
+        );
+    }
+
+    #[test]
+    fn a_field_wrapper_reads_the_field_instead_of_calling_it() {
+        let x = CrateCall {
+            mangled: "acord__glam__Vec3__x".into(),
+            rust_path: "glam::Vec3::x".into(),
+            arity: 1,
+            arg_kinds: vec![ArgKind::HandleRef],
+            member: Member::Field,
+        };
+        let shim = emit_shim(std::slice::from_ref(&x));
+        assert!(shim.contains(".clone()).x)"), "a field is read, never called: {shim}");
+        assert!(!shim.contains(".x()"), "a field must not be emitted as a call: {shim}");
+    }
+
+    #[test]
+    #[ignore = "rustc-compiles a by-value `self` method and a public field and proves both cross; run with --ignored"]
+    fn by_value_receiver_and_field_both_work_against_rustc() {
+        let area = CrateCall {
+            mangled: "acord__shimlib__Rect__area".into(),
+            rust_path: "Rect::area".into(),
+            arity: 1,
+            arg_kinds: vec![ArgKind::HandleRef],
+            member: Member::Method,
+        };
+        let w = CrateCall {
+            mangled: "acord__shimlib__Rect__w".into(),
+            rust_path: "Rect::w".into(),
+            arity: 1,
+            arg_kinds: vec![ArgKind::HandleRef],
+            member: Member::Field,
+        };
+        let make = CrateCall {
+            mangled: "acord__shimlib__Rect__new".into(),
+            rust_path: "Rect::new".into(),
+            arity: 2,
+            arg_kinds: vec![ArgKind::Scalar, ArgKind::Scalar],
+            member: Member::Path,
+        };
+        let shim = emit_shim(&[make, area, w]);
+        let lib_src = format!(
+            "{shim}\n#[derive(Clone, Copy)]\npub struct Rect {{ pub w: f64, pub h: f64 }}\nimpl Rect {{\n    pub fn new(w: f64, h: f64) -> Rect {{ Rect {{ w, h }} }}\n    pub fn area(self) -> f64 {{ self.w * self.h }}\n}}\n"
+        );
+
+        let dir = std::env::temp_dir().join(format!("acord-byvalue-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("lib.rs");
+        std::fs::write(&src, lib_src).unwrap();
+        let out_lib = dir.join(if cfg!(target_os = "macos") {
+            "libshimlib.dylib"
+        } else if cfg!(target_os = "windows") {
+            "shimlib.dll"
+        } else {
+            "libshimlib.so"
+        });
+        let build = std::process::Command::new("rustc")
+            .args(["--crate-name", "shimlib", "--crate-type", "cdylib", "--edition", "2021", "-O"])
+            .arg(&src)
+            .arg("-o")
+            .arg(&out_lib)
+            .env_remove("CARGO_TARGET_DIR")
+            .output();
+        let build = match build {
+            Ok(o) => o,
+            Err(_) => { std::fs::remove_dir_all(&dir).ok(); return; }
+        };
+        assert!(build.status.success(), "shim build failed:\n{}", String::from_utf8_lossy(&build.stderr));
+
+        let lib = std::rc::Rc::new(unsafe { libloading::Library::new(&out_lib) }.expect("load"));
+        let mut i = acord_core::interp::Interpreter::new();
+        i.register_hook(std::rc::Rc::new(super::super::foreign_hook::ForeignHook::new(lib.clone())))
+            .unwrap();
+        i.exec("let r = crate::shimlib::Rect::new(3, 4)").unwrap();
+        let a = i.eval("r.area()").unwrap();
+        assert!(matches!(a, acord_core::interp::Value::Number(n) if (n - 12.0).abs() < 1e-9), "by-value method: {a:?}");
+        let again = i.eval("r.area()").unwrap();
+        assert!(matches!(again, acord_core::interp::Value::Number(n) if (n - 12.0).abs() < 1e-9), "receiver was consumed: {again:?}");
+        let w = i.eval("r.w").unwrap();
+        assert!(matches!(w, acord_core::interp::Value::Number(n) if (n - 3.0).abs() < 1e-9), "field read: {w:?}");
+
+        drop(lib);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn byref_wrapper_uses_a_borrow_scope_not_obj_take() {
         let m = CrateCall {
             mangled: "acord__Mesh__measure".into(),
             rust_path: "Mesh::measure".into(),
             arity: 1,
             arg_kinds: vec![ArgKind::HandleRef],
+            member: Member::Method,
         };
         let shim = emit_shim(std::slice::from_ref(&m));
         assert!(shim.contains("OBJECTS.with(|__t|"), "by-ref must borrow the table: {shim}");
-        assert!(shim.contains("downcast_ref().unwrap()"), "{shim}");
+        assert!(shim.contains("downcast_ref::<Mesh>().unwrap()"), "{shim}");
         assert!(
             !shim.contains("acord_obj_take(s[0].handle)"),
             "a by-ref receiver must not be consumed: {shim}"
@@ -950,6 +1087,7 @@ mod tests {
             rust_path: "Mesh::measure".into(),
             arity: 1,
             arg_kinds: vec![ArgKind::HandleRef],
+            member: Member::Method,
         };
         let shim = emit_shim(std::slice::from_ref(&m));
         let harness = format!(
@@ -992,6 +1130,7 @@ mod tests {
             rust_path: "glam::Vec3::dot".into(),
             arity: 2,
             arg_kinds: vec![ArgKind::Scalar, ArgKind::Scalar],
+            member: Member::Path,
         };
         let probe = emit_probe_shim(std::slice::from_ref(&dot));
         assert!(probe.contains("acord__glam__Vec3__dot__kind"), "{probe}");
@@ -1008,6 +1147,7 @@ mod tests {
             rust_path: "sim::scale".into(),
             arity: 2,
             arg_kinds: vec![ArgKind::Handle, ArgKind::Scalar],
+            member: Member::Path,
         };
         let shim = emit_shim(std::slice::from_ref(&call));
         assert!(shim.contains("acord_obj_take(s[0].handle)"), "{shim}");
@@ -1036,12 +1176,14 @@ mod tests {
             rust_path: "glam::Vec3::splat".into(),
             arity: 1,
             arg_kinds: vec![ArgKind::Scalar],
+            member: Member::Path,
         };
         let dot = CrateCall {
             mangled: "acord__glam__Vec3__dot".into(),
             rust_path: "glam::Vec3::dot".into(),
             arity: 2,
             arg_kinds: vec![ArgKind::Handle, ArgKind::Handle],
+            member: Member::Path,
         };
         let shim_src = emit_shim(&[splat, dot]);
         assert!(shim_src.contains("acord_obj_take(s[0].handle)"), "{shim_src}");

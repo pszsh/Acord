@@ -212,6 +212,7 @@ pub fn lower_function(
 
 fn emit_stub(module: &mut JITModule, id: FuncId, nparams: usize, ret: Kind) {
     let sig = signature_for(module, nparams, ret);
+    let frontend_config = module.target_config();
     let mut ctx = module.make_context();
     ctx.func.signature = sig;
     ctx.func.name = UserFuncName::user(0, id.as_u32());
@@ -232,7 +233,7 @@ fn emit_stub(module: &mut JITModule, id: FuncId, nparams: usize, ret: Kind) {
             | Kind::Struct(_) => fb.ins().iconst(types::I64, 0),
         };
         fb.ins().return_(&[zero]);
-        fb.finalize();
+        fb.finalize(frontend_config);
     }
     let _ = module.define_function(id, &mut ctx);
     module.clear_context(&mut ctx);
@@ -245,7 +246,8 @@ fn lower_body(
     fctx: &mut Context,
     lits: &mut Vec<Box<str>>,
 ) -> Result<(), String> {
-    let ptr_type = module.target_config().pointer_type();
+    let frontend_config = module.target_config();
+    let ptr_type = frontend_config.pointer_type();
     let mut fbctx = FunctionBuilderContext::new();
     let mut fb = FunctionBuilder::new(&mut fctx.func, &mut fbctx);
     let entry = fb.create_block();
@@ -295,7 +297,7 @@ fn lower_body(
     };
     lower.fb.switch_to_block(entry);
     lower.run(entry, plan.params, plan.body)?;
-    lower.fb.finalize();
+    lower.fb.finalize(frontend_config);
     Ok(())
 }
 
@@ -448,7 +450,7 @@ impl Lower<'_, '_> {
 
         self.fb.switch_to_block(cached_b);
         self.fb.seal_block(cached_b);
-        let cached = self.fb.ins().stack_load(F64, out, 0);
+        let cached = self.fb.ins().stack_load(self.ptr_type, F64, out, 0);
         self.fb.ins().return_(&[cached]);
 
         self.fb.switch_to_block(compute_b);
@@ -1300,18 +1302,18 @@ impl Lower<'_, '_> {
                 let lenf = self.call_rt("acord_arr_len", &[v]);
                 let len = self.fb.ins().fcvt_to_sint(types::I64, lenf);
                 let tag = self.fb.ins().iconst(types::I8, 5);
-                self.fb.ins().stack_store(tag, argslot, base + ABI_OFF_TAG);
-                self.fb.ins().stack_store(ptr, argslot, base + ABI_OFF_PTR);
-                self.fb.ins().stack_store(len, argslot, base + ABI_OFF_LEN);
+                self.fb.ins().stack_store(self.ptr_type, tag, argslot, base + ABI_OFF_TAG);
+                self.fb.ins().stack_store(self.ptr_type, ptr, argslot, base + ABI_OFF_PTR);
+                self.fb.ins().stack_store(self.ptr_type, len, argslot, base + ABI_OFF_LEN);
                 continue;
             }
             if k == Kind::Str {
                 let ptr = self.call_rt("acord_str_ptr", &[v]);
                 let len = self.call_rt("acord_str_len", &[v]);
                 let tag = self.fb.ins().iconst(types::I8, 3);
-                self.fb.ins().stack_store(tag, argslot, base + ABI_OFF_TAG);
-                self.fb.ins().stack_store(ptr, argslot, base + ABI_OFF_PTR);
-                self.fb.ins().stack_store(len, argslot, base + ABI_OFF_LEN);
+                self.fb.ins().stack_store(self.ptr_type, tag, argslot, base + ABI_OFF_TAG);
+                self.fb.ins().stack_store(self.ptr_type, ptr, argslot, base + ABI_OFF_PTR);
+                self.fb.ins().stack_store(self.ptr_type, len, argslot, base + ABI_OFF_LEN);
                 continue;
             }
             let (tag_val, off) = match k {
@@ -1320,26 +1322,26 @@ impl Lower<'_, '_> {
                 _ => (1, ABI_OFF_NUM),
             };
             let tag = self.fb.ins().iconst(types::I8, tag_val);
-            self.fb.ins().stack_store(tag, argslot, base + ABI_OFF_TAG);
-            self.fb.ins().stack_store(v, argslot, base + off);
+            self.fb.ins().stack_store(self.ptr_type, tag, argslot, base + ABI_OFF_TAG);
+            self.fb.ins().stack_store(self.ptr_type, v, argslot, base + off);
         }
         let out_addr = self.fb.ins().stack_addr(self.ptr_type, outslot, 0);
         let args_addr = self.fb.ins().stack_addr(self.ptr_type, argslot, 0);
         let n = self.fb.ins().iconst(self.ptr_type, arity as i64);
         self.fb.ins().call(fref, &[out_addr, args_addr, n]);
         match ret {
-            Kind::Handle => self.fb.ins().stack_load(types::I64, outslot, ABI_OFF_HANDLE),
+            Kind::Handle => self.fb.ins().stack_load(self.ptr_type, types::I64, outslot, ABI_OFF_HANDLE),
             Kind::NumArray => {
-                let ptr = self.fb.ins().stack_load(self.ptr_type, outslot, ABI_OFF_PTR);
-                let len = self.fb.ins().stack_load(types::I64, outslot, ABI_OFF_LEN);
+                let ptr = self.fb.ins().stack_load(self.ptr_type, self.ptr_type, outslot, ABI_OFF_PTR);
+                let len = self.fb.ins().stack_load(self.ptr_type, types::I64, outslot, ABI_OFF_LEN);
                 self.call_rt("acord_arr_from_raw", &[ptr, len])
             }
             Kind::Str => {
-                let ptr = self.fb.ins().stack_load(self.ptr_type, outslot, ABI_OFF_PTR);
-                let len = self.fb.ins().stack_load(types::I64, outslot, ABI_OFF_LEN);
+                let ptr = self.fb.ins().stack_load(self.ptr_type, self.ptr_type, outslot, ABI_OFF_PTR);
+                let len = self.fb.ins().stack_load(self.ptr_type, types::I64, outslot, ABI_OFF_LEN);
                 self.call_rt("acord_str_from_raw", &[ptr, len])
             }
-            _ => self.fb.ins().stack_load(F64, outslot, ABI_OFF_NUM),
+            _ => self.fb.ins().stack_load(self.ptr_type, F64, outslot, ABI_OFF_NUM),
         }
     }
 }

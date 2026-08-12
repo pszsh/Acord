@@ -129,7 +129,7 @@ fn simplify_power(base: Term, exp: Term) -> Term {
     }
     if let (Some(b), Some(e)) = (base.as_rational(), exp.as_const()) {
         if e == e.trunc() && e.abs() < 64.0 && (e >= 0.0 || *b != RBig::ZERO) {
-            let mut val = b.pow(e.abs() as usize);
+            let mut val = b.pow(e.abs() as isize);
             if e < 0.0 {
                 val = RBig::ONE / val;
             }

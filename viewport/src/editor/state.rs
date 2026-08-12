@@ -66,6 +66,9 @@ pub struct EditorState {
     pub(super) crate_warning_shown: bool,
     pub(super) crate_error: Option<String>,
     pub(super) crate_failed_key: Option<u64>,
+    pub(super) declared_crates: Vec<String>,
+    pub(super) crate_polled: Instant,
+    pub(super) crate_cache_dir: Option<std::path::PathBuf>,
     pub(super) compiled_jit: Option<std::rc::Rc<acord_compile::Decomposer>>,
     pub(super) crate_shim: Option<(acord_compile::LoadedShim, u64)>,
     pub(super) crate_job: Option<super::eval::CrateJob>,
@@ -167,6 +170,9 @@ impl EditorState {
             crate_warning_shown: false,
             crate_error: None,
             crate_failed_key: None,
+            declared_crates: Vec::new(),
+            crate_polled: Instant::now(),
+            crate_cache_dir: None,
             compiled_jit: None,
             crate_shim: None,
             crate_job: None,
@@ -209,9 +215,12 @@ impl EditorState {
         }
     }
 
-    /// sets the rules for highlighting inline eval output.
     pub fn set_eval_highlight(&mut self, rules: Option<crate::syntax::SyntaxRules>) {
         self.eval_highlight = rules;
+    }
+
+    pub fn set_crate_cache_dir<P: Into<std::path::PathBuf>>(&mut self, dir: P) {
+        self.crate_cache_dir = Some(dir.into());
     }
 
     /// installs a routine run on each fresh eval interpreter — register hooks,

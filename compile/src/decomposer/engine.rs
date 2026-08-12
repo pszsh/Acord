@@ -1181,7 +1181,7 @@ mod tests {
             let call = fb.ins().call(sin_ref, &[x]);
             let r = fb.inst_results(call)[0];
             fb.ins().return_(&[r]);
-            fb.finalize();
+            fb.finalize(module.target_config());
         }
         module.define_function(s_id, &mut ctx).unwrap();
         module.clear_context(&mut ctx);
@@ -1689,8 +1689,8 @@ mod tests {
                 fb.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, ABI_SIZE, 3));
 
             let tag1 = fb.ins().iconst(types::I8, 1);
-            fb.ins().stack_store(tag1, argslot, OFF_TAG);
-            fb.ins().stack_store(x, argslot, OFF_NUM);
+            fb.ins().stack_store(pt, tag1, argslot, OFF_TAG);
+            fb.ins().stack_store(pt, x, argslot, OFF_NUM);
 
             let out_addr = fb.ins().stack_addr(pt, outslot, 0);
             let arg_addr = fb.ins().stack_addr(pt, argslot, 0);
@@ -1699,12 +1699,12 @@ mod tests {
             let probe_ref = module.declare_func_in_func(probe_id, fb.func);
             fb.ins().call(probe_ref, &[out_addr, arg_addr, n]);
 
-            let num = fb.ins().stack_load(types::F64, outslot, OFF_NUM);
-            let handle = fb.ins().stack_load(types::I64, outslot, OFF_HANDLE);
+            let num = fb.ins().stack_load(pt, types::F64, outslot, OFF_NUM);
+            let handle = fb.ins().stack_load(pt, types::I64, outslot, OFF_HANDLE);
             let handle_f = fb.ins().fcvt_from_sint(types::F64, handle);
             let sum = fb.ins().fadd(num, handle_f);
             fb.ins().return_(&[sum]);
-            fb.finalize();
+            fb.finalize(module.target_config());
         }
         module.define_function(f_id, &mut ctx).unwrap();
         module.clear_context(&mut ctx);

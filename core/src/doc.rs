@@ -125,6 +125,24 @@ pub fn classify_document(text: &str) -> Vec<ClassifiedLine> {
     classify_document_with(text, |_| None)
 }
 
+pub fn cordial_source(text: &str) -> String {
+    cordial_source_with(text, |_| None)
+}
+
+pub fn cordial_source_with(
+    text: &str,
+    classify_override: impl Fn(&str) -> Option<bool>,
+) -> String {
+    classify_document_with(text, classify_override)
+        .into_iter()
+        .map(|cl| match cl.kind {
+            LineKind::Cordial => cl.content,
+            _ => String::new(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// classifies a document, letting a caller override the Cordial/Markdown verdict per line.
 /// the override feeds the same decision point as the built-in classifier, so brace tracking
 /// engages for overridden Cordial openers and multi-line blocks follow. the `/=` eval sigil
@@ -381,6 +399,40 @@ mod tests {
     fn use_prose_not_cordial() {
         let c = classify_line(0, "use a fork to eat");
         assert_eq!(c.kind, LineKind::Markdown);
+    }
+
+    #[test]
+    fn cordial_source_keeps_only_the_code_and_parses() {
+        let note = "# External crates\n\
+                    \n\
+                    Open this in Acord and every `/=` line should fill in.\n\
+                    \n\
+                    use crate::libm\n\
+                    use crate::libm::expm1\n\
+                    \n\
+                    **Plain functions — numbers in, numbers out.**\n\
+                    \n\
+                    /= crate::libm::cbrt(27)
+                    \n\
+                    let v = crate::glam::Vec3::new(3, 4, 0)\n\
+                    \n\
+                    fn diagonal(w, h) {\n\
+                        return crate::libm::hypot(w, h)\n\
+                    }\n";
+        let src = cordial_source(note);
+        assert!(src.contains("use crate::libm"), "{src}");
+        assert!(src.contains("let v = crate::glam::Vec3::new(3, 4, 0)"), "{src}");
+        assert!(src.contains("return crate::libm::hypot(w, h)"), "{src}");
+        assert!(!src.contains("External crates"), "a heading is not code: {src}");
+        assert!(!src.contains("Open this in Acord"), "prose is not code: {src}");
+        assert!(!src.contains("Plain functions"), "bold prose is not code: {src}");
+        assert!(!src.contains("cbrt"), "an eval line is not compiled: {src}");
+        assert_eq!(
+            src.lines().count(),
+            note.lines().count(),
+            "line numbering must survive"
+        );
+        crate::interp::parse_program(&src).expect("the Cordial-only view must parse");
     }
 
     #[test]

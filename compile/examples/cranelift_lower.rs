@@ -256,7 +256,7 @@ fn jit_from_cordial(module: &mut JITModule, fbctx: &mut FunctionBuilderContext, 
         };
         lower.fb.switch_to_block(entry);
         lower.run(entry, &param_names, &body);
-        lower.fb.finalize();
+        lower.fb.finalize(module.target_config());
     }
     module.define_function(id, &mut ctx).unwrap();
     module.clear_context(&mut ctx);
