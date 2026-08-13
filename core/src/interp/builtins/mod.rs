@@ -17,7 +17,20 @@ use crate::interp::ring::builtins as ring_builtins;
 use crate::interp::value::Value;
 use crate::interp::Interpreter;
 
-/// central builtin dispatch.
+pub const NAMES: &[&str] = &[
+    "abs", "acos", "all", "any", "asin", "atan", "atan2", "avg", "big", "cbrt", "ceil", "chunk",
+    "complex", "copysign", "cos", "count", "delta", "distinct", "drop", "each", "filter", "find",
+    "flat_map", "flatten", "floor", "fmod", "fold", "hooks", "hypot", "inspect", "len", "ln",
+    "log", "map", "max", "min", "module_paths", "module_subpaths", "pow", "push", "rand", "range",
+    "rational", "real", "reduce", "round", "scan", "seed", "sin", "skip", "skip_while", "sort",
+    "sort_by", "sqrt", "std_devp", "std_devs", "sum", "take", "take_while", "tan", "tap", "unique",
+    "window", "zip",
+];
+
+pub fn is_builtin(name: &str) -> bool {
+    NAMES.contains(&name.to_ascii_lowercase().as_str())
+}
+
 pub(crate) fn dispatch(
     interp: &mut Interpreter,
     name: &str,
@@ -36,4 +49,33 @@ pub(crate) fn dispatch(
     if let Some(r) = ring_builtins::try_call(interp, name, args, depth) { return Some(r); }
     if let Some(r) = introspect::try_call(interp, name, args, depth) { return Some(r); }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::interp::ast::Expr;
+
+    #[test]
+    fn every_listed_name_is_claimed_by_dispatch() {
+        let mut unclaimed: Vec<&str> = Vec::new();
+        for name in NAMES {
+            let claimed = (0..=3).any(|n| {
+                let args: Vec<Expr> = (0..n).map(|_| Expr::Num(1.0)).collect();
+                let mut i = Interpreter::new();
+                dispatch(&mut i, name, &args, 0).is_some()
+            });
+            if !claimed {
+                unclaimed.push(name);
+            }
+        }
+        assert!(unclaimed.is_empty(), "listed but not dispatched: {unclaimed:?}");
+    }
+
+    #[test]
+    fn is_builtin_ignores_case_like_dispatch_does() {
+        assert!(is_builtin("sin"));
+        assert!(is_builtin("SIN"));
+        assert!(!is_builtin("definitely_not_a_builtin"));
+    }
 }

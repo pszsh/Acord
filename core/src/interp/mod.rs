@@ -129,6 +129,18 @@ impl Interpreter {
         self.crate_aliases.insert(name.to_string(), path);
     }
 
+    pub fn name_already_taken(&self, name: &str) -> Option<String> {
+        if builtins::is_builtin(name) {
+            return Some(format!("cord::{}", name));
+        }
+        for hook in &self.hooks.hooks {
+            if hook.provides().contains(&name) {
+                return Some(hook.name().to_string());
+            }
+        }
+        None
+    }
+
     pub fn crate_alias(&self, name: &str) -> Option<&[String]> {
         self.crate_aliases.get(name).map(|v| v.as_slice())
     }

@@ -303,8 +303,18 @@ impl Parser {
                 other => return self.err_prev(format!("expected name or '*' after '::', got {:?}", other)),
             }
         }
+        let alias = match self.peek() {
+            TokenKind::Ident(word) if word == "as" => {
+                self.advance();
+                match self.advance() {
+                    TokenKind::Ident(name) => Some(name),
+                    other => return self.err_prev(format!("expected a name after 'as', got {:?}", other)),
+                }
+            }
+            _ => None,
+        };
         self.skip_newlines();
-        Ok(Stmt::Use(segments, wildcard))
+        Ok(Stmt::Use(segments, wildcard, alias))
     }
 
     fn parse_trait_def(&mut self) -> Result<Stmt, Diagnostic> {

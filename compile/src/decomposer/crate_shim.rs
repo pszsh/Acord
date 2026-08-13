@@ -271,9 +271,10 @@ fn rust_path(segments_after_crate: &[String]) -> String {
 pub fn crate_aliases(stmts: &[Stmt]) -> HashMap<String, Vec<String>> {
     let mut out = HashMap::new();
     for s in stmts {
-        if let Stmt::Use(segs, false) = s {
+        if let Stmt::Use(segs, false, alias) = s {
             if segs.first().map(|s| s.as_str()) == Some("crate") && segs.len() >= 2 {
-                out.insert(segs[segs.len() - 1].clone(), segs.clone());
+                let bound = alias.clone().unwrap_or_else(|| segs[segs.len() - 1].clone());
+                out.insert(bound, segs.clone());
             }
         }
     }
@@ -519,7 +520,7 @@ impl MethodCollect<'_> {
 pub fn crate_deps(stmts: &[Stmt]) -> Vec<String> {
     let mut out = Vec::new();
     for s in stmts {
-        if let Stmt::Use(segs, _) = s {
+        if let Stmt::Use(segs, _, _) = s {
             if segs.first().map(|s| s.as_str()) == Some("crate") && segs.len() >= 2 {
                 if !out.contains(&segs[1]) {
                     out.push(segs[1].clone());

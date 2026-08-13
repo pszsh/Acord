@@ -17,7 +17,7 @@ struct Ctx<'a> {
 
 pub(crate) fn source_enables_dashu(stmts: &[Stmt]) -> bool {
     stmts.iter().any(|s| {
-        matches!(s, Stmt::Use(segs, _)
+        matches!(s, Stmt::Use(segs, _, _)
             if segs.len() == 1 && matches!(segs[0].as_str(), "dashu" | "bignum" | "complex"))
     })
 }
@@ -66,7 +66,7 @@ pub struct Decomposed {
 fn external_crates(stmts: &[Stmt]) -> Vec<String> {
     let mut out = Vec::new();
     for s in stmts {
-        if let Stmt::Use(segs, _) = s {
+        if let Stmt::Use(segs, _, _) = s {
             if segs.first().map(|s| s.as_str()) == Some("crate") && segs.len() >= 2 {
                 let name = segs[1].clone();
                 if !out.contains(&name) {
@@ -337,7 +337,7 @@ fn emit_stmt(out: &mut String, stmt: &Stmt, depth: usize, deps: &mut Vec<Depende
             }
             indent(out, depth, "}");
         }
-        Stmt::Use(segments, wildcard) => {
+        Stmt::Use(segments, wildcard, _) => {
             let Some(root) = segments.first() else { return Ok(()); };
             if is_builtin_use(root) { return Ok(()); }
             if root == "crate" && segments.len() >= 2 {

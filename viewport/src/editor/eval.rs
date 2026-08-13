@@ -744,9 +744,12 @@ impl super::EditorState {
     ) {
         let root = decl.root();
         if root == "crate" {
-            if !decl.wildcard && decl.segments.len() >= 2 {
-                let last = decl.segments[decl.segments.len() - 1].clone();
-                target.add_crate_alias(&last, decl.segments.clone());
+            if decl.segments.len() >= 2 {
+                if let Some(bound) = decl.bound_name() {
+                    if target.name_already_taken(bound).is_none() {
+                        target.add_crate_alias(bound, decl.segments.clone());
+                    }
+                }
             }
             return;
         }

@@ -171,14 +171,23 @@ impl Interpreter {
                 self.return_slot = Some(val);
                 Err("\x00return".to_string())
             }
-            Stmt::Use(segments, wildcard) => {
+            Stmt::Use(segments, wildcard, alias) => {
                 if segments.is_empty() {
                     return Ok(Value::Void);
                 }
                 if segments[0] == "crate" {
                     if segments.len() >= 2 && !*wildcard {
-                        let last = segments[segments.len() - 1].clone();
-                        self.crate_aliases.insert(last, segments.clone());
+                        let bound = match alias {
+                            Some(name) => name.clone(),
+                            None => segments[segments.len() - 1].clone(),
+                        };
+                        if let Some(owner) = self.name_already_taken(&bound) {
+                            return Err(format!(
+                                "'{}' is already {}: rename it with 'as'",
+                                bound, owner
+                            ));
+                        }
+                        self.crate_aliases.insert(bound, segments.clone());
                     }
                     return Ok(Value::Void);
                 }

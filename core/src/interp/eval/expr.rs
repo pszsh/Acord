@@ -71,6 +71,10 @@ impl Interpreter {
                 Err(format!("undefined variable '{}'", name))
             }
             Expr::Qualified(base, segment) => {
+                if base == "cord" {
+                    return crate::interp::value::builtin_constant(segment)
+                        .ok_or_else(|| format!("no builtin 'cord::{}'", segment));
+                }
                 let hooks_snapshot = self.hooks.hooks.clone();
                 for hook in &hooks_snapshot {
                     if let Some(r) = hook.resolve_qualified(self, base, segment) {
@@ -215,6 +219,13 @@ impl Interpreter {
                 self.eval_method_call(receiver, method, args, depth)
             }
             Expr::StaticCall(type_name_str, method, args) => {
+                if type_name_str == "cord" {
+                    let canon = method.to_ascii_lowercase();
+                    return match crate::interp::builtins::dispatch(self, &canon, args, depth) {
+                        Some(r) => r,
+                        None => Err(format!("no builtin 'cord::{}'", method)),
+                    };
+                }
                 let fndef = self.methods.get(&(type_name_str.clone(), method.clone())).cloned();
                 let Some(fndef) = fndef else {
                     if self.crate_aliases.contains_key(type_name_str) {

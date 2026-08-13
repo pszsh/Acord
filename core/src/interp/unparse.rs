@@ -20,10 +20,13 @@ pub(crate) fn stmt(s: &Stmt, indent: usize) -> Result<String, String> {
         Stmt::PathAssign(lhs, e) => format!("{}{} = {}", pad, expr(lhs)?, expr(e)?),
         Stmt::Return(e) => format!("{}return {}", pad, expr(e)?),
         Stmt::ExprStmt(e) => format!("{}{}", pad, expr(e)?),
-        Stmt::Use(segs, wild) => {
+        Stmt::Use(segs, wild, alias) => {
             let mut s = format!("{}use {}", pad, segs.join("::"));
             if *wild {
                 s.push_str("::*");
+            }
+            if let Some(name) = alias {
+                s.push_str(&format!(" as {}", name));
             }
             s
         }

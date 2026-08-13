@@ -20,9 +20,19 @@ pub struct ModuleExports {
 pub struct UseDecl {
     pub segments: Vec<String>,
     pub wildcard: bool,
+    pub alias: Option<String>,
 }
 
 impl UseDecl {
+    /// the name this declaration binds locally.
+    pub fn bound_name(&self) -> Option<&str> {
+        if self.wildcard { return None; }
+        match &self.alias {
+            Some(name) => Some(name.as_str()),
+            None => self.segments.last().map(|s| s.as_str()),
+        }
+    }
+
     pub fn root(&self) -> &str {
         self.segments.first().map(|s| s.as_str()).unwrap_or("")
     }
@@ -95,8 +105,8 @@ pub fn extract_use_declarations(text: &str) -> Vec<UseDecl> {
         }
         let Ok(tokens) = tokenize(trimmed, Lexicon::default()) else { continue };
         let mut parser = Parser::new(tokens);
-        if let Ok(Stmt::Use(segments, wildcard)) = parser.parse_use() {
-            decls.push(UseDecl { segments, wildcard });
+        if let Ok(Stmt::Use(segments, wildcard, alias)) = parser.parse_use() {
+            decls.push(UseDecl { segments, wildcard, alias });
         }
     }
     decls
