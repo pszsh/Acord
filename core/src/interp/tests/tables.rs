@@ -4,7 +4,7 @@ use crate::interp::*;
 use super::helpers::*;
 
     #[test]
-    fn cell_address_parses_A1() {
+    fn cell_address_parses_a1() {
         assert_eq!(parse_cell_address("A1"), Some((0, 0)));
         assert_eq!(parse_cell_address("a1"), Some((0, 0)));
         assert_eq!(parse_cell_address("B3"), Some((1, 2)));

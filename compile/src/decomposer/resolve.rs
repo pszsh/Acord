@@ -147,6 +147,9 @@ fn expr_kind(e: &Expr, vars: &HashMap<String, Kind>, ctx: &Ctx) -> Option<Kind> 
             if ki != Kind::Num {
                 return None;
             }
+            if ka == Kind::Str {
+                return Some(Kind::Str);
+            }
             ka.array_elem()
         }
         Expr::Struct(fields) => {

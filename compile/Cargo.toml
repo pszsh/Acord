@@ -6,6 +6,10 @@ edition = "2024"
 [lib]
 crate-type = ["rlib"]
 
+[features]
+# build-and-first-run timings, off by default: the helper and its call site come together.
+bench-extras = []
+
 [dependencies]
 acord-core = { path = "../core" }
 libloading = "0.9"
@@ -14,3 +18,28 @@ cranelift-frontend = "0.134.3"
 cranelift-jit = "0.134.3"
 cranelift-module = "0.134.3"
 cranelift-native = "0.134.3"
+
+[[bench]]
+name = "bench_jit"
+harness = false
+test = false
+
+[[bench]]
+name = "bench_memo_safety"
+harness = false
+test = false
+
+[[bench]]
+name = "bench_precision"
+harness = false
+test = false
+
+[[bench]]
+name = "latency_bench"
+harness = false
+test = false
+
+[[bench]]
+name = "shim_bench"
+harness = false
+test = false

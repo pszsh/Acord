@@ -280,7 +280,7 @@ impl super::EditorState {
         self.poll_crate_compile();
         if self.crate_job.is_some() && self.crate_polled.elapsed().as_millis() >= CRATE_POLL_MS {
             self.crate_polled = Instant::now();
-            self.eval_dirty = true;
+            self.refresh_crate_lines();
         }
         if self.render_mode != RenderMode::Live { return; }
         if self.eval_dirty && self.last_edit.elapsed().as_millis() >= EVAL_DEBOUNCE_MS {
@@ -682,7 +682,7 @@ impl super::EditorState {
 
         if let Some(jit) = &self.compiled_jit {
             if let Some(src) = self.compilable_source() {
-                if let Ok(stmts) = acord_core::interp::parse_program(&src) {
+                if let Ok(stmts) = eval_interp.parse_program_for_compile(&src) {
                     jit.set_current(acord_core::interp::definition_fingerprints(&stmts));
                 }
             }
@@ -878,6 +878,7 @@ impl super::EditorState {
         let Some(module) = self.modules.iter().find(|m| m.block_ids.contains(&focused_id)) else {
             return Vec::new();
         };
+        let interp = self.new_eval_interpreter();
         let mut out: Vec<acord_core::interp::Stmt> = Vec::new();
         for &bid in &module.block_ids {
             let Some(block) = self.registry.get(&bid) else { continue };
@@ -891,7 +892,7 @@ impl super::EditorState {
                 if body.is_empty() || parse_cargo_eval(trimmed).is_some() {
                     continue;
                 }
-                if let Ok(stmts) = acord_core::interp::parse_program(body) {
+                if let Ok(stmts) = interp.parse_program_for_compile(body) {
                     out.extend(stmts);
                 }
             }
@@ -908,7 +909,8 @@ impl super::EditorState {
 
     pub(super) fn maybe_trigger_compile(&mut self) {
         let Some(src) = self.compilable_source() else { return };
-        let Ok(stmts) = acord_core::interp::parse_program(&src) else { return };
+        let interp = self.new_eval_interpreter();
+        let Ok(stmts) = interp.parse_program_for_compile(&src) else { return };
         let fps = acord_core::interp::definition_fingerprints(&stmts);
 
         let call_stmts = self.crate_call_stmts(&stmts);
@@ -1001,6 +1003,17 @@ impl super::EditorState {
             failure_key,
             phase: ShimPhase::Probe,
         });
+    }
+
+    /// rewrites the crate status lines in place. The document is deliberately not re-run: another
+    /// evaluation repeats every side effect the document's declarations have.
+    fn refresh_crate_lines(&mut self) {
+        let text = if self.crate_job.is_some() { CRATE_WORKING } else { CRATE_READY };
+        for r in self.eval_results.iter_mut() {
+            if r.text == CRATE_WORKING || r.text == CRATE_READY {
+                r.text = text.to_string();
+            }
+        }
     }
 
     pub(super) fn poll_crate_compile(&mut self) {

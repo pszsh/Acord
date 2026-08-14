@@ -125,6 +125,28 @@ impl Interpreter {
         }
     }
 
+    /// parses with this interpreter's lexicon and hooks, the way `exec` does. A host that adds
+    /// syntax through `try_parse_stmt` or `rewrite_tokens` needs this rather than the free
+    /// `parse_program`, which knows only the base language.
+    pub fn parse_program_with_hooks(&self, source: &str) -> Result<Vec<Stmt>, Diagnostic> {
+        let mut tokens = tokenize(source, self.lexicon())?;
+        let hooks_snapshot = self.hooks.hooks.clone();
+        for hook in &hooks_snapshot {
+            hook.rewrite_tokens(&mut tokens);
+        }
+        parse::Parser::with_hooks(tokens, hooks_snapshot).parse_program()
+    }
+
+    /// parses for compilation: same lexicon and hooks, but each hook's compile-context rewrite.
+    pub fn parse_program_for_compile(&self, source: &str) -> Result<Vec<Stmt>, Diagnostic> {
+        let mut tokens = tokenize(source, self.lexicon())?;
+        let hooks_snapshot = self.hooks.hooks.clone();
+        for hook in &hooks_snapshot {
+            hook.rewrite_tokens_compiled(&mut tokens);
+        }
+        parse::Parser::with_hooks(tokens, hooks_snapshot).parse_program()
+    }
+
     pub fn add_crate_alias(&mut self, name: &str, path: Vec<String>) {
         self.crate_aliases.insert(name.to_string(), path);
     }

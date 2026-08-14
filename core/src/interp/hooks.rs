@@ -21,6 +21,12 @@ pub trait InterpreterHook {
     fn after(&self) -> &'static [&'static str] { &[] }
 
     fn rewrite_tokens(&self, _toks: &mut Vec<Token>) {}
+    /// the same rewrite, for source being analysed for compilation rather than executed. A host
+    /// whose rewrite emits top-level calls with side effects must not emit them here: this source
+    /// is parsed repeatedly and never run. Defaults to `rewrite_tokens`.
+    fn rewrite_tokens_compiled(&self, toks: &mut Vec<Token>) {
+        self.rewrite_tokens(toks);
+    }
     fn try_parse_stmt(&self, _p: &mut Parser) -> Option<Result<Stmt, String>> { None }
     fn try_call(&self, _i: &mut Interpreter, _name: &str, _args: &[Expr], _depth: u32)
         -> Option<Result<Value, String>> { None }

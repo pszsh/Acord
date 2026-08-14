@@ -66,7 +66,15 @@ extern "C" fn str_ptr(id: i64) -> i64 {
     ARENA.with(|a| a.borrow().get(id as usize).map(|s| s.as_ptr() as i64).unwrap_or(0))
 }
 
-extern "C" fn str_len(id: i64) -> i64 {
+extern "C" fn str_char(id: i64, i: i64) -> i64 {
+    let s = get(id).unwrap_or_default();
+    if i < 0 {
+        return push(String::new());
+    }
+    push(s.chars().nth(i as usize).map(String::from).unwrap_or_default())
+}
+
+fn str_len(id: i64) -> i64 {
     ARENA.with(|a| a.borrow().get(id as usize).map(|s| s.len() as i64).unwrap_or(0))
 }
 
@@ -95,7 +103,8 @@ pub fn symbols() -> Vec<RtSym> {
         RtSym { name: "acord_str_concat", ptr: str_concat as *const u8, int_params: 2, float_params: 0, returns_int: true },
         RtSym { name: "acord_str_eq", ptr: str_eq as *const u8, int_params: 2, float_params: 0, returns_int: false },
         RtSym { name: "acord_str_ptr", ptr: str_ptr as *const u8, int_params: 1, float_params: 0, returns_int: true },
-        RtSym { name: "acord_str_len", ptr: str_len as *const u8, int_params: 1, float_params: 0, returns_int: true },
+        RtSym { name: "acord_str_char", ptr: str_char as *const u8, int_params: 2, float_params: 0, returns_int: true },
+    RtSym { name: "acord_str_len", ptr: str_len as *const u8, int_params: 1, float_params: 0, returns_int: true },
         RtSym { name: "acord_str_from_raw", ptr: str_from_raw as *const u8, int_params: 2, float_params: 0, returns_int: true },
     ]
 }

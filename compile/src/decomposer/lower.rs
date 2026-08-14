@@ -833,6 +833,11 @@ impl Lower<'_, '_> {
             Expr::Array(xs) => self.lower_array_lit(xs),
             Expr::Index(a, i) => {
                 let (av, ak) = self.lower_expr(a)?;
+                if ak == Kind::Str {
+                    let iv = self.lower_num(i)?;
+                    let idx = self.fb.ins().fcvt_to_sint(types::I64, iv);
+                    return Ok((self.call_rt("acord_str_char", &[av, idx]), Kind::Str));
+                }
                 let elem = ak.array_elem().ok_or_else(|| format!("index of {ak:?} declines"))?;
                 let iv = self.lower_num(i)?;
                 let raw = self.call_rt("acord_arr_get", &[av, iv]);
@@ -1158,6 +1163,10 @@ impl Lower<'_, '_> {
             return Ok(None);
         }
         let (id, kind) = self.lower_expr(&args[0])?;
+        if matches!(name, "count" | "len") && kind == Kind::Str {
+            let n = self.call_rt("acord_str_len", &[id]);
+            return Ok(Some(self.fb.ins().fcvt_from_sint(F64, n)));
+        }
         let ok = match name {
             "count" | "len" => matches!(kind, Kind::NumArray | Kind::StrArray),
             _ => kind == Kind::NumArray,

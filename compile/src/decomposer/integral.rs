@@ -21,6 +21,7 @@ pub struct Integrality {
 }
 
 impl Integrality {
+    #[cfg(test)]
     pub fn facts(&self, name: &str) -> Option<&FnFacts> {
         self.fns.get(name)
     }
