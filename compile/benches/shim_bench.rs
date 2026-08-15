@@ -1,6 +1,6 @@
 
 use std::path::PathBuf;
-use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Instant;
 
 use acord_compile::{crate_shim, Decomposer};
@@ -93,7 +93,7 @@ fn arrsum(v) {\n    return crate::bench::sum(v)\n}";
         eprintln!("could not co-compile the shim (no rustc?); skipping");
         return;
     };
-    let lib = Rc::new(unsafe { libloading::Library::new(&path) }.expect("load"));
+    let lib = Arc::new(unsafe { libloading::Library::new(&path) }.expect("load"));
     let mut symbols: Vec<(String, *const u8)> = Vec::new();
     for cc in &calls {
         let sym: libloading::Symbol<unsafe extern "C" fn()> =

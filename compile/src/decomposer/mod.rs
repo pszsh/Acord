@@ -10,4 +10,4 @@ mod resolve;
 mod strrt;
 
 pub use engine::{Decomposer, LoadedShim};
-pub use foreign_hook::ForeignHook;
+pub use foreign_hook::{CrateLayer, ForeignHook};

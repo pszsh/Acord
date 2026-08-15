@@ -237,10 +237,9 @@ impl EditorState {
         self.interp_setup = Some(std::rc::Rc::new(setup));
     }
 
-    /// registers the loaded crate shim on an interpreter, taking effect once the shim build completes.
-    pub fn apply_crates(&self, interp: &mut acord_core::interp::Interpreter) {
-        let Some((shim, _)) = &self.crate_shim else { return };
-        let _ = interp.register_hook(acord_compile::Decomposer::foreign_hook_for(shim));
+    /// the loaded crate shim, absent until a shim build completes.
+    pub fn crate_layer(&self) -> Option<acord_compile::CrateLayer> {
+        self.crate_shim.as_ref().map(|(shim, _)| shim.layer())
     }
 
     /// fresh interpreter with the registered project setup and crate layer applied.
@@ -249,7 +248,9 @@ impl EditorState {
         if let Some(setup) = &self.interp_setup {
             setup(&mut i);
         }
-        self.apply_crates(&mut i);
+        if let Some(layer) = self.crate_layer() {
+            layer.apply(&mut i);
+        }
         i
     }
 

@@ -1046,7 +1046,7 @@ mod tests {
         };
         assert!(build.status.success(), "shim build failed:\n{}", String::from_utf8_lossy(&build.stderr));
 
-        let lib = std::rc::Rc::new(unsafe { libloading::Library::new(&out_lib) }.expect("load"));
+        let lib = std::sync::Arc::new(unsafe { libloading::Library::new(&out_lib) }.expect("load"));
         let mut i = acord_core::interp::Interpreter::new();
         i.register_hook(std::rc::Rc::new(super::super::foreign_hook::ForeignHook::new(lib.clone())))
             .unwrap();

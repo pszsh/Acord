@@ -31,7 +31,7 @@ struct CandInfo {
 
 pub struct Decomposer {
     module: RefCell<JITModule>,
-    _lib: Option<std::rc::Rc<libloading::Library>>,
+    _lib: Option<std::sync::Arc<libloading::Library>>,
     lits: RefCell<Vec<Box<str>>>,
     candidates: HashMap<String, CandInfo>,
     fn_ret: HashMap<String, Kind>,
@@ -57,10 +57,6 @@ impl Decomposer {
         Self::build_with_crate(source, &shim.symbols, Some(shim.lib.clone()))
     }
 
-    pub fn foreign_hook_for(shim: &LoadedShim) -> std::rc::Rc<super::foreign_hook::ForeignHook> {
-        std::rc::Rc::new(super::foreign_hook::ForeignHook::new(shim.lib.clone()))
-    }
-
     pub fn disassemble(source: &str) -> Result<String, String> {
         let sink: RefCell<Vec<(String, String)>> = RefCell::new(Vec::new());
         Self::compile_source(source, &[], None, Some(&sink))?;
@@ -74,7 +70,7 @@ impl Decomposer {
     pub fn build_with_crate(
         source: &str,
         crate_symbols: &[(String, *const u8)],
-        lib: Option<std::rc::Rc<libloading::Library>>,
+        lib: Option<std::sync::Arc<libloading::Library>>,
     ) -> Result<Self, String> {
         Self::compile_source(source, crate_symbols, lib, None)
     }
@@ -82,7 +78,7 @@ impl Decomposer {
     fn compile_source(
         source: &str,
         crate_symbols: &[(String, *const u8)],
-        lib: Option<std::rc::Rc<libloading::Library>>,
+        lib: Option<std::sync::Arc<libloading::Library>>,
         disasm: Option<&RefCell<Vec<(String, String)>>>,
     ) -> Result<Self, String> {
         let mut stmts = parse_program(source).map_err(|e| e.to_string())?;
@@ -473,11 +469,15 @@ impl Decomposer {
 }
 
 pub struct LoadedShim {
-    lib: std::rc::Rc<libloading::Library>,
+    lib: std::sync::Arc<libloading::Library>,
     symbols: Vec<(String, *const u8)>,
 }
 
 impl LoadedShim {
+    pub fn layer(&self) -> super::foreign_hook::CrateLayer {
+        super::foreign_hook::CrateLayer::new(self.lib.clone())
+    }
+
     pub fn load(path: &std::path::Path, mangled: &[String]) -> Result<Self, String> {
         let lib = unsafe { libloading::Library::new(path) }.map_err(|e| e.to_string())?;
         let mut symbols = Vec::new();
@@ -487,7 +487,7 @@ impl LoadedShim {
             let ptr: *const u8 = unsafe { std::mem::transmute(*sym) };
             symbols.push((m.clone(), ptr));
         }
-        Ok(LoadedShim { lib: std::rc::Rc::new(lib), symbols })
+        Ok(LoadedShim { lib: std::sync::Arc::new(lib), symbols })
     }
 }
 
@@ -701,7 +701,7 @@ impl Decomposer {
 
 fn query_crate_kinds(
     calls: &[super::crate_shim::CrateCall],
-    lib: &Option<std::rc::Rc<libloading::Library>>,
+    lib: &Option<std::sync::Arc<libloading::Library>>,
 ) -> HashMap<String, Kind> {
     let mut out = HashMap::new();
     let Some(lib) = lib else {
@@ -1247,7 +1247,7 @@ mod tests {
             symbols.push((cc.mangled.clone(), ptr));
         }
 
-        let jit = Rc::new(Decomposer::build_with_crate(src, &symbols, Some(Rc::new(lib))).unwrap());
+        let jit = Rc::new(Decomposer::build_with_crate(src, &symbols, Some(std::sync::Arc::new(lib))).unwrap());
         let round6 = |v: f64| (v * 1e6).round() / 1e6;
         assert_eq!(jit.call_num("s", &[std::f64::consts::FRAC_PI_2]).map(round6), Some(1.0));
         assert_eq!(jit.call_num("c", &[0.0]).map(round6), Some(1.0));
@@ -1265,8 +1265,6 @@ mod tests {
     #[test]
     #[ignore = "co-compiles a shim against glam and returns a foreign object as Value::Extern; run with --ignored"]
     fn foreign_object_crate_return_is_extern_handle() {
-        use std::rc::Rc;
-
         let src = "use crate::glam\nfn v(x) {\n    return crate::glam::Vec3::splat(x)\n}";
         let stmts = parse_program(src).unwrap();
         let calls = crate::decomposer::crate_shim::collect_crate_calls(&stmts);
@@ -1312,7 +1310,7 @@ mod tests {
             symbols.push((cc.mangled.clone(), ptr));
         }
 
-        let jit = Decomposer::build_with_crate(src, &symbols, Some(Rc::new(lib))).unwrap();
+        let jit = Decomposer::build_with_crate(src, &symbols, Some(std::sync::Arc::new(lib))).unwrap();
         match jit.call("v", &[Value::Number(2.0)]) {
             Some(Value::Extern(h)) => {
                 assert!(h.kind.contains("Vec3"), "expected the real Rust type name, got {:?}", h.kind)
@@ -1327,7 +1325,6 @@ mod tests {
     #[ignore = "co-compiles a shim against glam and passes a Value::Extern INTO a JIT fn (R1); run with --ignored"]
     fn extern_argument_into_jit_dispatches_and_calls_crate() {
         use crate::decomposer::crate_shim::ArgKind;
-        use std::rc::Rc;
 
         let src = "use crate::glam\nfn mk(x) {\n    return crate::glam::Vec3::splat(x)\n}\nfn lensq(p) {\n    return crate::glam::Vec3::length_squared(p)\n}";
         let stmts = parse_program(src).unwrap();
@@ -1376,7 +1373,7 @@ mod tests {
             symbols.push((cc.mangled.clone(), ptr));
         }
 
-        let jit = Decomposer::build_with_crate(src, &symbols, Some(Rc::new(lib))).unwrap();
+        let jit = Decomposer::build_with_crate(src, &symbols, Some(std::sync::Arc::new(lib))).unwrap();
         let handle = match jit.call("mk", &[Value::Number(2.0)]) {
             Some(v @ Value::Extern(_)) => v,
             other => panic!("mk should return a foreign handle, got {other:?}"),
@@ -1394,8 +1391,6 @@ mod tests {
     #[test]
     #[ignore = "rustc-compiles a cdylib and crosses Vec<f64> both ways through the JIT (R2 array parity); run with --ignored"]
     fn crate_call_returning_array_drains_through_jit() {
-        use std::rc::Rc;
-
         let src = "fn drain() {\n    return crate::provider::take()\n}\nfn sum(p) {\n    return crate::provider::total(p)\n}";
         let stmts = parse_program(src).unwrap();
         let calls = crate::decomposer::crate_shim::collect_crate_calls(&stmts);
@@ -1428,7 +1423,7 @@ mod tests {
         };
         assert!(build.status.success(), "cdylib build failed:\n{}", String::from_utf8_lossy(&build.stderr));
 
-        let lib = Rc::new(unsafe { libloading::Library::new(&out_lib) }.expect("load"));
+        let lib = std::sync::Arc::new(unsafe { libloading::Library::new(&out_lib) }.expect("load"));
         let mut symbols: Vec<(String, *const u8)> = Vec::new();
         for cc in &calls {
             let sym: libloading::Symbol<unsafe extern "C" fn()> =
@@ -1461,8 +1456,6 @@ mod tests {
     #[test]
     #[ignore = "rustc-compiles a cdylib whose verb returns () and confirms a unit crate call runs once and yields Value::Void, not a leaked handle; run with --ignored"]
     fn unit_returning_crate_call_runs_once_and_yields_void() {
-        use std::rc::Rc;
-
         let src = "fn redraw(n) {\n    crate::prov::tick()\n    crate::prov::tick()\n    crate::prov::tick()\n}\nfn ticks(n) {\n    return crate::prov::count()\n}";
         let stmts = parse_program(src).unwrap();
         let calls = crate::decomposer::crate_shim::collect_crate_calls(&stmts);
@@ -1495,7 +1488,7 @@ mod tests {
         };
         assert!(build.status.success(), "cdylib build failed:\n{}", String::from_utf8_lossy(&build.stderr));
 
-        let lib = Rc::new(unsafe { libloading::Library::new(&out_lib) }.expect("load"));
+        let lib = std::sync::Arc::new(unsafe { libloading::Library::new(&out_lib) }.expect("load"));
         let mut symbols: Vec<(String, *const u8)> = Vec::new();
         for cc in &calls {
             let sym: libloading::Symbol<unsafe extern "C" fn()> =
@@ -1522,8 +1515,6 @@ mod tests {
     #[test]
     #[ignore = "rustc-compiles a cdylib and crosses String both ways through the JIT (R2 string parity); run with --ignored"]
     fn crate_call_crosses_strings_both_ways() {
-        use std::rc::Rc;
-
         let src = "fn greet() {\n    return crate::prov::hello()\n}\nfn shout(s) {\n    return crate::prov::upper(s)\n}";
         let stmts = parse_program(src).unwrap();
         let calls = crate::decomposer::crate_shim::collect_crate_calls(&stmts);
@@ -1556,7 +1547,7 @@ mod tests {
         };
         assert!(build.status.success(), "cdylib build failed:\n{}", String::from_utf8_lossy(&build.stderr));
 
-        let lib = Rc::new(unsafe { libloading::Library::new(&out_lib) }.expect("load"));
+        let lib = std::sync::Arc::new(unsafe { libloading::Library::new(&out_lib) }.expect("load"));
         let mut symbols: Vec<(String, *const u8)> = Vec::new();
         for cc in &calls {
             let sym: libloading::Symbol<unsafe extern "C" fn()> =
@@ -2141,7 +2132,6 @@ mod tests {
     #[ignore = "co-compiles a shim against glam and passes foreign objects back in as crate-call args through the full JIT; run with --ignored"]
     fn foreign_object_argument_through_full_jit() {
         use crate::decomposer::crate_shim::ArgKind;
-        use std::rc::Rc;
 
         let src = "use crate::glam\nfn f(x) {\n    return crate::glam::Vec3::dot(crate::glam::Vec3::splat(x), crate::glam::Vec3::splat(x))\n}";
         let stmts = parse_program(src).unwrap();
@@ -2194,7 +2184,7 @@ mod tests {
             symbols.push((cc.mangled.clone(), ptr));
         }
 
-        let jit = Decomposer::build_with_crate(src, &symbols, Some(Rc::new(lib))).unwrap();
+        let jit = Decomposer::build_with_crate(src, &symbols, Some(std::sync::Arc::new(lib))).unwrap();
         match jit.call("f", &[Value::Number(2.0)]) {
             Some(Value::Number(n)) => {
                 assert!((n - 12.0).abs() < 1e-4, "dot(splat(2), splat(2)) = {n} (want 12)")

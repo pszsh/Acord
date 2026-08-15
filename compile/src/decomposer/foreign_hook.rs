@@ -1,4 +1,5 @@
 use std::rc::Rc;
+use std::sync::Arc;
 
 use acord_core::interp::{ExternHandle, Interpreter, InterpreterHook, Value};
 
@@ -21,11 +22,11 @@ impl HookAbi {
 }
 
 pub struct ForeignHook {
-    lib: Rc<libloading::Library>,
+    lib: Arc<libloading::Library>,
 }
 
 impl ForeignHook {
-    pub fn new(lib: Rc<libloading::Library>) -> Self {
+    pub fn new(lib: Arc<libloading::Library>) -> Self {
         ForeignHook { lib }
     }
 
@@ -183,6 +184,23 @@ impl InterpreterHook for ForeignHook {
     }
 }
 
+/// a loaded crate shim, movable across threads.
+#[derive(Clone)]
+pub struct CrateLayer {
+    lib: Arc<libloading::Library>,
+}
+
+impl CrateLayer {
+    pub fn new(lib: Arc<libloading::Library>) -> Self {
+        CrateLayer { lib }
+    }
+
+    /// each thread keeps its own foreign object table.
+    pub fn apply(&self, interp: &mut Interpreter) {
+        let _ = interp.register_hook(Rc::new(ForeignHook::new(self.lib.clone())));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -266,7 +284,7 @@ mod tests {
         };
         assert!(build.status.success(), "cdylib build failed:\n{}", String::from_utf8_lossy(&build.stderr));
 
-        let lib = Rc::new(unsafe { libloading::Library::new(&out_lib) }.expect("load"));
+        let lib = Arc::new(unsafe { libloading::Library::new(&out_lib) }.expect("load"));
         let mut i = Interpreter::new();
         i.register_hook(Rc::new(ForeignHook::new(lib.clone()))).unwrap();
 
@@ -346,7 +364,7 @@ mod tests {
         };
         assert!(build.status.success(), "cdylib build failed:\n{}", String::from_utf8_lossy(&build.stderr));
 
-        let lib = Rc::new(unsafe { libloading::Library::new(&out_lib) }.expect("load"));
+        let lib = Arc::new(unsafe { libloading::Library::new(&out_lib) }.expect("load"));
 
         let id = unsafe {
             let mk: libloading::Symbol<unsafe extern "C" fn(*mut A, *const A, usize)> =
@@ -369,6 +387,73 @@ mod tests {
         assert!(matches!(r, Value::Number(n) if (n - 10.0).abs() < 1e-9), "obj.measure() = {r:?}");
 
         drop(lib);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_layer_is_send_sync_and_clone() {
+        fn require<T: Send + Sync + Clone>() {}
+        require::<CrateLayer>();
+    }
+
+    #[test]
+    #[ignore = "rustc-compiles a cdylib and applies the layer to an interpreter on a worker thread; run with --ignored"]
+    fn a_cloned_layer_applies_on_a_worker_thread() {
+        let double = CrateCall {
+            mangled: "acord__shimlib__double".into(),
+            rust_path: "double".into(),
+            arity: 1,
+            arg_kinds: vec![ArgKind::Scalar],
+            member: Member::Path,
+        };
+        let shim = emit_shim(&[double]);
+        let lib_src = format!("{shim}\npub fn double(n: f64) -> f64 {{ n * 2.0 }}\n");
+
+        let dir = std::env::temp_dir().join(format!("acord-layer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("lib.rs");
+        std::fs::write(&src, lib_src).unwrap();
+        let out_lib = dir.join(if cfg!(target_os = "macos") {
+            "libshimlib.dylib"
+        } else if cfg!(target_os = "windows") {
+            "shimlib.dll"
+        } else {
+            "libshimlib.so"
+        });
+        let build = std::process::Command::new("rustc")
+            .args(["--crate-name", "shimlib", "--crate-type", "cdylib", "--edition", "2021", "-O"])
+            .arg(&src)
+            .arg("-o")
+            .arg(&out_lib)
+            .output();
+        let build = match build {
+            Ok(o) => o,
+            Err(_) => {
+                std::fs::remove_dir_all(&dir).ok();
+                return;
+            }
+        };
+        assert!(build.status.success(), "cdylib build failed:\n{}", String::from_utf8_lossy(&build.stderr));
+
+        let layer = CrateLayer::new(Arc::new(
+            unsafe { libloading::Library::new(&out_lib) }.expect("load"),
+        ));
+        let worker = layer.clone();
+        // Value holds Rc and cannot leave the thread.
+        let doubled = std::thread::spawn(move || {
+            let mut i = Interpreter::new();
+            worker.apply(&mut i);
+            match i.eval("crate::shimlib::double(21)").unwrap() {
+                Value::Number(n) => n,
+                other => panic!("worker call: {other:?}"),
+            }
+        })
+        .join()
+        .expect("worker thread");
+        assert!((doubled - 42.0).abs() < 1e-9, "worker call: {doubled}");
+
+        drop(layer);
         std::fs::remove_dir_all(&dir).ok();
     }
 }
