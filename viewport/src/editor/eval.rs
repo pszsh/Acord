@@ -81,6 +81,14 @@ const CRATE_POLL_MS: u128 = 100;
 const CRATE_READY: &str = "✓";
 const CRATE_WORKING: &str = "…";
 
+const SHIM_LIB: &str = if cfg!(target_os = "windows") {
+    "acord_compilercache.dll"
+} else if cfg!(target_os = "macos") {
+    "libacord_compilercache.dylib"
+} else {
+    "libacord_compilercache.so"
+};
+
 fn tail_lines(text: &str, n: usize) -> String {
     let lines: Vec<&str> = text.lines().collect();
     let start = lines.len().saturating_sub(n);
@@ -970,16 +978,11 @@ impl super::EditorState {
             if !out.status.success() {
                 return Err(String::from_utf8_lossy(&out.stderr).to_string());
             }
-            std::fs::read_dir(build_dir.join("target").join("debug"))
-                .map_err(|e| e.to_string())?
-                .filter_map(|e| e.ok().map(|e| e.path()))
-                .find(|p| {
-                    p.extension()
-                        .and_then(|x| x.to_str())
-                        .map(|x| matches!(x, "dylib" | "so" | "dll"))
-                        .unwrap_or(false)
-                })
-                .ok_or_else(|| "no dynamic library produced".to_string())
+            let lib_path = build_dir.join("target").join("debug").join(SHIM_LIB);
+            if !lib_path.exists() {
+                return Err("no dynamic library produced".to_string());
+            }
+            Ok(lib_path)
         })
     }
 
@@ -1010,7 +1013,10 @@ impl super::EditorState {
             return;
         }
         let probe_src = acord_compile::crate_shim::emit_probe_shim(calls);
-        if std::fs::write(dir.join("src").join("lib.rs"), &probe_src).is_err() {
+        if let Err(e) = std::fs::write(dir.join("src").join("lib.rs"), &probe_src) {
+            self.crate_error = Some(e.to_string());
+            self.crate_failed_key = Some(failure_key);
+            self.eval_dirty = true;
             return;
         }
         let handle = Self::spawn_cargo_build(dir);
@@ -1057,7 +1063,10 @@ impl super::EditorState {
                 calls.extend(methods);
                 let real_src = acord_compile::crate_shim::emit_shim(&calls);
                 let dir = self.compilercache_dir();
-                if std::fs::write(dir.join("src").join("lib.rs"), &real_src).is_err() {
+                if let Err(e) = std::fs::write(dir.join("src").join("lib.rs"), &real_src) {
+                    self.crate_error = Some(e.to_string());
+                    self.crate_failed_key = Some(job.failure_key);
+                    self.eval_dirty = true;
                     return;
                 }
                 let handle = Self::spawn_cargo_build(dir);
@@ -1072,13 +1081,20 @@ impl super::EditorState {
             }
             ShimPhase::Real => {
                 let mangled: Vec<String> = job.calls.iter().map(|c| c.mangled.clone()).collect();
-                if let Ok(shim) = acord_compile::LoadedShim::load(&lib_path, &mangled) {
-                    self.crate_shim = Some((shim, job.calls_key));
-                    self.compiled_source_key = None;
-                    self.crate_error = None;
-                    self.crate_failed_key = None;
-                    self.heavy_pending = true;
-                    self.eval_dirty = true;
+                match acord_compile::LoadedShim::load(&lib_path, &mangled) {
+                    Ok(shim) => {
+                        self.crate_shim = Some((shim, job.calls_key));
+                        self.compiled_source_key = None;
+                        self.crate_error = None;
+                        self.crate_failed_key = None;
+                        self.heavy_pending = true;
+                        self.eval_dirty = true;
+                    }
+                    Err(message) => {
+                        self.crate_error = Some(message);
+                        self.crate_failed_key = Some(job.failure_key);
+                        self.eval_dirty = true;
+                    }
                 }
             }
         }
@@ -1259,7 +1275,8 @@ impl super::EditorState {
         }
 
         let building = self.crate_job.is_some();
-        for (line, name) in &crate_uses {
+        let shim_error = self.crate_error.clone();
+        for (idx, (line, name)) in crate_uses.iter().enumerate() {
             let key = format!("crate:{}", name);
             if !self.cargo_output.contains_key(&key) {
                 let entry = if crate_in_manifest(&cache_dir, name) {
@@ -1283,22 +1300,17 @@ impl super::EditorState {
                 self.cargo_output.insert(key.clone(), entry);
             }
             let (ok, output) = self.cargo_output.get(&key).cloned().unwrap_or((true, String::new()));
-            let text = if ok && building { CRATE_WORKING.to_string() } else { output };
+            let (text, is_error) = match &shim_error {
+                _ if !ok => (output, true),
+                _ if building => (CRATE_WORKING.to_string(), false),
+                Some(message) if idx == 0 => (tail_lines(message, CRATE_OUTPUT_LINES), true),
+                _ => (output, false),
+            };
             let anchor = Self::map_line_to_anchor(&boundaries, *line);
             self.eval_results.push(InlineResult {
                 anchor,
                 text,
-                is_error: !ok,
-                is_warning: false,
-            });
-        }
-
-        if let (Some(error), Some((line, _))) = (self.crate_error.clone(), crate_uses.first()) {
-            let anchor = Self::map_line_to_anchor(&boundaries, *line);
-            self.eval_results.push(InlineResult {
-                anchor,
-                text: tail_lines(&error, CRATE_OUTPUT_LINES),
-                is_error: true,
+                is_error,
                 is_warning: false,
             });
         }
