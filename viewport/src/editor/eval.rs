@@ -280,7 +280,7 @@ impl super::EditorState {
         self.poll_crate_compile();
         if self.crate_job.is_some() && self.crate_polled.elapsed().as_millis() >= CRATE_POLL_MS {
             self.crate_polled = Instant::now();
-            self.refresh_crate_lines();
+            self.eval_dirty = true;
         }
         if self.render_mode != RenderMode::Live { return; }
         if self.eval_dirty && self.last_edit.elapsed().as_millis() >= EVAL_DEBOUNCE_MS {
@@ -707,6 +707,11 @@ impl super::EditorState {
         if !module.name.is_empty() && !visited.insert(module.name.clone()) {
             return interp::ModuleExports::default();
         }
+        // evaluating a module runs its declarations. Every module that imports this one would
+        // otherwise run them again, so a pass evaluates each module exactly once.
+        if let Some(hit) = self.module_exports_cache.borrow().get(&module.name) {
+            return hit.clone();
+        }
 
         let mut interp = self.new_eval_interpreter();
 
@@ -726,7 +731,11 @@ impl super::EditorState {
         }
 
         crate::eval::evaluate_document_with_interp(&mut interp, &module_text);
-        interp.exports()
+        let exports = interp.exports();
+        self.module_exports_cache
+            .borrow_mut()
+            .insert(module.name.clone(), exports.clone());
+        exports
     }
 
     pub(super) fn is_builtin_use(module: &str) -> bool {
@@ -988,9 +997,16 @@ impl super::EditorState {
         if self.crate_failed_key == Some(failure_key) {
             return;
         }
-        let probe_src = acord_compile::crate_shim::emit_probe_shim(calls);
         let dir = self.compilercache_dir();
         ensure_compilercache(&dir);
+        // the manifest is synced during evaluation, which runs after this on the same tick. Building
+        // before the crate is declared fails with a resolution error that has nothing to do with the
+        // note, so wait for the dependency to actually be there.
+        let present = manifest_deps(&dir);
+        if !deps.iter().all(|d| present.contains(d)) {
+            return;
+        }
+        let probe_src = acord_compile::crate_shim::emit_probe_shim(calls);
         if std::fs::write(dir.join("src").join("lib.rs"), &probe_src).is_err() {
             return;
         }
@@ -1003,17 +1019,6 @@ impl super::EditorState {
             failure_key,
             phase: ShimPhase::Probe,
         });
-    }
-
-    /// rewrites the crate status lines in place. The document is deliberately not re-run: another
-    /// evaluation repeats every side effect the document's declarations have.
-    fn refresh_crate_lines(&mut self) {
-        let text = if self.crate_job.is_some() { CRATE_WORKING } else { CRATE_READY };
-        for r in self.eval_results.iter_mut() {
-            if r.text == CRATE_WORKING || r.text == CRATE_READY {
-                r.text = text.to_string();
-            }
-        }
     }
 
     pub(super) fn poll_crate_compile(&mut self) {
@@ -1077,6 +1082,9 @@ impl super::EditorState {
     }
 
     pub(super) fn run_eval(&mut self) {
+        if !self.in_eval_all {
+            self.module_exports_cache.borrow_mut().clear();
+        }
         self.rebuild_modules();
 
         let focused_id = match self.layout.get(self.focused_block) {
@@ -1255,6 +1263,11 @@ impl super::EditorState {
                     (true, CRATE_READY.to_string())
                 } else {
                     let (ok, out) = run_cargo(&cache_dir, &format!("cargo add {}", name));
+                    // the manifest just gained a crate, so the shim build that declined to start
+                    // without it gets another go.
+                    if ok {
+                        self.heavy_pending = true;
+                    }
                     if !ok {
                         (false, tail_lines(&out, CRATE_OUTPUT_LINES))
                     } else if self.crate_warning_shown {
@@ -1304,6 +1317,8 @@ impl super::EditorState {
     }
 
     pub(super) fn run_eval_all(&mut self) {
+        self.module_exports_cache.borrow_mut().clear();
+        self.in_eval_all = true;
         self.rebuild_modules();
         self.eval_results.clear();
         self.computed_tables.clear();
@@ -1321,6 +1336,7 @@ impl super::EditorState {
             }
         }
         self.focused_block = saved;
+        self.in_eval_all = false;
     }
 
     /// returns the inline result text for a given anchor

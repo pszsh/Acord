@@ -67,6 +67,9 @@ pub struct EditorState {
     pub(super) crate_error: Option<String>,
     pub(super) crate_failed_key: Option<u64>,
     pub(super) declared_crates: Vec<String>,
+    pub(super) module_exports_cache:
+        std::cell::RefCell<HashMap<String, acord_core::interp::ModuleExports>>,
+    pub(super) in_eval_all: bool,
     pub(super) crate_polled: Instant,
     pub(super) crate_cache_dir: Option<std::path::PathBuf>,
     pub(super) compiled_jit: Option<std::rc::Rc<acord_compile::Decomposer>>,
@@ -171,6 +174,8 @@ impl EditorState {
             crate_error: None,
             crate_failed_key: None,
             declared_crates: Vec::new(),
+            module_exports_cache: std::cell::RefCell::new(HashMap::new()),
+            in_eval_all: false,
             crate_polled: Instant::now(),
             crate_cache_dir: None,
             compiled_jit: None,

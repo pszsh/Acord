@@ -147,6 +147,11 @@ impl Interpreter {
         parse::Parser::with_hooks(tokens, hooks_snapshot).parse_program()
     }
 
+    /// the registered hooks, in resolved order.
+    pub fn hooks_snapshot(&self) -> Vec<Rc<dyn InterpreterHook>> {
+        self.hooks.hooks.clone()
+    }
+
     pub fn add_crate_alias(&mut self, name: &str, path: Vec<String>) {
         self.crate_aliases.insert(name.to_string(), path);
     }
