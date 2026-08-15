@@ -919,15 +919,30 @@ impl super::EditorState {
         stmts
     }
 
+    fn set_parse_error(&mut self, message: Option<String>) {
+        if self.parse_error != message {
+            self.parse_error = message;
+            self.eval_dirty = true;
+        }
+    }
+
+    fn set_crate_error(&mut self, message: Option<String>) {
+        if self.crate_error != message {
+            self.crate_error = message;
+            self.eval_dirty = true;
+        }
+    }
+
     pub(super) fn maybe_trigger_compile(&mut self) {
         let Some(src) = self.compilable_source() else { return };
         let interp = self.new_eval_interpreter();
         let stmts = match interp.parse_program_for_compile(&src) {
-            Ok(stmts) => stmts,
+            Ok(stmts) => {
+                self.set_parse_error(None);
+                stmts
+            }
             Err(e) => {
-                // a parse failure here means nothing in this document can ever compile. Silence
-                // makes that indistinguishable from having nothing to do.
-                self.crate_error = Some(format!("compile parse: {}", e.message));
+                self.set_parse_error(Some(format!("compile parse: {}", e.message)));
                 return;
             }
         };
@@ -935,6 +950,10 @@ impl super::EditorState {
 
         let call_stmts = self.crate_call_stmts(&stmts);
         let calls = acord_compile::crate_shim::collect_crate_calls(&call_stmts);
+        if calls.is_empty() {
+            self.set_crate_error(None);
+            self.crate_failed_key = None;
+        }
         if fps.is_empty() && calls.is_empty() {
             return;
         }
@@ -1019,6 +1038,7 @@ impl super::EditorState {
             self.eval_dirty = true;
             return;
         }
+        self.set_crate_error(None);
         let handle = Self::spawn_cargo_build(dir);
         self.crate_job = Some(CrateJob {
             handle,
@@ -1275,7 +1295,7 @@ impl super::EditorState {
         }
 
         let building = self.crate_job.is_some();
-        let shim_error = self.crate_error.clone();
+        let layer_error = self.parse_error.clone().or_else(|| self.crate_error.clone());
         for (idx, (line, name)) in crate_uses.iter().enumerate() {
             let key = format!("crate:{}", name);
             if !self.cargo_output.contains_key(&key) {
@@ -1300,7 +1320,7 @@ impl super::EditorState {
                 self.cargo_output.insert(key.clone(), entry);
             }
             let (ok, output) = self.cargo_output.get(&key).cloned().unwrap_or((true, String::new()));
-            let (text, is_error) = match &shim_error {
+            let (text, is_error) = match &layer_error {
                 _ if !ok => (output, true),
                 _ if building => (CRATE_WORKING.to_string(), false),
                 Some(message) if idx == 0 => (tail_lines(message, CRATE_OUTPUT_LINES), true),

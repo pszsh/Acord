@@ -65,6 +65,7 @@ pub struct EditorState {
     pub(super) cargo_output: HashMap<String, (bool, String)>,
     pub(super) crate_warning_shown: bool,
     pub(super) crate_error: Option<String>,
+    pub(super) parse_error: Option<String>,
     pub(super) crate_failed_key: Option<u64>,
     pub(super) declared_crates: Vec<String>,
     pub(super) module_exports_cache:
@@ -172,6 +173,7 @@ impl EditorState {
             cargo_output: HashMap::new(),
             crate_warning_shown: false,
             crate_error: None,
+            parse_error: None,
             crate_failed_key: None,
             declared_crates: Vec::new(),
             module_exports_cache: std::cell::RefCell::new(HashMap::new()),
