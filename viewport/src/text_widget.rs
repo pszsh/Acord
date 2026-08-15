@@ -699,7 +699,12 @@ where
     }
 
     /// sets the anchored child elements to draw at line boundaries, sorted by after_line.
-    pub fn anchored(mut self, items: Vec<AnchoredItem<'a, Message, Theme>>) -> Self {
+    pub fn anchored(mut self, mut items: Vec<AnchoredItem<'a, Message, Theme>>) -> Self {
+        // layout, draw and hit-testing all walk this with a forward-only cursor, so order is not a
+        // convention the caller is asked to keep -- an out-of-order item would be laid out at one
+        // position and drawn at another, which is how text lands on top of text. Establish it here
+        // so no caller can get it wrong. Equal anchors keep their relative order.
+        items.sort_by_key(|item| item.after_line);
         self.anchored_children = items;
         self
     }

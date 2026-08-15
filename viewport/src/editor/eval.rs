@@ -689,11 +689,6 @@ impl super::EditorState {
             eval_interp.set_compiled_dispatch(jit.clone());
         }
 
-        if let Some((shim, _)) = &self.crate_shim {
-            let hook = acord_compile::Decomposer::foreign_hook_for(shim);
-            let _ = eval_interp.register_hook(hook);
-        }
-
         eval_interp
     }
 
@@ -919,7 +914,15 @@ impl super::EditorState {
     pub(super) fn maybe_trigger_compile(&mut self) {
         let Some(src) = self.compilable_source() else { return };
         let interp = self.new_eval_interpreter();
-        let Ok(stmts) = interp.parse_program_for_compile(&src) else { return };
+        let stmts = match interp.parse_program_for_compile(&src) {
+            Ok(stmts) => stmts,
+            Err(e) => {
+                // a parse failure here means nothing in this document can ever compile. Silence
+                // makes that indistinguishable from having nothing to do.
+                self.crate_error = Some(format!("compile parse: {}", e.message));
+                return;
+            }
+        };
         let fps = acord_core::interp::definition_fingerprints(&stmts);
 
         let call_stmts = self.crate_call_stmts(&stmts);
