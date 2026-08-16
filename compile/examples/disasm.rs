@@ -1,4 +1,5 @@
 use acord_compile::Decomposer;
+use acord_core::interp::parse_program;
 
 const COLLATZ: &str = r#"
 fn collatz_len(n) {
@@ -19,7 +20,7 @@ fn main() {
         Some(path) => std::fs::read_to_string(path).expect("read source"),
         None => COLLATZ.to_string(),
     };
-    match Decomposer::disassemble(&src) {
+    match Decomposer::disassemble(parse_program(&src).expect("parse")) {
         Ok(text) => print!("{text}"),
         Err(e) => eprintln!("error: {e}"),
     }

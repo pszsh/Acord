@@ -102,7 +102,7 @@ fn arrsum(v) {\n    return crate::bench::sum(v)\n}";
     }
     let ffi: libloading::Symbol<unsafe extern "C" fn(f64, f64) -> f64> =
         unsafe { lib.get(b"bench_op_ffi") }.unwrap();
-    let jit = Decomposer::build_with_crate(src, &symbols, Some(lib.clone())).expect("build jit");
+    let jit = Decomposer::build_with_crate(parse_program(src).expect("parse"), &symbols, Some(lib.clone())).expect("build jit");
 
     for name in ["viashim", "inline", "drain", "arrsum"] {
         let arg = if name == "arrsum" {

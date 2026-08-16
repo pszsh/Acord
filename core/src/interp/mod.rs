@@ -129,7 +129,7 @@ impl Interpreter {
     /// syntax through `try_parse_stmt` or `rewrite_tokens` needs this rather than the free
     /// `parse_program`, which knows only the base language.
     pub fn parse_program_with_hooks(&self, source: &str) -> Result<Vec<Stmt>, Diagnostic> {
-        let mut tokens = tokenize(source, self.lexicon())?;
+        let mut tokens = tokenize(source, self.program_lexicon(source))?;
         let hooks_snapshot = self.hooks.hooks.clone();
         for hook in &hooks_snapshot {
             hook.rewrite_tokens(&mut tokens);
@@ -139,12 +139,21 @@ impl Interpreter {
 
     /// parses for compilation: same lexicon and hooks, but each hook's compile-context rewrite.
     pub fn parse_program_for_compile(&self, source: &str) -> Result<Vec<Stmt>, Diagnostic> {
-        let mut tokens = tokenize(source, self.lexicon())?;
+        let mut tokens = tokenize(source, self.program_lexicon(source))?;
         let hooks_snapshot = self.hooks.hooks.clone();
         for hook in &hooks_snapshot {
             hook.rewrite_tokens_compiled(&mut tokens);
         }
         parse::Parser::with_hooks(tokens, hooks_snapshot).parse_program()
+    }
+
+    fn program_lexicon(&self, source: &str) -> token::Lexicon {
+        let declared = token::Lexicon::for_source(source);
+        let enabled = self.lexicon();
+        token::Lexicon {
+            spice: declared.spice || enabled.spice,
+            exact: declared.exact || enabled.exact,
+        }
     }
 
     /// the registered hooks, in resolved order.

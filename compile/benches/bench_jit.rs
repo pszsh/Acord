@@ -1,5 +1,5 @@
 use acord_compile::Decomposer;
-use acord_core::interp::{pow_f64, Interpreter};
+use acord_core::interp::{parse_program, pow_f64, Interpreter};
 use std::rc::Rc;
 use std::time::Instant;
 
@@ -427,7 +427,7 @@ fn bench_pow(runs: u32) {
 }
 
 fn build_jit(program: &str) -> Option<Rc<Decomposer>> {
-    Decomposer::build(program).ok().map(Rc::new)
+    Decomposer::build(parse_program(program).expect("parse")).ok().map(Rc::new)
 }
 
 fn section(title: &str, runs: usize) {
@@ -445,7 +445,7 @@ fn row3(name: &str, first: f64, second: f64, best: f64, tail: &str) {
 #[allow(dead_code)]
 fn bench_cold(name: &str, src: &str) {
     let t = Instant::now();
-    let d = Decomposer::build(src).ok().map(Rc::new);
+    let d = Decomposer::build(parse_program(src).expect("parse")).ok().map(Rc::new);
     let build_ms = t.elapsed().as_secs_f64() * 1000.0;
     let mut interp = Interpreter::new();
     if let Some(j) = &d {
@@ -459,12 +459,12 @@ fn bench_cold(name: &str, src: &str) {
 
 fn bench_compile(name: &str, src: &str, runs: u32) {
     let t = Instant::now();
-    let _ = Decomposer::build(src);
+    let _ = Decomposer::build(parse_program(src).expect("parse"));
     let first = t.elapsed().as_secs_f64() * 1000.0;
     let mut best = f64::INFINITY;
     for _ in 0..runs {
         let t = Instant::now();
-        let _ = Decomposer::build(src);
+        let _ = Decomposer::build(parse_program(src).expect("parse"));
         best = best.min(t.elapsed().as_secs_f64() * 1000.0);
     }
     row3(name, first, best, best, "(in-process, no cargo)");

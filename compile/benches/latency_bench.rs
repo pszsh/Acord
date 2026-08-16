@@ -1,4 +1,5 @@
 use acord_compile::Decomposer;
+use acord_core::interp::parse_program;
 use std::time::Instant;
 
 const PROG_A: &str = r#"
@@ -29,7 +30,7 @@ work(100)
 
 fn compile_ms(program: &str) -> f64 {
     let t = Instant::now();
-    let _ = Decomposer::build(program).expect("build");
+    let _ = Decomposer::build(parse_program(program).expect("parse")).expect("build");
     t.elapsed().as_secs_f64() * 1000.0
 }
 

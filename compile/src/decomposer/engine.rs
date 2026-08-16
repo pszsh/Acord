@@ -3,8 +3,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
 use acord_core::interp::{
-    definition_fingerprints, is_pure_numeric_body, parse_program, CompiledDispatch, ExternHandle,
-    Expr, Stmt, Value,
+    definition_fingerprints, is_pure_numeric_body, CompiledDispatch, ExternHandle, Expr, Stmt,
+    Value,
 };
 use cranelift_codegen::ir::AbiParam;
 use cranelift_codegen::settings::{self, Configurable};
@@ -49,17 +49,17 @@ pub struct Decomposer {
 }
 
 impl Decomposer {
-    pub fn build(source: &str) -> Result<Self, String> {
-        Self::build_with_crate(source, &[], None)
+    pub fn build(stmts: Vec<Stmt>) -> Result<Self, String> {
+        Self::build_with_crate(stmts, &[], None)
     }
 
-    pub fn build_with_shim(source: &str, shim: &LoadedShim) -> Result<Self, String> {
-        Self::build_with_crate(source, &shim.symbols, Some(shim.lib.clone()))
+    pub fn build_with_shim(stmts: Vec<Stmt>, shim: &LoadedShim) -> Result<Self, String> {
+        Self::build_with_crate(stmts, &shim.symbols, Some(shim.lib.clone()))
     }
 
-    pub fn disassemble(source: &str) -> Result<String, String> {
+    pub fn disassemble(stmts: Vec<Stmt>) -> Result<String, String> {
         let sink: RefCell<Vec<(String, String)>> = RefCell::new(Vec::new());
-        Self::compile_source(source, &[], None, Some(&sink))?;
+        Self::compile_stmts(stmts, &[], None, Some(&sink))?;
         let mut out = String::new();
         for (name, text) in sink.borrow().iter() {
             out.push_str(&format!("== {name} ==\n{text}\n"));
@@ -68,20 +68,19 @@ impl Decomposer {
     }
 
     pub fn build_with_crate(
-        source: &str,
+        stmts: Vec<Stmt>,
         crate_symbols: &[(String, *const u8)],
         lib: Option<std::sync::Arc<libloading::Library>>,
     ) -> Result<Self, String> {
-        Self::compile_source(source, crate_symbols, lib, None)
+        Self::compile_stmts(stmts, crate_symbols, lib, None)
     }
 
-    fn compile_source(
-        source: &str,
+    fn compile_stmts(
+        mut stmts: Vec<Stmt>,
         crate_symbols: &[(String, *const u8)],
         lib: Option<std::sync::Arc<libloading::Library>>,
         disasm: Option<&RefCell<Vec<(String, String)>>>,
     ) -> Result<Self, String> {
-        let mut stmts = parse_program(source).map_err(|e| e.to_string())?;
         let fps = definition_fingerprints(&stmts);
         super::crate_shim::resolve_crate_aliases(&mut stmts);
         let module = make_module(crate_symbols)?;
@@ -804,15 +803,31 @@ unsafe fn call_by_arity_i64(ptr: *const u8, args: &[f64]) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use acord_core::interp::Interpreter;
+    use acord_core::interp::{parse_program, Interpreter};
     use std::rc::Rc;
+
+    fn build(src: &str) -> Result<Decomposer, String> {
+        Decomposer::build(parse_program(src).map_err(|e| e.to_string())?)
+    }
+
+    fn build_with_crate(
+        src: &str,
+        crate_symbols: &[(String, *const u8)],
+        lib: Option<std::sync::Arc<libloading::Library>>,
+    ) -> Result<Decomposer, String> {
+        Decomposer::build_with_crate(
+            parse_program(src).map_err(|e| e.to_string())?,
+            crate_symbols,
+            lib,
+        )
+    }
 
     const FIB: &str = "fn fib(n) {\n    if (n < 2) { return n }\n    return fib(n - 1) + fib(n - 2)\n}";
     const IS_PRIME: &str = "fn is_prime(n) {\n    if (n < 2) { return 0 }\n    let d = 2\n    while (d * d <= n) {\n        if (n % d == 0) { return 0 }\n        d = d + 1\n    }\n    return 1\n}";
 
     #[test]
     fn fib_compiles_and_is_correct() {
-        let jit = Decomposer::build(FIB).unwrap();
+        let jit = build(FIB).unwrap();
         assert_eq!(jit.call_num("fib", &[10.0]), Some(55.0));
         assert_eq!(jit.call_num("fib", &[20.0]), Some(6765.0));
         assert_eq!(jit.call_num("fib", &[30.0]), Some(832040.0));
@@ -820,7 +835,7 @@ mod tests {
 
     #[test]
     fn is_prime_while_and_mod_are_correct() {
-        let jit = Decomposer::build(IS_PRIME).unwrap();
+        let jit = build(IS_PRIME).unwrap();
         assert_eq!(jit.call_num("is_prime", &[7.0]), Some(1.0));
         assert_eq!(jit.call_num("is_prime", &[9.0]), Some(0.0));
         assert_eq!(jit.call_num("is_prime", &[97.0]), Some(1.0));
@@ -829,7 +844,7 @@ mod tests {
 
     #[test]
     fn round_is_half_away_from_zero_not_half_even() {
-        let jit = Decomposer::build("fn r(x) {\n    return round(x)\n}").unwrap();
+        let jit = build("fn r(x) {\n    return round(x)\n}").unwrap();
         assert_eq!(jit.call_num("r", &[2.5]), Some(3.0));
         assert_eq!(jit.call_num("r", &[3.5]), Some(4.0));
         assert_eq!(jit.call_num("r", &[-2.5]), Some(-3.0));
@@ -837,7 +852,7 @@ mod tests {
 
     #[test]
     fn scalar_builtins_match_std() {
-        let jit = Decomposer::build(
+        let jit = build(
             "fn f(x) {\n    return sqrt(x) + floor(x / 2) + ceil(x) + abs(0 - x) + pow(x, 3)\n}",
         )
         .unwrap();
@@ -849,7 +864,7 @@ mod tests {
 
     #[test]
     fn log_and_ln_match_interpreter_bases() {
-        let jit = Decomposer::build(
+        let jit = build(
             "fn g(x) {\n    return ln(x) + log(x) + log(x, 2)\n}",
         )
         .unwrap();
@@ -861,21 +876,21 @@ mod tests {
 
     #[test]
     fn unlowerable_body_declines_to_none() {
-        let jit = Decomposer::build("fn s(x) {\n    return \"hi\"\n}").unwrap();
+        let jit = build("fn s(x) {\n    return \"hi\"\n}").unwrap();
         assert_eq!(jit.call_num("s", &[1.0]), None);
-        let jit2 = Decomposer::build("fn viahelper(x) {\n    return other(x)\n}").unwrap();
+        let jit2 = build("fn viahelper(x) {\n    return other(x)\n}").unwrap();
         assert_eq!(jit2.call_num("viahelper", &[1.0]), None);
     }
 
     #[test]
     fn dashu_source_compiles_nothing() {
-        let jit = Decomposer::build("use dashu\nfn h(x) {\n    return x * x\n}").unwrap();
+        let jit = build("use dashu\nfn h(x) {\n    return x * x\n}").unwrap();
         assert_eq!(jit.call_num("h", &[3.0]), None);
     }
 
     #[test]
     fn stale_fingerprint_declines() {
-        let jit = Decomposer::build("fn k(x) {\n    return x + 1\n}").unwrap();
+        let jit = build("fn k(x) {\n    return x + 1\n}").unwrap();
         assert_eq!(jit.call_num("k", &[4.0]), Some(5.0));
         let newer = acord_core::interp::definition_fingerprints(
             &parse_program("fn k(x) {\n    return x + 2\n}").unwrap(),
@@ -887,7 +902,7 @@ mod tests {
     #[test]
     fn interpreter_routes_through_the_jit() {
         let src = "fn sq(x) {\n    return x * x\n}\nfn cube(x) {\n    return x * x * x\n}";
-        let jit = Rc::new(Decomposer::build(src).unwrap());
+        let jit = Rc::new(build(src).unwrap());
         let mut i = Interpreter::new();
         i.exec(src).unwrap();
         assert_eq!(i.eval("sq(7)").unwrap().display(), "49");
@@ -899,7 +914,7 @@ mod tests {
     #[test]
     fn cross_function_calls_compile() {
         let src = "fn dbl(x) {\n    return x * 2\n}\nfn quad(x) {\n    return dbl(dbl(x))\n}";
-        let jit = Decomposer::build(src).unwrap();
+        let jit = build(src).unwrap();
         assert_eq!(jit.call_num("dbl", &[5.0]), Some(10.0));
         assert_eq!(jit.call_num("quad", &[5.0]), Some(20.0));
     }
@@ -907,7 +922,7 @@ mod tests {
     #[test]
     fn mutual_recursion_compiles() {
         let src = "fn is_even(n) {\n    if (n == 0) { return 1 }\n    return is_odd(n - 1)\n}\nfn is_odd(n) {\n    if (n == 0) { return 0 }\n    return is_even(n - 1)\n}";
-        let jit = Decomposer::build(src).unwrap();
+        let jit = build(src).unwrap();
         assert_eq!(jit.call_num("is_even", &[10.0]), Some(1.0));
         assert_eq!(jit.call_num("is_even", &[7.0]), Some(0.0));
         assert_eq!(jit.call_num("is_odd", &[3.0]), Some(1.0));
@@ -916,7 +931,7 @@ mod tests {
     #[test]
     fn caller_of_stubbed_callee_declines() {
         let src = "fn bad(x) {\n    return sum(x)\n}\nfn caller(x) {\n    return bad(x) + 1\n}";
-        let jit = Decomposer::build(src).unwrap();
+        let jit = build(src).unwrap();
         assert_eq!(jit.call_num("bad", &[3.0]), None);
         assert_eq!(jit.call_num("caller", &[3.0]), None);
     }
@@ -924,19 +939,19 @@ mod tests {
     #[test]
     fn count_primes_is_fully_native_via_cross_fn() {
         let src = "fn is_prime(n) {\n    if (n < 2) { return 0 }\n    let d = 2\n    while (d * d <= n) {\n        if (n % d == 0) { return 0 }\n        d = d + 1\n    }\n    return 1\n}\nfn count_primes(limit) {\n    let count = 0\n    let i = 0\n    while (i < limit) {\n        count = count + is_prime(i)\n        i = i + 1\n    }\n    return count\n}";
-        let jit = Decomposer::build(src).unwrap();
+        let jit = build(src).unwrap();
         assert_eq!(jit.call_num("is_prime", &[97.0]), Some(1.0));
         assert_eq!(jit.call_num("count_primes", &[50000.0]), Some(5133.0));
     }
 
     #[test]
     fn user_fn_shadows_builtin_name() {
-        let jit = Decomposer::build("fn sin(x) {\n    return x + 1\n}").unwrap();
+        let jit = build("fn sin(x) {\n    return x + 1\n}").unwrap();
         assert_eq!(jit.call_num("sin", &[3.0]), Some(4.0));
     }
 
     fn jit_matches_interp(src: &str, call: &str) {
-        let jit = Rc::new(Decomposer::build(src).unwrap());
+        let jit = Rc::new(build(src).unwrap());
         let mut a = Interpreter::new();
         a.exec(src).unwrap();
         let interp = a.eval(call).unwrap().display();
@@ -959,7 +974,7 @@ mod tests {
     #[test]
     fn a_redefined_function_is_never_served_from_the_first_body() {
         let src = "fn f(n) { return n * 2 }\nlet a = f(5)\nfn f(n) { return n * 3 }\nlet b = f(5)\na * 1000 + b\n";
-        let jit = Rc::new(Decomposer::build(src).unwrap());
+        let jit = Rc::new(build(src).unwrap());
         let mut plain = Interpreter::new();
         let mut jitted = Interpreter::new();
         jitted.set_compiled_dispatch(jit);
@@ -970,7 +985,7 @@ mod tests {
     #[test]
     fn redefinition_invalidates_through_callers() {
         let src = "fn f(n) { return n * 2 }\nfn g(n) { return f(n) + 1 }\nlet a = g(5)\nfn f(n) { return n * 3 }\nlet b = g(5)\na * 1000 + b\n";
-        let jit = Rc::new(Decomposer::build(src).unwrap());
+        let jit = Rc::new(build(src).unwrap());
         let mut plain = Interpreter::new();
         let mut jitted = Interpreter::new();
         jitted.set_compiled_dispatch(jit);
@@ -982,7 +997,7 @@ mod tests {
     #[test]
     fn a_redefined_memoized_function_does_not_serve_stale_results() {
         let src = "fn h(n) {\n if (n < 2) { return n }\n return h(n - 1) + h(n - 2)\n}\nlet a = h(10)\nfn h(n) {\n if (n < 2) { return n * 10 }\n return h(n - 1) + h(n - 2)\n}\nlet b = h(10)\na * 1000 + b\n";
-        let jit = Rc::new(Decomposer::build(src).unwrap());
+        let jit = Rc::new(build(src).unwrap());
         let mut plain = Interpreter::new();
         let mut jitted = Interpreter::new();
         jitted.set_compiled_dispatch(jit);
@@ -1257,7 +1272,7 @@ mod tests {
             symbols.push((cc.mangled.clone(), ptr));
         }
 
-        let jit = Rc::new(Decomposer::build_with_crate(src, &symbols, Some(std::sync::Arc::new(lib))).unwrap());
+        let jit = Rc::new(build_with_crate(src, &symbols, Some(std::sync::Arc::new(lib))).unwrap());
         let round6 = |v: f64| (v * 1e6).round() / 1e6;
         assert_eq!(jit.call_num("s", &[std::f64::consts::FRAC_PI_2]).map(round6), Some(1.0));
         assert_eq!(jit.call_num("c", &[0.0]).map(round6), Some(1.0));
@@ -1320,7 +1335,7 @@ mod tests {
             symbols.push((cc.mangled.clone(), ptr));
         }
 
-        let jit = Decomposer::build_with_crate(src, &symbols, Some(std::sync::Arc::new(lib))).unwrap();
+        let jit = build_with_crate(src, &symbols, Some(std::sync::Arc::new(lib))).unwrap();
         match jit.call("v", &[Value::Number(2.0)]) {
             Some(Value::Extern(h)) => {
                 assert!(h.kind.contains("Vec3"), "expected the real Rust type name, got {:?}", h.kind)
@@ -1383,7 +1398,7 @@ mod tests {
             symbols.push((cc.mangled.clone(), ptr));
         }
 
-        let jit = Decomposer::build_with_crate(src, &symbols, Some(std::sync::Arc::new(lib))).unwrap();
+        let jit = build_with_crate(src, &symbols, Some(std::sync::Arc::new(lib))).unwrap();
         let handle = match jit.call("mk", &[Value::Number(2.0)]) {
             Some(v @ Value::Extern(_)) => v,
             other => panic!("mk should return a foreign handle, got {other:?}"),
@@ -1442,7 +1457,7 @@ mod tests {
             symbols.push((cc.mangled.clone(), ptr));
         }
 
-        let jit = Decomposer::build_with_crate(src, &symbols, Some(lib.clone())).unwrap();
+        let jit = build_with_crate(src, &symbols, Some(lib.clone())).unwrap();
         match jit.call("drain", &[]) {
             Some(Value::Array(a)) => {
                 assert_eq!(a.len(), 3, "drain should return 3 elements, got {a:?}");
@@ -1507,7 +1522,7 @@ mod tests {
             symbols.push((cc.mangled.clone(), ptr));
         }
 
-        let jit = Decomposer::build_with_crate(src, &symbols, Some(lib.clone())).unwrap();
+        let jit = build_with_crate(src, &symbols, Some(lib.clone())).unwrap();
         match jit.call("redraw", &[Value::Number(0.0)]) {
             Some(Value::Void) => {}
             other => panic!("a unit-returning side-effecting verb must yield Value::Void, got {other:?}"),
@@ -1566,7 +1581,7 @@ mod tests {
             symbols.push((cc.mangled.clone(), ptr));
         }
 
-        let jit = Decomposer::build_with_crate(src, &symbols, Some(lib.clone())).unwrap();
+        let jit = build_with_crate(src, &symbols, Some(lib.clone())).unwrap();
         match jit.call("greet", &[]) {
             Some(Value::Str(s)) => assert_eq!(s, "hi", "String return should cross to Value::Str"),
             other => panic!("String return should cross the shim to Value::Str(\"hi\"), got {other:?}"),
@@ -1583,7 +1598,7 @@ mod tests {
 
     #[test]
     fn bool_returning_fn_dispatches_as_bool() {
-        let jit = Decomposer::build("fn positive(x) {\n    return x > 0\n}").unwrap();
+        let jit = build("fn positive(x) {\n    return x > 0\n}").unwrap();
         assert_eq!(jit.call_num("positive", &[5.0]), Some(1.0));
         assert_eq!(jit.call_num("positive", &[-3.0]), Some(0.0));
         assert!(matches!(jit.call("positive", &[Value::Number(5.0)]), Some(Value::Bool(true))));
@@ -1593,7 +1608,7 @@ mod tests {
 
     #[test]
     fn mixed_return_kind_declines() {
-        let jit = Decomposer::build("fn m(x) {\n    if (x > 100) { return 1 }\n    return x > 0\n}").unwrap();
+        let jit = build("fn m(x) {\n    if (x > 100) { return 1 }\n    return x > 0\n}").unwrap();
         assert_eq!(jit.call_num("m", &[5.0]), None);
         assert!(jit.call("m", &[Value::Number(5.0)]).is_none());
     }
@@ -1601,7 +1616,7 @@ mod tests {
     #[test]
     fn division_by_zero_declines_so_interpreter_errors() {
         let src = "fn recip(x) {\n    return 1 / x\n}";
-        let jit = Rc::new(Decomposer::build(src).unwrap());
+        let jit = Rc::new(build(src).unwrap());
         assert_eq!(jit.call_num("recip", &[4.0]), Some(0.25));
         assert_eq!(jit.call_num("recip", &[0.0]), None);
 
@@ -1754,7 +1769,7 @@ mod tests {
 
     #[test]
     fn string_fn_returns_str_value() {
-        let jit = Decomposer::build("fn label(n) {\n    return \"row \" + n\n}").unwrap();
+        let jit = build("fn label(n) {\n    return \"row \" + n\n}").unwrap();
         assert!(
             matches!(jit.call("label", &[Value::Number(5.0)]), Some(Value::Str(ref s)) if s == "row 5")
         );
@@ -1762,7 +1777,7 @@ mod tests {
 
     #[test]
     fn string_param_dispatches_via_monomorphization() {
-        let jit = Decomposer::build("fn f(n) {\n    return \"x\" + n\n}").unwrap();
+        let jit = build("fn f(n) {\n    return \"x\" + n\n}").unwrap();
         assert!(
             matches!(jit.call("f", &[Value::Str("hi".to_string())]), Some(Value::Str(ref s)) if s == "xhi")
         );
@@ -1793,7 +1808,7 @@ mod tests {
 
     #[test]
     fn numeric_variant_unaffected_and_invalid_string_op_declines() {
-        let jit = Decomposer::build("fn f(n) {\n    return n * 2\n}").unwrap();
+        let jit = build("fn f(n) {\n    return n * 2\n}").unwrap();
         assert_eq!(jit.call_num("f", &[4.0]), Some(8.0));
         assert!(jit.call("f", &[Value::Str("x".to_string())]).is_none());
     }
@@ -1827,7 +1842,7 @@ mod tests {
 
     #[test]
     fn array_return_produces_array_value() {
-        let jit = Decomposer::build("fn make() {\n    return [1, 2, 3]\n}").unwrap();
+        let jit = build("fn make() {\n    return [1, 2, 3]\n}").unwrap();
         match jit.call("make", &[]) {
             Some(Value::Array(a)) => {
                 assert_eq!(a.len(), 3);
@@ -1841,7 +1856,7 @@ mod tests {
     #[test]
     fn array_out_of_bounds_declines_so_interpreter_errors() {
         let src = "fn oob() {\n    let a = [1]\n    return a[5]\n}";
-        let jit = Decomposer::build(src).unwrap();
+        let jit = build(src).unwrap();
         assert!(jit.call("oob", &[]).is_none());
         let mut a = Interpreter::new();
         a.exec(src).unwrap();
@@ -1865,7 +1880,7 @@ mod tests {
 
     #[test]
     fn array_argument_reduces() {
-        let jit = Decomposer::build("fn total(a) {\n    return sum(a)\n}").unwrap();
+        let jit = build("fn total(a) {\n    return sum(a)\n}").unwrap();
         let arr = Value::Array(vec![Value::Number(1.0), Value::Number(2.0), Value::Number(3.0)]);
         assert!(matches!(jit.call("total", &[arr]), Some(Value::Number(n)) if n == 6.0));
         assert!(jit.call("total", &[Value::Number(5.0)]).is_none());
@@ -1903,7 +1918,7 @@ mod tests {
     #[test]
     fn heterogeneous_array_declines_matches_interpreter() {
         jit_matches_interp("fn mixed() {\n    return [1, \"a\"]\n}", "mixed()");
-        let jit = Decomposer::build("fn mixed() {\n    return [1, \"a\"]\n}").unwrap();
+        let jit = build("fn mixed() {\n    return [1, \"a\"]\n}").unwrap();
         assert!(jit.call("mixed", &[]).is_none());
     }
 
@@ -1948,7 +1963,7 @@ mod tests {
     #[test]
     fn avg_of_empty_array_declines_so_interpreter_errors() {
         let src = "fn f() {\n    return avg([])\n}";
-        let jit = Decomposer::build(src).unwrap();
+        let jit = build(src).unwrap();
         assert!(jit.call("f", &[]).is_none());
         let mut a = Interpreter::new();
         a.exec(src).unwrap();
@@ -1958,7 +1973,7 @@ mod tests {
     #[test]
     fn monomorphization_num_and_str_variants_coexist() {
         let src = "fn dup(x) {\n    return x + x\n}";
-        let jit = Rc::new(Decomposer::build(src).unwrap());
+        let jit = Rc::new(build(src).unwrap());
         let mut i = Interpreter::new();
         i.exec(src).unwrap();
         i.set_compiled_dispatch(jit);
@@ -2007,7 +2022,7 @@ mod tests {
 
     #[test]
     fn struct_return_produces_struct_value() {
-        let jit = Decomposer::build("fn mk(x) {\n    return {x: x, y: x * 2}\n}").unwrap();
+        let jit = build("fn mk(x) {\n    return {x: x, y: x * 2}\n}").unwrap();
         match jit.call("mk", &[Value::Number(3.0)]) {
             Some(Value::Struct(m)) => {
                 let m = m.borrow();
@@ -2043,7 +2058,7 @@ mod tests {
     #[test]
     fn struct_monomorphizes_per_layout() {
         let src = "fn first(p) {\n    return p.a\n}";
-        let jit = Rc::new(Decomposer::build(src).unwrap());
+        let jit = Rc::new(build(src).unwrap());
         let mut i = Interpreter::new();
         i.exec(src).unwrap();
         i.set_compiled_dispatch(jit);
@@ -2074,7 +2089,7 @@ mod tests {
     #[test]
     fn struct_field_write_declines_to_interpreter() {
         let src = "fn f(x) {\n    let p = {a: x}\n    p.a = x + 1\n    return p.a\n}";
-        let jit = Rc::new(Decomposer::build(src).unwrap());
+        let jit = Rc::new(build(src).unwrap());
         assert!(jit.call("f", &[Value::Number(5.0)]).is_none());
         let mut a = Interpreter::new();
         a.exec(src).unwrap();
@@ -2194,7 +2209,7 @@ mod tests {
             symbols.push((cc.mangled.clone(), ptr));
         }
 
-        let jit = Decomposer::build_with_crate(src, &symbols, Some(std::sync::Arc::new(lib))).unwrap();
+        let jit = build_with_crate(src, &symbols, Some(std::sync::Arc::new(lib))).unwrap();
         match jit.call("f", &[Value::Number(2.0)]) {
             Some(Value::Number(n)) => {
                 assert!((n - 12.0).abs() < 1e-4, "dot(splat(2), splat(2)) = {n} (want 12)")

@@ -21,6 +21,8 @@ impl HookAbi {
     }
 }
 
+pub const FOREIGN_HOOK_NAME: &str = "acord_foreign";
+
 pub struct ForeignHook {
     lib: Arc<libloading::Library>,
 }
@@ -154,7 +156,7 @@ impl ForeignHook {
 
 impl InterpreterHook for ForeignHook {
     fn name(&self) -> &str {
-        "acord_foreign"
+        FOREIGN_HOOK_NAME
     }
 
     fn extern_method_call(

@@ -1,10 +1,11 @@
 use acord_compile::Decomposer;
+use acord_core::interp::parse_program;
 use acord_core::interp::Interpreter;
 use std::rc::Rc;
 use std::time::Instant;
 
 fn run(src: &str) -> (String, f64) {
-    let d = Decomposer::build(src).ok().map(Rc::new);
+    let d = Decomposer::build(parse_program(src).expect("parse")).ok().map(Rc::new);
     let mut it = Interpreter::new();
     if let Some(j) = &d {
         it.set_compiled_dispatch(j.clone());
