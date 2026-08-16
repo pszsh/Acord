@@ -89,6 +89,39 @@ const SHIM_LIB: &str = if cfg!(target_os = "windows") {
     "libacord_compilercache.so"
 };
 
+const SHIM_STAGE_PREFIX: &str = "acord_shim_";
+
+const SHIM_EXT: &str = if cfg!(target_os = "windows") {
+    "dll"
+} else if cfg!(target_os = "macos") {
+    "dylib"
+} else {
+    "so"
+};
+
+fn source_tag(src: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    src.hash(&mut h);
+    h.finish()
+}
+
+fn prune_staged_shims(debug: &std::path::Path, keep: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(debug) else { return };
+    for path in entries.filter_map(|e| e.ok().map(|e| e.path())) {
+        if path == keep {
+            continue;
+        }
+        let is_stage = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with(SHIM_STAGE_PREFIX));
+        if is_stage {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
 fn tail_lines(text: &str, n: usize) -> String {
     let lines: Vec<&str> = text.lines().collect();
     let start = lines.len().saturating_sub(n);
@@ -985,7 +1018,7 @@ impl super::EditorState {
         self.trigger_shim_build(&call_stmts, &calls, calls_key);
     }
 
-    fn spawn_cargo_build(build_dir: PathBuf) -> std::thread::JoinHandle<Result<PathBuf, String>> {
+    fn spawn_cargo_build(build_dir: PathBuf, tag: u64) -> std::thread::JoinHandle<Result<PathBuf, String>> {
         std::thread::spawn(move || -> Result<PathBuf, String> {
             let out = std::process::Command::new(cargo_path())
                 .arg("build")
@@ -997,11 +1030,17 @@ impl super::EditorState {
             if !out.status.success() {
                 return Err(String::from_utf8_lossy(&out.stderr).to_string());
             }
-            let lib_path = build_dir.join("target").join("debug").join(SHIM_LIB);
-            if !lib_path.exists() {
+            let debug = build_dir.join("target").join("debug");
+            let built = debug.join(SHIM_LIB);
+            if !built.exists() {
                 return Err("no dynamic library produced".to_string());
             }
-            Ok(lib_path)
+            // dyld keys a loaded image by path and dlclose rarely unloads, so a second build at the
+            // same path hands back the first build's image. One path per distinct shim source.
+            let staged = debug.join(format!("{}{:016x}.{}", SHIM_STAGE_PREFIX, tag, SHIM_EXT));
+            std::fs::copy(&built, &staged).map_err(|e| e.to_string())?;
+            prune_staged_shims(&debug, &staged);
+            Ok(staged)
         })
     }
 
@@ -1039,7 +1078,7 @@ impl super::EditorState {
             return;
         }
         self.set_crate_error(None);
-        let handle = Self::spawn_cargo_build(dir);
+        let handle = Self::spawn_cargo_build(dir, source_tag(&probe_src));
         self.crate_job = Some(CrateJob {
             handle,
             calls: calls.to_vec(),
@@ -1089,7 +1128,7 @@ impl super::EditorState {
                     self.eval_dirty = true;
                     return;
                 }
-                let handle = Self::spawn_cargo_build(dir);
+                let handle = Self::spawn_cargo_build(dir, source_tag(&real_src));
                 self.crate_job = Some(CrateJob {
                     handle,
                     calls,
