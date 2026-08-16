@@ -73,10 +73,9 @@ pub struct EditorState {
     pub(super) in_eval_all: bool,
     pub(super) crate_polled: Instant,
     pub(super) crate_cache_dir: Option<std::path::PathBuf>,
-    pub(super) compiled_jit: Option<std::rc::Rc<acord_compile::Decomposer>>,
+    pub(super) doc_layer: Option<acord_compile::DocumentLayer>,
     pub(super) crate_shim: Option<(acord_compile::LoadedShim, u64)>,
     pub(super) crate_job: Option<super::eval::CrateJob>,
-    pub(super) compiled_source_key: Option<u64>,
     pub diagnostics: Vec<LineDiagnostic>,
     pub computed_tables: Vec<ComputedTable>,
     pub computed_trees: Vec<ComputedTree>,
@@ -180,10 +179,9 @@ impl EditorState {
             in_eval_all: false,
             crate_polled: Instant::now(),
             crate_cache_dir: None,
-            compiled_jit: None,
+            doc_layer: None,
             crate_shim: None,
             crate_job: None,
-            compiled_source_key: None,
             diagnostics: Vec::new(),
             computed_tables: Vec::new(),
             computed_trees: Vec::new(),
@@ -245,13 +243,20 @@ impl EditorState {
     }
 
     /// fresh interpreter with the registered project setup and crate layer applied.
-    pub(super) fn new_eval_interpreter(&self) -> acord_core::interp::Interpreter {
+    /// bare interpreter with the project setup applied: enough to tokenize, classify and parse.
+    pub(super) fn new_setup_interpreter(&self) -> acord_core::interp::Interpreter {
         let mut i = acord_core::interp::Interpreter::new();
         if let Some(setup) = &self.interp_setup {
             setup(&mut i);
         }
-        if let Some(layer) = self.crate_layer() {
-            layer.apply(&mut i);
+        i
+    }
+
+    /// interpreter equipped to run the document: project setup, crate calls, compiled dispatch.
+    pub(super) fn new_eval_interpreter(&self) -> acord_core::interp::Interpreter {
+        let mut i = self.new_setup_interpreter();
+        if let Some(layer) = &self.doc_layer {
+            let _ = layer.apply(&mut i);
         }
         i
     }

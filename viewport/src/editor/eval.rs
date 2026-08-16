@@ -213,26 +213,6 @@ fn shim_failure_key(calls_key: u64, deps: &[String]) -> u64 {
     h.finish()
 }
 
-fn source_key(fps: &HashMap<String, u64>, calls_key: u64) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    fingerprint_key(fps).hash(&mut h);
-    calls_key.hash(&mut h);
-    h.finish()
-}
-
-fn fingerprint_key(fps: &HashMap<String, u64>) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut entries: Vec<(&String, &u64)> = fps.iter().collect();
-    entries.sort();
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    for (k, v) in entries {
-        k.hash(&mut h);
-        v.hash(&mut h);
-    }
-    h.finish()
-}
-
 fn resolve_span_in_text(text: &str, span: Option<acord_core::interp::Span>) -> Option<(usize, usize, usize)> {
     let s = span?;
     let start = s.start.min(text.len());
@@ -721,15 +701,6 @@ impl super::EditorState {
             }
         }
 
-        if let Some(jit) = &self.compiled_jit {
-            if let Some(src) = self.compilable_source() {
-                if let Ok(stmts) = eval_interp.parse_program_for_compile(&src) {
-                    jit.set_current(acord_core::interp::definition_fingerprints(&stmts));
-                }
-            }
-            eval_interp.set_compiled_dispatch(jit.clone());
-        }
-
         eval_interp
     }
 
@@ -904,17 +875,13 @@ impl super::EditorState {
     /// everything the editor gives its own interpreters, for one an embedder builds itself:
     /// crate calls, compiled dispatch, and the transition between them.
     pub fn document_layer(&self) -> Option<acord_compile::DocumentLayer> {
-        let src = self.compilable_source()?;
-        Some(acord_compile::DocumentLayer::new(
-            &src,
-            self.crate_shim.as_ref().map(|(shim, _)| shim),
-        ))
+        self.doc_layer.clone()
     }
 
     fn compilable_source(&self) -> Option<String> {
         let focused_id = *self.layout.get(self.focused_block)?;
         let module = self.modules.iter().find(|m| m.block_ids.contains(&focused_id))?;
-        let interp = self.new_eval_interpreter();
+        let interp = self.new_setup_interpreter();
         let mut out: Vec<String> = Vec::new();
         for &bid in &module.block_ids {
             if let Some(block) = self.registry.get(&bid) {
@@ -933,7 +900,7 @@ impl super::EditorState {
         let Some(module) = self.modules.iter().find(|m| m.block_ids.contains(&focused_id)) else {
             return Vec::new();
         };
-        let interp = self.new_eval_interpreter();
+        let interp = self.new_setup_interpreter();
         let mut out: Vec<acord_core::interp::Stmt> = Vec::new();
         for &bid in &module.block_ids {
             let Some(block) = self.registry.get(&bid) else { continue };
@@ -978,7 +945,7 @@ impl super::EditorState {
 
     pub(super) fn maybe_trigger_compile(&mut self) {
         let Some(src) = self.compilable_source() else { return };
-        let interp = self.new_eval_interpreter();
+        let interp = self.new_setup_interpreter();
         let stmts = match interp.parse_program_for_compile(&src) {
             Ok(stmts) => {
                 self.set_parse_error(None);
@@ -989,7 +956,6 @@ impl super::EditorState {
                 return;
             }
         };
-        let fps = acord_core::interp::definition_fingerprints(&stmts);
 
         let call_stmts = self.crate_call_stmts(&stmts);
         let calls = acord_compile::crate_shim::collect_crate_calls(&call_stmts);
@@ -997,35 +963,18 @@ impl super::EditorState {
             self.set_crate_error(None);
             self.crate_failed_key = None;
         }
-        if fps.is_empty() && calls.is_empty() {
-            return;
-        }
         let calls_key = crate_calls_key(&calls);
-        let key = source_key(&fps, calls_key);
-        if self.compiled_source_key == Some(key) {
-            return;
+        let shim_ready = match &self.crate_shim {
+            Some((_, sk)) => *sk == calls_key,
+            None => calls.is_empty(),
+        };
+        if !shim_ready {
+            self.trigger_shim_build(&call_stmts, &calls, calls_key);
         }
-        if calls.is_empty() {
-            if let Ok(jit) = acord_compile::Decomposer::build(&src) {
-                self.compiled_jit = Some(std::rc::Rc::new(jit));
-                self.compiled_source_key = Some(key);
-            }
-            return;
-        }
-        if let Some((shim, sk)) = &self.crate_shim {
-            if *sk == calls_key {
-                if fps.is_empty() {
-                    self.compiled_source_key = Some(key);
-                    return;
-                }
-                if let Ok(jit) = acord_compile::Decomposer::build_with_shim(&src, shim) {
-                    self.compiled_jit = Some(std::rc::Rc::new(jit));
-                    self.compiled_source_key = Some(key);
-                }
-                return;
-            }
-        }
-        self.trigger_shim_build(&call_stmts, &calls, calls_key);
+        // every interpreter the editor builds reads this one layer, so it is rebuilt here and
+        // nowhere else. Building the JIT itself waits for the first interpreter that wants it.
+        let shim = self.crate_shim.as_ref().filter(|(_, sk)| *sk == calls_key).map(|(s, _)| s);
+        self.doc_layer = Some(acord_compile::DocumentLayer::new(&src, shim));
     }
 
     fn spawn_cargo_build(build_dir: PathBuf, tag: u64) -> std::thread::JoinHandle<Result<PathBuf, String>> {
@@ -1082,9 +1031,8 @@ impl super::EditorState {
         }
         let probe_src = acord_compile::crate_shim::emit_probe_shim(calls);
         if let Err(e) = std::fs::write(dir.join("src").join("lib.rs"), &probe_src) {
-            self.crate_error = Some(e.to_string());
+            self.set_crate_error(Some(e.to_string()));
             self.crate_failed_key = Some(failure_key);
-            self.eval_dirty = true;
             return;
         }
         self.set_crate_error(None);
@@ -1107,7 +1055,15 @@ impl super::EditorState {
         let job = self.crate_job.take().unwrap();
         let built = match job.handle.join() {
             Ok(built) => built,
-            Err(_) => {
+            Err(payload) => {
+                // a panic carries its own message; every panic this thread can raise is a &str or
+                // a String, and the debug form covers a payload no panic! macro produces.
+                let message = payload
+                    .downcast_ref::<&str>()
+                    .map(|s| (*s).to_string())
+                    .or_else(|| payload.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| format!("{payload:?}"));
+                self.set_crate_error(Some(message));
                 self.crate_failed_key = Some(job.failure_key);
                 return;
             }
@@ -1115,9 +1071,8 @@ impl super::EditorState {
         let lib_path = match built {
             Ok(path) => path,
             Err(message) => {
-                self.crate_error = Some(message);
+                self.set_crate_error(Some(message));
                 self.crate_failed_key = Some(job.failure_key);
-                self.eval_dirty = true;
                 return;
             }
         };
@@ -1133,9 +1088,8 @@ impl super::EditorState {
                 let real_src = acord_compile::crate_shim::emit_shim(&calls);
                 let dir = self.compilercache_dir();
                 if let Err(e) = std::fs::write(dir.join("src").join("lib.rs"), &real_src) {
-                    self.crate_error = Some(e.to_string());
+                    self.set_crate_error(Some(e.to_string()));
                     self.crate_failed_key = Some(job.failure_key);
-                    self.eval_dirty = true;
                     return;
                 }
                 let handle = Self::spawn_cargo_build(dir, source_tag(&real_src));
@@ -1153,16 +1107,14 @@ impl super::EditorState {
                 match acord_compile::LoadedShim::load(&lib_path, &mangled) {
                     Ok(shim) => {
                         self.crate_shim = Some((shim, job.calls_key));
-                        self.compiled_source_key = None;
-                        self.crate_error = None;
+                            self.crate_error = None;
                         self.crate_failed_key = None;
                         self.heavy_pending = true;
                         self.eval_dirty = true;
                     }
                     Err(message) => {
-                        self.crate_error = Some(message);
+                        self.set_crate_error(Some(message));
                         self.crate_failed_key = Some(job.failure_key);
-                        self.eval_dirty = true;
                     }
                 }
             }
