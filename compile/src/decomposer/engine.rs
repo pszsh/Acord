@@ -471,6 +471,7 @@ impl Decomposer {
 pub struct LoadedShim {
     lib: std::sync::Arc<libloading::Library>,
     symbols: Vec<(String, *const u8)>,
+    path: std::path::PathBuf,
 }
 
 impl LoadedShim {
@@ -478,16 +479,25 @@ impl LoadedShim {
         super::foreign_hook::CrateLayer::new(self.lib.clone())
     }
 
+    /// the staged artifact this was loaded from, reloadable on any thread.
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
+    pub fn mangled(&self) -> Vec<String> {
+        self.symbols.iter().map(|(m, _)| m.clone()).collect()
+    }
+
     pub fn load(path: &std::path::Path, mangled: &[String]) -> Result<Self, String> {
         let lib = unsafe { libloading::Library::new(path) }.map_err(|e| e.to_string())?;
         let mut symbols = Vec::new();
         for m in mangled {
             let sym: libloading::Symbol<unsafe extern "C" fn()> =
-                unsafe { lib.get(m.as_bytes()) }.map_err(|e| e.to_string())?;
+                unsafe { lib.get(m.as_bytes()) }.map_err(|e| format!("{m}: {e}"))?;
             let ptr: *const u8 = unsafe { std::mem::transmute(*sym) };
             symbols.push((m.clone(), ptr));
         }
-        Ok(LoadedShim { lib: std::sync::Arc::new(lib), symbols })
+        Ok(LoadedShim { lib: std::sync::Arc::new(lib), symbols, path: path.to_path_buf() })
     }
 }
 

@@ -7,7 +7,7 @@ use acord_core::interp::{parse_program, read_module_source, Expr, Op, Stmt};
 
 mod decomposer;
 pub use decomposer::crate_shim;
-pub use decomposer::{CrateLayer, Decomposer, ForeignHook, LoadedShim};
+pub use decomposer::{CrateLayer, Decomposer, DocumentLayer, ForeignHook, LoadedShim};
 
 struct Ctx<'a> {
     hook: &'a dyn DecomposeHook,

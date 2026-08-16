@@ -901,6 +901,16 @@ impl super::EditorState {
         }
     }
 
+    /// everything the editor gives its own interpreters, for one an embedder builds itself:
+    /// crate calls, compiled dispatch, and the transition between them.
+    pub fn document_layer(&self) -> Option<acord_compile::DocumentLayer> {
+        let src = self.compilable_source()?;
+        Some(acord_compile::DocumentLayer::new(
+            &src,
+            self.crate_shim.as_ref().map(|(shim, _)| shim),
+        ))
+    }
+
     fn compilable_source(&self) -> Option<String> {
         let focused_id = *self.layout.get(self.focused_block)?;
         let module = self.modules.iter().find(|m| m.block_ids.contains(&focused_id))?;
