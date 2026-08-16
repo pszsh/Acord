@@ -2194,5 +2194,80 @@ mod tests {
 
         std::fs::remove_dir_all(&dir).ok();
     }
-}
 
+    fn build_cdylib(dir: &std::path::Path, name: &str, sym: &str) -> Option<std::path::PathBuf> {
+        let src = dir.join(format!("{name}.rs"));
+        std::fs::write(
+            &src,
+            format!("#[no_mangle]\npub extern \"C\" fn {sym}() -> u8 {{ 7 }}\n"),
+        )
+        .unwrap();
+        let out = dir.join(if cfg!(target_os = "windows") {
+            format!("{name}.dll")
+        } else if cfg!(target_os = "macos") {
+            format!("lib{name}.dylib")
+        } else {
+            format!("lib{name}.so")
+        });
+        let build = std::process::Command::new("rustc")
+            .args(["--crate-type", "cdylib", "--edition", "2021", "-O"])
+            .arg("--crate-name")
+            .arg(name)
+            .arg(&src)
+            .arg("-o")
+            .arg(&out)
+            .env_remove("CARGO_TARGET_DIR")
+            .output()
+            .ok()?;
+        build.status.success().then_some(out)
+    }
+
+    #[test]
+    #[ignore = "rustc-compiles two cdylibs and pins why each shim build needs its own path; run with --ignored"]
+    fn a_replaced_artifact_path_serves_the_image_it_first_loaded() {
+        let dir = std::env::temp_dir().join(format!("acord-stalepath-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let Some(probe) = build_cdylib(&dir, "probeshim", "acord__probe_only") else {
+            std::fs::remove_dir_all(&dir).ok();
+            return;
+        };
+        let Some(real) = build_cdylib(&dir, "realshim", "acord__wrapper_sym") else {
+            std::fs::remove_dir_all(&dir).ok();
+            return;
+        };
+
+        let shared = dir.join(if cfg!(target_os = "windows") {
+            "acord_compilercache.dll"
+        } else if cfg!(target_os = "macos") {
+            "libacord_compilercache.dylib"
+        } else {
+            "libacord_compilercache.so"
+        });
+
+        std::fs::copy(&probe, &shared).unwrap();
+        let first = LoadedShim::load(&shared, &["acord__probe_only".to_string()]);
+        assert!(first.is_ok(), "probe build should load: {:?}", first.err());
+
+        // the two-phase build once wrote both shims here, and the second load answered from the
+        // first image: dyld keys by path and dlclose leaves it resident.
+        std::fs::copy(&real, &shared).unwrap();
+        let reused = LoadedShim::load(&shared, &["acord__wrapper_sym".to_string()]);
+        if cfg!(target_os = "macos") {
+            assert!(
+                reused.is_err(),
+                "reusing the artifact path must be assumed to serve the stale image"
+            );
+        }
+
+        let staged = dir.join(format!("acord_shim_{:016x}.dylib", 0xabcdu64));
+        std::fs::copy(&real, &staged).unwrap();
+        let fresh = LoadedShim::load(&staged, &["acord__wrapper_sym".to_string()]);
+        assert!(fresh.is_ok(), "a path of its own must load: {:?}", fresh.err());
+
+        drop(first);
+        drop(fresh);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
