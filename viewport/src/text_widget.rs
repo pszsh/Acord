@@ -83,6 +83,14 @@ pub struct InlineMath {
     pub ascent: f32,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct TaskBox {
+    pub line: usize,
+    pub byte_start: usize,
+    pub byte_end: usize,
+    pub checked: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct DiagUnderline {
     pub line: usize,
@@ -490,6 +498,7 @@ pub struct TextEditor<
     gutter_rainbow: bool,
     line_decors: Vec<crate::syntax::LineDecor>,
     inline_math: Vec<InlineMath>,
+    tasks: Vec<TaskBox>,
     wrap_cutouts: Vec<iced_wgpu::core::Rectangle>,
     diagnostics: Vec<DiagUnderline>,
 }
@@ -531,6 +540,7 @@ where
             gutter_rainbow: false,
             line_decors: Vec::new(),
             inline_math: Vec::new(),
+            tasks: Vec::new(),
             wrap_cutouts: Vec::new(),
             diagnostics: Vec::new(),
         }
@@ -665,6 +675,7 @@ where
             gutter_rainbow: self.gutter_rainbow,
             line_decors: self.line_decors,
             inline_math: self.inline_math,
+            tasks: self.tasks,
             wrap_cutouts: self.wrap_cutouts,
             diagnostics: self.diagnostics,
         }
@@ -711,6 +722,11 @@ where
 
     pub fn inline_math(mut self, items: Vec<InlineMath>) -> Self {
         self.inline_math = items;
+        self
+    }
+
+    pub fn tasks(mut self, items: Vec<TaskBox>) -> Self {
+        self.tasks = items;
         self
     }
 
@@ -1295,6 +1311,18 @@ where
         while next_child < self.anchored_children.len()
             && self.anchored_children[next_child].after_line < scroll.line
         {
+            let child = &mut self.anchored_children[next_child];
+            let mut node = child.element.as_widget_mut().layout(
+                &mut tree.children[next_child],
+                renderer,
+                &child_limits,
+            );
+            child.height = node.bounds().height;
+            node = node.move_to(Point::new(
+                self.padding.left + gw,
+                self.padding.top + widget_y - child.height,
+            ));
+            child_nodes.push(node);
             next_child += 1;
         }
         for line in scroll.line..line_count {
@@ -1396,21 +1424,24 @@ where
     ) {
         if !self.anchored_children.is_empty() {
             let children_layouts: Vec<_> = layout.children().collect();
+            debug_assert_eq!(
+                children_layouts.len(),
+                self.anchored_children.len(),
+                "one layout node per anchored child, or every later child is hit-tested on the wrong rectangle",
+            );
             for (i, child) in self.anchored_children.iter_mut().enumerate() {
-                if i < children_layouts.len() && i < tree.children.len() {
-                    child.element.as_widget_mut().update(
-                        &mut tree.children[i],
-                        event,
-                        children_layouts[i],
-                        cursor,
-                        renderer,
-                        clipboard,
-                        shell,
-                        _viewport,
-                    );
-                    if shell.is_event_captured() {
-                        return;
-                    }
+                child.element.as_widget_mut().update(
+                    &mut tree.children[i],
+                    event,
+                    children_layouts[i],
+                    cursor,
+                    renderer,
+                    clipboard,
+                    shell,
+                    _viewport,
+                );
+                if shell.is_event_captured() {
+                    return;
                 }
             }
         }
@@ -1851,6 +1882,11 @@ where
             let line_count = buffer.lines.len();
             let mut child_idx = 0;
             let children_layouts: Vec<_> = layout.children().collect();
+            debug_assert_eq!(
+                children_layouts.len(),
+                self.anchored_children.len(),
+                "one layout node per anchored child, or every later child draws on the wrong rectangle",
+            );
 
             let active_cursor_line = if self.is_focused_block {
                 self.cursor_line
@@ -2041,6 +2077,82 @@ where
                         }
                     }
 
+                    if active_cursor_line != Some(line_i)
+                        && self.tasks.iter().any(|t| t.line == line_i)
+                    {
+                        for tb in self.tasks.iter().filter(|t| t.line == line_i) {
+                            let mut span: Option<(f32, f32, usize, f32)> = None;
+                            if let Some(lines) = buffer.lines[line_i].layout_opt() {
+                                for (row, lline) in lines.iter().enumerate() {
+                                    for g in lline.glyphs.iter() {
+                                        if g.start >= tb.byte_start && g.start < tb.byte_end {
+                                            let (lo, hi, _, _) = span
+                                                .unwrap_or((g.x, g.x + g.w, row, lline.max_ascent));
+                                            span = Some((lo.min(g.x), hi.max(g.x + g.w), row, lline.max_ascent));
+                                        }
+                                    }
+                                    if span.is_some() {
+                                        break;
+                                    }
+                                }
+                            }
+                            let Some((min_x, max_xw, row, max_ascent)) = span else { continue };
+                            let raw_w = (max_xw - min_x).max(0.0);
+                            let row_top = y + row as f32 * line_h;
+                            let cell_x = text_bounds.x + min_x;
+                            renderer.fill_quad(
+                                renderer::Quad {
+                                    bounds: Rectangle::new(
+                                        Point::new(cell_x, row_top),
+                                        Size::new(raw_w, line_h),
+                                    ),
+                                    border: Border::default(),
+                                    ..renderer::Quad::default()
+                                },
+                                style.background,
+                            );
+                            let side = (font_size_px * 0.68).floor().max(6.0);
+                            let baseline = row_top + max_ascent;
+                            let box_x = cell_x + ((raw_w - side) * 0.5).max(0.0);
+                            let box_y = baseline - side * 0.85;
+                            let edge = if tb.checked { p.green } else { p.overlay2 };
+                            renderer.fill_quad(
+                                renderer::Quad {
+                                    bounds: Rectangle::new(
+                                        Point::new(box_x, box_y),
+                                        Size::new(side, side),
+                                    ),
+                                    border: Border {
+                                        color: edge,
+                                        width: 1.0,
+                                        radius: (side * 0.22).into(),
+                                    },
+                                    ..renderer::Quad::default()
+                                },
+                                Background::Color(Color::TRANSPARENT),
+                            );
+                            if tb.checked {
+                                let inset = (side * 0.28).floor().max(2.0);
+                                let inner = side - inset * 2.0;
+                                renderer.fill_quad(
+                                    renderer::Quad {
+                                        bounds: Rectangle::new(
+                                            Point::new(box_x + inset, box_y + inset),
+                                            Size::new(inner, inner),
+                                        ),
+                                        border: Border {
+                                            color: Color::TRANSPARENT,
+                                            width: 0.0,
+                                            radius: (inner * 0.28).into(),
+                                        },
+                                        ..renderer::Quad::default()
+                                    },
+                                    Background::Color(p.green),
+                                );
+                            }
+                        }
+                    }
+
                     for diag in self.diagnostics.iter().filter(|d| d.line == line_i) {
                         let mut span: Option<(f32, f32, usize)> = None;
                         let mut anchor: Option<(f32, usize)> = None;
@@ -2084,23 +2196,6 @@ where
                 while child_idx < self.anchored_children.len()
                     && self.anchored_children[child_idx].after_line == line_i
                 {
-                    if child_idx < children_layouts.len() {
-                        self.anchored_children[child_idx].element.as_widget().draw(
-                            &tree.children[child_idx],
-                            renderer,
-                            theme,
-                            _defaults,
-                            children_layouts[child_idx],
-                            _cursor,
-                            viewport,
-                        );
-                    }
-                    child_idx += 1;
-                }
-            }
-
-            while child_idx < self.anchored_children.len() {
-                if child_idx < children_layouts.len() {
                     self.anchored_children[child_idx].element.as_widget().draw(
                         &tree.children[child_idx],
                         renderer,
@@ -2110,7 +2205,20 @@ where
                         _cursor,
                         viewport,
                     );
+                    child_idx += 1;
                 }
+            }
+
+            while child_idx < self.anchored_children.len() {
+                self.anchored_children[child_idx].element.as_widget().draw(
+                    &tree.children[child_idx],
+                    renderer,
+                    theme,
+                    _defaults,
+                    children_layouts[child_idx],
+                    _cursor,
+                    viewport,
+                );
                 child_idx += 1;
             }
         }

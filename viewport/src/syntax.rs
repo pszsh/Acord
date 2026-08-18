@@ -61,6 +61,7 @@ const MD_HR: u8 = 41;
 const MD_TASK_OPEN: u8 = 42;
 const MD_TASK_DONE: u8 = 43;
 const MD_BOLD_ITALIC: u8 = 44;
+const MD_TASK_TEXT_DONE: u8 = 45;
 
 /// named monospace family, forcing fontdb to resolve real Bold/Italic faces per platform.
 #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -376,16 +377,20 @@ impl SyntaxHighlighter {
         }
 
         if let Some(list_info) = list_marker_info(trimmed) {
-            let (marker_len, marker_kind) = match list_info {
-                ListKind::TaskOpen(n) => (n, MD_TASK_OPEN),
-                ListKind::TaskDone(n) => (n, MD_TASK_DONE),
-                ListKind::Plain(n) => (n, MD_LIST_MARKER),
+            let (marker_len, marker_kind, done) = match list_info {
+                ListKind::TaskOpen(n) => (n, MD_TASK_OPEN, false),
+                ListKind::TaskDone(n) => (n, MD_TASK_DONE, true),
+                ListKind::Plain(n) => (n, MD_LIST_MARKER, false),
             };
             let marker_end = leading + marker_len;
             let mut spans = vec![
                 (0..marker_end, SyntaxHighlight { kind: marker_kind }),
             ];
             if marker_end < line.len() {
+                if done {
+                    spans.push((marker_end..line.len(), SyntaxHighlight { kind: MD_TASK_TEXT_DONE }));
+                    return spans;
+                }
                 let content = &line[marker_end..];
                 let inner = parse_inline(content, marker_end);
                 if inner.is_empty() {
@@ -794,18 +799,94 @@ enum ListKind {
     TaskDone(usize),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct TaskMarker {
+    pub open: usize,
+    pub close: usize,
+    pub text_start: usize,
+    pub checked: bool,
+}
+
+impl TaskMarker {
+    pub fn toggled(&self, line: &str) -> String {
+        let inner = &line[self.open + 1..self.close - 1];
+        let replacement = if self.checked {
+            if inner.is_empty() { String::new() } else { " ".repeat(inner.len()) }
+        } else if inner.is_empty() {
+            "x".to_string()
+        } else {
+            let mut s = "x".to_string();
+            s.push_str(&" ".repeat(inner.len().saturating_sub(1)));
+            s
+        };
+        format!("{}{}{}", &line[..self.open + 1], replacement, &line[self.close - 1..])
+    }
+}
+
+pub fn task_marker(line: &str) -> Option<TaskMarker> {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') { i += 1; }
+    if !matches!(bytes.get(i), Some(b'-') | Some(b'*') | Some(b'+')) { return None; }
+    i += 1;
+    while i < bytes.len() && bytes[i] == b' ' { i += 1; }
+    if bytes.get(i) != Some(&b'[') { return None; }
+    let open = i;
+    i += 1;
+    let mut checked = false;
+    while i < bytes.len() && bytes[i] != b']' {
+        match bytes[i] {
+            b'x' | b'X' => checked = true,
+            b' ' => {}
+            _ => return None,
+        }
+        i += 1;
+    }
+    if bytes.get(i) != Some(&b']') { return None; }
+    let close = i + 1;
+    let mut text_start = close;
+    while text_start < bytes.len() && bytes[text_start] == b' ' { text_start += 1; }
+    Some(TaskMarker { open, close, text_start, checked })
+}
+
+pub fn task_markers(text: &str) -> Vec<(usize, TaskMarker)> {
+    let kinds: Vec<LineKind> = classify_document(text).into_iter().map(|cl| cl.kind).collect();
+    let mut out = Vec::new();
+    let mut in_fence = false;
+    for (i, line) in text.split('\n').enumerate() {
+        if kinds.get(i) != Some(&LineKind::Markdown) {
+            in_fence = false;
+            continue;
+        }
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        if let Some(t) = task_marker(line) {
+            out.push((i, t));
+        }
+    }
+    out
+}
+
 fn list_marker_info(trimmed: &str) -> Option<ListKind> {
     let bytes = trimmed.as_bytes();
     if bytes.is_empty() { return None; }
 
-    if matches!(bytes[0], b'-' | b'*' | b'+') && bytes.get(1) == Some(&b' ') {
-        if trimmed.starts_with("- [ ] ") {
-            return Some(ListKind::TaskOpen(6));
+    if matches!(bytes[0], b'-' | b'*' | b'+') {
+        if let Some(t) = task_marker(trimmed) {
+            return Some(match t.checked {
+                true => ListKind::TaskDone(t.text_start),
+                false => ListKind::TaskOpen(t.text_start),
+            });
         }
-        if trimmed.starts_with("- [x] ") || trimmed.starts_with("- [X] ") {
-            return Some(ListKind::TaskDone(6));
+        if bytes.get(1) == Some(&b' ') {
+            return Some(ListKind::Plain(2));
         }
-        return Some(ListKind::Plain(2));
+        return None;
     }
 
     let mut i = 0;
@@ -1189,6 +1270,7 @@ pub fn highlight_color(kind: u8) -> Color {
         MD_HR => p.overlay1,
         MD_TASK_OPEN => p.overlay2,
         MD_TASK_DONE => p.green,
+        MD_TASK_TEXT_DONE => p.overlay1,
         MD_BOLD_ITALIC => p.text,
         _  => p.text,
     }
@@ -1283,4 +1365,126 @@ pub fn compute_line_decors(source: &str) -> Vec<LineDecor> {
         }
     }
     decors
+}
+
+#[cfg(test)]
+mod task_tests {
+    use super::*;
+
+    #[test]
+    fn every_spelling_of_an_empty_box_is_a_task() {
+        for line in ["-[]", "- []", "-[ ]", "- [ ]", "*[]", "+ [ ]", "  - [ ] indented"] {
+            let m = task_marker(line).unwrap_or_else(|| panic!("{line:?} is a task"));
+            assert!(!m.checked, "{line:?}");
+            assert_eq!(&line[m.open..m.close], &line[m.open..m.close]);
+            assert!(line[m.open..m.close].starts_with('['));
+            assert!(line[m.open..m.close].ends_with(']'));
+        }
+    }
+
+    #[test]
+    fn every_spelling_of_a_filled_box_is_done() {
+        for line in ["-[x]", "- [x]", "-[X]", "- [X] done", "* [x]", "+[x]"] {
+            let m = task_marker(line).unwrap_or_else(|| panic!("{line:?} is a task"));
+            assert!(m.checked, "{line:?}");
+        }
+    }
+
+    #[test]
+    fn a_plain_bullet_is_not_a_task() {
+        for line in ["- item", "* item", "1. item", "text", "-", "- [oops] no"] {
+            assert!(task_marker(line).is_none(), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn text_start_skips_the_space_after_the_box() {
+        let m = task_marker("- [ ] buy resistors").unwrap();
+        assert_eq!(&"- [ ] buy resistors"[m.text_start..], "buy resistors");
+        let tight = task_marker("-[]tight").unwrap();
+        assert_eq!(&"-[]tight"[tight.text_start..], "tight");
+    }
+
+    #[test]
+    fn toggling_preserves_the_authors_spelling() {
+        for (line, want) in [
+            ("- [ ] a", "- [x] a"),
+            ("-[] a", "-[x] a"),
+            ("- [] a", "- [x] a"),
+            ("-[ ] a", "-[x] a"),
+        ] {
+            let m = task_marker(line).unwrap();
+            assert_eq!(m.toggled(line), want, "{line:?}");
+        }
+        for (line, want) in [
+            ("- [x] a", "- [ ] a"),
+            ("-[x] a", "-[ ] a"),
+            ("- [X] a", "- [ ] a"),
+        ] {
+            let m = task_marker(line).unwrap();
+            assert_eq!(m.toggled(line), want, "{line:?}");
+        }
+    }
+
+    #[test]
+    fn toggling_twice_returns_the_original() {
+        for line in ["- [ ] a", "- [x] a", "-[ ] a", "-[x] a", "  * [ ] a"] {
+            let once = task_marker(line).unwrap().toggled(line);
+            let twice = task_marker(&once).unwrap().toggled(&once);
+            assert_eq!(twice, line, "{line:?} -> {once:?} -> {twice:?}");
+        }
+    }
+
+    #[test]
+    fn the_tightest_spelling_widens_once_and_then_holds() {
+        let once = task_marker("-[] a").unwrap().toggled("-[] a");
+        assert_eq!(once, "-[x] a");
+        let twice = task_marker(&once).unwrap().toggled(&once);
+        assert_eq!(twice, "-[ ] a");
+        let thrice = task_marker(&twice).unwrap().toggled(&twice);
+        assert_eq!(thrice, "-[x] a");
+    }
+
+    #[test]
+    fn a_checkbox_inside_a_fence_is_not_a_task() {
+        let text = "- [ ] real\n```\n- [ ] fenced\n```\n- [x] also real\n";
+        let found = task_markers(text);
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert_eq!(found[0].0, 0);
+        assert_eq!(found[1].0, 4);
+        assert!(found[1].1.checked);
+    }
+
+    fn highlighter() -> SyntaxHighlighter {
+        use iced_wgpu::core::text::Highlighter;
+        SyntaxHighlighter::new(&SyntaxSettings {
+            lang: "markdown".to_string(),
+            source: String::new(),
+            user_idents: HashMap::new(),
+            rules: SyntaxRules::cordial(),
+            heavy_token: 0,
+        })
+    }
+
+    #[test]
+    fn a_done_item_greys_its_text_and_an_open_one_does_not() {
+        let done = highlighter().highlight_markdown("- [x] done");
+        assert!(
+            done.iter().any(|(_, h)| h.kind == MD_TASK_TEXT_DONE),
+            "{done:?}"
+        );
+        let open = highlighter().highlight_markdown("- [ ] open");
+        assert!(
+            !open.iter().any(|(_, h)| h.kind == MD_TASK_TEXT_DONE),
+            "{open:?}"
+        );
+    }
+
+    #[test]
+    fn a_tight_task_marker_still_colours_as_a_task() {
+        let done = highlighter().highlight_markdown("-[x] done");
+        assert!(done.iter().any(|(_, h)| h.kind == MD_TASK_DONE), "{done:?}");
+        let open = highlighter().highlight_markdown("-[] open");
+        assert!(open.iter().any(|(_, h)| h.kind == MD_TASK_OPEN), "{open:?}");
+    }
 }

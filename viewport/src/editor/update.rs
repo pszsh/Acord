@@ -66,6 +66,7 @@ impl super::EditorState {
         let is_enter = matches!(&action, Action::Edit(text_widget::Edit::Enter));
         let is_paste = matches!(&action, Action::Edit(text_widget::Edit::Paste(_)));
         let is_select_word = matches!(&action, Action::SelectWord);
+        let is_click = matches!(&action, Action::Click(_));
 
         if is_edit || matches!(&action, Action::Click(_)) {
             self.color_picker = None;
@@ -143,6 +144,10 @@ impl super::EditorState {
             }
         }
 
+        if is_click {
+            self.toggle_task_at_cursor();
+        }
+
         if is_enter && !handled_boundary {
             let cursor = self.content().cursor();
             if cursor.position.line > 0 {
@@ -196,6 +201,59 @@ impl super::EditorState {
         if is_select_word {
             self.detect_color_picker();
         }
+    }
+
+    pub(super) fn toggle_task_at_cursor(&mut self) -> bool {
+        let cursor = self.content().cursor();
+        let line_idx = cursor.position.line;
+        let col = cursor.position.column;
+        let text = self.content().text();
+        let Some((_, marker)) = crate::syntax::task_markers(&text)
+            .into_iter()
+            .find(|(li, _)| *li == line_idx)
+        else {
+            return false;
+        };
+        if col < marker.open || col > marker.close {
+            return false;
+        }
+        let Some(line_text) = text.split('\n').nth(line_idx).map(|l| l.to_string()) else {
+            return false;
+        };
+        let Some(block_id) = self.layout.get(self.focused_block).copied() else { return false };
+        let Some(idx) = self.index_of_block_id(block_id) else { return false };
+
+        self.push_undo_snapshot();
+        self.redo_stack.clear();
+
+        let new_line = marker.toggled(&line_text);
+        {
+            let Some(tb) = self.text_block_at_mut(idx) else { return false };
+            let mut out = String::with_capacity(text.len() + 1);
+            for (li, line) in text.split('\n').enumerate() {
+                if li > 0 {
+                    out.push('\n');
+                }
+                if li == line_idx {
+                    out.push_str(&new_line);
+                } else {
+                    out.push_str(line);
+                }
+            }
+            let mut new_content = crate::text_widget::Content::with_text(&out);
+            new_content.move_to(crate::text_widget::Cursor {
+                position: crate::text_widget::Position {
+                    line: line_idx,
+                    column: col.min(new_line.len()),
+                },
+                selection: None,
+            });
+            tb.content = new_content;
+        }
+        self.eval_dirty = true;
+        self.last_edit = Instant::now();
+        self.reparse();
+        true
     }
 
     pub(super) fn detect_color_picker(&mut self) {
@@ -375,7 +433,11 @@ impl super::EditorState {
         }
         let select_all = matches!(&tmsg, TableMessage::SelectAll);
         let clear_all = matches!(&tmsg, TableMessage::ClearAll);
-        if clear_all {
+        let checkbox_toggle = matches!(
+            &tmsg,
+            TableMessage::ToggleCheck(_) | TableMessage::ToggleCheckAll
+        );
+        if clear_all || checkbox_toggle {
             self.push_undo_snapshot();
             self.redo_stack.clear();
         }
@@ -433,7 +495,7 @@ impl super::EditorState {
                 self.focus = Some(path);
             }
         }
-        if clear_all {
+        if clear_all || checkbox_toggle {
             self.eval_dirty = true;
             self.last_edit = Instant::now();
             self.reparse();

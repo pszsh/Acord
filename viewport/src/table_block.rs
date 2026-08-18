@@ -87,6 +87,27 @@ pub enum TableMessage {
     CycleSort(usize),
     PromoteCornerPress,
     PromoteCornerRelease,
+    ToggleCheck(usize),
+    ToggleCheckAll,
+}
+
+pub fn parse_check_cell(s: &str) -> Option<bool> {
+    let t = s.trim();
+    let inner = t.strip_prefix('[')?.strip_suffix(']')?;
+    if inner.chars().all(|c| c == ' ') {
+        return Some(false);
+    }
+    if inner.trim().eq_ignore_ascii_case("x") {
+        return Some(true);
+    }
+    None
+}
+
+fn write_check_cell(checked: bool) -> String {
+    match checked {
+        true => "[x]".to_string(),
+        false => "[ ]".to_string(),
+    }
 }
 
 /// table block owning all per-table mutable state (rows, widths, focus, drags, selection).
@@ -397,6 +418,26 @@ impl TableBlock {
         self.drag_select_baseline.clear();
     }
 
+    pub fn checkbox_col(&self) -> bool {
+        self.rows
+            .first()
+            .and_then(|r| r.first())
+            .and_then(|c| parse_check_cell(c))
+            .is_some()
+    }
+
+    pub fn row_checked(&self, row: usize) -> bool {
+        self.rows
+            .get(row)
+            .and_then(|r| r.first())
+            .and_then(|c| parse_check_cell(c))
+            .unwrap_or(false)
+    }
+
+    pub fn all_checked(&self) -> bool {
+        self.rows.len() > 1 && (1..self.rows.len()).all(|r| self.row_checked(r))
+    }
+
     pub fn handle(&mut self, msg: TableMessage) {
         #[cfg(debug_assertions)]
         println!("Table {:?} got message: {:?}", self.id, msg);
@@ -454,6 +495,34 @@ impl TableBlock {
                         cell.clear();
                     }
                 }
+            }
+            TableMessage::ToggleCheck(row) => {
+                if self.read_only || !self.checkbox_col() {
+                    return;
+                }
+                if row == 0 || row >= self.rows.len() {
+                    return;
+                }
+                let next = !self.row_checked(row);
+                if let Some(cell) = self.rows[row].first_mut() {
+                    *cell = write_check_cell(next);
+                }
+                self.focused_cell = Some((row, 0));
+            }
+            TableMessage::ToggleCheckAll => {
+                if self.read_only || !self.checkbox_col() {
+                    return;
+                }
+                let next = !self.all_checked();
+                for row in 1..self.rows.len() {
+                    if let Some(cell) = self.rows[row].first_mut() {
+                        *cell = write_check_cell(next);
+                    }
+                }
+                if let Some(cell) = self.rows[0].first_mut() {
+                    *cell = write_check_cell(next);
+                }
+                self.focused_cell = Some((0, 0));
             }
             TableMessage::ContextMenu(_row, _col) => {
             }
@@ -1198,6 +1267,8 @@ where
         col_elements.push(iced_widget::row(header_row_cells).spacing(0.0).into());
     }
 
+    let checkbox_col = block.checkbox_col();
+
     for (ri, row) in block.rows.iter().enumerate() {
         let is_header = ri == 0;
         let row_h = compute_row_height(block, ri, row, font_size, row_h);
@@ -1258,7 +1329,70 @@ where
                 EDITOR_FONT
             };
 
-            let cell_element: Element<'a, Message, Theme, iced_wgpu::Renderer> = if is_editing_this
+            let is_check_cell = checkbox_col && ci == 0;
+            let row_is_checked = checkbox_col && !is_header && block.row_checked(ri);
+
+            let cell_element: Element<'a, Message, Theme, iced_wgpu::Renderer> = if is_check_cell {
+                let checked = if is_header { block.all_checked() } else { block.row_checked(ri) };
+                let p = palette::current();
+                let side = (font_size * 0.82).floor().max(8.0);
+                let edge = if checked { p.green } else { p.overlay2 };
+                let inner: Element<'a, Message, Theme, iced_wgpu::Renderer> = if checked {
+                    container(text(" "))
+                        .width(Length::Fixed(side * 0.44))
+                        .height(Length::Fixed(side * 0.44))
+                        .style(move |_theme: &Theme| container::Style {
+                            background: Some(Background::Color(p.green)),
+                            border: Border { color: Color::TRANSPARENT, width: 0.0, radius: 2.0.into() },
+                            text_color: None,
+                            shadow: Shadow::default(),
+                            snap: false,
+                        })
+                        .into()
+                } else {
+                    container(text(" ")).into()
+                };
+                let boxed = container(inner)
+                    .width(Length::Fixed(side))
+                    .height(Length::Fixed(side))
+                    .center_x(Length::Fixed(side))
+                    .center_y(Length::Fixed(side))
+                    .style(move |_theme: &Theme| container::Style {
+                        background: None,
+                        border: Border { color: edge, width: 1.0, radius: 3.0.into() },
+                        text_color: None,
+                        shadow: Shadow::default(),
+                        snap: false,
+                    });
+                let holder = container(boxed)
+                    .width(Length::Fixed(width))
+                    .height(Length::Fixed(row_h))
+                    .center_x(Length::Fixed(width))
+                    .center_y(Length::Fixed(row_h))
+                    .style(move |_theme: &Theme| {
+                        let ws = palette::widget_surface();
+                        container::Style {
+                            background: Some(Background::Color(ws.fill)),
+                            border: cell_border_for(read_only),
+                            text_color: None,
+                            shadow: Shadow::default(),
+                            snap: false,
+                        }
+                    });
+                if read_only {
+                    holder.into()
+                } else {
+                    let msg = if is_header {
+                        TableMessage::ToggleCheckAll
+                    } else {
+                        TableMessage::ToggleCheck(r)
+                    };
+                    MouseArea::new(holder)
+                        .interaction(Interaction::Pointer)
+                        .on_press(on_msg(msg))
+                        .into()
+                }
+            } else if is_editing_this
                 || read_only
             {
                     let is_eval = read_only;
@@ -1282,6 +1416,8 @@ where
             } else {
                 let label_color = if is_header {
                     palette::widget_surface().header_accent
+                } else if row_is_checked {
+                    palette::current().overlay1
                 } else {
                     palette::widget_surface().body_text
                 };
@@ -1569,5 +1705,98 @@ fn plus_button_style(_theme: &Theme, status: button::Status) -> button::Style {
         },
         shadow: Shadow::default(),
         snap: false,
+    }
+}
+
+#[cfg(test)]
+mod checkbox_tests {
+    use super::*;
+
+    fn rows(header: &str) -> Vec<Vec<String>> {
+        vec![
+            vec![header.to_string(), "part".into(), "qty".into()],
+            vec!["[ ]".into(), "R_0603".into(), "12".into()],
+            vec!["[x]".into(), "C_0402".into(), "30".into()],
+        ]
+    }
+
+    fn table(header: &str) -> TableBlock {
+        TableBlock::new(1, rows(header), 0)
+    }
+
+    #[test]
+    fn every_spelling_of_a_header_bracket_declares_the_column() {
+        for header in ["[]", "[ ]", "[x]", "[X]"] {
+            assert!(table(header).checkbox_col(), "{header:?}");
+        }
+    }
+
+    #[test]
+    fn an_ordinary_header_declares_nothing() {
+        for header in ["done", "", "x", "[oops]"] {
+            assert!(!table(header).checkbox_col(), "{header:?}");
+        }
+    }
+
+    #[test]
+    fn a_row_reads_its_own_box() {
+        let t = table("[ ]");
+        assert!(!t.row_checked(1));
+        assert!(t.row_checked(2));
+    }
+
+    #[test]
+    fn toggling_a_row_flips_only_that_row() {
+        let mut t = table("[ ]");
+        t.handle(TableMessage::ToggleCheck(1));
+        assert!(t.row_checked(1));
+        assert!(t.row_checked(2));
+        t.handle(TableMessage::ToggleCheck(2));
+        assert!(t.row_checked(1));
+        assert!(!t.row_checked(2));
+    }
+
+    #[test]
+    fn the_header_never_toggles_as_a_row() {
+        let mut t = table("[ ]");
+        t.handle(TableMessage::ToggleCheck(0));
+        assert_eq!(t.rows[0][0], "[ ]");
+    }
+
+    #[test]
+    fn the_header_reads_checked_only_when_every_row_is() {
+        let mut t = table("[ ]");
+        assert!(!t.all_checked());
+        t.handle(TableMessage::ToggleCheck(1));
+        assert!(t.all_checked());
+    }
+
+    #[test]
+    fn check_all_fills_every_row_then_empties_them() {
+        let mut t = table("[ ]");
+        t.handle(TableMessage::ToggleCheckAll);
+        assert!(t.row_checked(1) && t.row_checked(2));
+        assert_eq!(t.rows[0][0], "[x]");
+        t.handle(TableMessage::ToggleCheckAll);
+        assert!(!t.row_checked(1) && !t.row_checked(2));
+        assert_eq!(t.rows[0][0], "[ ]");
+    }
+
+    #[test]
+    fn a_table_without_the_header_bracket_ignores_the_messages() {
+        let mut t = table("done");
+        t.handle(TableMessage::ToggleCheck(1));
+        t.handle(TableMessage::ToggleCheckAll);
+        assert_eq!(t.rows[1][0], "[ ]");
+        assert_eq!(t.rows[2][0], "[x]");
+    }
+
+    #[test]
+    fn an_eval_table_is_never_toggled() {
+        let mut t = TableBlock::new_eval(2, rows("[ ]"), 0);
+        t.handle(TableMessage::ToggleCheck(1));
+        t.handle(TableMessage::ToggleCheckAll);
+        assert_eq!(t.rows[1][0], "[ ]");
+        assert_eq!(t.rows[2][0], "[x]");
     }
 }

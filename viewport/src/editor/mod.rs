@@ -245,6 +245,7 @@ impl EditorState {
                         .key_binding(macos_key_binding)
                         .anchored(anchored_items)
                         .inline_math(self.build_inline_math(tb.id))
+                        .tasks(self.build_tasks(&tb.content.text()))
                         .wrap_cutouts(self.anchored_walls())
                         .show_gutter(true)
                         .gutter_offset(0)
@@ -563,7 +564,18 @@ impl EditorState {
         v
     }
 
-    /// builds anchored child elements for the text widget compositor
+    fn build_tasks(&self, text: &str) -> Vec<text_widget::TaskBox> {
+        syntax::task_markers(text)
+            .into_iter()
+            .map(|(line, t)| text_widget::TaskBox {
+                line,
+                byte_start: t.open,
+                byte_end: t.close,
+                checked: t.checked,
+            })
+            .collect()
+    }
+
     fn build_anchored_items<'a>(
         &'a self,
         block_id: crate::selection::BlockId,
@@ -780,6 +792,7 @@ impl EditorState {
             .key_binding(macos_key_binding)
             .anchored(anchored_items)
             .inline_math(self.build_inline_math(tb.id))
+            .tasks(self.build_tasks(&tb.content.text()))
             .wrap_cutouts(self.anchored_walls())
             .show_gutter(true)
             .gutter_offset(this_global_line)
