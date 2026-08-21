@@ -22,6 +22,14 @@ impl Span {
     pub fn is_empty(&self) -> bool {
         self.end <= self.start
     }
+
+    pub fn is_positioned(&self) -> bool {
+        *self != Span::zero()
+    }
+
+    pub fn union(self, other: Span) -> Span {
+        Span::new(self.start.min(other.start), self.end.max(other.end))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,7 +45,7 @@ impl Diagnostic {
     }
 
     pub fn spanned(message: impl Into<String>, span: Span) -> Self {
-        Diagnostic { message: message.into(), span: Some(span), label: None }
+        Diagnostic { message: message.into(), span: span.is_positioned().then_some(span), label: None }
     }
 
     pub fn with_label(mut self, label: impl Into<String>) -> Self {

@@ -121,3 +121,105 @@ fn diagnostic_from_string_has_no_span() {
     assert_eq!(d.span, None);
     assert_eq!(d.message, "oops");
 }
+
+struct ContainerHook {
+    stamped: bool,
+}
+
+impl ContainerHook {
+    fn head_and_close(toks: &[Token]) -> Option<(String, usize)> {
+        let TokenKind::Ident(path) = &toks.first()?.kind else { return None; };
+        if toks.get(1).map(|t| &t.kind) != Some(&TokenKind::LBrace) {
+            return None;
+        }
+        let close = toks.iter().rposition(|t| t.kind == TokenKind::RBrace)?;
+        Some((path.clone(), close))
+    }
+}
+
+impl InterpreterHook for ContainerHook {
+    fn name(&self) -> &str { "container_hook" }
+
+    fn rewrite_tokens(&self, toks: &mut Vec<Token>) {
+        let Some((path, close)) = Self::head_and_close(toks) else { return; };
+        let leaving = [
+            TokenKind::Newline,
+            TokenKind::Ident("leave".into()),
+            TokenKind::LParen,
+            TokenKind::RParen,
+        ];
+        let entering = [
+            TokenKind::Ident("enter".into()),
+            TokenKind::LParen,
+            TokenKind::Str(path),
+            TokenKind::RParen,
+            TokenKind::Newline,
+        ];
+        match self.stamped {
+            true => {
+                Token::splice(toks, close..close + 1, leaving);
+                Token::splice(toks, 0..2, entering);
+            }
+            false => {
+                toks.splice(close..close + 1, leaving.into_iter().map(Token::synthetic));
+                toks.splice(0..2, entering.into_iter().map(Token::synthetic));
+            }
+        }
+    }
+
+    fn try_call(&self, i: &mut Interpreter, name: &str, args: &[Expr], depth: u32)
+        -> Option<Result<Value, String>>
+    {
+        match name {
+            "enter" => match i.eval_expr(&args[0], depth) {
+                Ok(Value::Str(path)) if path == "Nowhere" => Some(Err("no such layer".into())),
+                Ok(_) => Some(Ok(Value::Void)),
+                Err(e) => Some(Err(e)),
+            },
+            "leave" => Some(Ok(Value::Void)),
+            _ => None,
+        }
+    }
+}
+
+fn exec_with_container_hook(stamped: bool, src: &str) -> Diagnostic {
+    let mut i = Interpreter::new();
+    i.register_hook(std::rc::Rc::new(ContainerHook { stamped })).unwrap();
+    i.exec(src).unwrap_err()
+}
+
+#[test]
+fn hook_error_in_a_rewritten_statement_lands_on_the_replaced_source() {
+    let err = exec_with_container_hook(true, "Nowhere {\n    let t = 1\n}");
+    assert_eq!(err.span, Some(Span::new(0, 9)));
+    assert_eq!(err.message, "no such layer");
+}
+
+#[test]
+fn a_statement_of_unspanned_tokens_reports_no_position() {
+    let err = exec_with_container_hook(false, "Nowhere {\n    let t = 1\n}");
+    assert_eq!(err.span, None);
+    assert_eq!(err.message, "no such layer");
+}
+
+#[test]
+fn a_rewrite_leaves_neighbouring_statement_spans_alone() {
+    let err = exec_with_container_hook(false, "Somewhere {\n    let t = undefined_xyz\n}");
+    assert_eq!(err.span, Some(Span::new(16, 37)));
+}
+
+#[test]
+fn splice_stamps_inserted_tokens_with_the_span_they_replace() {
+    let mut toks = tokenize("alpha + 1", Lexicon::default()).unwrap();
+    Token::splice(&mut toks, 0..1, [TokenKind::Ident("beta".into())]);
+    assert_eq!(toks[0].kind, TokenKind::Ident("beta".to_string()));
+    assert_eq!(toks[0].span, Span::new(0, 5));
+}
+
+#[test]
+fn splice_gives_an_insertion_the_span_of_the_token_it_follows() {
+    let mut toks = tokenize("alpha + 1", Lexicon::default()).unwrap();
+    Token::splice(&mut toks, 1..1, [TokenKind::RParen]);
+    assert_eq!(toks[1].kind, TokenKind::RParen);
+    assert_eq!(toks[1].span, Span::new(0, 5));
+}

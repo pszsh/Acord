@@ -42,13 +42,11 @@ struct TreeNode {
 fn flatten_tree(val: &serde_json::Value, depth: usize, is_last: bool, out: &mut Vec<TreeNode>) {
     match val {
         serde_json::Value::Array(items) => {
-            if depth > 0 {
-                out.push(TreeNode {
-                    label: "[array]".into(),
-                    depth,
-                    is_last,
-                });
-            }
+            out.push(TreeNode {
+                label: "[array]".into(),
+                depth,
+                is_last,
+            });
             let len = items.len();
             for (i, item) in items.iter().enumerate() {
                 flatten_tree(item, depth + 1, i == len - 1, out);
@@ -334,5 +332,79 @@ impl<Message: Clone + 'static> Block<Message> for TreeBlock {
 
     fn selectable_paths(&self) -> Box<dyn Iterator<Item = InnerPath> + '_> {
         Box::new(std::iter::once(InnerPath::Whole))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rows(json: &str) -> Vec<(usize, String)> {
+        let v: serde_json::Value = serde_json::from_str(json).expect("parse");
+        TreeProgram::from_json_scaled(&v, BASE_FONT)
+            .nodes
+            .iter()
+            .map(|n| (n.depth, n.label.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn every_child_sits_one_depth_under_a_real_parent() {
+        for json in [
+            "[743, 6, 444, [355, [66]], 65246, [44, 35513, 4, 666], 22, 22, [99, 884]]",
+            "[[1], [[2]], 3]",
+            "[1, 2, 3]",
+            "[[[[9]]]]",
+        ] {
+            let rows = rows(json);
+            let mut open: Vec<usize> = Vec::new();
+            for (depth, label) in &rows {
+                while open.last().is_some_and(|d| *d >= *depth) {
+                    open.pop();
+                }
+                assert_eq!(
+                    open.len(),
+                    *depth,
+                    "{json}: {label:?} at depth {depth} has no parent — rows {rows:?}"
+                );
+                if label == "[array]" {
+                    open.push(*depth);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_nested_array_at_the_top_level_is_labelled_like_any_other() {
+        let rows = rows("[1, [2, 3], 4]");
+        assert_eq!(
+            rows,
+            vec![
+                (0, "1".into()),
+                (0, "[array]".into()),
+                (1, "2".into()),
+                (1, "3".into()),
+                (0, "4".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_root_array_is_the_tree_and_takes_no_row_of_its_own() {
+        assert_eq!(rows("[1, 2]"), vec![(0, "1".into()), (0, "2".into())]);
+    }
+
+    #[test]
+    fn a_bare_scalar_is_one_row() {
+        assert_eq!(rows("7"), vec![(0, "7".into())]);
+    }
+
+    #[test]
+    fn the_reserved_height_counts_every_row_that_is_drawn() {
+        let json = "[1, [2, 3], 4]";
+        let v: serde_json::Value = serde_json::from_str(json).unwrap();
+        let p = TreeProgram::from_json_scaled(&v, BASE_FONT);
+        assert_eq!(p.height(), p.nodes.len() as f32 * node_height(BASE_FONT));
+        assert!(element_height(&v, BASE_FONT) > p.height());
     }
 }

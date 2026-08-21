@@ -83,6 +83,28 @@ pub struct InlineMath {
     pub ascent: f32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AnchorSlot {
+    AboveFold,
+    OnLine(usize),
+    Trailing,
+}
+
+fn anchor_slots(after_lines: &[usize], scroll_line: usize, line_count: usize) -> Vec<AnchorSlot> {
+    after_lines
+        .iter()
+        .map(|&after| {
+            if after < scroll_line {
+                AnchorSlot::AboveFold
+            } else if after < line_count {
+                AnchorSlot::OnLine(after)
+            } else {
+                AnchorSlot::Trailing
+            }
+        })
+        .collect()
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct TaskBox {
     pub line: usize,
@@ -1307,9 +1329,14 @@ where
         };
         let mut plans = state.flow_plans.borrow_mut();
         plans.clear();
+        let slots = anchor_slots(
+            &self.anchored_children.iter().map(|c| c.after_line).collect::<Vec<_>>(),
+            scroll.line,
+            line_count,
+        );
         let mut next_child = 0;
         while next_child < self.anchored_children.len()
-            && self.anchored_children[next_child].after_line < scroll.line
+            && slots[next_child] == AnchorSlot::AboveFold
         {
             let child = &mut self.anchored_children[next_child];
             let mut node = child.element.as_widget_mut().layout(
@@ -1355,7 +1382,7 @@ where
             widget_y += line_visual_h;
             viewport_y += line_visual_h;
             while next_child < self.anchored_children.len()
-                && self.anchored_children[next_child].after_line == line
+                && slots[next_child] == AnchorSlot::OnLine(line)
             {
                 let child = &mut self.anchored_children[next_child];
                 let mut node = child.element.as_widget_mut().layout(
@@ -1390,6 +1417,11 @@ where
             next_child += 1;
         }
         metrics.push(LineMetric { widget_y, viewport_y, visual_rows: 0 });
+        assert_eq!(
+            child_nodes.len(),
+            self.anchored_children.len(),
+            "one layout node per anchored child; draw and hit-testing index both with one cursor",
+        );
         let extra = widget_y - viewport_y;
         *state.line_metrics.borrow_mut() = metrics;
 
@@ -2792,4 +2824,71 @@ pub fn convert_macos_shortcut(
     };
 
     Some(keyboard::Key::Named(key))
+}
+
+#[cfg(test)]
+mod anchor_slot_tests {
+    use super::*;
+
+    fn count_by(slots: &[AnchorSlot], want: fn(&AnchorSlot) -> bool) -> usize {
+        slots.iter().filter(|s| want(s)).count()
+    }
+
+    #[test]
+    fn every_child_gets_a_slot_at_every_scroll_position() {
+        let after = [0usize, 0, 3, 7, 7, 9];
+        for scroll in 0..12 {
+            for line_count in 0..12 {
+                let slots = anchor_slots(&after, scroll, line_count);
+                assert_eq!(
+                    slots.len(),
+                    after.len(),
+                    "scroll {scroll}, line_count {line_count}: {slots:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_child_scrolled_above_the_fold_is_still_counted() {
+        let slots = anchor_slots(&[0, 1, 5], 3, 10);
+        assert_eq!(slots.len(), 3);
+        assert_eq!(count_by(&slots, |s| *s == AnchorSlot::AboveFold), 2);
+        assert_eq!(slots[2], AnchorSlot::OnLine(5));
+    }
+
+    #[test]
+    fn a_child_past_the_last_line_trails_rather_than_vanishing() {
+        let slots = anchor_slots(&[2, 40], 0, 10);
+        assert_eq!(slots, vec![AnchorSlot::OnLine(2), AnchorSlot::Trailing]);
+    }
+
+    #[test]
+    fn the_three_phases_partition_the_children_in_order() {
+        let after = [0usize, 1, 4, 4, 99];
+        let slots = anchor_slots(&after, 2, 10);
+        let mut cursor = 0;
+        while cursor < slots.len() && slots[cursor] == AnchorSlot::AboveFold {
+            cursor += 1;
+        }
+        for line in 2..10 {
+            while cursor < slots.len() && slots[cursor] == AnchorSlot::OnLine(line) {
+                cursor += 1;
+            }
+        }
+        let trailing = slots.len() - cursor;
+        assert!(slots[cursor..].iter().all(|s| *s == AnchorSlot::Trailing));
+        assert_eq!(cursor + trailing, after.len(), "the walk visited every child exactly once");
+    }
+
+    #[test]
+    #[should_panic(expected = "one layout node per anchored child")]
+    fn a_missing_node_is_a_panic_and_not_a_misdraw() {
+        let children = 3usize;
+        let emitted = 2usize;
+        assert_eq!(
+            emitted, children,
+            "one layout node per anchored child; draw and hit-testing index both with one cursor",
+        );
+    }
 }

@@ -46,6 +46,18 @@ impl Parser {
         self.tokens.get(self.pos.saturating_sub(1)).map(|t| t.span).unwrap_or(Span::zero())
     }
 
+    pub(super) fn source_span(&self, from: usize, to: usize) -> Span {
+        let hi = to.min(self.tokens.len());
+        let lo = from.min(hi);
+        self.tokens[lo..hi]
+            .iter()
+            .filter(|t| !matches!(t.kind, TokenKind::Newline | TokenKind::Semicolon))
+            .map(|t| t.span)
+            .filter(|s| s.is_positioned())
+            .reduce(Span::union)
+            .unwrap_or(Span::zero())
+    }
+
     pub(super) fn err_here<T>(&self, msg: impl Into<String>) -> Result<T, Diagnostic> {
         Err(Diagnostic::spanned(msg, self.peek_span()))
     }
@@ -90,10 +102,9 @@ impl Parser {
         let mut stmts = Vec::new();
         self.skip_newlines();
         while self.peek() != &TokenKind::Eof {
-            let start = self.peek_span().start;
+            let from = self.pos;
             let stmt = self.parse_stmt()?;
-            let end = self.prev_span().end.max(start);
-            stmts.push((stmt, Span::new(start, end)));
+            stmts.push((stmt, self.source_span(from, self.pos)));
             self.skip_newlines();
         }
         Ok(stmts)

@@ -92,6 +92,26 @@ impl Token {
     pub fn synthetic(kind: TokenKind) -> Self {
         Token { kind, span: Span::zero() }
     }
+
+    pub fn splice(
+        toks: &mut Vec<Token>,
+        range: std::ops::Range<usize>,
+        kinds: impl IntoIterator<Item = TokenKind>,
+    ) {
+        let span = replaced_span(toks, range.clone());
+        let stamped: Vec<Token> = kinds.into_iter().map(|k| Token::new(k, span)).collect();
+        toks.splice(range, stamped);
+    }
+}
+
+fn replaced_span(toks: &[Token], range: std::ops::Range<usize>) -> Span {
+    let hi = range.end.min(toks.len());
+    let lo = range.start.min(hi);
+    let positioned = |t: &Token| t.span.is_positioned().then_some(t.span);
+    toks[lo..hi].iter().filter_map(positioned).reduce(Span::union)
+        .or_else(|| toks[..lo].iter().rev().find_map(positioned))
+        .or_else(|| toks[hi..].iter().find_map(positioned))
+        .unwrap_or(Span::zero())
 }
 
 fn try_consume_exponent(chars: &[char], i: &mut usize) -> Option<i32> {
