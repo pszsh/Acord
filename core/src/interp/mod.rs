@@ -97,6 +97,12 @@ pub struct Interpreter {
     pub(crate) crate_aliases: HashMap<String, Vec<String>>,
 }
 
+impl Default for Interpreter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Interpreter {
     pub fn new() -> Self {
         Interpreter {
@@ -262,15 +268,19 @@ impl Interpreter {
     }
 
     /// hook-aware Value rendering for inline/table/tree formats.
-    pub fn display_value(&self, v: &Value, fmt: DisplayFormat) -> String {
+    pub fn render_value(&self, v: &Value, fmt: DisplayFormat) -> Value {
         if let Value::Extern(h) = v {
             for hook in &self.hooks.hooks {
                 if let Some(rendered) = hook.display_extern(h, fmt) {
-                    return rendered.display();
+                    return rendered;
                 }
             }
         }
-        v.display()
+        v.clone()
+    }
+
+    pub fn display_value(&self, v: &Value, fmt: DisplayFormat) -> String {
+        self.render_value(v, fmt).display()
     }
 
     /// hook-aware Value materialization for variable binding.
@@ -516,7 +526,7 @@ impl Interpreter {
             .collect();
         let arg_exprs: Vec<Expr> = tmps.iter().map(|t| Expr::Ident(t.clone())).collect();
         let result = self.eval_call(fn_name, &arg_exprs, 0);
-        for (tmp, prev) in tmps.into_iter().zip(saved.into_iter()).rev() {
+        for (tmp, prev) in tmps.into_iter().zip(saved).rev() {
             match prev {
                 Some(v) => { self.vars.insert(tmp, v); }
                 None => { self.vars.remove(&tmp); }

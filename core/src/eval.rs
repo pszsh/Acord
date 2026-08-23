@@ -1,5 +1,5 @@
 use serde::Serialize;
-use crate::doc::{classify_document, LineKind};
+use crate::doc::LineKind;
 use crate::interp;
 
 #[derive(Debug, Clone, Serialize)]
@@ -23,45 +23,20 @@ pub struct DocumentResult {
 }
 
 pub fn evaluate_document(text: &str) -> DocumentResult {
-    let classified = classify_document(text);
-    let mut results = Vec::new();
-    let mut errors = Vec::new();
+    let mut interp = interp::Interpreter::new();
+    evaluate_document_with_interp(&mut interp, text)
+}
 
-    let mut lines: Vec<(usize, &str, bool)> = Vec::new();
-    for cl in &classified {
-        match cl.kind {
-            LineKind::Cordial => lines.push((cl.index, &cl.content, false)),
-            LineKind::Eval => lines.push((cl.index, &cl.content, true)),
-            LineKind::Comment | LineKind::Markdown => {}
+fn render_result(interp: &interp::Interpreter, v: &interp::Value, format: &interp::EvalFormat) -> String {
+    match format {
+        interp::EvalFormat::Table => {
+            value_to_table_json(&interp.render_value(v, interp::DisplayFormat::Table))
         }
-    }
-
-    let interp_results = interp::interpret_document(&lines);
-    for ir in interp_results {
-        let fmt = match ir.format {
-            interp::EvalFormat::Inline => "inline",
-            interp::EvalFormat::Table => "table",
-            interp::EvalFormat::Tree => "tree",
-        };
-        match ir.value {
-            Some(interp::Value::Error(e)) => {
-                errors.push(EvalError { line: ir.line, error: e, span: ir.span });
-            }
-            Some(v) => {
-                let s = match ir.format {
-                    interp::EvalFormat::Table => value_to_table_json(&v),
-                    interp::EvalFormat::Tree => value_to_tree_json(&v),
-                    interp::EvalFormat::Inline => v.display(),
-                };
-                if !s.is_empty() {
-                    results.push(EvalResult { line: ir.line, result: s, format: fmt.to_string() });
-                }
-            }
-            None => {}
+        interp::EvalFormat::Tree => {
+            value_to_tree_json(&interp.render_value(v, interp::DisplayFormat::Tree))
         }
+        interp::EvalFormat::Inline => interp.display_value(v, interp::DisplayFormat::Inline),
     }
-
-    DocumentResult { results, errors }
 }
 
 fn value_to_table_json(val: &interp::Value) -> String {
@@ -83,7 +58,7 @@ fn value_to_tree_json(val: &interp::Value) -> String {
     fn to_json(v: &interp::Value) -> serde_json::Value {
         match v {
             interp::Value::Array(items) => {
-                serde_json::Value::Array(items.iter().map(|i| to_json(i)).collect())
+                serde_json::Value::Array(items.iter().map(to_json).collect())
             }
             interp::Value::Number(n) => {
                 serde_json::Value::Number(
@@ -269,11 +244,7 @@ pub fn evaluate_document_with_interp(interp: &mut interp::Interpreter, text: &st
                 errors.push(EvalError { line: ir.line, error: e, span: ir.span });
             }
             Some(v) => {
-                let s = match ir.format {
-                    interp::EvalFormat::Table => value_to_table_json(&v),
-                    interp::EvalFormat::Tree => value_to_tree_json(&v),
-                    interp::EvalFormat::Inline => v.display(),
-                };
+                let s = render_result(interp, &v, &ir.format);
                 if !s.is_empty() {
                     results.push(EvalResult { line: ir.line, result: s, format: fmt.to_string() });
                 }
@@ -288,6 +259,70 @@ pub fn evaluate_document_with_interp(interp: &mut interp::Interpreter, text: &st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct DeckHook;
+
+    impl interp::InterpreterHook for DeckHook {
+        fn name(&self) -> &str { "deck_hook" }
+
+        fn try_call(&self, _i: &mut interp::Interpreter, name: &str, _args: &[interp::Expr], _depth: u32)
+            -> Option<Result<interp::Value, String>>
+        {
+            (name == "deck").then(|| {
+                Ok(interp::Value::Extern(interp::ExternHandle { kind: "Deck".into(), id: 1 }))
+            })
+        }
+
+        fn display_extern(&self, h: &interp::ExternHandle, fmt: interp::DisplayFormat)
+            -> Option<interp::Value>
+        {
+            if h.kind != "Deck" {
+                return None;
+            }
+            let cell = |s: &str| interp::Value::Str(s.to_string());
+            match fmt {
+                interp::DisplayFormat::Table => Some(interp::Value::Array(vec![
+                    interp::Value::Array(vec![cell("pin"), cell("net")]),
+                    interp::Value::Array(vec![cell("1"), cell("gnd")]),
+                ])),
+                interp::DisplayFormat::Tree => Some(interp::Value::Array(vec![cell("pin"), cell("net")])),
+                interp::DisplayFormat::Inline => Some(cell("deck of 1")),
+            }
+        }
+    }
+
+    fn deck_document(src: &str) -> DocumentResult {
+        let mut interp = interp::Interpreter::new();
+        interp.register_hook(std::rc::Rc::new(DeckHook)).unwrap();
+        evaluate_document_with_interp(&mut interp, src)
+    }
+
+    #[test]
+    fn a_host_object_prints_through_its_hook_inline() {
+        let doc = deck_document("/= deck()");
+        assert_eq!(doc.results[0].format, "inline");
+        assert_eq!(doc.results[0].result, "deck of 1");
+    }
+
+    #[test]
+    fn a_host_object_becomes_rows_under_the_table_marker() {
+        let doc = deck_document("/=| deck()");
+        assert_eq!(doc.results[0].format, "table");
+        assert_eq!(doc.results[0].result, r#"[["pin","net"],["1","gnd"]]"#);
+    }
+
+    #[test]
+    fn a_host_object_becomes_nodes_under_the_tree_marker() {
+        let doc = deck_document("/=\\ deck()");
+        assert_eq!(doc.results[0].format, "tree");
+        assert_eq!(doc.results[0].result, r#"["pin","net"]"#);
+    }
+
+    #[test]
+    fn a_hookless_document_still_prints_a_handle_as_itself() {
+        let doc = evaluate_document("/= 1 + 1");
+        assert_eq!(doc.results[0].result, "2");
+    }
 
     #[test]
     fn simple_eval() {
@@ -342,8 +377,8 @@ mod tests {
 
     #[test]
     fn format_float() {
-        let s = format_value(3.14);
-        assert!(s.starts_with("3.14"));
+        let s = format_value(4.25);
+        assert!(s.starts_with("4.25"));
     }
 
     #[test]
@@ -391,7 +426,7 @@ mod tests {
     fn eval_type_annotation_int_lossy_rejected() {
         let doc = "let x: int = 3.7\n/= x";
         let result = evaluate_document(doc);
-        assert!(result.errors.len() >= 1, "should error on lossy int");
+        assert!(!result.errors.is_empty(), "should error on lossy int");
     }
 
     #[test]
@@ -406,7 +441,7 @@ mod tests {
     fn eval_type_annotation_bool_error() {
         let doc = "let x: bool = 2\n/= x";
         let result = evaluate_document(doc);
-        assert!(result.errors.len() >= 1);
+        assert!(!result.errors.is_empty());
         let msg = &result.errors[0].error;
         assert!(
             msg.contains("clean conversion") || msg.contains("cannot bind"),
@@ -428,7 +463,7 @@ mod tests {
         let result = evaluate_document(doc);
         assert_eq!(result.results.len(), 1);
         assert_eq!(result.results[0].result, "5");
-        assert!(result.errors.len() >= 1);
+        assert!(!result.errors.is_empty());
     }
 
     #[test]

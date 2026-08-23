@@ -12,11 +12,15 @@ use crate::palette;
 use crate::selection::{BlockId, InnerPath};
 
 const BASE_FONT: f32 = 13.0;
+const SPINE_X: f32 = 8.0;
+const WIDTH_SLACK: f32 = 16.0;
+const BRANCH_LAST: &str = "\u{2514}\u{2500} ";
+const BRANCH_MORE: &str = "\u{251C}\u{2500} ";
 
 fn node_height(font_size: f32) -> f32 { font_size * (20.0 / BASE_FONT) }
 fn indent_px(font_size: f32) -> f32 { font_size * (20.0 / BASE_FONT) }
 fn branch_inset(font_size: f32) -> f32 { font_size * (12.0 / BASE_FONT) }
-fn glyph_width(font_size: f32) -> f32 { font_size * (7.2 / BASE_FONT) }
+fn glyph_width(font_size: f32) -> f32 { font_size * 0.6 }
 const WIDGET_INNER_PADDING: Padding = Padding {
     top: 4.0,
     right: 8.0,
@@ -34,59 +38,115 @@ const WIDGET_OUTER_PADDING: Padding = Padding {
 pub enum TreeMessage {}
 
 struct TreeNode {
-    label: String,
-    depth: usize,
-    is_last: bool,
+    lines: Vec<String>,
+    continuation_glyphs: usize,
+    container: bool,
+    spines: Vec<bool>,
 }
 
-fn flatten_tree(val: &serde_json::Value, depth: usize, is_last: bool, out: &mut Vec<TreeNode>) {
+impl TreeNode {
+    fn scalar(spines: &[bool], label: String) -> Self {
+        Self {
+            lines: vec![label],
+            continuation_glyphs: 0,
+            container: false,
+            spines: spines.to_vec(),
+        }
+    }
+
+    fn group(spines: &[bool], label: String) -> Self {
+        Self {
+            lines: vec![label],
+            continuation_glyphs: 0,
+            container: true,
+            spines: spines.to_vec(),
+        }
+    }
+
+    fn string(spines: &[bool], prefix: &str, body: &str) -> Self {
+        let mut lines: Vec<String> = body
+            .split('\n')
+            .enumerate()
+            .map(|(row, raw)| {
+                if row == 0 {
+                    format!("{prefix}\"{raw}")
+                } else {
+                    raw.to_string()
+                }
+            })
+            .collect();
+        if let Some(closing) = lines.last_mut() {
+            closing.push('"');
+        }
+        Self {
+            lines,
+            continuation_glyphs: prefix.chars().count() + 1,
+            container: false,
+            spines: spines.to_vec(),
+        }
+    }
+
+    fn depth(&self) -> usize {
+        self.spines.len()
+    }
+
+    fn is_last(&self) -> bool {
+        self.spines.last().is_none_or(|open| !open)
+    }
+
+    fn row_count(&self) -> usize {
+        self.lines.len()
+    }
+
+    fn branch(&self) -> &'static str {
+        if self.depth() == 0 {
+            ""
+        } else if self.is_last() {
+            BRANCH_LAST
+        } else {
+            BRANCH_MORE
+        }
+    }
+
+    fn lead_glyphs(&self, row: usize) -> usize {
+        let branch = self.branch().chars().count();
+        if row == 0 {
+            branch
+        } else {
+            branch + self.continuation_glyphs
+        }
+    }
+}
+
+fn flatten_tree(
+    val: &serde_json::Value,
+    prefix: &str,
+    spines: &mut Vec<bool>,
+    out: &mut Vec<TreeNode>,
+) {
     match val {
         serde_json::Value::Array(items) => {
-            out.push(TreeNode {
-                label: "[array]".into(),
-                depth,
-                is_last,
-            });
-            let len = items.len();
+            out.push(TreeNode::group(spines, format!("{prefix}[array]")));
+            let last = items.len().saturating_sub(1);
             for (i, item) in items.iter().enumerate() {
-                flatten_tree(item, depth + 1, i == len - 1, out);
+                spines.push(i != last);
+                flatten_tree(item, "", spines, out);
+                spines.pop();
             }
         }
-        serde_json::Value::Object(_) => {
-            out.push(TreeNode {
-                label: "{object}".into(),
-                depth,
-                is_last,
-            });
+        serde_json::Value::Object(fields) => {
+            out.push(TreeNode::group(spines, format!("{prefix}{{object}}")));
+            let last = fields.len().saturating_sub(1);
+            for (i, (key, field)) in fields.iter().enumerate() {
+                spines.push(i != last);
+                flatten_tree(field, &format!("{key}: "), spines, out);
+                spines.pop();
+            }
         }
-        serde_json::Value::String(s) => {
-            out.push(TreeNode {
-                label: format!("\"{}\"", s),
-                depth,
-                is_last,
-            });
-        }
-        serde_json::Value::Number(n) => {
-            out.push(TreeNode {
-                label: n.to_string(),
-                depth,
-                is_last,
-            });
-        }
-        serde_json::Value::Bool(b) => {
-            out.push(TreeNode {
-                label: b.to_string(),
-                depth,
-                is_last,
-            });
-        }
-        serde_json::Value::Null => {
-            out.push(TreeNode {
-                label: "null".into(),
-                depth,
-                is_last,
-            });
-        }
+        serde_json::Value::String(s) => out.push(TreeNode::string(spines, prefix, s)),
+        serde_json::Value::Number(n) => out.push(TreeNode::scalar(spines, format!("{prefix}{n}"))),
+        serde_json::Value::Bool(b) => out.push(TreeNode::scalar(spines, format!("{prefix}{b}"))),
+        serde_json::Value::Null => out.push(TreeNode::scalar(spines, format!("{prefix}null"))),
     }
 }
 
@@ -100,26 +160,29 @@ pub struct TreeProgram {
 impl TreeProgram {
     pub fn from_json_scaled(val: &serde_json::Value, font_size: f32) -> Self {
         let mut nodes = Vec::new();
+        let mut spines = Vec::new();
         match val {
             serde_json::Value::Array(items) => {
-                let len = items.len();
-                for (i, item) in items.iter().enumerate() {
-                    flatten_tree(item, 0, i == len - 1, &mut nodes);
+                for item in items {
+                    flatten_tree(item, "", &mut spines, &mut nodes);
                 }
             }
-            _ => {
-                flatten_tree(val, 0, true, &mut nodes);
-            }
+            _ => flatten_tree(val, "", &mut spines, &mut nodes),
         }
         let nh = node_height(font_size);
         let ind = indent_px(font_size);
         let gw = glyph_width(font_size);
-        let total_height = (nodes.len() as f32 * nh).max(nh);
+        let rows: usize = nodes.iter().map(TreeNode::row_count).sum();
+        let total_height = (rows as f32 * nh).max(nh);
         let content_width = nodes.iter()
-            .map(|n| {
-                let depth_px = n.depth as f32 * ind + 16.0;
-                let label_px = (n.label.chars().count() as f32 + 3.0) * gw;
-                depth_px + label_px
+            .map(|node| {
+                let widest = node.lines.iter()
+                    .enumerate()
+                    .map(|(row, line)| {
+                        (node.lead_glyphs(row) + line.chars().count()) as f32 * gw
+                    })
+                    .fold(0.0_f32, f32::max);
+                node.depth() as f32 * ind + WIDTH_SLACK + widest
             })
             .fold(60.0_f32, f32::max);
         Self { nodes, total_height, content_width, font_size }
@@ -148,74 +211,75 @@ impl<Message: Clone> canvas::Program<Message, Theme, iced_wgpu::Renderer> for Tr
         let mut frame = canvas::Frame::new(renderer, bounds.size());
         let p = palette::current();
         let ws = palette::widget_surface();
-        let connector_color = p.overlay0;
         let label_color = ws.body_text;
         let array_color = p.overlay1;
+        let rule = canvas::Stroke::default()
+            .with_width(1.0)
+            .with_color(oklab::lighten_for_size(p.overlay0, 1.0));
 
         let nh = node_height(self.font_size);
         let ind = indent_px(self.font_size);
         let bi = branch_inset(self.font_size);
+        let gw = glyph_width(self.font_size);
 
-        for (i, node) in self.nodes.iter().enumerate() {
-            let y = i as f32 * nh;
-            let indent_x = node.depth as f32 * ind + 8.0;
+        let mut node_top = 0.0_f32;
+        for node in self.nodes.iter() {
+            let depth = node.depth();
+            let indent_x = depth as f32 * ind + SPINE_X;
+            let branch = node.branch();
+            let text_color = if node.container { array_color } else { label_color };
 
-            if node.depth > 0 {
-                let parent_x = (node.depth - 1) as f32 * ind + 8.0;
-                let connector = canvas::Path::new(|b| {
-                    b.move_to(Point::new(parent_x, y));
-                    b.line_to(Point::new(parent_x, y + nh / 2.0));
-                    b.line_to(Point::new(parent_x + bi, y + nh / 2.0));
-                });
-                frame.stroke(
-                    &connector,
-                    canvas::Stroke::default()
-                        .with_width(1.0)
-                        .with_color(oklab::lighten_for_size(connector_color, 1.0)),
-                );
+            for (row, line) in node.lines.iter().enumerate() {
+                let y = node_top + row as f32 * nh;
 
-                if !node.is_last {
-                    let vert = canvas::Path::line(
-                        Point::new(indent_x - ind, y + nh / 2.0),
-                        Point::new(indent_x - ind, y + nh),
-                    );
-                    frame.stroke(
-                        &vert,
-                        canvas::Stroke::default()
-                            .with_width(1.0)
-                            .with_color(oklab::lighten_for_size(connector_color, 1.0)),
-                    );
+                for (level, open) in node.spines.iter().enumerate() {
+                    let x = level as f32 * ind + SPINE_X;
+                    let own_level = level + 1 == depth;
+
+                    if own_level && row == 0 {
+                        let elbow = canvas::Path::new(|b| {
+                            b.move_to(Point::new(x, y));
+                            b.line_to(Point::new(x, y + nh / 2.0));
+                            b.line_to(Point::new(x + bi, y + nh / 2.0));
+                        });
+                        frame.stroke(&elbow, rule);
+                        if *open {
+                            let below = canvas::Path::line(
+                                Point::new(x, y + nh / 2.0),
+                                Point::new(x, y + nh),
+                            );
+                            frame.stroke(&below, rule);
+                        }
+                    } else if *open {
+                        let through = canvas::Path::line(
+                            Point::new(x, y),
+                            Point::new(x, y + nh),
+                        );
+                        frame.stroke(&through, rule);
+                    }
                 }
+
+                let (text_x, content) = if row == 0 {
+                    (indent_x, format!("{branch}{line}"))
+                } else {
+                    (indent_x + node.lead_glyphs(row) as f32 * gw, line.clone())
+                };
+
+                frame.fill_text(canvas::Text {
+                    content,
+                    position: Point::new(text_x, y + 2.0),
+                    max_width: f32::INFINITY,
+                    color: oklab::lighten_for_size(text_color, self.font_size),
+                    size: Pixels(self.font_size),
+                    line_height: LineHeight::Relative(1.3),
+                    font: Font::MONOSPACE,
+                    align_x: alignment::Horizontal::Left.into(),
+                    align_y: alignment::Vertical::Top,
+                    shaping: iced_wgpu::core::text::Shaping::Basic,
+                });
             }
 
-            let text_color = if node.label.starts_with('[') || node.label.starts_with('{') {
-                array_color
-            } else {
-                label_color
-            };
-
-            let branch_char = if node.depth == 0 {
-                String::new()
-            } else if node.is_last {
-                "\u{2514}\u{2500} ".into() // └─
-            } else {
-                "\u{251C}\u{2500} ".into() // ├─
-            };
-
-            let display = format!("{}{}", branch_char, node.label);
-
-            frame.fill_text(canvas::Text {
-                content: display,
-                position: Point::new(indent_x, y + 2.0),
-                max_width: bounds.width - indent_x,
-                color: oklab::lighten_for_size(text_color, self.font_size),
-                size: Pixels(self.font_size),
-                line_height: LineHeight::Relative(1.3),
-                font: Font::MONOSPACE,
-                align_x: alignment::Horizontal::Left.into(),
-                align_y: alignment::Vertical::Top,
-                shaping: iced_wgpu::core::text::Shaping::Basic,
-            });
+            node_top += node.row_count() as f32 * nh;
         }
 
         vec![frame.into_geometry()]
@@ -335,16 +399,20 @@ impl<Message: Clone + 'static> Block<Message> for TreeBlock {
     }
 }
 
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn rows(json: &str) -> Vec<(usize, String)> {
+    fn nodes(json: &str) -> Vec<TreeNode> {
         let v: serde_json::Value = serde_json::from_str(json).expect("parse");
-        TreeProgram::from_json_scaled(&v, BASE_FONT)
-            .nodes
+        TreeProgram::from_json_scaled(&v, BASE_FONT).nodes
+    }
+
+    fn rows(json: &str) -> Vec<(usize, String)> {
+        nodes(json)
             .iter()
-            .map(|n| (n.depth, n.label.clone()))
+            .map(|n| (n.depth(), n.lines.join("\n")))
             .collect()
     }
 
@@ -404,7 +472,93 @@ mod tests {
         let json = "[1, [2, 3], 4]";
         let v: serde_json::Value = serde_json::from_str(json).unwrap();
         let p = TreeProgram::from_json_scaled(&v, BASE_FONT);
-        assert_eq!(p.height(), p.nodes.len() as f32 * node_height(BASE_FONT));
+        let drawn: usize = p.nodes.iter().map(TreeNode::row_count).sum();
+        assert_eq!(p.height(), drawn as f32 * node_height(BASE_FONT));
         assert!(element_height(&v, BASE_FONT) > p.height());
+    }
+
+    #[test]
+    fn a_multi_line_string_keeps_its_quotes_at_the_two_ends() {
+        let nodes = nodes("[\"fn b(a) {\\n    return a\\n}\"]");
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(
+            nodes[0].lines,
+            vec!["\"fn b(a) {".to_string(), "    return a".into(), "}\"".into()]
+        );
+    }
+
+    #[test]
+    fn a_multi_line_string_reserves_a_row_for_every_line() {
+        let v: serde_json::Value = serde_json::from_str("[[\"a\\nb\\nc\", 0.0]]").unwrap();
+        let p = TreeProgram::from_json_scaled(&v, BASE_FONT);
+        let drawn: usize = p.nodes.iter().map(TreeNode::row_count).sum();
+        assert_eq!(drawn, 5);
+        assert_eq!(p.height(), drawn as f32 * node_height(BASE_FONT));
+    }
+
+    #[test]
+    fn continuation_rows_hang_past_the_branch_and_the_opening_quote() {
+        let nodes = nodes("[[\"a\\nb\"]]");
+        let string = &nodes[1];
+        assert_eq!(string.depth(), 1);
+        assert_eq!(string.lead_glyphs(0), 3);
+        assert_eq!(string.lead_glyphs(1), 4);
+    }
+
+    #[test]
+    fn the_reserved_width_covers_the_widest_line_of_every_node() {
+        let v: serde_json::Value =
+            serde_json::from_str("[[\"a\\nlonger than the first line\"]]").unwrap();
+        let p = TreeProgram::from_json_scaled(&v, BASE_FONT);
+        let widest = "longer than the first line".chars().count() + 4;
+        let needed =
+            indent_px(BASE_FONT) + WIDTH_SLACK + widest as f32 * glyph_width(BASE_FONT);
+        assert!(p.width() >= needed, "{} < {needed}", p.width());
+    }
+
+    #[test]
+    fn a_spine_stays_open_exactly_while_a_sibling_is_still_to_come() {
+        for json in [
+            "[[1, [2, 3], 4], [5]]",
+            "[[[1, 2], [3]], 4]",
+            "[[\"a\\nb\", [1, 2]], 3]",
+            "[[[[9]]]]",
+        ] {
+            let nodes = nodes(json);
+            for (i, node) in nodes.iter().enumerate() {
+                for (level, open) in node.spines.iter().enumerate() {
+                    let sibling_follows = nodes[i + 1..]
+                        .iter()
+                        .find(|other| other.depth() <= level + 1)
+                        .is_some_and(|other| other.depth() == level + 1);
+                    assert_eq!(
+                        *open, sibling_follows,
+                        "{json}: node {i} {:?} level {level}",
+                        node.lines
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn object_fields_are_named_children() {
+        assert_eq!(
+            rows("[{\"a\": 1, \"b\": [2]}]"),
+            vec![
+                (0, "{object}".into()),
+                (1, "a: 1".into()),
+                (1, "b: [array]".into()),
+                (2, "2".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_named_multi_line_field_hangs_past_its_key() {
+        let nodes = nodes("[{\"src\": \"a\\nb\"}]");
+        let field = &nodes[1];
+        assert_eq!(field.lines[0], "src: \"a");
+        assert_eq!(field.lead_glyphs(1), 3 + "src: ".len() + 1);
     }
 }
