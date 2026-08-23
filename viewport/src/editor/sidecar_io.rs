@@ -74,10 +74,10 @@ impl super::EditorState {
         self.parked_objects.clear();
         let loaded = sidecar::extract_archive(text);
         // restores the saved window mode before the load path branches on it
-        if let Some(sc) = &loaded.sidecar {
-            if let Some(m) = sc.render_mode.as_deref().and_then(render_from_str) {
-                self.render_mode = m;
-            }
+        if let Some(sc) = &loaded.sidecar
+            && let Some(m) = sc.render_mode.as_deref().and_then(render_from_str)
+        {
+            self.render_mode = m;
         }
         let clean = strip_result_lines(&loaded.markdown);
         if self.render_mode == RenderMode::Editor {
@@ -86,7 +86,7 @@ impl super::EditorState {
             self.parked_objects = loaded
                 .sidecar
                 .as_ref()
-                .map(|sc| sidecar_placements_to_parked(sc))
+                .map(sidecar_placements_to_parked)
                 .unwrap_or_default();
             return;
         }
@@ -161,10 +161,10 @@ impl super::EditorState {
             let mut title = String::new();
             for &bid in &module.block_ids {
                 let Some(block) = self.registry.get(&bid) else { continue };
-                if title.is_empty() {
-                    if let Some(hb) = block.as_any().downcast_ref::<HeadingBlock>() {
-                        title = hb.text.clone();
-                    }
+                if title.is_empty()
+                    && let Some(hb) = block.as_any().downcast_ref::<HeadingBlock>()
+                {
+                    title = hb.text.clone();
                 }
                 source_parts.push(block.to_md());
             }
@@ -207,8 +207,7 @@ impl super::EditorState {
 
     /// builds a `Sidecar` snapshot from the current block tree
     pub(super) fn build_sidecar(&self) -> Sidecar {
-        let mut sc = Sidecar::default();
-        sc.version = 1;
+        let mut sc = Sidecar { version: 1, ..Default::default() };
         let mut position: usize = 0;
         for block_id in &self.layout {
             let Some(block) = self.registry.get(block_id) else { continue };
@@ -217,8 +216,10 @@ impl super::EditorState {
                 continue;
             }
             let entry = if tb.has_persistent_metadata() {
-                let mut entry = TableSidecar::default();
-                entry.col_widths = tb.col_widths.clone();
+                let mut entry = TableSidecar {
+                    col_widths: tb.col_widths.clone(),
+                    ..Default::default()
+                };
                 for (row_idx, h) in tb.row_heights.iter().enumerate() {
                     if let Some(height) = h {
                         entry.row_heights.insert(row_idx.to_string(), *height);
@@ -430,10 +431,10 @@ impl super::EditorState {
         let editor_w = 800.0f32;
 
         for (anchor, src, alt) in new_srcs {
-            if !self.image_cache.contains_key(&src) {
-                if let Some(entry) = load_image_from_path(&src) {
-                    self.image_cache.insert(src.clone(), entry);
-                }
+            if !self.image_cache.contains_key(&src)
+                && let Some(entry) = load_image_from_path(&src)
+            {
+                self.image_cache.insert(src.clone(), entry);
             }
             let display_height = if let Some(entry) = self.image_cache.get(&src) {
                 let max_w = (editor_w - IMAGE_PADDING).max(1.0);
@@ -458,6 +459,8 @@ impl super::EditorState {
         boundaries: &[(usize, crate::selection::BlockId)],
         block_ids: &[crate::selection::BlockId],
     ) {
+        type FoundMathSpan = (Anchor, String, bool, Option<(usize, usize)>);
+
         self.computed_maths.retain(|m| !block_ids.contains(&m.anchor.block_id));
 
         let px = self.font_size;
@@ -466,7 +469,7 @@ impl super::EditorState {
             [c.r, c.g, c.b]
         };
 
-        let mut found: Vec<(Anchor, String, bool, Option<(usize, usize)>)> = Vec::new();
+        let mut found: Vec<FoundMathSpan> = Vec::new();
         for &(_start, block_id) in boundaries {
             let block = match self.registry.get(&block_id) {
                 Some(b) => b,
@@ -496,10 +499,10 @@ impl super::EditorState {
         for (anchor, latex, display, range) in found {
             let bucket = px.round() as u32;
             let key = format!("{}|{}|{}", display as u8, bucket, latex);
-            if !self.math_cache.contains_key(&key) {
-                if let Some(frag) = crate::math::render_math(&latex, px, display, color) {
-                    self.math_cache.insert(key.clone(), frag);
-                }
+            if !self.math_cache.contains_key(&key)
+                && let Some(frag) = crate::math::render_math(&latex, px, display, color)
+            {
+                self.math_cache.insert(key.clone(), frag);
             }
             let height = self.math_cache.get(&key).map(|f| f.height).unwrap_or(px * 1.3);
             self.computed_maths.push(ComputedMath { anchor, latex, display, key, height, range });
@@ -579,10 +582,9 @@ pub(super) fn load_image_from_path(src: &str) -> Option<ImageCacheEntry> {
         let mut resp = agent.get(src).call().ok()?;
         resp.body_mut().read_to_vec().ok()?
     } else {
-        let path = if src.starts_with("~/") {
-            dirs::home_dir()?.join(&src[2..])
-        } else {
-            std::path::PathBuf::from(src)
+        let path = match src.strip_prefix("~/") {
+            Some(rest) => dirs::home_dir()?.join(rest),
+            None => std::path::PathBuf::from(src),
         };
         std::fs::read(&path).ok()?
     };

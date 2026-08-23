@@ -40,15 +40,11 @@ fn cargo_path() -> PathBuf {
     if let Some(explicit) = std::env::var_os("CARGO") {
         return PathBuf::from(explicit);
     }
-    if let Some(shim) = cargo_home().map(|h| h.join("bin").join(CARGO_BIN)) {
-        if shim.exists() {
-            return shim;
-        }
+    if let Some(shim) = cargo_home().map(|h| h.join("bin").join(CARGO_BIN)) && shim.exists() {
+        return shim;
     }
-    if let Some(built_with) = option_env!("CARGO").map(PathBuf::from) {
-        if built_with.exists() {
-            return built_with;
-        }
+    if let Some(built_with) = option_env!("CARGO").map(PathBuf::from) && built_with.exists() {
+        return built_with;
     }
     PathBuf::from(CARGO_BIN)
 }
@@ -325,20 +321,18 @@ impl super::EditorState {
         let due = self.inline_press.as_ref().is_some_and(|s| {
             !s.fired_long_press && s.started_at.elapsed().as_millis() >= LONG_PRESS_MS
         });
-        if due {
-            if let Some(s) = self.inline_press.as_mut() {
-                s.fired_long_press = true;
-                let bid = s.block_id;
-                let line = s.after_line;
-                self.copy_inline_result(bid, line);
-            }
+        if due && let Some(s) = self.inline_press.as_mut() {
+            s.fired_long_press = true;
+            let bid = s.block_id;
+            let line = s.after_line;
+            self.copy_inline_result(bid, line);
         }
         let block_ids: Vec<crate::selection::BlockId> = self.layout.clone();
         for id in block_ids {
-            if let Some(block) = self.registry.get_mut(&id) {
-                if let Some(tb) = block.as_any_mut().downcast_mut::<TableBlock>() {
-                    tb.check_hover_spillover();
-                }
+            if let Some(block) = self.registry.get_mut(&id)
+                && let Some(tb) = block.as_any_mut().downcast_mut::<TableBlock>()
+            {
+                tb.check_hover_spillover();
             }
         }
     }
@@ -376,10 +370,10 @@ impl super::EditorState {
 
         let names = detect_table_names(&infos);
         for assignment in names {
-            if let Some(block) = self.registry.get_mut(&assignment.table_id) {
-                if let Some(tb) = block.as_any_mut().downcast_mut::<TableBlock>() {
-                    tb.table_name = Some(assignment.name);
-                }
+            if let Some(block) = self.registry.get_mut(&assignment.table_id)
+                && let Some(tb) = block.as_any_mut().downcast_mut::<TableBlock>()
+            {
+                tb.table_name = Some(assignment.name);
             }
         }
     }
@@ -442,10 +436,10 @@ impl super::EditorState {
             let mut keys: Vec<String> = vec![pos_name.to_lowercase(), canonical_key.clone()];
             if let Some(h) = heading {
                 let hname = normalize_name(&h.name);
-                if h.scope == TableNameScope::BlockScoped {
-                    if module_name.as_deref() == focused_module_name.as_deref() {
-                        keys.push(hname);
-                    }
+                if h.scope == TableNameScope::BlockScoped
+                    && module_name.as_deref() == focused_module_name.as_deref()
+                {
+                    keys.push(hname);
                 }
             }
             if let Some(ref m) = module_name {
@@ -497,7 +491,7 @@ impl super::EditorState {
 
         let mut seen_blocks: std::collections::HashSet<crate::selection::BlockId> =
             std::collections::HashSet::new();
-        for (_, &block_id) in &table_index.keys {
+        for &block_id in table_index.keys.values() {
             if !seen_blocks.insert(block_id) { continue; }
             let Some(block) = self.registry.get(&block_id) else { continue };
             let Some(tb) = block.as_any().downcast_ref::<TableBlock>() else { continue };
@@ -543,13 +537,12 @@ impl super::EditorState {
             let refs = f.ast.refs(&f.table_key);
             for r in refs {
                 let resolved = resolve_ref_key(&r, table_index);
-                if let Some(key) = resolved {
-                    if let Some(&dep) = node_key.get(&(key, r.cell.0, r.cell.1)) {
-                        if dep != i {
-                            edges[dep].push(i);
-                            in_degree[i] += 1;
-                        }
-                    }
+                if let Some(key) = resolved
+                    && let Some(&dep) = node_key.get(&(key, r.cell.0, r.cell.1))
+                    && dep != i
+                {
+                    edges[dep].push(i);
+                    in_degree[i] += 1;
                 }
             }
         }
@@ -591,9 +584,8 @@ impl super::EditorState {
             self.computed_cells.insert((f.block_id, f.col, f.row), result);
         }
 
-        for i in 0..formulas.len() {
+        for (i, f) in formulas.iter().enumerate() {
             if ordered.contains(&i) { continue; }
-            let f = &formulas[i];
             self.computed_cells.insert((f.block_id, f.col, f.row), Value::Error("cycle".into()));
         }
     }
@@ -632,18 +624,18 @@ impl super::EditorState {
         if self.focused_block >= self.block_count() {
             self.set_focused_block(self.block_count().saturating_sub(1));
         }
-        if self.block_count() != old_count {
-            if let Some(bi) = self.block_index_at_line(cursor.position.line) {
-                self.set_focused_block(bi);
-            }
+        if self.block_count() != old_count
+            && let Some(bi) = self.block_index_at_line(cursor.position.line)
+        {
+            self.set_focused_block(bi);
         }
         self.rebuild_modules();
         self.refresh_text_caches();
         // re-targets focus to the focused block after the id-minting rebuild
-        if let Some(&id) = self.layout.get(self.focused_block) {
-            if self.registry.get(&id).map(|b| b.kind_tag() == "text").unwrap_or(false) {
-                self.pending_focus = Some(block_editor_id(id));
-            }
+        if let Some(&id) = self.layout.get(self.focused_block)
+            && self.registry.get(&id).map(|b| b.kind_tag() == "text").unwrap_or(false)
+        {
+            self.pending_focus = Some(block_editor_id(id));
         }
     }
 
@@ -651,10 +643,8 @@ impl super::EditorState {
     pub(super) fn module_source_text(&self, module: &crate::module::Module) -> String {
         let mut parts = Vec::new();
         for &bid in &module.block_ids {
-            if let Some(block) = self.registry.get(&bid) {
-                if block.kind_tag() == "text" {
-                    parts.push(block.to_md());
-                }
+            if let Some(block) = self.registry.get(&bid) && block.kind_tag() == "text" {
+                parts.push(block.to_md());
             }
         }
         parts.join("\n")
@@ -673,12 +663,10 @@ impl super::EditorState {
         let my_module = self.modules.iter().find(|m| m.block_ids.contains(&block_id));
 
         let is_root = my_module.map(|m| m.is_root).unwrap_or(false);
-        if !is_root {
-            if let Some(root) = self.modules.iter().find(|m| m.is_root) {
-                let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
-                let root_exports = self.resolve_module_exports(root, &mut visited);
-                eval_interp.import_all(&root_exports);
-            }
+        if !is_root && let Some(root) = self.modules.iter().find(|m| m.is_root) {
+            let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let root_exports = self.resolve_module_exports(root, &mut visited);
+            eval_interp.import_all(&root_exports);
         }
 
         let use_block_ids: Vec<crate::selection::BlockId> = my_module
@@ -686,17 +674,17 @@ impl super::EditorState {
             .unwrap_or_default();
         let my_module_name = my_module.map(|m| m.name.clone()).unwrap_or_default();
         for &bid in &use_block_ids {
-            if let Some(block) = self.registry.get(&bid) {
-                if let Some(tb) = block.as_any().downcast_ref::<TextBlock>() {
-                    let text = tb.content.text();
-                    let use_decls = interp::extract_use_declarations(&text);
-                    for decl in &use_decls {
-                        let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
-                        if !my_module_name.is_empty() {
-                            visited.insert(my_module_name.clone());
-                        }
-                        self.apply_use_decl(decl, &mut visited, &mut eval_interp);
+            if let Some(block) = self.registry.get(&bid)
+                && let Some(tb) = block.as_any().downcast_ref::<TextBlock>()
+            {
+                let text = tb.content.text();
+                let use_decls = interp::extract_use_declarations(&text);
+                for decl in &use_decls {
+                    let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
+                    if !my_module_name.is_empty() {
+                        visited.insert(my_module_name.clone());
                     }
+                    self.apply_use_decl(decl, &mut visited, &mut eval_interp);
                 }
             }
         }
@@ -722,13 +710,12 @@ impl super::EditorState {
 
         let mut interp = self.new_eval_interpreter();
 
-        if !module.is_root {
-            if let Some(root) = self.modules.iter().find(|m| m.is_root) {
-                if root.name != module.name {
-                    let root_exports = self.resolve_module_exports(root, visited);
-                    interp.import_all(&root_exports);
-                }
-            }
+        if !module.is_root
+            && let Some(root) = self.modules.iter().find(|m| m.is_root)
+            && root.name != module.name
+        {
+            let root_exports = self.resolve_module_exports(root, visited);
+            interp.import_all(&root_exports);
         }
 
         let module_text = self.module_source_text(module);
@@ -760,12 +747,11 @@ impl super::EditorState {
     ) {
         let root = decl.root();
         if root == "crate" {
-            if decl.segments.len() >= 2 {
-                if let Some(bound) = decl.bound_name() {
-                    if target.name_already_taken(bound).is_none() {
-                        target.add_crate_alias(bound, decl.segments.clone());
-                    }
-                }
+            if decl.segments.len() >= 2
+                && let Some(bound) = decl.bound_name()
+                && target.name_already_taken(bound).is_none()
+            {
+                target.add_crate_alias(bound, decl.segments.clone());
             }
             return;
         }
@@ -828,11 +814,9 @@ impl super::EditorState {
             for d in interp::extract_use_declarations(&clean) {
                 self.apply_use_decl(&d, visited, &mut nested);
             }
-            if !submod.is_root {
-                if let Some(root) = ext_modules.iter().find(|m| m.is_root) {
-                    let root_text = module_text_from_blocks(root, &ext_blocks);
-                    crate::eval::evaluate_document_with_interp(&mut nested, &root_text);
-                }
+            if !submod.is_root && let Some(root) = ext_modules.iter().find(|m| m.is_root) {
+                let root_text = module_text_from_blocks(root, &ext_blocks);
+                crate::eval::evaluate_document_with_interp(&mut nested, &root_text);
             }
             let submod_text = module_text_from_blocks(submod, &ext_blocks);
             crate::eval::evaluate_document_with_interp(&mut nested, &submod_text);
@@ -884,12 +868,10 @@ impl super::EditorState {
         let interp = self.new_setup_interpreter();
         let mut out: Vec<String> = Vec::new();
         for &bid in &module.block_ids {
-            if let Some(block) = self.registry.get(&bid) {
-                if block.kind_tag() == "text" {
-                    out.push(acord_core::doc::cordial_source_with(&block.to_md(), |line| {
-                        interp.hook_classify_line(line)
-                    }));
-                }
+            if let Some(block) = self.registry.get(&bid) && block.kind_tag() == "text" {
+                out.push(acord_core::doc::cordial_source_with(&block.to_md(), |line| {
+                    interp.hook_classify_line(line)
+                }));
             }
         }
         Some(out.join("\n"))
@@ -1143,27 +1125,25 @@ impl super::EditorState {
         let mut cargo_lines: Vec<(usize, String)> = Vec::new();
         let mut crate_uses: Vec<(usize, String)> = Vec::new();
         for &bid in &module.block_ids {
-            if let Some(block) = self.registry.get(&bid) {
-                if block.kind_tag() == "text" {
-                    boundaries.push((cumulative, bid));
-                    block_ids.push(bid);
-                    let text = block.to_md();
-                    let mut kept: Vec<String> = Vec::new();
-                    for (li, line) in text.lines().enumerate() {
-                        if let Some(cmd) = parse_cargo_eval(line) {
-                            cargo_lines.push((cumulative + li, cmd));
-                            kept.push(String::new());
-                        } else if let Some(name) = parse_crate_use(line) {
-                            crate_uses.push((cumulative + li, name));
-                            kept.push(line.to_string());
-                        } else {
-                            kept.push(line.to_string());
-                        }
+            if let Some(block) = self.registry.get(&bid) && block.kind_tag() == "text" {
+                boundaries.push((cumulative, bid));
+                block_ids.push(bid);
+                let text = block.to_md();
+                let mut kept: Vec<String> = Vec::new();
+                for (li, line) in text.lines().enumerate() {
+                    if let Some(cmd) = parse_cargo_eval(line) {
+                        cargo_lines.push((cumulative + li, cmd));
+                        kept.push(String::new());
+                    } else if let Some(name) = parse_crate_use(line) {
+                        crate_uses.push((cumulative + li, name));
+                        kept.push(line.to_string());
+                    } else {
+                        kept.push(line.to_string());
                     }
-                    let lc = kept.len().max(1);
-                    source_parts.push(kept.join("\n"));
-                    cumulative += lc;
                 }
+                let lc = kept.len().max(1);
+                source_parts.push(kept.join("\n"));
+                cumulative += lc;
             }
         }
         let source = source_parts.join("\n");
@@ -1460,10 +1440,8 @@ fn build_block_infos_from(blocks: &[crate::blocks::BoxedBlock]) -> Vec<crate::mo
 fn module_text_from_blocks(module: &crate::module::Module, blocks: &[crate::blocks::BoxedBlock]) -> String {
     let mut parts = Vec::new();
     for &bid in &module.block_ids {
-        if let Some(block) = blocks.iter().find(|b| b.id() == bid) {
-            if block.kind_tag() == "text" {
-                parts.push(block.to_md());
-            }
+        if let Some(block) = blocks.iter().find(|b| b.id() == bid) && block.kind_tag() == "text" {
+            parts.push(block.to_md());
         }
     }
     parts.join("\n")

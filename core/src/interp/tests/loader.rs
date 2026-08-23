@@ -171,7 +171,7 @@ fn use_four_segment_path_walks_hierarchy() {
     fs::write(nested.join("d.cord"), "let final_value = 7").unwrap();
 
     let mut i = Interpreter::new();
-    i.add_module_path("a", &dir.join("a"));
+    i.add_module_path("a", dir.join("a"));
     i.exec("use a::b::c::d").unwrap();
 
     assert!(matches!(i.get_var("final_value"), Some(Value::Number(n)) if n == 7.0));

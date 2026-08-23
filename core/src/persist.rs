@@ -17,6 +17,12 @@ pub struct StateIndex {
     pub notes: HashMap<String, NoteMeta>,
 }
 
+impl Default for StateIndex {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl StateIndex {
     pub fn new() -> Self {
         StateIndex {
@@ -50,7 +56,7 @@ impl StateIndex {
 
     pub fn list(&self) -> Vec<&NoteMeta> {
         let mut notes: Vec<&NoteMeta> = self.notes.values().collect();
-        notes.sort_by(|a, b| b.modified.cmp(&a.modified));
+        notes.sort_by_key(|n| std::cmp::Reverse(n.modified));
         notes
     }
 }

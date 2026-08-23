@@ -72,6 +72,8 @@ pub struct TableWrite {
     pub value: String,
 }
 
+pub(crate) type CustomBuiltin = Rc<dyn Fn(&mut Interpreter, &[Value]) -> Result<Value, String>>;
+
 pub struct Interpreter {
     pub(crate) vars: HashMap<String, Value>,
     pub(crate) var_types: HashMap<String, String>,
@@ -82,7 +84,7 @@ pub struct Interpreter {
     pub(crate) dashu_enabled: bool,
     pub(crate) si_enabled: bool,
     pub(crate) return_slot: Option<Value>,
-    pub(crate) custom_builtins: HashMap<String, Rc<dyn Fn(&mut Interpreter, &[Value]) -> Result<Value, String>>>,
+    pub(crate) custom_builtins: HashMap<String, CustomBuiltin>,
     pub(crate) tables: HashMap<String, Vec<Vec<String>>>,
     pub(crate) current_table: Option<String>,
     pub(crate) current_block: Option<String>,

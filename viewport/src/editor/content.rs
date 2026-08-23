@@ -52,23 +52,21 @@ impl super::EditorState {
 
     /// escapes the table upward into the previous text block
     pub(super) fn escape_table_up(&mut self, table_idx: usize) {
-        if table_idx > 0 {
-            if let Some(tb) = self.text_block_at(table_idx - 1) {
-                let block_id = tb.id;
-                let last_line = tb.content.line_count().saturating_sub(1);
-                let last_col = tb
-                    .content
-                    .line(last_line)
-                    .map(|l| l.text.len())
-                    .unwrap_or(0);
-                self.set_focused_block(table_idx - 1);
-                self.pending_focus = Some(block_editor_id(block_id));
-                self.safe_move_to(Cursor {
-                    position: Position { line: last_line, column: last_col },
-                    selection: None,
-                });
-                return;
-            }
+        if table_idx > 0 && let Some(tb) = self.text_block_at(table_idx - 1) {
+            let block_id = tb.id;
+            let last_line = tb.content.line_count().saturating_sub(1);
+            let last_col = tb
+                .content
+                .line(last_line)
+                .map(|l| l.text.len())
+                .unwrap_or(0);
+            self.set_focused_block(table_idx - 1);
+            self.pending_focus = Some(block_editor_id(block_id));
+            self.safe_move_to(Cursor {
+                position: Position { line: last_line, column: last_col },
+                selection: None,
+            });
+            return;
         }
         self.push_undo_snapshot();
         let lang = self.lang_str();
@@ -85,17 +83,15 @@ impl super::EditorState {
     /// escapes the table downward into the next text block
     pub(super) fn escape_table_down(&mut self, table_idx: usize) {
         let next_idx = table_idx + 1;
-        if next_idx < self.block_count() {
-            if let Some(tb) = self.text_block_at(next_idx) {
-                let block_id = tb.id;
-                self.set_focused_block(next_idx);
-                self.pending_focus = Some(block_editor_id(block_id));
-                self.safe_move_to(Cursor {
-                    position: Position { line: 0, column: 0 },
-                    selection: None,
-                });
-                return;
-            }
+        if next_idx < self.block_count() && let Some(tb) = self.text_block_at(next_idx) {
+            let block_id = tb.id;
+            self.set_focused_block(next_idx);
+            self.pending_focus = Some(block_editor_id(block_id));
+            self.safe_move_to(Cursor {
+                position: Position { line: 0, column: 0 },
+                selection: None,
+            });
+            return;
         }
         self.push_undo_snapshot();
         let lang = self.lang_str();
@@ -143,12 +139,11 @@ impl super::EditorState {
             Some(t) => t,
             None => return false,
         };
-        if let Some(tb) = self.table_block_at_mut(editing_idx) {
-            if let Some(row) = tb.rows.get_mut(er) {
-                if let Some(cell) = row.get_mut(ec) {
-                    *cell = new_text;
-                }
-            }
+        if let Some(tb) = self.table_block_at_mut(editing_idx)
+            && let Some(row) = tb.rows.get_mut(er)
+            && let Some(cell) = row.get_mut(ec)
+        {
+            *cell = new_text;
         }
         self.eval_dirty = true;
         self.last_edit = Instant::now();
@@ -159,10 +154,8 @@ impl super::EditorState {
         if let Some(tb) = self.text_block_at(self.focused_block) {
             return &tb.content;
         }
-        if let Some(idx) = self.first_text_block_index() {
-            if let Some(tb) = self.text_block_at(idx) {
-                return &tb.content;
-            }
+        if let Some(idx) = self.first_text_block_index() && let Some(tb) = self.text_block_at(idx) {
+            return &tb.content;
         }
         &self.fallback_text
     }
@@ -246,7 +239,7 @@ impl super::EditorState {
     /// handles arrow, backspace, and delete at block boundaries
     pub(super) fn handle_block_boundary(&mut self, action: &text_widget::Action) -> bool {
         let idx = self.focused_block;
-        if !self.text_block_at(idx).is_some() {
+        if self.text_block_at(idx).is_none() {
             return false;
         }
 
@@ -268,10 +261,10 @@ impl super::EditorState {
             }
             Action::Edit(text_widget::Edit::Backspace) => {
                 let cursor = self.content().cursor();
-                if cursor.position.line == 0 && cursor.position.column == 0 && cursor.selection.is_none() {
-                    if idx > 0 {
-                        return self.merge_with_previous(idx);
-                    }
+                if cursor.position.line == 0 && cursor.position.column == 0 && cursor.selection.is_none()
+                    && idx > 0
+                {
+                    return self.merge_with_previous(idx);
                 }
             }
             Action::Edit(text_widget::Edit::Delete) => {
@@ -284,10 +277,9 @@ impl super::EditorState {
                 if cursor.position.line == last_line
                     && cursor.position.column >= last_line_text
                     && cursor.selection.is_none()
+                    && idx + 1 < self.block_count()
                 {
-                    if idx + 1 < self.block_count() {
-                        return self.merge_with_next(idx);
-                    }
+                    return self.merge_with_next(idx);
                 }
             }
             _ => {}
@@ -339,20 +331,20 @@ impl super::EditorState {
 
     /// focused block non-eval table check.
     pub(crate) fn table_is_focused_block(&self) -> bool {
-        if let Some(block) = self.block_at(self.focused_block) {
-            if let Some(tb) = block.as_any().downcast_ref::<TableBlock>() {
-                return !tb.is_eval_result && tb.focused_cell.is_some();
-            }
+        if let Some(block) = self.block_at(self.focused_block)
+            && let Some(tb) = block.as_any().downcast_ref::<TableBlock>()
+        {
+            return !tb.is_eval_result && tb.focused_cell.is_some();
         }
         false
     }
 
     /// focused table whole-selection-mode check.
     pub(crate) fn focused_table_is_select_all(&self) -> bool {
-        if let Some(block) = self.block_at(self.focused_block) {
-            if let Some(tb) = block.as_any().downcast_ref::<TableBlock>() {
-                return !tb.is_eval_result && tb.table_selected;
-            }
+        if let Some(block) = self.block_at(self.focused_block)
+            && let Some(tb) = block.as_any().downcast_ref::<TableBlock>()
+        {
+            return !tb.is_eval_result && tb.table_selected;
         }
         false
     }

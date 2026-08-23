@@ -78,10 +78,10 @@ use super::helpers::*;
     #[test]
     fn round_with_digits() {
         let mut i = Interpreter::new();
-        let v = i.eval("round(3.14159, 2)").unwrap();
-        match v { Value::Number(n) => assert!(approx(n, 3.14)), _ => panic!() }
-        let v = i.eval("round(3.14159, 4)").unwrap();
-        match v { Value::Number(n) => assert!(approx(n, 3.1416)), _ => panic!() }
+        let v = i.eval("round(1.23456, 2)").unwrap();
+        match v { Value::Number(n) => assert!(approx(n, 1.23)), _ => panic!() }
+        let v = i.eval("round(1.23456, 4)").unwrap();
+        match v { Value::Number(n) => assert!(approx(n, 1.2346)), _ => panic!() }
         let v = i.eval("round(3.7)").unwrap();
         assert!(matches!(v, Value::Number(n) if n == 4.0));
     }

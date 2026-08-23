@@ -153,7 +153,7 @@ fn from_product(parts: &[Term], tab: &OpaqueTable) -> Expr {
     let mut den: Vec<Expr> = Vec::new();
     for p in parts {
         match p {
-            Term::Const(n) => coeff = coeff * n.0.clone(),
+            Term::Const(n) => coeff *= n.0.clone(),
             Term::Power(base, exp) if matches!(exp.as_const(), Some(e) if e < 0.0) => {
                 let e = exp.as_const().unwrap();
                 if e == -1.0 {

@@ -117,7 +117,9 @@ pub fn rgb_to_hsv(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
     (h, s, max)
 }
 
-pub fn find_hex_color(line: &str, col: usize) -> Option<(usize, usize, (f32, f32, f32, f32))> {
+pub type HexColorSpan = (usize, usize, (f32, f32, f32, f32));
+
+pub fn find_hex_color(line: &str, col: usize) -> Option<HexColorSpan> {
     let bytes = line.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -128,10 +130,10 @@ pub fn find_hex_color(line: &str, col: usize) -> Option<(usize, usize, (f32, f32
                 j += 1;
             }
             let hex_len = j - (start + 1);
-            if matches!(hex_len, 3 | 4 | 6 | 8) && (start..=j).contains(&col) {
-                if let Some(rgba) = parse_hex(&line[start + 1..j]) {
-                    return Some((start, j, rgba));
-                }
+            if matches!(hex_len, 3 | 4 | 6 | 8) && (start..=j).contains(&col)
+                && let Some(rgba) = parse_hex(&line[start + 1..j])
+            {
+                return Some((start, j, rgba));
             }
             i = j.max(i + 1);
         } else {

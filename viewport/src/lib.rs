@@ -119,7 +119,7 @@ fn chrono_now() -> String {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn viewport_create(
+pub unsafe extern "C" fn viewport_create(
     nsview: *mut c_void,
     width: f32,
     height: f32,
@@ -144,7 +144,7 @@ pub extern "C" fn viewport_create(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn viewport_destroy(handle: *mut ViewportHandle) {
+pub unsafe extern "C" fn viewport_destroy(handle: *mut ViewportHandle) {
     if handle.is_null() {
         return;
     }
@@ -154,7 +154,7 @@ pub extern "C" fn viewport_destroy(handle: *mut ViewportHandle) {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn viewport_render(handle: *mut ViewportHandle) {
+pub unsafe extern "C" fn viewport_render(handle: *mut ViewportHandle) {
     let h = match unsafe { handle.as_mut() } {
         Some(h) => h,
         None => return,
@@ -163,7 +163,7 @@ pub extern "C" fn viewport_render(handle: *mut ViewportHandle) {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn viewport_resize(
+pub unsafe extern "C" fn viewport_resize(
     handle: *mut ViewportHandle,
     width: f32,
     height: f32,
@@ -179,7 +179,7 @@ pub extern "C" fn viewport_resize(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn viewport_mouse_event(
+pub unsafe extern "C" fn viewport_mouse_event(
     handle: *mut ViewportHandle,
     x: f32,
     y: f32,
@@ -195,7 +195,7 @@ pub extern "C" fn viewport_mouse_event(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn viewport_key_event(
+pub unsafe extern "C" fn viewport_key_event(
     handle: *mut ViewportHandle,
     key: u32,
     modifiers: u32,
@@ -216,7 +216,7 @@ pub extern "C" fn viewport_key_event(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn viewport_scroll_event(
+pub unsafe extern "C" fn viewport_scroll_event(
     handle: *mut ViewportHandle,
     x: f32,
     y: f32,
@@ -232,7 +232,7 @@ pub extern "C" fn viewport_scroll_event(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn viewport_set_text(handle: *mut ViewportHandle, text: *const c_char) {
+pub unsafe extern "C" fn viewport_set_text(handle: *mut ViewportHandle, text: *const c_char) {
     let h = match unsafe { handle.as_mut() } {
         Some(h) => h,
         None => return,
@@ -247,7 +247,7 @@ pub extern "C" fn viewport_set_text(handle: *mut ViewportHandle, text: *const c_
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn viewport_set_lang(handle: *mut ViewportHandle, ext: *const c_char) {
+pub unsafe extern "C" fn viewport_set_lang(handle: *mut ViewportHandle, ext: *const c_char) {
     let h = match unsafe { handle.as_mut() } {
         Some(h) => h,
         None => return,
@@ -262,7 +262,7 @@ pub extern "C" fn viewport_set_lang(handle: *mut ViewportHandle, ext: *const c_c
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn viewport_get_text(handle: *mut ViewportHandle) -> *mut c_char {
+pub unsafe extern "C" fn viewport_get_text(handle: *mut ViewportHandle) -> *mut c_char {
     let h = match unsafe { handle.as_mut() } {
         Some(h) => h,
         None => return std::ptr::null_mut(),
@@ -272,14 +272,14 @@ pub extern "C" fn viewport_get_text(handle: *mut ViewportHandle) -> *mut c_char 
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn viewport_free_string(s: *mut c_char) {
+pub unsafe extern "C" fn viewport_free_string(s: *mut c_char) {
     if s.is_null() { return; }
     unsafe { drop(CString::from_raw(s)); }
 }
 
 /// returns the archive zip bytes or null; writes the length to len_out.
 #[unsafe(no_mangle)]
-pub extern "C" fn viewport_take_sidecar_bytes(
+pub unsafe extern "C" fn viewport_take_sidecar_bytes(
     handle: *mut ViewportHandle,
     len_out: *mut usize,
 ) -> *mut u8 {
@@ -306,7 +306,7 @@ pub extern "C" fn viewport_take_sidecar_bytes(
 
 /// applies archive zip bytes back into the document.
 #[unsafe(no_mangle)]
-pub extern "C" fn viewport_apply_sidecar_bytes(
+pub unsafe extern "C" fn viewport_apply_sidecar_bytes(
     handle: *mut ViewportHandle,
     bytes: *const u8,
     len: usize,
@@ -323,14 +323,14 @@ pub extern "C" fn viewport_apply_sidecar_bytes(
 
 /// frees byte buffers returned by viewport_take_sidecar_bytes.
 #[unsafe(no_mangle)]
-pub extern "C" fn viewport_free_bytes(ptr: *mut u8, len: usize) {
+pub unsafe extern "C" fn viewport_free_bytes(ptr: *mut u8, len: usize) {
     if ptr.is_null() || len == 0 { return; }
-    unsafe { drop(Box::from_raw(std::slice::from_raw_parts_mut(ptr, len))); }
+    unsafe { drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, len))); }
 }
 
 /// renders the document to PDF bytes; free with viewport_free_bytes.
 #[unsafe(no_mangle)]
-pub extern "C" fn viewport_render_pdf(
+pub unsafe extern "C" fn viewport_render_pdf(
     handle: *mut ViewportHandle,
     title: *const c_char,
     out_len: *mut usize,
@@ -357,7 +357,7 @@ pub extern "C" fn viewport_render_pdf(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn viewport_set_theme(handle: *mut ViewportHandle, name: *const c_char) {
+pub unsafe extern "C" fn viewport_set_theme(handle: *mut ViewportHandle, name: *const c_char) {
     let s = if name.is_null() {
         "mocha"
     } else {
@@ -370,20 +370,20 @@ pub extern "C" fn viewport_set_theme(handle: *mut ViewportHandle, name: *const c
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn viewport_set_line_indicator(handle: *mut ViewportHandle, mode: *const c_char) {
+pub unsafe extern "C" fn viewport_set_line_indicator(handle: *mut ViewportHandle, mode: *const c_char) {
     let s = if mode.is_null() {
         "on"
     } else {
         unsafe { CStr::from_ptr(mode) }.to_str().unwrap_or("on")
     };
     if let Some(h) = unsafe { handle.as_mut() } {
-        h.state.line_indicator = editor::LineIndicator::from_str(s);
+        h.state.line_indicator = editor::LineIndicator::from_name(s);
         h.needs_redraw = true;
     }
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn viewport_set_gutter_rainbow(handle: *mut ViewportHandle, enabled: bool) {
+pub unsafe extern "C" fn viewport_set_gutter_rainbow(handle: *mut ViewportHandle, enabled: bool) {
     if let Some(h) = unsafe { handle.as_mut() } {
         h.state.gutter_rainbow = enabled;
         h.needs_redraw = true;
@@ -391,7 +391,7 @@ pub extern "C" fn viewport_set_gutter_rainbow(handle: *mut ViewportHandle, enabl
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn viewport_set_auto_pair_flags(handle: *mut ViewportHandle, flags: u32) {
+pub unsafe extern "C" fn viewport_set_auto_pair_flags(handle: *mut ViewportHandle, flags: u32) {
     editor::auto_pair::set_flags(flags as u8);
     if let Some(h) = unsafe { handle.as_mut() } {
         h.needs_redraw = true;
@@ -404,7 +404,7 @@ pub extern "C" fn viewport_get_auto_pair_flags() -> u32 {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn viewport_send_command(handle: *mut ViewportHandle, command: u32) {
+pub unsafe extern "C" fn viewport_send_command(handle: *mut ViewportHandle, command: u32) {
     let h = match unsafe { handle.as_mut() } {
         Some(h) => h,
         None => return,
@@ -434,7 +434,7 @@ pub extern "C" fn viewport_send_command(handle: *mut ViewportHandle, command: u3
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn viewport_set_settings_view(
+pub unsafe extern "C" fn viewport_set_settings_view(
     handle: *mut ViewportHandle,
     theme_mode: *const c_char,
     line_indicator: *const c_char,
@@ -459,7 +459,7 @@ pub extern "C" fn viewport_set_settings_view(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn viewport_take_shell_action(handle: *mut ViewportHandle) -> *mut c_char {
+pub unsafe extern "C" fn viewport_take_shell_action(handle: *mut ViewportHandle) -> *mut c_char {
     let h = match unsafe { handle.as_mut() } {
         Some(h) => h,
         None => return std::ptr::null_mut(),
@@ -487,7 +487,7 @@ pub extern "C" fn viewport_take_shell_action(handle: *mut ViewportHandle) -> *mu
 
 /// exports the note as a Rust crate at out_dir/name/; returns the path or null.
 #[unsafe(no_mangle)]
-pub extern "C" fn viewport_export_crate(
+pub unsafe extern "C" fn viewport_export_crate(
     handle: *mut ViewportHandle,
     out_dir: *const c_char,
     name: *const c_char,
@@ -519,7 +519,7 @@ pub extern "C" fn viewport_export_crate(
 use browser::BrowserHandle;
 
 #[unsafe(no_mangle)]
-pub extern "C" fn browser_create(
+pub unsafe extern "C" fn browser_create(
     nsview: *mut c_void,
     width: f32,
     height: f32,
@@ -546,25 +546,25 @@ pub extern "C" fn browser_create(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn browser_destroy(handle: *mut BrowserHandle) {
+pub unsafe extern "C" fn browser_destroy(handle: *mut BrowserHandle) {
     if handle.is_null() { return; }
     unsafe { drop(Box::from_raw(handle)); }
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn browser_render(handle: *mut BrowserHandle) {
+pub unsafe extern "C" fn browser_render(handle: *mut BrowserHandle) {
     let h = match unsafe { handle.as_mut() } { Some(h) => h, None => return };
     browser::handle::render(h);
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn browser_resize(handle: *mut BrowserHandle, width: f32, height: f32, scale: f32) {
+pub unsafe extern "C" fn browser_resize(handle: *mut BrowserHandle, width: f32, height: f32, scale: f32) {
     let h = match unsafe { handle.as_mut() } { Some(h) => h, None => return };
     browser::handle::resize(h, width, height, scale);
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn browser_mouse_event(handle: *mut BrowserHandle, x: f32, y: f32, button: u8, pressed: bool) {
+pub unsafe extern "C" fn browser_mouse_event(handle: *mut BrowserHandle, x: f32, y: f32, button: u8, pressed: bool) {
     let h = match unsafe { handle.as_mut() } { Some(h) => h, None => return };
     browser::handle::push_mouse_move(h, x, y);
     if button != 255 {
@@ -573,13 +573,13 @@ pub extern "C" fn browser_mouse_event(handle: *mut BrowserHandle, x: f32, y: f32
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn browser_scroll_event(handle: *mut BrowserHandle, delta_x: f32, delta_y: f32) {
+pub unsafe extern "C" fn browser_scroll_event(handle: *mut BrowserHandle, delta_x: f32, delta_y: f32) {
     let h = match unsafe { handle.as_mut() } { Some(h) => h, None => return };
     browser::handle::push_scroll(h, delta_x, delta_y);
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn browser_key_event(
+pub unsafe extern "C" fn browser_key_event(
     handle: *mut BrowserHandle,
     key: u32,
     modifiers: u32,
@@ -596,7 +596,7 @@ pub extern "C" fn browser_key_event(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn browser_take_pending_open(handle: *mut BrowserHandle) -> *mut c_char {
+pub unsafe extern "C" fn browser_take_pending_open(handle: *mut BrowserHandle) -> *mut c_char {
     let h = match unsafe { handle.as_mut() } { Some(h) => h, None => return std::ptr::null_mut() };
     let Some(path) = browser::handle::take_pending_open(h) else { return std::ptr::null_mut() };
     let s = path.to_string_lossy().into_owned();
@@ -605,14 +605,14 @@ pub extern "C" fn browser_take_pending_open(handle: *mut BrowserHandle) -> *mut 
 
 /// count of staged clipboard writes awaiting the shell.
 #[unsafe(no_mangle)]
-pub extern "C" fn browser_pending_copy_count(handle: *mut BrowserHandle) -> u32 {
+pub unsafe extern "C" fn browser_pending_copy_count(handle: *mut BrowserHandle) -> u32 {
     let h = match unsafe { handle.as_mut() } { Some(h) => h, None => return 0 };
     h.state.pending_copy.len() as u32
 }
 
 /// returns the staged clipboard write at the index, or null when out of range.
 #[unsafe(no_mangle)]
-pub extern "C" fn browser_pending_copy_item(handle: *mut BrowserHandle, index: u32) -> *mut c_char {
+pub unsafe extern "C" fn browser_pending_copy_item(handle: *mut BrowserHandle, index: u32) -> *mut c_char {
     let h = match unsafe { handle.as_mut() } { Some(h) => h, None => return std::ptr::null_mut() };
     let Some(s) = h.state.pending_copy.get(index as usize) else { return std::ptr::null_mut() };
     CString::new(s.clone()).map(|c| c.into_raw()).unwrap_or(std::ptr::null_mut())
@@ -620,20 +620,20 @@ pub extern "C" fn browser_pending_copy_item(handle: *mut BrowserHandle, index: u
 
 /// drops the staged clipboard writes once the shell has read them.
 #[unsafe(no_mangle)]
-pub extern "C" fn browser_clear_pending_copy(handle: *mut BrowserHandle) {
+pub unsafe extern "C" fn browser_clear_pending_copy(handle: *mut BrowserHandle) {
     let h = match unsafe { handle.as_mut() } { Some(h) => h, None => return };
     h.state.pending_copy.clear();
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn browser_refresh(handle: *mut BrowserHandle) {
+pub unsafe extern "C" fn browser_refresh(handle: *mut BrowserHandle) {
     let h = match unsafe { handle.as_mut() } { Some(h) => h, None => return };
     browser::handle::refresh(h);
 }
 
 /// dispatches a zoom command into the browser scale state.
 #[unsafe(no_mangle)]
-pub extern "C" fn browser_send_command(handle: *mut BrowserHandle, command: u32) {
+pub unsafe extern "C" fn browser_send_command(handle: *mut BrowserHandle, command: u32) {
     let h = match unsafe { handle.as_mut() } { Some(h) => h, None => return };
     let msg = match command {
         7 => browser::BrowserMessage::ScaleUp,
@@ -646,7 +646,7 @@ pub extern "C" fn browser_send_command(handle: *mut BrowserHandle, command: u32)
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn viewport_render_mode(handle: *mut ViewportHandle) -> u32 {
+pub unsafe extern "C" fn viewport_render_mode(handle: *mut ViewportHandle) -> u32 {
     let h = match unsafe { handle.as_mut() } {
         Some(h) => h,
         None => return 0,
@@ -660,7 +660,7 @@ pub extern "C" fn viewport_render_mode(handle: *mut ViewportHandle) -> u32 {
 
 /// returns 0 for free, 1 for relative, 2 for anchored layout mode.
 #[unsafe(no_mangle)]
-pub extern "C" fn viewport_layout_mode(handle: *mut ViewportHandle) -> u32 {
+pub unsafe extern "C" fn viewport_layout_mode(handle: *mut ViewportHandle) -> u32 {
     let h = match unsafe { handle.as_mut() } {
         Some(h) => h,
         None => return 0,
@@ -674,7 +674,7 @@ pub extern "C" fn viewport_layout_mode(handle: *mut ViewportHandle) -> u32 {
 
 /// returns true when 0.25-line snapping is on for drags and resizes.
 #[unsafe(no_mangle)]
-pub extern "C" fn viewport_snapping(handle: *mut ViewportHandle) -> bool {
+pub unsafe extern "C" fn viewport_snapping(handle: *mut ViewportHandle) -> bool {
     let h = match unsafe { handle.as_mut() } {
         Some(h) => h,
         None => return false,

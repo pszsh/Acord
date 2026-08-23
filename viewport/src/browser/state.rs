@@ -189,7 +189,7 @@ impl BrowserState {
                 self.context_menu = None;
                 let mods = self.current_modifiers;
                 let plain_press = !mods.command() && !mods.shift();
-                let already_selected = self.selected.contains(&path) && self.selected.len() >= 1;
+                let already_selected = self.selected.contains(&path);
                 if plain_press && already_selected && self.renaming.is_none() {
                     // arm a drag rather than collapsing a multi-selection.
                     let items: Vec<PathBuf> = self.selected.iter().cloned().collect();
@@ -326,10 +326,8 @@ impl BrowserState {
                 for path in &targets {
                     self.selected.remove(path);
                 }
-                if let Some(anchor) = &self.selection_anchor {
-                    if targets.contains(anchor) {
-                        self.selection_anchor = None;
-                    }
+                if let Some(anchor) = &self.selection_anchor && targets.contains(anchor) {
+                    self.selection_anchor = None;
                 }
                 self.refresh();
             }
@@ -374,10 +372,10 @@ impl BrowserState {
                 }
             }
             BrowserMessage::CardHoverExit(path) => {
-                if let Some(drag) = self.drag.as_mut() {
-                    if drag.hover.as_ref().map(|h| &h.path) == Some(&path) {
-                        drag.hover = None;
-                    }
+                if let Some(drag) = self.drag.as_mut()
+                    && drag.hover.as_ref().map(|h| &h.path) == Some(&path)
+                {
+                    drag.hover = None;
                 }
             }
         }
@@ -519,10 +517,8 @@ impl BrowserState {
     fn prune_selection(&mut self) {
         let live: HashSet<PathBuf> = self.items.iter().map(|i| i.path.clone()).collect();
         self.selected.retain(|p| live.contains(p));
-        if let Some(anchor) = &self.selection_anchor {
-            if !live.contains(anchor) {
-                self.selection_anchor = None;
-            }
+        if let Some(anchor) = &self.selection_anchor && !live.contains(anchor) {
+            self.selection_anchor = None;
         }
     }
 }

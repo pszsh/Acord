@@ -26,12 +26,11 @@ pub enum MenuAction {
 }
 
 pub fn match_shortcut(modifiers: ModifiersState, key: &Key) -> Option<MenuAction> {
-    if modifiers.alt_key() && !modifiers.control_key() && !modifiers.super_key() {
-        if let Key::Character(s) = key {
-            if ascii_lower(s) == 'b' {
-                return Some(MenuAction::ToggleBrowser);
-            }
-        }
+    if modifiers.alt_key() && !modifiers.control_key() && !modifiers.super_key()
+        && let Key::Character(s) = key
+        && ascii_lower(s) == 'b'
+    {
+        return Some(MenuAction::ToggleBrowser);
     }
 
     if !modifiers.control_key() {

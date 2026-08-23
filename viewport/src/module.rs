@@ -102,17 +102,17 @@ fn finalize_unnamed(module: &mut Module, counter: &mut usize, infos: &[BlockInfo
         if info.kind_tag != "text" { continue; }
         for line in info.text_content.lines() {
             let trimmed = line.trim_start();
-            if let Some(rest) = trimmed.strip_prefix("fn ") {
-                if let Some(name) = extract_ident(rest) {
-                    module.name = name;
-                    return;
-                }
+            if let Some(rest) = trimmed.strip_prefix("fn ")
+                && let Some(name) = extract_ident(rest)
+            {
+                module.name = name;
+                return;
             }
-            if let Some(rest) = trimmed.strip_prefix("let ") {
-                if let Some(name) = extract_ident(rest) {
-                    module.name = name;
-                    return;
-                }
+            if let Some(rest) = trimmed.strip_prefix("let ")
+                && let Some(name) = extract_ident(rest)
+            {
+                module.name = name;
+                return;
             }
         }
     }

@@ -263,41 +263,41 @@ impl SyntaxHighlighter {
 
             let body_start_line = i + 1;
             let body_end_line = j; // exclusive
-            if body_end_line > body_start_line {
-                if let Some(canonical) = canonical_code_lang(lang_label) {
-                    let body_start_byte = self.line_offsets[body_start_line];
-                    let body_end_byte = if body_end_line < self.line_offsets.len() {
-                        self.line_offsets[body_end_line].saturating_sub(1)
-                    } else {
-                        source.len()
-                    };
-                    let body_end_byte = body_end_byte.min(source.len());
-                    if body_end_byte > body_start_byte {
-                        let body = &source[body_start_byte..body_end_byte];
-                        let spans = highlight_source(body, &canonical);
-                        for span in spans {
-                            let abs_start = body_start_byte + span.start;
-                            let abs_end = body_start_byte + span.end;
-                            for line_idx in body_start_line..body_end_line {
-                                let line_byte_start = self.line_offsets[line_idx];
-                                let line_byte_end = if line_idx + 1 < self.line_offsets.len() {
-                                    self.line_offsets[line_idx + 1].saturating_sub(1)
-                                } else {
-                                    source.len()
-                                };
-                                if abs_start >= line_byte_end { continue; }
-                                if abs_end <= line_byte_start { break; }
-                                let local_start = abs_start.saturating_sub(line_byte_start);
-                                let local_end = abs_end.min(line_byte_end) - line_byte_start;
-                                if local_end > local_start {
-                                    self.code_block_spans
-                                        .entry(line_idx)
-                                        .or_default()
-                                        .push((
-                                            local_start..local_end,
-                                            SyntaxHighlight { kind: span.kind },
-                                        ));
-                                }
+            if body_end_line > body_start_line
+                && let Some(canonical) = canonical_code_lang(lang_label)
+            {
+                let body_start_byte = self.line_offsets[body_start_line];
+                let body_end_byte = if body_end_line < self.line_offsets.len() {
+                    self.line_offsets[body_end_line].saturating_sub(1)
+                } else {
+                    source.len()
+                };
+                let body_end_byte = body_end_byte.min(source.len());
+                if body_end_byte > body_start_byte {
+                    let body = &source[body_start_byte..body_end_byte];
+                    let spans = highlight_source(body, &canonical);
+                    for span in spans {
+                        let abs_start = body_start_byte + span.start;
+                        let abs_end = body_start_byte + span.end;
+                        for line_idx in body_start_line..body_end_line {
+                            let line_byte_start = self.line_offsets[line_idx];
+                            let line_byte_end = if line_idx + 1 < self.line_offsets.len() {
+                                self.line_offsets[line_idx + 1].saturating_sub(1)
+                            } else {
+                                source.len()
+                            };
+                            if abs_start >= line_byte_end { continue; }
+                            if abs_end <= line_byte_start { break; }
+                            let local_start = abs_start.saturating_sub(line_byte_start);
+                            let local_end = abs_end.min(line_byte_end) - line_byte_start;
+                            if local_end > local_start {
+                                self.code_block_spans
+                                    .entry(line_idx)
+                                    .or_default()
+                                    .push((
+                                        local_start..local_end,
+                                        SyntaxHighlight { kind: span.kind },
+                                    ));
                             }
                         }
                     }
@@ -326,7 +326,8 @@ impl SyntaxHighlighter {
         }
         let t = line_text.trim();
         if t.len() >= 4 && t.starts_with("$$") && t.ends_with("$$") {
-            return vec![0..line_text.len()];
+            let whole_line = 0..line_text.len();
+            return Vec::from([whole_line]);
         }
         parse_inline(line_text, 0)
             .into_iter()
@@ -891,10 +892,10 @@ fn list_marker_info(trimmed: &str) -> Option<ListKind> {
 
     let mut i = 0;
     while i < bytes.len() && bytes[i].is_ascii_digit() { i += 1; }
-    if i > 0 && i < bytes.len() && matches!(bytes[i], b'.' | b')') {
-        if bytes.get(i + 1) == Some(&b' ') {
-            return Some(ListKind::Plain(i + 2));
-        }
+    if i > 0 && i < bytes.len() && matches!(bytes[i], b'.' | b')')
+        && bytes.get(i + 1) == Some(&b' ')
+    {
+        return Some(ListKind::Plain(i + 2));
     }
     None
 }
@@ -914,8 +915,8 @@ fn parse_inline(text: &str, base: usize) -> Vec<(Range<usize>, SyntaxHighlight)>
         // workaround: extend bold/italic spans to cover opening markers,
         // counteracting cosmic-text's partial reshape glyph-attr drop.
 
-        if i + 2 < len && bytes[i] == b'*' && bytes[i + 1] == b'*' && bytes[i + 2] == b'*' {
-            if let Some(end) = find_triple_star(bytes, i + 3) {
+        if i + 2 < len && bytes[i] == b'*' && bytes[i + 1] == b'*' && bytes[i + 2] == b'*'
+            && let Some(end) = find_triple_star(bytes, i + 3) {
                 spans.push((base + i..base + i + 3, SyntaxHighlight { kind: MD_FORMAT_MARKER }));
                 spans.push((base + end..base + end + 3, SyntaxHighlight { kind: MD_FORMAT_MARKER }));
                 if i + 3 < end {
@@ -924,10 +925,9 @@ fn parse_inline(text: &str, base: usize) -> Vec<(Range<usize>, SyntaxHighlight)>
                 i = end + 3;
                 continue;
             }
-        }
 
-        if i + 1 < len && bytes[i] == b'*' && bytes[i + 1] == b'*' {
-            if let Some(end) = find_closing(bytes, i + 2, b'*', b'*') {
+        if i + 1 < len && bytes[i] == b'*' && bytes[i + 1] == b'*'
+            && let Some(end) = find_closing(bytes, i + 2, b'*', b'*') {
                 spans.push((base + i..base + i + 2, SyntaxHighlight { kind: MD_FORMAT_MARKER }));
                 spans.push((base + end..base + end + 2, SyntaxHighlight { kind: MD_FORMAT_MARKER }));
                 if i + 2 < end {
@@ -946,20 +946,18 @@ fn parse_inline(text: &str, base: usize) -> Vec<(Range<usize>, SyntaxHighlight)>
                 i = end + 2;
                 continue;
             }
-        }
 
-        if bytes[i] == b'*' && (i + 1 >= len || bytes[i + 1] != b'*') {
-            if let Some(end) = find_single_closing(bytes, i + 1, b'*') {
-                if end > i + 1 && bytes[end - 1] != b'*' {
-                    spans.push((base + i..base + i + 1, SyntaxHighlight { kind: MD_FORMAT_MARKER }));
-                    spans.push((base + end..base + end + 1, SyntaxHighlight { kind: MD_FORMAT_MARKER }));
-                    if i + 1 < end {
-                        spans.push((base + i..base + end + 1, SyntaxHighlight { kind: MD_ITALIC }));
-                    }
-                    i = end + 1;
-                    continue;
-                }
+        if bytes[i] == b'*' && (i + 1 >= len || bytes[i + 1] != b'*')
+            && let Some(end) = find_single_closing(bytes, i + 1, b'*')
+            && end > i + 1 && bytes[end - 1] != b'*'
+        {
+            spans.push((base + i..base + i + 1, SyntaxHighlight { kind: MD_FORMAT_MARKER }));
+            spans.push((base + end..base + end + 1, SyntaxHighlight { kind: MD_FORMAT_MARKER }));
+            if i + 1 < end {
+                spans.push((base + i..base + end + 1, SyntaxHighlight { kind: MD_ITALIC }));
             }
+            i = end + 1;
+            continue;
         }
 
         if bytes[i] == b'`' {
@@ -975,8 +973,8 @@ fn parse_inline(text: &str, base: usize) -> Vec<(Range<usize>, SyntaxHighlight)>
             }
         }
 
-        if bytes[i] == b'[' {
-            if let Some((text_end, url_end)) = find_link(bytes, i) {
+        if bytes[i] == b'['
+            && let Some((text_end, url_end)) = find_link(bytes, i) {
                 spans.push((base + i..base + i + 1, SyntaxHighlight { kind: MD_FORMAT_MARKER }));
                 if i + 1 < text_end {
                     spans.push((base + i + 1..base + text_end, SyntaxHighlight { kind: MD_LINK_TEXT }));
@@ -989,7 +987,6 @@ fn parse_inline(text: &str, base: usize) -> Vec<(Range<usize>, SyntaxHighlight)>
                 i = url_end + 1;
                 continue;
             }
-        }
 
         i += 1;
     }
@@ -1127,10 +1124,10 @@ impl highlighter::Highlighter for SyntaxHighlighter {
         // pure-code mode bypasses cordial and markdown classifiers.
         let is_pure_code = !self.lang.is_empty();
 
-        if !is_pure_code && self.rules.assume_cordial && !self.in_fenced_code {
-            if !trimmed.starts_with("```") {
-                return highlight_cordial(line, &self.user_idents, &self.rules).into_iter();
-            }
+        if !is_pure_code && self.rules.assume_cordial && !self.in_fenced_code
+            && !trimmed.starts_with("```")
+        {
+            return highlight_cordial(line, &self.user_idents, &self.rules).into_iter();
         }
 
         if !is_pure_code
@@ -1195,7 +1192,7 @@ impl highlighter::Highlighter for SyntaxHighlighter {
 
 pub fn highlight_color(kind: u8) -> Color {
     let p = palette::current();
-    if kind >= USER_IDENT_BASE && kind < USER_IDENT_BASE + USER_IDENT_PALETTE_SIZE {
+    if (USER_IDENT_BASE..USER_IDENT_BASE + USER_IDENT_PALETTE_SIZE).contains(&kind) {
         return match kind - USER_IDENT_BASE {
             0 => p.red,
             1 => p.green,

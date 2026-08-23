@@ -17,6 +17,8 @@ use super::types::{
     SettingsView, ShellAction, UndoSnapshot,
 };
 
+pub type InterpSetup = std::rc::Rc<dyn Fn(&mut acord_core::interp::Interpreter)>;
+
 pub struct EditorState {
     pub registry: HashMap<crate::selection::BlockId, BoxedBlock>,
     pub layout: Vec<crate::selection::BlockId>,
@@ -131,7 +133,13 @@ pub struct EditorState {
     /// deferred-rebuild arm; set on edit, cleared on debounce fire.
     pub(super) heavy_pending: bool,
     /// setup applied to every interpreter the editor builds for eval.
-    pub(super) interp_setup: Option<std::rc::Rc<dyn Fn(&mut acord_core::interp::Interpreter)>>,
+    pub(super) interp_setup: Option<InterpSetup>,
+}
+
+impl Default for EditorState {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl EditorState {

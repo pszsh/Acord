@@ -271,11 +271,11 @@ fn rust_path(segments_after_crate: &[String]) -> String {
 pub fn crate_aliases(stmts: &[Stmt]) -> HashMap<String, Vec<String>> {
     let mut out = HashMap::new();
     for s in stmts {
-        if let Stmt::Use(segs, false, alias) = s {
-            if segs.first().map(|s| s.as_str()) == Some("crate") && segs.len() >= 2 {
-                let bound = alias.clone().unwrap_or_else(|| segs[segs.len() - 1].clone());
-                out.insert(bound, segs.clone());
-            }
+        if let Stmt::Use(segs, false, alias) = s
+            && segs.first().map(|s| s.as_str()) == Some("crate") && segs.len() >= 2
+        {
+            let bound = alias.clone().unwrap_or_else(|| segs[segs.len() - 1].clone());
+            out.insert(bound, segs.clone());
         }
     }
     out
@@ -356,10 +356,8 @@ fn rewrite_expr(e: &mut Expr, aliases: &Aliases) {
             if let Some(a) = args {
                 a.iter_mut().for_each(|x| rewrite_expr(x, aliases));
             }
-            if args.is_some() {
-                if let Some(expanded) = expand_head(segments, aliases) {
-                    *segments = expanded;
-                }
+            if args.is_some() && let Some(expanded) = expand_head(segments, aliases) {
+                *segments = expanded;
             }
         }
         Expr::MethodCall(recv, _, args) => {
@@ -443,7 +441,7 @@ impl MethodCollect<'_> {
             return;
         }
         let mut arg_kinds = vec![ArgKind::HandleRef];
-        arg_kinds.extend(std::iter::repeat(ArgKind::Scalar).take(nargs));
+        arg_kinds.extend(std::iter::repeat_n(ArgKind::Scalar, nargs));
         self.out.push(CrateCall {
             mangled,
             rust_path: format!("{}::{}", ty_segs.join("::"), member),
@@ -520,12 +518,11 @@ impl MethodCollect<'_> {
 pub fn crate_deps(stmts: &[Stmt]) -> Vec<String> {
     let mut out = Vec::new();
     for s in stmts {
-        if let Stmt::Use(segs, _, _) = s {
-            if segs.first().map(|s| s.as_str()) == Some("crate") && segs.len() >= 2 {
-                if !out.contains(&segs[1]) {
-                    out.push(segs[1].clone());
-                }
-            }
+        if let Stmt::Use(segs, _, _) = s
+            && segs.first().map(|s| s.as_str()) == Some("crate") && segs.len() >= 2
+            && !out.contains(&segs[1])
+        {
+            out.push(segs[1].clone());
         }
     }
     out

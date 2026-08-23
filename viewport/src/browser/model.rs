@@ -76,8 +76,8 @@ pub fn scan_directory(dir: &Path) -> Vec<BrowserItem> {
         }
     }
 
-    folders.sort_by(|a, b| b.modified.cmp(&a.modified));
-    files.sort_by(|a, b| b.modified.cmp(&a.modified));
+    folders.sort_by_key(|f| std::cmp::Reverse(f.modified));
+    files.sort_by_key(|f| std::cmp::Reverse(f.modified));
     folders.extend(files);
     folders
 }
@@ -323,11 +323,9 @@ pub fn reorder_to_top(items: &[PathBuf], parent: &Path) -> std::io::Result<()> {
     let mut max_mtime = SystemTime::UNIX_EPOCH;
     if let Ok(entries) = std::fs::read_dir(parent) {
         for entry in entries.flatten() {
-            if let Ok(meta) = entry.metadata() {
-                if let Ok(t) = meta.modified() {
-                    if t > max_mtime { max_mtime = t; }
-                }
-            }
+            if let Ok(meta) = entry.metadata()
+                && let Ok(t) = meta.modified()
+                    && t > max_mtime { max_mtime = t; }
         }
     }
     let base = max_mtime.max(SystemTime::now() - std::time::Duration::from_secs(1));

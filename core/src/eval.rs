@@ -132,11 +132,9 @@ pub fn evaluate_modules(sources: &[ModuleSource]) -> Vec<ModuleResult> {
 
     for (i, decls) in use_decls.iter().enumerate() {
         for decl in decls {
-            if let Some(&dep_idx) = name_to_idx.get(decl.root()) {
-                if dep_idx != i {
-                    dependents[dep_idx].push(i);
-                    in_degree[i] += 1;
-                }
+            if let Some(&dep_idx) = name_to_idx.get(decl.root()) && dep_idx != i {
+                dependents[dep_idx].push(i);
+                in_degree[i] += 1;
             }
         }
     }
@@ -180,10 +178,8 @@ pub fn evaluate_modules(sources: &[ModuleSource]) -> Vec<ModuleResult> {
 
         let mut interp = interp::Interpreter::new();
 
-        if !source.is_root {
-            if let Some(ref root_exp) = root_exports {
-                interp.import_all(root_exp);
-            }
+        if !source.is_root && let Some(ref root_exp) = root_exports {
+            interp.import_all(root_exp);
         }
 
         for decl in &use_decls[idx] {

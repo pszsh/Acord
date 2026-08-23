@@ -111,7 +111,7 @@ impl super::EditorState {
     /// returns the layer-0 natural size for a given free-layer node.
     pub fn natural_size_for_node(&self, node_id: &FreeNodeId) -> (f32, f32) {
         let viewport_w = if self.viewport_size.0 > 0.0 { self.viewport_size.0 } else { 800.0 };
-        let default_w = viewport_w.min(700.0).max(300.0);
+        let default_w = viewport_w.clamp(300.0, 700.0);
         match node_id {
             FreeNodeId::Block(block_id) => {
                 let module = self.module_block_ids(*block_id);
@@ -391,6 +391,7 @@ impl super::EditorState {
     }
 
     /// builds a single resize band aligned to one or two edges of a placement.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn build_resize_band(
         &self,
         node_id: FreeNodeId,

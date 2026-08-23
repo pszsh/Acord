@@ -56,14 +56,12 @@ fn validate_complex_part(v: &Value) -> Result<(), String> {
 pub(crate) fn make_complex(re: Value, im: Value) -> Result<Value, String> {
     validate_complex_part(&re)?;
     validate_complex_part(&im)?;
-    if let (Value::Array(rs), Value::Array(is)) = (&re, &im) {
-        if rs.len() != is.len() {
-            return Err(format!(
-                "complex needs equal-length real and imaginary arrays (got {} and {})",
-                rs.len(),
-                is.len()
-            ));
-        }
+    if let (Value::Array(rs), Value::Array(is)) = (&re, &im) && rs.len() != is.len() {
+        return Err(format!(
+            "complex needs equal-length real and imaginary arrays (got {} and {})",
+            rs.len(),
+            is.len()
+        ));
     }
     Ok(Value::Big(Num::Complex(Box::new(re), Box::new(im))))
 }
@@ -437,13 +435,12 @@ fn num_pow(base: Num, exp: Num) -> Result<Num, String> {
         return Ok(cbig_to_num(&num_to_cbig(&base).powf(&num_to_cbig(&exp))));
     }
     let base_real = num_to_dbig(&base);
-    if let Num::Ratio(r) = &exp {
-        if let Ok(q) = usize::try_from(r.denominator().clone()) {
-            if (2..=MAX_EXACT_ROOT).contains(&q) {
-                let root = base_real.nth_root(q);
-                return Ok(Num::Real(root.powi(r.numerator().clone())));
-            }
-        }
+    if let Num::Ratio(r) = &exp
+        && let Ok(q) = usize::try_from(r.denominator().clone())
+        && (2..=MAX_EXACT_ROOT).contains(&q)
+    {
+        let root = base_real.nth_root(q);
+        return Ok(Num::Real(root.powi(r.numerator().clone())));
     }
     Ok(Num::Real(base_real.powf(&num_to_dbig(&exp))))
 }

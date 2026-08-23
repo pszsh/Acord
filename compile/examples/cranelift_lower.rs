@@ -158,12 +158,10 @@ impl<'a> Lower<'a> {
     }
 
     fn lower_cond(&mut self, e: &Expr) -> Value {
-        if let Expr::BinOp(op, a, b) = e {
-            if let Some(cc) = float_cc(op) {
-                let la = self.lower_expr(a);
-                let lb = self.lower_expr(b);
-                return self.fb.ins().fcmp(cc, la, lb);
-            }
+        if let Expr::BinOp(op, a, b) = e && let Some(cc) = float_cc(op) {
+            let la = self.lower_expr(a);
+            let lb = self.lower_expr(b);
+            return self.fb.ins().fcmp(cc, la, lb);
         }
         let v = self.lower_expr(e);
         let zero = self.fb.ins().f64const(Ieee64::with_float(0.0));

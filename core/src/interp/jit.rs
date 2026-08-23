@@ -89,7 +89,7 @@ fn stmt_is_pure(s: &Stmt, me: &str, is_user_fn: &dyn Fn(&str) -> bool) -> bool {
         Stmt::IfElse(c, t, e) => {
             expr_is_pure(c, me, is_user_fn)
                 && t.iter().all(|s| stmt_is_pure(s, me, is_user_fn))
-                && e.as_ref().map_or(true, |b| b.iter().all(|s| stmt_is_pure(s, me, is_user_fn)))
+                && e.as_ref().is_none_or(|b| b.iter().all(|s| stmt_is_pure(s, me, is_user_fn)))
         }
         Stmt::ForLoop(_, it, b) => {
             expr_is_pure(it, me, is_user_fn) && b.iter().all(|s| stmt_is_pure(s, me, is_user_fn))

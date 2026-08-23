@@ -55,14 +55,14 @@ fn call_sort_by(interp: &mut Interpreter, args: &[Expr], depth: u32) -> Result<V
     Ok(Value::Array(out))
 }
 
-pub(crate) fn sort_values(items: &mut Vec<Value>) -> Result<(), String> {
+pub(crate) fn sort_values(items: &mut [Value]) -> Result<(), String> {
     let all_numeric = items.iter().all(|v| match v {
         Value::Number(_) | Value::Big(_) => true,
         Value::Array(a) if a.len() == 2 => matches!(&a[0], Value::Number(_) | Value::Big(_)),
         _ => false,
     });
     if !all_numeric {
-        items.sort_by(|a, b| a.display().cmp(&b.display()));
+        items.sort_by_key(|a| a.display());
         return Ok(());
     }
     if items.iter().any(|v| matches!(v, Value::Big(_))) {

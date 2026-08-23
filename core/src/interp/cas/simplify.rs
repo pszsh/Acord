@@ -20,12 +20,12 @@ fn simplify_sum(parts: Vec<Term>) -> Term {
             Term::Sum(inner) => {
                 for q in inner {
                     match q.as_rational().cloned() {
-                        Some(v) => c = c + v,
+                        Some(v) => c += v,
                         None => flat.push(q),
                     }
                 }
             }
-            Term::Const(n) => c = c + n.0,
+            Term::Const(n) => c += n.0,
             other => flat.push(other),
         }
     }
@@ -50,12 +50,12 @@ fn simplify_product(parts: Vec<Term>) -> Term {
             Term::Product(inner) => {
                 for q in inner {
                     match q.as_rational().cloned() {
-                        Some(v) => c = c * v,
+                        Some(v) => c *= v,
                         None => flat.push(q),
                     }
                 }
             }
-            Term::Const(n) => c = c * n.0,
+            Term::Const(n) => c *= n.0,
             other => flat.push(other),
         }
     }
@@ -63,14 +63,12 @@ fn simplify_product(parts: Vec<Term>) -> Term {
         return Term::con(0.0);
     }
     flat = combine_like_factors(flat);
-    if c != RBig::ONE && flat.len() == 1 {
-        if let Term::Sum(parts) = &flat[0] {
-            let distributed: Vec<Term> = parts
-                .iter()
-                .map(|p| simplify(Term::Product(vec![Term::con_rat(c.clone()), p.clone()])))
-                .collect();
-            return simplify(Term::Sum(distributed));
-        }
+    if c != RBig::ONE && flat.len() == 1 && let Term::Sum(parts) = &flat[0] {
+        let distributed: Vec<Term> = parts
+            .iter()
+            .map(|p| simplify(Term::Product(vec![Term::con_rat(c.clone()), p.clone()])))
+            .collect();
+        return simplify(Term::Sum(distributed));
     }
     if c != RBig::ONE {
         flat.push(Term::con_rat(c));
@@ -127,14 +125,14 @@ fn simplify_power(base: Term, exp: Term) -> Term {
     if base.is_const(1.0) {
         return Term::con(1.0);
     }
-    if let (Some(b), Some(e)) = (base.as_rational(), exp.as_const()) {
-        if e == e.trunc() && e.abs() < 64.0 && (e >= 0.0 || *b != RBig::ZERO) {
-            let mut val = b.pow(e.abs() as isize);
-            if e < 0.0 {
-                val = RBig::ONE / val;
-            }
-            return Term::con_rat(val);
+    if let (Some(b), Some(e)) = (base.as_rational(), exp.as_const())
+        && e == e.trunc() && e.abs() < 64.0 && (e >= 0.0 || *b != RBig::ZERO)
+    {
+        let mut val = b.pow(e.abs() as isize);
+        if e < 0.0 {
+            val = RBig::ONE / val;
         }
+        return Term::con_rat(val);
     }
     Term::Power(Box::new(base), Box::new(exp))
 }

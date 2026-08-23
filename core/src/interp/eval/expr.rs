@@ -52,15 +52,11 @@ impl Interpreter {
                 if let Some(v) = builtin_constant(name) {
                     return Ok(v);
                 }
-                if self.current_table.is_some() {
-                    if let Some((col, row)) = parse_cell_address(name) {
-                        return self.read_cell(None, None, col, row);
-                    }
+                if self.current_table.is_some() && let Some((col, row)) = parse_cell_address(name) {
+                    return self.read_cell(None, None, col, row);
                 }
-                if self.si_enabled {
-                    if let Some(v) = crate::interp::spice::si_unit(name) {
-                        return Ok(v);
-                    }
+                if self.si_enabled && let Some(v) = crate::interp::spice::si_unit(name) {
+                    return Ok(v);
                 }
                 let hooks_snapshot = self.hooks.hooks.clone();
                 for hook in &hooks_snapshot {

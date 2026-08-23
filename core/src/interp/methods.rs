@@ -91,7 +91,7 @@ impl Interpreter {
             .map(|i| format!("__method_arg_{}_{}", depth, i))
             .collect();
         let saved_recv = self.vars.insert(placeholder.clone(), recv);
-        let saved_args: Vec<Option<Value>> = arg_placeholders.iter().zip(arg_vals.into_iter())
+        let saved_args: Vec<Option<Value>> = arg_placeholders.iter().zip(arg_vals)
             .map(|(p, v)| self.vars.insert(p.clone(), v))
             .collect();
         let mut call_args: Vec<Expr> = Vec::with_capacity(arg_placeholders.len() + 1);
@@ -104,7 +104,7 @@ impl Interpreter {
             Some(v) => { self.vars.insert(placeholder.clone(), v); }
             None => { self.vars.remove(&placeholder); }
         }
-        for (p, saved) in arg_placeholders.iter().zip(saved_args.into_iter()) {
+        for (p, saved) in arg_placeholders.iter().zip(saved_args) {
             match saved {
                 Some(v) => { self.vars.insert(p.clone(), v); }
                 None => { self.vars.remove(p); }

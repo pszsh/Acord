@@ -115,17 +115,15 @@ fn classify_spans(lines: &[&str]) -> Vec<BlockSpan> {
     let mut in_fence = false;
 
     let flush_text = |text_start: &mut Option<usize>, i: usize, spans: &mut Vec<BlockSpan>| {
-        if let Some(s) = text_start.take() {
-            if s < i {
-                spans.push(BlockSpan {
-                    kind: SpanKind::Text,
-                    start: s,
-                    end: i,
-                    heading_level: 0,
-                    heading_text: String::new(),
-                    table_rows: Vec::new(),
-                });
-            }
+        if let Some(s) = text_start.take() && s < i {
+            spans.push(BlockSpan {
+                kind: SpanKind::Text,
+                start: s,
+                end: i,
+                heading_level: 0,
+                heading_text: String::new(),
+                table_rows: Vec::new(),
+            });
         }
     };
 
@@ -245,10 +243,10 @@ pub fn parse_blocks(text: &str, lang: &str) -> Vec<BoxedBlock> {
 /// reparses blocks incrementally, reusing existing instances at matching slots.
 /// preserves in-memory table sizing across a rebuild from markdown.
 fn carry_table_layout(old: &BoxedBlock, new: &mut BoxedBlock) {
-    if let Some(old_tb) = old.as_any().downcast_ref::<TableBlock>() {
-        if let Some(new_tb) = new.as_any_mut().downcast_mut::<TableBlock>() {
-            new_tb.adopt_layout_from(old_tb);
-        }
+    if let Some(old_tb) = old.as_any().downcast_ref::<TableBlock>()
+        && let Some(new_tb) = new.as_any_mut().downcast_mut::<TableBlock>()
+    {
+        new_tb.adopt_layout_from(old_tb);
     }
 }
 
@@ -276,11 +274,11 @@ pub fn reparse_incremental(old_blocks: &mut Vec<BoxedBlock>, text: &str, lang: &
             block.set_start_line(span.start);
             let block_text = lines[span.start..span.end].join("\n");
             if matches!(span.kind, SpanKind::Text) {
-                if let Some(tb) = block.as_any_mut().downcast_mut::<TextBlock>() {
-                    if tb.content.text() != block_text {
-                        tb.content =
-                            crate::text_widget::Content::with_text(&block_text);
-                    }
+                if let Some(tb) = block.as_any_mut().downcast_mut::<TextBlock>()
+                    && tb.content.text() != block_text
+                {
+                    tb.content =
+                        crate::text_widget::Content::with_text(&block_text);
                 }
             } else if block.to_md() != block_text {
                 let mut rebuilt = build_block(span, &lines, lang);
@@ -306,11 +304,11 @@ pub fn reparse_incremental(old_blocks: &mut Vec<BoxedBlock>, text: &str, lang: &
             b.set_start_line(span.start);
             let block_text = lines[span.start..span.end].join("\n");
             if matches!(span.kind, SpanKind::Text) {
-                if let Some(tb) = b.as_any_mut().downcast_mut::<TextBlock>() {
-                    if tb.content.text() != block_text {
-                        tb.content =
-                            crate::text_widget::Content::with_text(&block_text);
-                    }
+                if let Some(tb) = b.as_any_mut().downcast_mut::<TextBlock>()
+                    && tb.content.text() != block_text
+                {
+                    tb.content =
+                        crate::text_widget::Content::with_text(&block_text);
                 }
                 new_blocks.push(b);
             } else if b.to_md() != block_text {

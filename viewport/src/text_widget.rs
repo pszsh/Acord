@@ -376,10 +376,11 @@ fn build_color_spans<'a>(
         spans.push(span);
     };
 
+    let whole_text = 0..text.len();
     let visible_segments: Vec<std::ops::Range<usize>> = if marker_ranges.is_empty() {
-        vec![0..text.len()]
+        Vec::from([whole_text])
     } else {
-        let mut segs = vec![0..text.len()];
+        let mut segs = Vec::from([whole_text]);
         for marker in marker_ranges {
             let mut next = Vec::with_capacity(segs.len() + 1);
             for seg in segs.into_iter() {
@@ -502,7 +503,7 @@ pub struct TextEditor<
     padding: Padding,
     wrapping: Wrapping,
     class: Theme::Class<'a>,
-    key_binding: Option<Box<dyn Fn(KeyPress) -> Option<Binding<Message>> + 'a>>,
+    key_binding: Option<KeyBinder<'a, Message>>,
     on_edit: Option<Box<dyn Fn(Action) -> Message + 'a>>,
     highlighter_settings: Highlighter::Settings,
     highlighter_format: fn(
@@ -524,6 +525,8 @@ pub struct TextEditor<
     wrap_cutouts: Vec<iced_wgpu::core::Rectangle>,
     diagnostics: Vec<DiagUnderline>,
 }
+
+type KeyBinder<'a, Message> = Box<dyn Fn(KeyPress) -> Option<Binding<Message>> + 'a>;
 
 impl<'a, Message, Theme>
     TextEditor<'a, highlighter::PlainText, Message, Theme>
@@ -814,6 +817,7 @@ where
         (digits.max(2) as f32 * char_width + 16.0).ceil()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_gutter_line(
         &self,
         renderer: &mut iced_wgpu::Renderer,
@@ -912,7 +916,7 @@ where
         let line_num = self.gutter_offset + line_i;
         let label = match (self.line_indicator, self.cursor_line) {
             (LineIndicator::Vim, Some(cl)) if line_i != cl => {
-                let d = if line_i > cl { line_i - cl } else { cl - line_i };
+                let d = line_i.abs_diff(cl);
                 format!("{d}")
             }
             _ => format!("{}", line_num + 1),
@@ -1574,16 +1578,17 @@ where
                         if state.scrollbar_hover.replace(over) != over {
                             shell.request_redraw();
                         }
-                        if state.scrollbar_drag.get().is_some() {
-                            if let (Some(p), Some(grab)) = (cursor.position(), state.scrollbar_drag.get()) {
-                                scroll_to(p.y, grab, shell);
-                                shell.capture_event();
-                                return;
-                            }
+                        if state.scrollbar_drag.get().is_some()
+                            && let (Some(p), Some(grab)) = (cursor.position(), state.scrollbar_drag.get())
+                        {
+                            scroll_to(p.y, grab, shell);
+                            shell.capture_event();
+                            return;
                         }
                     }
                     Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
-                        if state.scrollbar_drag.take().is_some() {
+                        let was_dragging = state.scrollbar_drag.take().is_some();
+                        if was_dragging {
                             shell.capture_event();
                             return;
                         }
@@ -1985,7 +1990,7 @@ where
                     }
 
                     if self.show_gutter {
-                        self.draw_gutter_line(renderer, line_i, bounds, y, line_h, gw, &p, font_size_px);
+                        self.draw_gutter_line(renderer, line_i, bounds, y, line_h, gw, p, font_size_px);
                     }
 
                     let line_len = line_text.len();

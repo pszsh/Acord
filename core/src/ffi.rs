@@ -7,7 +7,7 @@ use crate::eval;
 use crate::highlight;
 use crate::persist;
 
-fn cstr_to_str<'a>(ptr: *const c_char) -> Option<&'a str> {
+unsafe fn cstr_to_str<'a>(ptr: *const c_char) -> Option<&'a str> {
     if ptr.is_null() { return None; }
     unsafe { CStr::from_ptr(ptr).to_str().ok() }
 }
@@ -22,18 +22,18 @@ pub extern "C" fn acord_doc_new() -> *mut AcordDoc {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn acord_doc_free(doc: *mut AcordDoc) {
+pub unsafe extern "C" fn acord_doc_free(doc: *mut AcordDoc) {
     if doc.is_null() { return; }
     unsafe { drop(Box::from_raw(doc)); }
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn acord_doc_set_text(doc: *mut AcordDoc, text: *const c_char) {
+pub unsafe extern "C" fn acord_doc_set_text(doc: *mut AcordDoc, text: *const c_char) {
     let doc = match unsafe { doc.as_mut() } {
         Some(d) => d,
         None => return,
     };
-    let text = match cstr_to_str(text) {
+    let text = match unsafe { cstr_to_str(text) } {
         Some(s) => s,
         None => return,
     };
@@ -41,7 +41,7 @@ pub extern "C" fn acord_doc_set_text(doc: *mut AcordDoc, text: *const c_char) {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn acord_doc_get_text(doc: *const AcordDoc) -> *mut c_char {
+pub unsafe extern "C" fn acord_doc_get_text(doc: *const AcordDoc) -> *mut c_char {
     let doc = match unsafe { doc.as_ref() } {
         Some(d) => d,
         None => return std::ptr::null_mut(),
@@ -50,7 +50,7 @@ pub extern "C" fn acord_doc_get_text(doc: *const AcordDoc) -> *mut c_char {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn acord_doc_evaluate(doc: *mut AcordDoc) -> *mut c_char {
+pub unsafe extern "C" fn acord_doc_evaluate(doc: *mut AcordDoc) -> *mut c_char {
     let doc = match unsafe { doc.as_mut() } {
         Some(d) => d,
         None => return str_to_cstr("[]"),
@@ -61,8 +61,8 @@ pub extern "C" fn acord_doc_evaluate(doc: *mut AcordDoc) -> *mut c_char {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn acord_eval_line(text: *const c_char) -> *mut c_char {
-    let text = match cstr_to_str(text) {
+pub unsafe extern "C" fn acord_eval_line(text: *const c_char) -> *mut c_char {
+    let text = match unsafe { cstr_to_str(text) } {
         Some(s) => s,
         None => return str_to_cstr(""),
     };
@@ -73,12 +73,12 @@ pub extern "C" fn acord_eval_line(text: *const c_char) -> *mut c_char {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn acord_doc_save(doc: *const AcordDoc, path: *const c_char) -> bool {
+pub unsafe extern "C" fn acord_doc_save(doc: *const AcordDoc, path: *const c_char) -> bool {
     let doc = match unsafe { doc.as_ref() } {
         Some(d) => d,
         None => return false,
     };
-    let path = match cstr_to_str(path) {
+    let path = match unsafe { cstr_to_str(path) } {
         Some(s) => s,
         None => return false,
     };
@@ -86,8 +86,8 @@ pub extern "C" fn acord_doc_save(doc: *const AcordDoc, path: *const c_char) -> b
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn acord_doc_load(path: *const c_char) -> *mut AcordDoc {
-    let path = match cstr_to_str(path) {
+pub unsafe extern "C" fn acord_doc_load(path: *const c_char) -> *mut AcordDoc {
+    let path = match unsafe { cstr_to_str(path) } {
         Some(s) => s,
         None => return std::ptr::null_mut(),
     };
@@ -102,7 +102,7 @@ pub extern "C" fn acord_doc_load(path: *const c_char) -> *mut AcordDoc {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn acord_cache_save(doc: *const AcordDoc) -> *mut c_char {
+pub unsafe extern "C" fn acord_cache_save(doc: *const AcordDoc) -> *mut c_char {
     let doc = match unsafe { doc.as_ref() } {
         Some(d) => d,
         None => return std::ptr::null_mut(),
@@ -115,8 +115,8 @@ pub extern "C" fn acord_cache_save(doc: *const AcordDoc) -> *mut c_char {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn acord_cache_load(uuid: *const c_char) -> *mut AcordDoc {
-    let uuid = match cstr_to_str(uuid) {
+pub unsafe extern "C" fn acord_cache_load(uuid: *const c_char) -> *mut AcordDoc {
+    let uuid = match unsafe { cstr_to_str(uuid) } {
         Some(s) => s,
         None => return std::ptr::null_mut(),
     };
@@ -138,12 +138,12 @@ pub extern "C" fn acord_list_notes() -> *mut c_char {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn acord_highlight(source: *const c_char, lang: *const c_char) -> *mut c_char {
-    let source = match cstr_to_str(source) {
+pub unsafe extern "C" fn acord_highlight(source: *const c_char, lang: *const c_char) -> *mut c_char {
+    let source = match unsafe { cstr_to_str(source) } {
         Some(s) => s,
         None => return str_to_cstr("[]"),
     };
-    let lang = match cstr_to_str(lang) {
+    let lang = match unsafe { cstr_to_str(lang) } {
         Some(s) => s,
         None => return str_to_cstr("[]"),
     };
@@ -153,7 +153,7 @@ pub extern "C" fn acord_highlight(source: *const c_char, lang: *const c_char) ->
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn acord_free_string(s: *mut c_char) {
+pub unsafe extern "C" fn acord_free_string(s: *mut c_char) {
     if s.is_null() { return; }
     unsafe { drop(CString::from_raw(s)); }
 }

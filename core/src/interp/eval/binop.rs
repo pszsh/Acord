@@ -72,10 +72,8 @@ impl Interpreter {
             && crate::interp::value_tower::is_numeric(&r);
         if tower_op {
             let out = crate::interp::value_tower::eval_binop_tower(*op, &l, &r)?;
-            if let (Some(u), Value::Big(_)) = (&unit_after, &out) {
-                if !u.is_empty() {
-                    return Err(format!("cannot attach unit '{}' to a {} result", u, type_name(&out)));
-                }
+            if let (Some(u), Value::Big(_)) = (&unit_after, &out) && !u.is_empty() {
+                return Err(format!("cannot attach unit '{}' to a {} result", u, type_name(&out)));
             }
             return Ok(out);
         }
@@ -143,10 +141,10 @@ impl Interpreter {
                 Value::Str(s) => Some(s.clone()),
                 _ => None,
             });
-            if let (Some(tag), Some(method)) = (tag, op.overload_method()) {
-                if let Some(fndef) = self.methods.get(&(tag, method.to_string())).cloned() {
-                    return Some(self.call_fndef(&fndef, &[left.clone(), right.clone()], depth));
-                }
+            if let (Some(tag), Some(method)) = (tag, op.overload_method())
+                && let Some(fndef) = self.methods.get(&(tag, method.to_string())).cloned()
+            {
+                return Some(self.call_fndef(&fndef, &[left.clone(), right.clone()], depth));
             }
         }
         if matches!(left, Value::Extern(_)) || matches!(right, Value::Extern(_)) {
@@ -169,10 +167,10 @@ impl Interpreter {
                 Value::Str(s) => Some(s.clone()),
                 _ => None,
             });
-            if let (Some(tag), Some(method)) = (tag, op.overload_method()) {
-                if let Some(fndef) = self.methods.get(&(tag, method.to_string())).cloned() {
-                    return Some(self.call_fndef(&fndef, &[operand.clone()], depth));
-                }
+            if let (Some(tag), Some(method)) = (tag, op.overload_method())
+                && let Some(fndef) = self.methods.get(&(tag, method.to_string())).cloned()
+            {
+                return Some(self.call_fndef(&fndef, std::slice::from_ref(operand), depth));
             }
         }
         if matches!(operand, Value::Extern(_)) {

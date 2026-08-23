@@ -192,15 +192,15 @@ impl EditorState {
 
         let mut block_elements: Vec<Element<'_, Message, Theme, iced_wgpu::Renderer>> = Vec::new();
 
-        if !single_text_block && !self.layout.is_empty() {
-            if !self.block_at(0).map(|b| b.as_any().is::<TextBlock>()).unwrap_or(true) {
-                block_elements.push(
-                    iced_widget::container(iced_widget::text(""))
-                        .height(Length::Fixed(title_bar_h))
-                        .width(Length::Fill)
-                        .into()
-                );
-            }
+        if !single_text_block && !self.layout.is_empty()
+            && !self.block_at(0).map(|b| b.as_any().is::<TextBlock>()).unwrap_or(true)
+        {
+            block_elements.push(
+                iced_widget::container(iced_widget::text(""))
+                    .height(Length::Fixed(title_bar_h))
+                    .width(Length::Fill)
+                    .into()
+            );
         }
 
         let lang_for_block = self.lang_str();
@@ -1409,8 +1409,7 @@ impl EditorState {
             .style(find_input_style);
 
         let match_label = if let Some(ref err) = self.find.regex_error {
-            let short = if err.len() > 20 { format!("{}...", &err[..20]) } else { err.clone() };
-            short
+            if err.len() > 20 { format!("{}...", &err[..20]) } else { err.clone() }
         } else if self.find.matches.is_empty() {
             if self.find.query.is_empty() {
                 String::new()
@@ -1573,20 +1572,20 @@ fn macos_key_binding(key_press: KeyPress) -> Option<Binding<Message>> {
     }
 
     // auto-pair resolves from the composed key, not the unshifted base key
-    if !modifiers.logo() && !modifiers.alt() && !modifiers.control() {
-        if let keyboard::Key::Character(c) = modified_key.as_ref() {
-            let pair = match c {
-                "[" => auto_pair::enabled(auto_pair::BRACKET).then_some(("[", "]")),
-                "{" => auto_pair::enabled(auto_pair::BRACE).then_some(("{", "}")),
-                "(" => auto_pair::enabled(auto_pair::PAREN).then_some(("(", ")")),
-                "'" => auto_pair::enabled(auto_pair::SINGLE).then_some(("'", "'")),
-                "\"" => auto_pair::enabled(auto_pair::DOUBLE).then_some(("\"", "\"")),
-                "`" => auto_pair::enabled(auto_pair::BACKTICK).then_some(("`", "`")),
-                _ => None,
-            };
-            if let Some((open, close)) = pair {
-                return Some(Binding::Custom(Message::AutoPair(open, close)));
-            }
+    if !modifiers.logo() && !modifiers.alt() && !modifiers.control()
+        && let keyboard::Key::Character(c) = modified_key.as_ref()
+    {
+        let pair = match c {
+            "[" => auto_pair::enabled(auto_pair::BRACKET).then_some(("[", "]")),
+            "{" => auto_pair::enabled(auto_pair::BRACE).then_some(("{", "}")),
+            "(" => auto_pair::enabled(auto_pair::PAREN).then_some(("(", ")")),
+            "'" => auto_pair::enabled(auto_pair::SINGLE).then_some(("'", "'")),
+            "\"" => auto_pair::enabled(auto_pair::DOUBLE).then_some(("\"", "\"")),
+            "`" => auto_pair::enabled(auto_pair::BACKTICK).then_some(("`", "`")),
+            _ => None,
+        };
+        if let Some((open, close)) = pair {
+            return Some(Binding::Custom(Message::AutoPair(open, close)));
         }
     }
 

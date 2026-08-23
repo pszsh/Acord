@@ -7,6 +7,12 @@ pub struct AcordDoc {
     lines: Vec<ClassifiedLine>,
 }
 
+impl Default for AcordDoc {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl AcordDoc {
     pub fn new() -> Self {
         AcordDoc {

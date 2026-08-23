@@ -36,8 +36,7 @@ pub fn classify_line(index: usize, raw: &str) -> ClassifiedLine {
 }
 
 fn is_cordial(line: &str) -> bool {
-    if line.starts_with("let ") {
-        let rest = &line[4..];
+    if let Some(rest) = line.strip_prefix("let ") {
         if let Some(colon_pos) = rest.find(':') {
             let before_colon = rest[..colon_pos].trim();
             if is_ident(before_colon) {
@@ -68,23 +67,20 @@ fn is_cordial(line: &str) -> bool {
     if line.starts_with("else ") || line == "else" || line.starts_with("else{") { return true; }
     if line.starts_with("for ") { return true; }
     if line.starts_with("return ") || line == "return" { return true; }
-    if line.starts_with("use ") {
-        let rest = line[4..].trim();
-        if is_ident(rest.split("::").next().unwrap_or("")) {
-            return true;
-        }
+    if let Some(rest) = line.strip_prefix("use ")
+        && is_ident(rest.trim().split("::").next().unwrap_or(""))
+    {
+        return true;
     }
     if line == "}" || line.starts_with("} ") { return true; }
 
-    if let Some(eq_pos) = line.find('=') {
-        if eq_pos > 0 {
-            let before = &line[..eq_pos];
-            let after_eq = line.as_bytes().get(eq_pos + 1);
-            if after_eq != Some(&b'=') && !before.ends_with('!') && !before.ends_with('<') && !before.ends_with('>') {
-                let candidate = before.trim();
-                if is_assignment_target(candidate) {
-                    return true;
-                }
+    if let Some(eq_pos) = line.find('=') && eq_pos > 0 {
+        let before = &line[..eq_pos];
+        let after_eq = line.as_bytes().get(eq_pos + 1);
+        if after_eq != Some(&b'=') && !before.ends_with('!') && !before.ends_with('<') && !before.ends_with('>') {
+            let candidate = before.trim();
+            if is_assignment_target(candidate) {
+                return true;
             }
         }
     }
@@ -103,12 +99,11 @@ fn is_assignment_target(s: &str) -> bool {
         }
     }
     // @-prefixed cell-ref targets; validity checked downstream by the parser.
-    if let Some(rest) = s.strip_prefix('@') {
-        if let Some(first) = rest.chars().next() {
-            if first.is_alphabetic() || first == '_' {
-                return true;
-            }
-        }
+    if let Some(rest) = s.strip_prefix('@')
+        && let Some(first) = rest.chars().next()
+        && (first.is_alphabetic() || first == '_')
+    {
+        return true;
     }
     false
 }

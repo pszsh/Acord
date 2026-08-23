@@ -29,6 +29,9 @@ struct CandInfo {
     body: Vec<Stmt>,
 }
 
+type SpecKey = (String, Vec<Kind>);
+type CompiledSlot = (*const u8, Kind);
+
 pub struct Decomposer {
     module: RefCell<JITModule>,
     _lib: Option<std::sync::Arc<libloading::Library>>,
@@ -40,8 +43,8 @@ pub struct Decomposer {
     rt: HashMap<&'static str, FuncId>,
     crate_ids: HashMap<String, FuncId>,
     name_counter: RefCell<u32>,
-    slots: RefCell<HashMap<(String, Vec<Kind>), (*const u8, Kind)>>,
-    failed: RefCell<HashSet<(String, Vec<Kind>)>>,
+    slots: RefCell<HashMap<SpecKey, CompiledSlot>>,
+    failed: RefCell<HashSet<SpecKey>>,
     layouts: RefCell<LayoutRegistry>,
     integral: Integrality,
     compiled: HashMap<String, u64>,
@@ -493,7 +496,7 @@ impl LoadedShim {
         for m in mangled {
             let sym: libloading::Symbol<unsafe extern "C" fn()> =
                 unsafe { lib.get(m.as_bytes()) }.map_err(|e| format!("{m}: {e}"))?;
-            let ptr: *const u8 = unsafe { std::mem::transmute(*sym) };
+            let ptr: *const u8 = *sym as *const u8;
             symbols.push((m.clone(), ptr));
         }
         Ok(LoadedShim { lib: std::sync::Arc::new(lib), symbols, path: path.to_path_buf() })
@@ -1171,7 +1174,7 @@ mod tests {
         let lib = unsafe { libloading::Library::new(&lib_path) }.expect("load");
         let sym: libloading::Symbol<unsafe extern "C" fn(f64) -> f64> =
             unsafe { lib.get(b"acord__libm__sin").unwrap() };
-        let ptr: *const u8 = unsafe { std::mem::transmute(*sym) };
+        let ptr: *const u8 = *sym as *const u8;
 
         let mut flags = settings::builder();
         flags.set("use_colocated_libcalls", "false").unwrap();
@@ -1268,7 +1271,7 @@ mod tests {
         for cc in &calls {
             let sym: libloading::Symbol<unsafe extern "C" fn()> =
                 unsafe { lib.get(cc.mangled.as_bytes()).unwrap() };
-            let ptr: *const u8 = unsafe { std::mem::transmute(*sym) };
+            let ptr: *const u8 = *sym as *const u8;
             symbols.push((cc.mangled.clone(), ptr));
         }
 
@@ -1331,7 +1334,7 @@ mod tests {
         for cc in &calls {
             let sym: libloading::Symbol<unsafe extern "C" fn()> =
                 unsafe { lib.get(cc.mangled.as_bytes()).unwrap() };
-            let ptr: *const u8 = unsafe { std::mem::transmute(*sym) };
+            let ptr: *const u8 = *sym as *const u8;
             symbols.push((cc.mangled.clone(), ptr));
         }
 
@@ -1394,7 +1397,7 @@ mod tests {
         for cc in &calls {
             let sym: libloading::Symbol<unsafe extern "C" fn()> =
                 unsafe { lib.get(cc.mangled.as_bytes()).unwrap() };
-            let ptr: *const u8 = unsafe { std::mem::transmute(*sym) };
+            let ptr: *const u8 = *sym as *const u8;
             symbols.push((cc.mangled.clone(), ptr));
         }
 
@@ -1453,7 +1456,7 @@ mod tests {
         for cc in &calls {
             let sym: libloading::Symbol<unsafe extern "C" fn()> =
                 unsafe { lib.get(cc.mangled.as_bytes()).unwrap() };
-            let ptr: *const u8 = unsafe { std::mem::transmute(*sym) };
+            let ptr: *const u8 = *sym as *const u8;
             symbols.push((cc.mangled.clone(), ptr));
         }
 
@@ -1518,7 +1521,7 @@ mod tests {
         for cc in &calls {
             let sym: libloading::Symbol<unsafe extern "C" fn()> =
                 unsafe { lib.get(cc.mangled.as_bytes()).unwrap() };
-            let ptr: *const u8 = unsafe { std::mem::transmute(*sym) };
+            let ptr: *const u8 = *sym as *const u8;
             symbols.push((cc.mangled.clone(), ptr));
         }
 
@@ -1577,7 +1580,7 @@ mod tests {
         for cc in &calls {
             let sym: libloading::Symbol<unsafe extern "C" fn()> =
                 unsafe { lib.get(cc.mangled.as_bytes()).unwrap() };
-            let ptr: *const u8 = unsafe { std::mem::transmute(*sym) };
+            let ptr: *const u8 = *sym as *const u8;
             symbols.push((cc.mangled.clone(), ptr));
         }
 
@@ -2205,7 +2208,7 @@ mod tests {
         for cc in &calls {
             let sym: libloading::Symbol<unsafe extern "C" fn()> =
                 unsafe { lib.get(cc.mangled.as_bytes()).unwrap() };
-            let ptr: *const u8 = unsafe { std::mem::transmute(*sym) };
+            let ptr: *const u8 = *sym as *const u8;
             symbols.push((cc.mangled.clone(), ptr));
         }
 

@@ -257,15 +257,15 @@ impl Interpreter {
                         self.methods.insert((tname.clone(), name.clone()), fndef);
                     }
                 }
-                if let Some(trait_name) = trait_name {
-                    if let Some(required) = self.traits.get(trait_name) {
-                        for req in required {
-                            if !self.methods.contains_key(&(tname.clone(), req.clone())) {
-                                return Err(format!(
-                                    "impl {} for {}: missing required method '{}'",
-                                    trait_name, tname, req
-                                ));
-                            }
+                if let Some(trait_name) = trait_name
+                    && let Some(required) = self.traits.get(trait_name)
+                {
+                    for req in required {
+                        if !self.methods.contains_key(&(tname.clone(), req.clone())) {
+                            return Err(format!(
+                                "impl {} for {}: missing required method '{}'",
+                                trait_name, tname, req
+                            ));
                         }
                     }
                 }
@@ -333,22 +333,17 @@ impl Interpreter {
     fn assign_index_slot(&mut self, inner: &Expr, idx: usize, value: Value, depth: u32) -> Result<(), String> {
         let mut indices: Vec<usize> = vec![idx];
         let mut cur = inner;
-        loop {
-            match cur {
-                Expr::Index(parent, parent_idx) => {
-                    let v = self.eval_expr(parent_idx, depth)?;
-                    let i = match v {
-                        Value::Number(n) => n as usize,
-                        other => return Err(format!(
-                            "index must be a number, got {}",
-                            type_name(&other)
-                        )),
-                    };
-                    indices.push(i);
-                    cur = parent;
-                }
-                _ => break,
-            }
+        while let Expr::Index(parent, parent_idx) = cur {
+            let v = self.eval_expr(parent_idx, depth)?;
+            let i = match v {
+                Value::Number(n) => n as usize,
+                other => return Err(format!(
+                    "index must be a number, got {}",
+                    type_name(&other)
+                )),
+            };
+            indices.push(i);
+            cur = parent;
         }
         let root_name = match cur {
             Expr::Ident(name) => name.clone(),

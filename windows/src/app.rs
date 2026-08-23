@@ -72,12 +72,12 @@ impl App {
             _ => "kicad",
         };
         let c_theme = CString::new(theme).unwrap();
-        viewport_set_theme(self.handle, c_theme.as_ptr());
+        unsafe { viewport_set_theme(self.handle, c_theme.as_ptr()) };
 
         let ind = CString::new(self.config.line_indicator()).unwrap();
-        viewport_set_line_indicator(self.handle, ind.as_ptr());
-        viewport_set_gutter_rainbow(self.handle, self.config.gutter_rainbow());
-        viewport_set_auto_pair_flags(self.handle, self.config.auto_pair_flags());
+        unsafe { viewport_set_line_indicator(self.handle, ind.as_ptr()) };
+        unsafe { viewport_set_gutter_rainbow(self.handle, self.config.gutter_rainbow()) };
+        unsafe { viewport_set_auto_pair_flags(self.handle, self.config.auto_pair_flags()) };
 
         let view = acord_viewport::editor::SettingsView {
             theme_mode: self.config.theme_mode().to_string(),
@@ -92,17 +92,17 @@ impl App {
         if self.handle.is_null() { return; }
         match action {
             MenuAction::Quit => event_loop.exit(),
-            MenuAction::Bold => { viewport_send_command(self.handle, 1); }
-            MenuAction::Italic => { viewport_send_command(self.handle, 2); }
-            MenuAction::InsertTable => { viewport_send_command(self.handle, 3); }
-            MenuAction::Evaluate => { viewport_send_command(self.handle, 5); }
-            MenuAction::ZoomIn => { viewport_send_command(self.handle, 7); }
-            MenuAction::ZoomOut => { viewport_send_command(self.handle, 8); }
-            MenuAction::ZoomReset => { viewport_send_command(self.handle, 9); }
-            MenuAction::LiveMode => { viewport_send_command(self.handle, 11); }
-            MenuAction::EditorMode => { viewport_send_command(self.handle, 12); }
-            MenuAction::ViewMode => { viewport_send_command(self.handle, 13); }
-            MenuAction::Find => { viewport_send_command(self.handle, 14); }
+            MenuAction::Bold => { unsafe { viewport_send_command(self.handle, 1) }; }
+            MenuAction::Italic => { unsafe { viewport_send_command(self.handle, 2) }; }
+            MenuAction::InsertTable => { unsafe { viewport_send_command(self.handle, 3) }; }
+            MenuAction::Evaluate => { unsafe { viewport_send_command(self.handle, 5) }; }
+            MenuAction::ZoomIn => { unsafe { viewport_send_command(self.handle, 7) }; }
+            MenuAction::ZoomOut => { unsafe { viewport_send_command(self.handle, 8) }; }
+            MenuAction::ZoomReset => { unsafe { viewport_send_command(self.handle, 9) }; }
+            MenuAction::LiveMode => { unsafe { viewport_send_command(self.handle, 11) }; }
+            MenuAction::EditorMode => { unsafe { viewport_send_command(self.handle, 12) }; }
+            MenuAction::ViewMode => { unsafe { viewport_send_command(self.handle, 13) }; }
+            MenuAction::Find => { unsafe { viewport_send_command(self.handle, 14) }; }
             MenuAction::Open => self.open_file(),
             MenuAction::Save => self.save_file(),
             MenuAction::SaveAs => self.save_file_as(),
@@ -219,10 +219,8 @@ impl App {
         let dialog = rfd::FileDialog::new()
             .add_filter("Markdown", &["md", "markdown"])
             .add_filter("All Files", &["*"]);
-        if let Some(path) = dialog.pick_file() {
-            if let Ok(bytes) = std::fs::read(&path) {
-                self.load_file_bytes(&path, bytes);
-            }
+        if let Some(path) = dialog.pick_file() && let Ok(bytes) = std::fs::read(&path) {
+            self.load_file_bytes(&path, bytes);
         }
     }
 
@@ -234,13 +232,13 @@ impl App {
         };
         let text = String::from_utf8_lossy(&text_bytes).into_owned();
         let c = CString::new(text).unwrap_or_default();
-        viewport_set_text(self.handle, c.as_ptr());
+        unsafe { viewport_set_text(self.handle, c.as_ptr()) };
         if let Some(zip) = archive {
-            viewport_apply_sidecar_bytes(self.handle, zip.as_ptr(), zip.len());
+            unsafe { viewport_apply_sidecar_bytes(self.handle, zip.as_ptr(), zip.len()) };
         }
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("md");
         let c_ext = CString::new(ext).unwrap();
-        viewport_set_lang(self.handle, c_ext.as_ptr());
+        unsafe { viewport_set_lang(self.handle, c_ext.as_ptr()) };
         if let Some(w) = &self.window {
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("Acord");
             w.set_title(&format!("{name} - Acord"));
@@ -300,12 +298,12 @@ impl App {
 
     fn take_archive_bytes(&self) -> Option<Vec<u8>> {
         let mut len: usize = 0;
-        let ptr = viewport_take_sidecar_bytes(self.handle, &mut len as *mut usize);
+        let ptr = unsafe { viewport_take_sidecar_bytes(self.handle, &mut len as *mut usize) };
         if ptr.is_null() || len == 0 {
             return None;
         }
         let bytes = unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec();
-        viewport_free_bytes(ptr, len);
+        unsafe { viewport_free_bytes(ptr, len) };
         Some(bytes)
     }
 
@@ -336,12 +334,12 @@ impl App {
     }
 
     fn write_to(&mut self, path: &std::path::Path) {
-        let text_ptr = viewport_get_text(self.handle);
+        let text_ptr = unsafe { viewport_get_text(self.handle) };
         if text_ptr.is_null() { return; }
         let text = unsafe { std::ffi::CStr::from_ptr(text_ptr) }
             .to_string_lossy()
             .into_owned();
-        viewport_free_string(text_ptr);
+        unsafe { viewport_free_string(text_ptr) };
 
         let archive = self.take_archive_bytes();
         let in_library = self.is_acord_note(path);
@@ -363,10 +361,10 @@ impl App {
         let title = self.derive_default_filename();
         let mut len: usize = 0;
         let title_c = CString::new(title.clone()).unwrap_or_default();
-        let ptr = viewport_render_pdf(self.handle, title_c.as_ptr(), &mut len as *mut usize);
+        let ptr = unsafe { viewport_render_pdf(self.handle, title_c.as_ptr(), &mut len as *mut usize) };
         if ptr.is_null() || len == 0 { return; }
         let bytes = unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec();
-        viewport_free_bytes(ptr, len);
+        unsafe { viewport_free_bytes(ptr, len) };
 
         let dialog = rfd::FileDialog::new()
             .add_filter("PDF", &["pdf"])
@@ -377,14 +375,14 @@ impl App {
     }
 
     fn derive_default_filename(&self) -> String {
-        let text_ptr = viewport_get_text(self.handle);
+        let text_ptr = unsafe { viewport_get_text(self.handle) };
         let text = if text_ptr.is_null() {
             String::new()
         } else {
             let s = unsafe { std::ffi::CStr::from_ptr(text_ptr) }
                 .to_string_lossy()
                 .into_owned();
-            viewport_free_string(text_ptr);
+            unsafe { viewport_free_string(text_ptr) };
             s
         };
         let title = text.lines().next().unwrap_or("").trim_start();
@@ -402,9 +400,9 @@ impl App {
     }
 
     fn new_note(&mut self) {
-        viewport_send_command(self.handle, 12);
+        unsafe { viewport_send_command(self.handle, 12) };
         let stub = CString::new("# ").unwrap();
-        viewport_set_text(self.handle, stub.as_ptr());
+        unsafe { viewport_set_text(self.handle, stub.as_ptr()) };
         if let Some(w) = &self.window {
             w.set_title("Acord");
         }
@@ -415,12 +413,12 @@ impl App {
     /// hash-gated autosave, skipping the disk write when the buffer hash matches.
     fn try_autosave(&mut self) {
         if self.handle.is_null() { return; }
-        let text_ptr = viewport_get_text(self.handle);
+        let text_ptr = unsafe { viewport_get_text(self.handle) };
         if text_ptr.is_null() { return; }
         let text = unsafe { std::ffi::CStr::from_ptr(text_ptr) }
             .to_string_lossy()
             .into_owned();
-        viewport_free_string(text_ptr);
+        unsafe { viewport_free_string(text_ptr) };
 
         let hash = text_hash(&text);
         if Some(hash) == self.last_autosaved_hash { return; }
@@ -507,19 +505,19 @@ impl App {
                 use iced_wgpu::core::Event as IcedEvent;
                 let pressed = event.state == ElementState::Pressed;
 
-                if pressed {
-                    if let Some(action) = match_shortcut(self.modifiers, &event.logical_key) {
-                        let msg = match action {
-                            MenuAction::ZoomIn => Some(browser::BrowserMessage::ScaleUp),
-                            MenuAction::ZoomOut => Some(browser::BrowserMessage::ScaleDown),
-                            MenuAction::ZoomReset => Some(browser::BrowserMessage::ScaleReset),
-                            _ => None,
-                        };
-                        if let Some(msg) = msg {
-                            handle.state.update(msg);
-                            handle.needs_redraw = true;
-                            return;
-                        }
+                if pressed
+                    && let Some(action) = match_shortcut(self.modifiers, &event.logical_key)
+                {
+                    let msg = match action {
+                        MenuAction::ZoomIn => Some(browser::BrowserMessage::ScaleUp),
+                        MenuAction::ZoomOut => Some(browser::BrowserMessage::ScaleDown),
+                        MenuAction::ZoomReset => Some(browser::BrowserMessage::ScaleReset),
+                        _ => None,
+                    };
+                    if let Some(msg) = msg {
+                        handle.state.update(msg);
+                        handle.needs_redraw = true;
+                        return;
                     }
                 }
 
@@ -597,11 +595,11 @@ impl ApplicationHandler for App {
             _ => std::ptr::null_mut(),
         };
 
-        self.handle = viewport_create(hwnd, w, h, self.scale);
+        self.handle = unsafe { viewport_create(hwnd, w, h, self.scale) };
         self.sync_settings();
-        viewport_send_command(self.handle, 12);
+        unsafe { viewport_send_command(self.handle, 12) };
         let stub = CString::new("# ").unwrap();
-        viewport_set_text(self.handle, stub.as_ptr());
+        unsafe { viewport_set_text(self.handle, stub.as_ptr()) };
         self.window = Some(window);
     }
 
@@ -617,7 +615,7 @@ impl ApplicationHandler for App {
         match event {
             WindowEvent::CloseRequested => {
                 if !self.handle.is_null() {
-                    viewport_destroy(self.handle);
+                    unsafe { viewport_destroy(self.handle) };
                     self.handle = std::ptr::null_mut();
                 }
                 event_loop.exit();
@@ -626,7 +624,7 @@ impl ApplicationHandler for App {
             WindowEvent::Resized(size) => {
                 let w = size.width as f32 / self.scale;
                 let h = size.height as f32 / self.scale;
-                viewport_resize(self.handle, w, h, self.scale);
+                unsafe { viewport_resize(self.handle, w, h, self.scale) };
             }
 
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
@@ -635,30 +633,30 @@ impl ApplicationHandler for App {
                     let size = win.inner_size();
                     let w = size.width as f32 / self.scale;
                     let h = size.height as f32 / self.scale;
-                    viewport_resize(self.handle, w, h, self.scale);
+                    unsafe { viewport_resize(self.handle, w, h, self.scale) };
                 }
             }
 
             WindowEvent::RedrawRequested => {
-                viewport_render(self.handle);
+                unsafe { viewport_render(self.handle) };
             }
 
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor_pos = position;
                 let x = position.x as f32 / self.scale;
                 let y = position.y as f32 / self.scale;
-                acord_viewport::viewport_mouse_event(
-                    self.handle, x, y, 255, false,
-                );
+                unsafe {
+                    acord_viewport::viewport_mouse_event(self.handle, x, y, 255, false);
+                }
             }
 
             WindowEvent::MouseInput { state, button, .. } => {
                 let x = self.cursor_pos.x as f32 / self.scale;
                 let y = self.cursor_pos.y as f32 / self.scale;
                 let pressed = state == ElementState::Pressed;
-                acord_viewport::viewport_mouse_event(
-                    self.handle, x, y, Self::winit_button(button), pressed,
-                );
+                unsafe {
+                    acord_viewport::viewport_mouse_event(self.handle, x, y, Self::winit_button(button), pressed);
+                }
             }
 
             WindowEvent::MouseWheel { delta, .. } => {
@@ -668,17 +666,17 @@ impl ApplicationHandler for App {
                     MouseScrollDelta::LineDelta(dx, dy) => (dx * 20.0, dy * 20.0),
                     MouseScrollDelta::PixelDelta(d) => (d.x as f32, d.y as f32),
                 };
-                acord_viewport::viewport_scroll_event(self.handle, x, y, dx, -dy);
+                unsafe { acord_viewport::viewport_scroll_event(self.handle, x, y, dx, -dy) };
             }
 
             WindowEvent::KeyboardInput { event, .. } => {
                 let pressed = event.state == ElementState::Pressed;
 
-                if pressed {
-                    if let Some(action) = match_shortcut(self.modifiers, &event.logical_key) {
-                        self.dispatch_menu(action, event_loop);
-                        return;
-                    }
+                if pressed
+                    && let Some(action) = match_shortcut(self.modifiers, &event.logical_key)
+                {
+                    self.dispatch_menu(action, event_loop);
+                    return;
                 }
 
                 let text_str = event.text.as_ref().map(|s| s.to_string());
@@ -691,9 +689,9 @@ impl ApplicationHandler for App {
                 let keycode = winit_key_to_code(&event.logical_key);
                 let mod_flags = encode_modifiers(self.modifiers);
 
-                acord_viewport::viewport_key_event(
-                    self.handle, keycode, mod_flags, pressed, text_ptr,
-                );
+                unsafe {
+                    acord_viewport::viewport_key_event(self.handle, keycode, mod_flags, pressed, text_ptr);
+                }
             }
 
             WindowEvent::ModifiersChanged(mods) => {
@@ -721,10 +719,8 @@ impl ApplicationHandler for App {
         }
         self.drain_shell_actions(_event_loop);
         self.drain_browser_open();
-        if let Some(w) = &self.window {
-            if !self.handle.is_null() {
-                w.request_redraw();
-            }
+        if let Some(w) = &self.window && !self.handle.is_null() {
+            w.request_redraw();
         }
         if let Some(w) = &self.browser_window {
             w.request_redraw();

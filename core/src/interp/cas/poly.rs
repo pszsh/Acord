@@ -194,14 +194,12 @@ fn expand(t: Term) -> Term {
         }
         Term::Power(base, exp) => {
             let b = expand(*base);
-            if let Some(n) = exp.as_const() {
-                if n == n.trunc() && (2.0..=8.0).contains(&n) {
-                    let mut acc = b.clone();
-                    for _ in 1..(n as usize) {
-                        acc = expand(product(vec![acc, b.clone()]));
-                    }
-                    return acc;
+            if let Some(n) = exp.as_const() && n == n.trunc() && (2.0..=8.0).contains(&n) {
+                let mut acc = b.clone();
+                for _ in 1..(n as usize) {
+                    acc = expand(product(vec![acc, b.clone()]));
                 }
+                return acc;
             }
             Term::Power(Box::new(b), exp)
         }
@@ -237,15 +235,13 @@ fn monomial(m: &Term, var: &str, tab: &OpaqueTable) -> Result<(usize, Term), Cas
             power += 1;
             continue;
         }
-        if let Term::Power(base, exp) = &f {
-            if matches!(&**base, Term::Var(s) if s == var) {
-                match exp.as_const() {
-                    Some(k) if k == k.trunc() && k >= 0.0 => {
-                        power += k as usize;
-                        continue;
-                    }
-                    _ => return Err(CasError::NoClosedForm(var.to_string())),
+        if let Term::Power(base, exp) = &f && matches!(&**base, Term::Var(s) if s == var) {
+            match exp.as_const() {
+                Some(k) if k == k.trunc() && k >= 0.0 => {
+                    power += k as usize;
+                    continue;
                 }
+                _ => return Err(CasError::NoClosedForm(var.to_string())),
             }
         }
         if count_var(&f, var) > 0 || var_in_opaque(&f, var, tab) {

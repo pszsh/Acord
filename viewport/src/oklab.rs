@@ -1,4 +1,5 @@
-//! Perceptually uniform color operations via OKLab.
+
+#![allow(clippy::excessive_precision)]
 
 use crate::palette;
 use iced_wgpu::core::Color;

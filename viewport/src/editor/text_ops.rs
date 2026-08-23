@@ -79,8 +79,8 @@ impl super::EditorState {
             }
             let outer = count_trailing_char(before, '*').min(count_leading_char(after, '*'));
             let should_unwrap = match mlen {
-                2 => outer >= 2 && outer % 2 == 0, // bold
-                1 => outer >= 1 && outer % 2 == 1, // italic
+                2 => outer >= 2 && outer.is_multiple_of(2), // bold
+                1 => outer >= 1 && !outer.is_multiple_of(2),
                 _ => outer >= mlen,
             };
             if should_unwrap {
@@ -219,7 +219,7 @@ impl super::EditorState {
         let pos = byte_offset_for_cursor(&text, &cursor.position);
         let mut left = pos;
         while left > 0 {
-            let c = text[..left].chars().rev().next().unwrap();
+            let c = text[..left].chars().next_back().unwrap();
             if c == '\n' || c.is_whitespace() { left -= c.len_utf8(); } else { break; }
         }
         let mut right = pos;
@@ -284,14 +284,12 @@ pub(super) fn byte_offset_for_cursor(text: &str, pos: &text_widget::Position) ->
 /// converts a byte offset to a line/column position
 pub(super) fn line_col_for_byte(text: &str, byte: usize) -> (usize, usize) {
     let mut acc = 0usize;
-    let mut line_idx = 0usize;
-    for line in text.split_inclusive('\n') {
+    for (line_idx, line) in text.split_inclusive('\n').enumerate() {
         if byte < acc + line.len() {
             let local = &line[..byte - acc];
             return (line_idx, local.chars().count());
         }
         acc += line.len();
-        line_idx += 1;
     }
     let last_line = text.lines().count().saturating_sub(1);
     (last_line, text.lines().last().map(|l| l.chars().count()).unwrap_or(0))
@@ -305,8 +303,8 @@ pub(super) fn innermost_unclosed_delim(text: &str) -> Option<char> {
             '(' => stack.push(')'),
             '[' => stack.push(']'),
             '{' => stack.push('}'),
-            ')' | ']' | '}' => {
-                if stack.last() == Some(&c) { stack.pop(); }
+            ')' | ']' | '}' if stack.last() == Some(&c) => {
+                stack.pop();
             }
             _ => {}
         }
@@ -318,8 +316,8 @@ pub(super) fn innermost_unclosed_delim(text: &str) -> Option<char> {
 pub(super) fn next_closing_delim_after(text: &str, pos: usize) -> Option<usize> {
     let mut depth: i32 = 0;
     let bytes = text.as_bytes();
-    for i in pos..bytes.len() {
-        match bytes[i] {
+    for (i, byte) in bytes.iter().enumerate().skip(pos) {
+        match byte {
             b'(' | b'[' | b'{' => depth += 1,
             b')' | b']' | b'}' => {
                 if depth == 0 { return Some(i); }

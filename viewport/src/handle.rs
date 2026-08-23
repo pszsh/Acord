@@ -30,10 +30,10 @@ impl clipboard::Clipboard for AcordClipboard {
     fn read(&self, _kind: clipboard::Kind) -> Option<String> {
         let mut board = self.board.borrow_mut();
         // encode pasteboard bitmap to PNG and yield a markdown image reference
-        if let Ok(img) = board.get_image() {
-            if let Some(path) = crate::editor::write_clipboard_image_to_cache(&img) {
-                return Some(format!("\n![]({})\n", path));
-            }
+        if let Ok(img) = board.get_image()
+            && let Some(path) = crate::editor::write_clipboard_image_to_cache(&img)
+        {
+            return Some(format!("\n![]({})\n", path));
         }
         // normalize \r\n to \n
         board.get_text()
@@ -583,11 +583,9 @@ pub fn render(handle: &mut ViewportHandle) {
             }) if !modifiers.logo() && !modifiers.alt() && !modifiers.control()
                 && handle.state.has_selected_cell_not_editing() =>
             {
-                if let Some(first) = c.chars().next() {
-                    if !first.is_control() {
-                        messages.push(Message::EnterCellEditWithChar(first));
-                        consumed.push(ev_idx);
-                    }
+                if let Some(first) = c.chars().next() && !first.is_control() {
+                    messages.push(Message::EnterCellEditWithChar(first));
+                    consumed.push(ev_idx);
                 }
             }
             Event::Keyboard(keyboard::Event::ModifiersChanged(mods)) => {
@@ -689,10 +687,10 @@ pub fn render(handle: &mut ViewportHandle) {
     }
 
     #[cfg(all(not(target_os = "ios"), feature = "native-shell"))]
-    if let Some(text) = handle.state.pending_clipboard.take() {
-        if let Ok(mut board) = arboard::Clipboard::new() {
-            let _ = board.set_text(text);
-        }
+    if let Some(text) = handle.state.pending_clipboard.take()
+        && let Ok(mut board) = arboard::Clipboard::new()
+    {
+        let _ = board.set_text(text);
     }
     #[cfg(any(target_os = "ios", not(feature = "native-shell")))]
     let _ = handle.state.pending_clipboard.take();
@@ -710,7 +708,7 @@ pub fn render(handle: &mut ViewportHandle) {
         use std::sync::atomic::{AtomicU64, Ordering};
         static FRAME: AtomicU64 = AtomicU64::new(0);
         let n = FRAME.fetch_add(1, Ordering::Relaxed);
-        if n == 0 || n == 60 || n % 600 == 0 {
+        if n == 0 || n == 60 || n.is_multiple_of(600) {
             let p = palette::current();
             let _ = (n, &p, &theme, &style);
             crate::ios_dlog!(

@@ -142,6 +142,7 @@ fn exact_literal(digits: &str, exp: i32) -> Option<TokenKind> {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finalize_number(
     tokens: &mut Vec<Token>,
     mut value: f64,
@@ -187,22 +188,20 @@ fn finalize_number(
             return;
         }
     }
-    if exact && !spice {
-        if let Some(kind) = exact_literal(&digits, exponent.unwrap_or(0)) {
-            tokens.push(Token::new(kind, Span::new(byte_offsets[num_start], byte_offsets[*i])));
-            push_implicit_star(tokens, chars, *i, byte_offsets);
-            return;
-        }
+    if exact && !spice && let Some(kind) = exact_literal(&digits, exponent.unwrap_or(0)) {
+        tokens.push(Token::new(kind, Span::new(byte_offsets[num_start], byte_offsets[*i])));
+        push_implicit_star(tokens, chars, *i, byte_offsets);
+        return;
     }
-    if !spice && !exp_follows && !digits.contains('.') && value.abs() >= 2f64.powi(53) {
-        if let Ok(int_value) = IBig::from_str(&digits) {
-            tokens.push(Token::new(
-                TokenKind::BigInt(int_value),
-                Span::new(byte_offsets[num_start], byte_offsets[*i]),
-            ));
-            push_implicit_star(tokens, chars, *i, byte_offsets);
-            return;
-        }
+    if !spice && !exp_follows && !digits.contains('.') && value.abs() >= 2f64.powi(53)
+        && let Ok(int_value) = IBig::from_str(&digits)
+    {
+        tokens.push(Token::new(
+            TokenKind::BigInt(int_value),
+            Span::new(byte_offsets[num_start], byte_offsets[*i]),
+        ));
+        push_implicit_star(tokens, chars, *i, byte_offsets);
+        return;
     }
     tokens.push(Token::new(
         TokenKind::Number(value),

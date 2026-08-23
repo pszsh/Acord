@@ -66,12 +66,12 @@ pub struct Decomposed {
 fn external_crates(stmts: &[Stmt]) -> Vec<String> {
     let mut out = Vec::new();
     for s in stmts {
-        if let Stmt::Use(segs, _, _) = s {
-            if segs.first().map(|s| s.as_str()) == Some("crate") && segs.len() >= 2 {
-                let name = segs[1].clone();
-                if !out.contains(&name) {
-                    out.push(name);
-                }
+        if let Stmt::Use(segs, _, _) = s
+            && segs.first().map(|s| s.as_str()) == Some("crate") && segs.len() >= 2
+        {
+            let name = segs[1].clone();
+            if !out.contains(&name) {
+                out.push(name);
             }
         }
     }

@@ -8,7 +8,6 @@ pub struct Config {
 }
 
 #[allow(dead_code)]
-
 impl Config {
     pub fn load() -> Self {
         let dir = config_dir();

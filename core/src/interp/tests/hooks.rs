@@ -42,9 +42,8 @@ impl InterpreterHook for TokenSwapHook {
     fn name(&self) -> &str { "token_swap" }
     fn rewrite_tokens(&self, toks: &mut Vec<Token>) {
         for t in toks.iter_mut() {
-            if let TokenKind::Ident(s) = &mut t.kind {
-                if s == "alpha" { *s = "pi".to_string(); }
-            }
+            if let TokenKind::Ident(s) = &mut t.kind
+                && s == "alpha" { *s = "pi".to_string(); }
         }
     }
 }

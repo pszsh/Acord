@@ -159,10 +159,8 @@ pub fn self_call_count(body: &[Stmt], name: &str) -> usize {
 pub fn self_call_count_for_test(src: &str, name: &str) -> usize {
     let stmts = acord_core::interp::parse_program(src).expect("parse");
     for s in &stmts {
-        if let Stmt::FnDef { name: n, body, .. } = s {
-            if n == name {
-                return self_call_count(body, name);
-            }
+        if let Stmt::FnDef { name: n, body, .. } = s && n == name {
+            return self_call_count(body, name);
         }
     }
     0
@@ -195,10 +193,10 @@ pub fn lower_function(
     match lower_body(module, ctx, plan, &mut fctx, lits) {
         Ok(()) => {
             module.define_function(id, &mut fctx).map_err(|e| e.to_string())?;
-            if let (Some(sink), Some(code)) = (ctx.disasm, fctx.compiled_code()) {
-                if let Some(text) = &code.vcode {
-                    sink.borrow_mut().push((plan.name.to_string(), text.clone()));
-                }
+            if let (Some(sink), Some(code)) = (ctx.disasm, fctx.compiled_code())
+                && let Some(text) = &code.vcode
+            {
+                sink.borrow_mut().push((plan.name.to_string(), text.clone()));
             }
             module.clear_context(&mut fctx);
             Ok(())
@@ -407,10 +405,7 @@ impl Lower<'_, '_> {
         };
         self.fb.def_var(self.retval, init);
 
-        let memo_key = match self.memo {
-            Some(slot) => Some(self.emit_memo_probe(slot, args[0])),
-            None => None,
-        };
+        let memo_key = self.memo.map(|slot| self.emit_memo_probe(slot, args[0]));
 
         if let Some((last, prefix)) = body.split_last() {
             self.lower_seq(prefix)?;
@@ -668,7 +663,7 @@ impl Lower<'_, '_> {
     fn fold_pow(&mut self, base: Value, exp: &Expr) -> Option<Value> {
         let Expr::Num(e) = exp else { return None };
         match *e {
-            e if e == 0.0 => Some(self.f64c(1.0)),
+            0.0 => Some(self.f64c(1.0)),
             1.0 => Some(base),
             2.0 => Some(self.fb.ins().fmul(base, base)),
             -1.0 => {
@@ -756,17 +751,15 @@ impl Lower<'_, '_> {
         if let Some(v) = self.divides_evenly(e)? {
             return Ok(v);
         }
-        if let Expr::BinOp(op, a, b) = e {
-            if float_cc(op).is_some() {
-                let (la, ka) = self.lower_expr(a)?;
-                let (lb, kb) = self.lower_expr(b)?;
-                if ka == Kind::Str || kb == Kind::Str {
-                    let (v, _) = self.compare(*op, la, ka, lb, kb)?;
-                    let zero = self.f64c(0.0);
-                    return Ok(self.fb.ins().fcmp(FloatCC::NotEqual, v, zero));
-                }
-                return Ok(self.fb.ins().fcmp(float_cc(op).unwrap(), la, lb));
+        if let Expr::BinOp(op, a, b) = e && float_cc(op).is_some() {
+            let (la, ka) = self.lower_expr(a)?;
+            let (lb, kb) = self.lower_expr(b)?;
+            if ka == Kind::Str || kb == Kind::Str {
+                let (v, _) = self.compare(*op, la, ka, lb, kb)?;
+                let zero = self.f64c(0.0);
+                return Ok(self.fb.ins().fcmp(FloatCC::NotEqual, v, zero));
             }
+            return Ok(self.fb.ins().fcmp(float_cc(op).unwrap(), la, lb));
         }
         let v = self.lower_num_or_bool(e)?;
         let zero = self.f64c(0.0);
@@ -778,7 +771,7 @@ impl Lower<'_, '_> {
         self.fb.ins().fcmp(FloatCC::NotEqual, v, zero)
     }
 
-    fn from_cond(&mut self, c: Value) -> Value {
+    fn cond_to_bool(&mut self, c: Value) -> Value {
         let one = self.f64c(1.0);
         let zero = self.f64c(0.0);
         self.fb.ins().select(c, one, zero)
@@ -827,7 +820,7 @@ impl Lower<'_, '_> {
                 let v = self.lower_num_or_bool(a)?;
                 let zero = self.f64c(0.0);
                 let is_zero = self.fb.ins().fcmp(FloatCC::Equal, v, zero);
-                Ok((self.from_cond(is_zero), Kind::Bool))
+                Ok((self.cond_to_bool(is_zero), Kind::Bool))
             }
             Expr::BinOp(op, a, b) => self.lower_binop(*op, a, b),
             Expr::Array(xs) => self.lower_array_lit(xs),
@@ -892,7 +885,7 @@ impl Lower<'_, '_> {
         self.fb.inst_results(call)[0]
     }
 
-    fn to_str(&mut self, v: Value, k: Kind) -> Result<Value, String> {
+    fn coerce_str(&mut self, v: Value, k: Kind) -> Result<Value, String> {
         Ok(match k {
             Kind::Str => v,
             Kind::Num => self.call_rt("acord_str_num", &[v]),
@@ -916,14 +909,14 @@ impl Lower<'_, '_> {
                 Op::And => self.fb.ins().band(ta, tb),
                 _ => self.fb.ins().bor(ta, tb),
             };
-            return Ok((self.from_cond(combined), Kind::Bool));
+            return Ok((self.cond_to_bool(combined), Kind::Bool));
         }
         let (la, ka) = self.lower_expr(a)?;
         let (lb, kb) = self.lower_expr(b)?;
 
         if matches!(op, Op::Add) && (ka == Kind::Str || kb == Kind::Str) {
-            let sa = self.to_str(la, ka)?;
-            let sb = self.to_str(lb, kb)?;
+            let sa = self.coerce_str(la, ka)?;
+            let sb = self.coerce_str(lb, kb)?;
             return Ok((self.call_rt("acord_str_concat", &[sa, sb]), Kind::Str));
         }
         if matches!(op, Op::Eq | Op::Neq) {
@@ -945,7 +938,7 @@ impl Lower<'_, '_> {
             },
             _ if float_cc(&op).is_some() => {
                 let c = self.fb.ins().fcmp(float_cc(&op).unwrap(), la, lb);
-                (self.from_cond(c), Kind::Bool)
+                (self.cond_to_bool(c), Kind::Bool)
             }
             other => return Err(format!("unsupported binop {other:?}")),
         })
@@ -958,7 +951,7 @@ impl Lower<'_, '_> {
                 if matches!(op, Op::Neq) {
                     let zero = self.f64c(0.0);
                     let is_zero = self.fb.ins().fcmp(FloatCC::Equal, eqv, zero);
-                    Ok((self.from_cond(is_zero), Kind::Bool))
+                    Ok((self.cond_to_bool(is_zero), Kind::Bool))
                 } else {
                     Ok((eqv, Kind::Bool))
                 }
@@ -966,18 +959,16 @@ impl Lower<'_, '_> {
             (_, Kind::Num, Kind::Num) | (Op::Eq | Op::Neq, Kind::Bool, Kind::Bool) => {
                 let cc = float_cc(&op).ok_or_else(|| format!("bad compare {op:?}"))?;
                 let c = self.fb.ins().fcmp(cc, la, lb);
-                Ok((self.from_cond(c), Kind::Bool))
+                Ok((self.cond_to_bool(c), Kind::Bool))
             }
             _ => Err(format!("cannot compare {ka:?} and {kb:?} with {op:?}")),
         }
     }
 
     fn div(&mut self, a: Value, b: Value, divisor: Option<&Expr>) -> Value {
-        if let Some(Expr::Num(d)) = divisor {
-            if let Some(r) = recip_pow2(*d) {
-                let rc = self.f64c(r);
-                return self.fb.ins().fmul(a, rc);
-            }
+        if let Some(Expr::Num(d)) = divisor && let Some(r) = recip_pow2(*d) {
+            let rc = self.f64c(r);
+            return self.fb.ins().fmul(a, rc);
         }
         self.fb.ins().fdiv(a, b)
     }

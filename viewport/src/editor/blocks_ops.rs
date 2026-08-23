@@ -183,7 +183,7 @@ impl super::EditorState {
             return false;
         }
         let prev_idx = idx - 1;
-        if !self.text_block_at(prev_idx).is_some() {
+        if self.text_block_at(prev_idx).is_none() {
             self.remove_block(prev_idx);
             let new_focus = prev_idx.min(self.block_count().saturating_sub(1));
             self.set_focused_block(new_focus);
@@ -221,7 +221,7 @@ impl super::EditorState {
         if next_idx >= self.block_count() {
             return false;
         }
-        if !self.text_block_at(next_idx).is_some() {
+        if self.text_block_at(next_idx).is_none() {
             self.remove_block(next_idx);
             self.recount_block_lines();
             return true;

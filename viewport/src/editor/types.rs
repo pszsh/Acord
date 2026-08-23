@@ -41,7 +41,7 @@ pub enum LineIndicator {
 }
 
 impl LineIndicator {
-    pub fn from_str(s: &str) -> Self {
+    pub fn from_name(s: &str) -> Self {
         match s {
             "off" => LineIndicator::Off,
             "vim" => LineIndicator::Vim,

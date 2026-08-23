@@ -78,11 +78,11 @@ impl Integrality {
                     changed = true;
                 }
                 for (callee, idx) in retract_params {
-                    if let Some(c) = out.fns.get_mut(&callee) {
-                        if c.params.get(idx).copied().unwrap_or(false) {
-                            c.params[idx] = false;
-                            changed = true;
-                        }
+                    if let Some(c) = out.fns.get_mut(&callee)
+                        && c.params.get(idx).copied().unwrap_or(false)
+                    {
+                        c.params[idx] = false;
+                        changed = true;
                     }
                 }
             }
@@ -378,11 +378,11 @@ fn expr_has_guarded_mod(e: &Expr, ctx: &Ctx, found: &mut bool, bounded: &mut [bo
                     match ctx.params.iter().position(|p| p == v) {
                         Some(i) => bounded[i] = true,
                         None => {
-                            if ctx.facts.bounded_locals.contains(v) {
-                                if let Some(d) = ctx.facts.param_deps.get(v) {
-                                    for &i in d {
-                                        bounded[i] = true;
-                                    }
+                            if ctx.facts.bounded_locals.contains(v)
+                                && let Some(d) = ctx.facts.param_deps.get(v)
+                            {
+                                for &i in d {
+                                    bounded[i] = true;
                                 }
                             }
                         }
@@ -434,9 +434,11 @@ mod tests {
     use super::*;
     use acord_core::interp::parse_program;
 
-    fn analyze(src: &str) -> (Integrality, Vec<(String, Vec<String>, Vec<Stmt>)>) {
+    type FnDefs = Vec<(String, Vec<String>, Vec<Stmt>)>;
+
+    fn analyze(src: &str) -> (Integrality, FnDefs) {
         let stmts = parse_program(src).unwrap();
-        let defs: Vec<(String, Vec<String>, Vec<Stmt>)> = stmts
+        let defs: FnDefs = stmts
             .iter()
             .filter_map(|s| match s {
                 Stmt::FnDef { name, params, body, .. } => Some((

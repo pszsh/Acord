@@ -13,24 +13,23 @@ impl Parser {
             let right = self.parse_or()?;
             return Ok(Expr::Range(Box::new(left), Box::new(right)));
         }
-        if self.peek() == &TokenKind::Colon {
-            if let Expr::Ident(ref start_name) = left {
-                if let Some((c0, r0)) = parse_cell_address(start_name) {
-                    let saved = self.pos;
-                    self.advance();
-                    if let TokenKind::Ident(end_name) = self.peek().clone() {
-                        if let Some((c1, r1)) = parse_cell_address(&end_name) {
-                            self.advance();
-                            return Ok(Expr::CellRef {
-                                block: None,
-                                table: None,
-                                target: CellRefTarget::Range(c0, r0, c1, r1),
-                            });
-                        }
-                    }
-                    self.pos = saved;
-                }
+        if self.peek() == &TokenKind::Colon
+            && let Expr::Ident(ref start_name) = left
+            && let Some((c0, r0)) = parse_cell_address(start_name)
+        {
+            let saved = self.pos;
+            self.advance();
+            if let TokenKind::Ident(end_name) = self.peek().clone()
+                && let Some((c1, r1)) = parse_cell_address(&end_name)
+            {
+                self.advance();
+                return Ok(Expr::CellRef {
+                    block: None,
+                    table: None,
+                    target: CellRefTarget::Range(c0, r0, c1, r1),
+                });
             }
+            self.pos = saved;
         }
         Ok(left)
     }

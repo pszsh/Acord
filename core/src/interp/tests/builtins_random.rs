@@ -10,7 +10,7 @@ use super::helpers::*;
         for _ in 0..20 {
             let v = i.eval("rand()").unwrap();
             match v {
-                Value::Number(n) => assert!(n >= 0.0 && n < 1.0, "rand() = {}", n),
+                Value::Number(n) => assert!((0.0..1.0).contains(&n), "rand() = {}", n),
                 _ => panic!("rand() should return Number"),
             }
         }
@@ -23,7 +23,7 @@ use super::helpers::*;
         for _ in 0..30 {
             let v = i.eval("rand(10)").unwrap();
             match v {
-                Value::Number(n) => assert!(n >= 0.0 && n < 10.0 && n == n.trunc()),
+                Value::Number(n) => assert!((0.0..10.0).contains(&n) && n == n.trunc()),
                 _ => panic!(),
             }
         }
@@ -36,7 +36,7 @@ use super::helpers::*;
         for _ in 0..30 {
             let v = i.eval("rand(5, 8)").unwrap();
             match v {
-                Value::Number(n) => assert!(n >= 5.0 && n < 8.0),
+                Value::Number(n) => assert!((5.0..8.0).contains(&n)),
                 _ => panic!(),
             }
         }

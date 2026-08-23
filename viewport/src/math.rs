@@ -68,6 +68,6 @@ mod tests {
         eprintln!("matrix: w={} h={}", m.width, m.height);
         let inl = render_math("G_{22}", 14.0, false, [0.9,0.9,0.9]).expect("inline");
         eprintln!("inline: w={} h={} ascent={} depth={}", inl.width, inl.height, inl.ascent, inl.depth);
-        assert!(render_math("\\frac{", 16.0, true, [0.9,0.9,0.9]).is_none() || true); // bad latex must not panic
+        let _ = render_math("\\frac{", 16.0, true, [0.9,0.9,0.9]);
     }
 }

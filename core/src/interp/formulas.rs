@@ -67,14 +67,12 @@ fn collect_formula_refs(expr: &Expr, current_table: &str, out: &mut Vec<FormulaR
             }
         }
         Expr::Ident(name) => {
-            if !current_table.is_empty() {
-                if let Some((c, r)) = parse_cell_address(name) {
-                    out.push(FormulaRef {
-                        block: None,
-                        table: current_table.to_string(),
-                        cell: (c, r),
-                    });
-                }
+            if !current_table.is_empty() && let Some((c, r)) = parse_cell_address(name) {
+                out.push(FormulaRef {
+                    block: None,
+                    table: current_table.to_string(),
+                    cell: (c, r),
+                });
             }
         }
         Expr::BinOp(_, l, r) => {

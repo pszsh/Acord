@@ -346,14 +346,12 @@ impl super::EditorState {
 
         let clean = self.get_clean_text();
 
-        if self.find.regex_mode {
-            if let Ok(re) = regex::Regex::new(&self.find.query) {
-                let result = re.replace_all(&clean, self.find.replacement.as_str()).into_owned();
-                self.set_text(&result);
-                self.run_eval();
-                self.update_find_matches();
-                return;
-            }
+        if self.find.regex_mode && let Ok(re) = regex::Regex::new(&self.find.query) {
+            let result = re.replace_all(&clean, self.find.replacement.as_str()).into_owned();
+            self.set_text(&result);
+            self.run_eval();
+            self.update_find_matches();
+            return;
         }
 
         let mut result = String::with_capacity(clean.len());
@@ -379,12 +377,11 @@ impl super::EditorState {
                 return;
             }
             TableMessage::PromoteCornerRelease => {
-                if let Some(pd) = self.promote_drag.take() {
-                    if !pd.escalated {
-                        if let Some(fb_idx) = pd.fallback_table_idx {
-                            self.update(Message::TableMsg(fb_idx, TableMessage::SelectAll));
-                        }
-                    }
+                if let Some(pd) = self.promote_drag.take()
+                    && !pd.escalated
+                    && let Some(fb_idx) = pd.fallback_table_idx
+                {
+                    self.update(Message::TableMsg(fb_idx, TableMessage::SelectAll));
                 }
                 return;
             }
@@ -401,15 +398,13 @@ impl super::EditorState {
                 | TableMessage::AddRow
                 | TableMessage::AddColumn
         );
-        if matches!(&tmsg, TableMessage::DeleteCol) {
-            if let Some(tb) = self.table_block_at(idx) {
-                if !tb.is_eval_result
-                    && tb.rows.first().map(|r| r.len()).unwrap_or(0) <= 1
-                {
-                    self.update(Message::DeleteCurrentTable);
-                    return;
-                }
-            }
+        if matches!(&tmsg, TableMessage::DeleteCol)
+            && let Some(tb) = self.table_block_at(idx)
+            && !tb.is_eval_result
+            && tb.rows.first().map(|r| r.len()).unwrap_or(0) <= 1
+        {
+            self.update(Message::DeleteCurrentTable);
+            return;
         }
         if matches!(&tmsg, TableMessage::DeleteTable) {
             if let Some(tb) = self.table_block_at_mut(idx) {
@@ -451,10 +446,8 @@ impl super::EditorState {
             None
         };
 
-        if let Some((r, c)) = select_target {
-            if self.try_fill_formula_slot(idx, r, c) {
-                return;
-            }
+        if let Some((r, c)) = select_target && self.try_fill_formula_slot(idx, r, c) {
+            return;
         }
         let edit_target = if let TableMessage::EditCell(r, c) = &tmsg {
             Some((*r, *c))
@@ -503,10 +496,8 @@ impl super::EditorState {
 
         if structural {
             self.recount_block_lines();
-            if let Some(tb) = self.table_block_at(idx) {
-                if let Some((r, c)) = tb.focused_cell {
-                    self.pending_focus = Some(table_block::cell_id(tb.id, r, c));
-                }
+            if let Some(tb) = self.table_block_at(idx) && let Some((r, c)) = tb.focused_cell {
+                self.pending_focus = Some(table_block::cell_id(tb.id, r, c));
             }
             self.reparse();
         }
@@ -739,11 +730,11 @@ impl super::EditorState {
                     self.editing = None;
                     if let crate::selection::InnerPath::Cell { row, col } = path.inner {
                         for i in 0..self.block_count() {
-                            if let Some(tb) = self.block_at(i).and_then(|b| b.as_any().downcast_ref::<TableBlock>()) {
-                                if tb.id == path.block_id {
-                                    self.set_selected_cell(i, row, col);
-                                    break;
-                                }
+                            if let Some(tb) = self.block_at(i).and_then(|b| b.as_any().downcast_ref::<TableBlock>())
+                                && tb.id == path.block_id
+                            {
+                                self.set_selected_cell(i, row, col);
+                                break;
                             }
                         }
                     }
@@ -753,10 +744,10 @@ impl super::EditorState {
                 let Some(idx) = self.focused_table_index() else { return };
                 let Some(tb) = self.table_block_at(idx) else { return };
                 let Some((r, col)) = tb.focused_cell else { return };
-                if let Some(tb) = self.table_block_at_mut(idx) {
-                    if r < tb.rows.len() && col < tb.rows[r].len() {
-                        tb.rows[r][col] = c.to_string();
-                    }
+                if let Some(tb) = self.table_block_at_mut(idx)
+                    && r < tb.rows.len() && col < tb.rows[r].len()
+                {
+                    tb.rows[r][col] = c.to_string();
                 }
                 self.set_editing_cell(idx, r, col);
             }

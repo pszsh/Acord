@@ -98,7 +98,7 @@ fn arrsum(v) {\n    return crate::bench::sum(v)\n}";
     for cc in &calls {
         let sym: libloading::Symbol<unsafe extern "C" fn()> =
             unsafe { lib.get(cc.mangled.as_bytes()) }.unwrap();
-        symbols.push((cc.mangled.clone(), unsafe { std::mem::transmute::<_, *const u8>(*sym) }));
+        symbols.push((cc.mangled.clone(), *sym as *const u8));
     }
     let ffi: libloading::Symbol<unsafe extern "C" fn(f64, f64) -> f64> =
         unsafe { lib.get(b"bench_op_ffi") }.unwrap();

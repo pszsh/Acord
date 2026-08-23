@@ -80,16 +80,14 @@ mod tests {
         for n in [3u32, 4, 8, 16] {
             let mut x = 2u128;
             while x < 200_000 {
-                if let Some(p) = x.checked_pow(n) {
-                    if p < (1u128 << 120) {
-                        let truth = p as f64;
-                        cases += 1;
-                        if compensated_powi(x as f64, n).to_bits() != truth.to_bits() {
-                            ours += 1;
-                        }
-                        if (x as f64).powf(n as f64).to_bits() != truth.to_bits() {
-                            libm += 1;
-                        }
+                if let Some(p) = x.checked_pow(n) && p < (1u128 << 120) {
+                    let truth = p as f64;
+                    cases += 1;
+                    if compensated_powi(x as f64, n).to_bits() != truth.to_bits() {
+                        ours += 1;
+                    }
+                    if (x as f64).powf(n as f64).to_bits() != truth.to_bits() {
+                        libm += 1;
                     }
                 }
                 x += 1 + (x / 97);

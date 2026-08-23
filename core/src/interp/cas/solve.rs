@@ -26,10 +26,8 @@ pub(crate) fn solve(
 }
 
 fn invert(container: &Term, rhs: Term, var: &str) -> Result<Term, CasError> {
-    if let Term::Var(s) = container {
-        if s == var {
-            return Ok(rhs);
-        }
+    if let Term::Var(s) = container && s == var {
+        return Ok(rhs);
     }
     match container {
         Term::Sum(parts) => {

@@ -381,10 +381,8 @@ fn bench_pow(runs: u32) {
     for n in EXPS {
         let mut x = 2u128;
         while x < 200_000 {
-            if let Some(p) = x.checked_pow(n) {
-                if p < (1u128 << 120) {
-                    inputs.push((x as f64, n, p as f64));
-                }
+            if let Some(p) = x.checked_pow(n) && p < (1u128 << 120) {
+                inputs.push((x as f64, n, p as f64));
             }
             x += 1 + (x / 97);
         }

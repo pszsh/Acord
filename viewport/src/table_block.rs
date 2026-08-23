@@ -172,15 +172,14 @@ impl TableBlock {
                             .map(|r| r.get(ci).map(|s| s.len()).unwrap_or(0))
                             .max()
                             .unwrap_or(0);
-                        ((max_len as f32) * 9.0).max(MIN_COL_WIDTH).min(300.0)
+                        ((max_len as f32) * 9.0).clamp(MIN_COL_WIDTH, 300.0)
                     })
                     .collect()
             } else {
                 (0..col_count)
                     .map(|ci| {
                         fit_width(&rows, ci, APPROX_CHAR_W)
-                            .max(DEFAULT_COL_WIDTH)
-                            .min(AUTO_FIT_MAX)
+                            .clamp(DEFAULT_COL_WIDTH, AUTO_FIT_MAX)
                     })
                     .collect()
             }
@@ -268,8 +267,7 @@ impl TableBlock {
     pub fn auto_fit_col(&mut self, col: usize, font_size: f32) {
         if col >= self.col_widths.len() { return; }
         self.col_widths[col] = fit_width(&self.rows, col, font_size * 0.6)
-            .max(MIN_COL_WIDTH)
-            .min(AUTO_FIT_MAX);
+            .clamp(MIN_COL_WIDTH, AUTO_FIT_MAX);
     }
 
     /// cycles sort state for a column: Neutral -> Asc -> Desc -> Neutral.
@@ -639,23 +637,19 @@ impl TableBlock {
                 self.last_cursor_x = x;
                 self.last_cursor_y = y;
                 if let Some((col, anchor_x)) = self.resize_drag {
-                    if let Some(prev_x) = anchor_x {
-                        if col < self.col_widths.len() {
-                            self.col_widths[col] =
-                                (self.col_widths[col] + (x - prev_x)).max(MIN_COL_WIDTH);
-                        }
+                    if let Some(prev_x) = anchor_x && col < self.col_widths.len() {
+                        self.col_widths[col] =
+                            (self.col_widths[col] + (x - prev_x)).max(MIN_COL_WIDTH);
                     }
                     self.resize_drag = Some((col, Some(x)));
                 }
                 if let Some((row, anchor_y)) = self.row_resize_drag {
-                    if let Some(prev_y) = anchor_y {
-                        if row < self.rows.len() {
-                            if self.row_heights.len() <= row {
-                                self.row_heights.resize(row + 1, None);
-                            }
-                            let base = self.row_heights[row].unwrap_or(ROW_HEIGHT_ESTIMATE);
-                            self.row_heights[row] = Some((base + (y - prev_y)).max(MIN_ROW_HEIGHT));
+                    if let Some(prev_y) = anchor_y && row < self.rows.len() {
+                        if self.row_heights.len() <= row {
+                            self.row_heights.resize(row + 1, None);
                         }
+                        let base = self.row_heights[row].unwrap_or(ROW_HEIGHT_ESTIMATE);
+                        self.row_heights[row] = Some((base + (y - prev_y)).max(MIN_ROW_HEIGHT));
                     }
                     self.row_resize_drag = Some((row, Some(y)));
                 }
@@ -1626,7 +1620,7 @@ fn compute_row_height(
             cell.lines()
                 .map(|line| {
                     let n = line.chars().count().max(1);
-                    (n + chars_per_line - 1) / chars_per_line
+                    n.div_ceil(chars_per_line)
                 })
                 .sum::<usize>()
                 .max(1)

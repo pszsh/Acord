@@ -65,12 +65,11 @@ impl Interpreter {
                     s
                 }
             };
-            if safe {
-                if let Some(dispatch) = &self.compiled {
-                    if let Some(r) = dispatch.call(name, &arg_vals) {
-                        return Ok(r);
-                    }
-                }
+            if safe
+                && let Some(dispatch) = &self.compiled
+                && let Some(r) = dispatch.call(name, &arg_vals)
+            {
+                return Ok(r);
             }
         }
 
@@ -98,7 +97,7 @@ impl Interpreter {
                     self.vars = saved_vars;
                     self.var_types = saved_types;
                     let raw = self.return_slot.take().unwrap_or(Value::Void);
-                    return Ok(crate::interp::types::apply_fn_return_type(&fdef.return_type, raw, name)?);
+                    return crate::interp::types::apply_fn_return_type(&fdef.return_type, raw, name);
                 }
                 Err(e) => {
                     self.vars = saved_vars;
