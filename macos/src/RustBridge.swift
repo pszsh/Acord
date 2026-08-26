@@ -121,6 +121,32 @@ class RustBridge {
         return true
     }
 
+    func recordAutosave(_ id: UUID, text: String) -> Bool {
+        let uuidStr = id.uuidString.lowercased()
+        return uuidStr.withCString { u in
+            text.withCString { t in acord_record_autosave(u, t) }
+        }
+    }
+
+    func recordSave(_ id: UUID, text: String) -> Bool {
+        let uuidStr = id.uuidString.lowercased()
+        return uuidStr.withCString { u in
+            text.withCString { t in acord_record_save(u, t) }
+        }
+    }
+
+    func forgetDocument(_ id: UUID) {
+        let uuidStr = id.uuidString.lowercased()
+        _ = uuidStr.withCString { acord_forget_document($0) }
+    }
+
+    func unsavedAutosavesJSON() -> String {
+        guard let cstr = acord_unsaved_autosaves() else { return "[]" }
+        let json = String(cString: cstr)
+        acord_free_string(cstr)
+        return json
+    }
+
     func listNotes() -> [NoteInfo] {
         guard let cstr = acord_list_notes() else { return [] }
         let json = String(cString: cstr)

@@ -1,15 +1,74 @@
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
 use crate::interp::spice::unwrap_spice;
-use crate::interp::value::{type_name, Value};
+use crate::interp::value::{type_name, Value, TYPE_TAG};
+use crate::interp::{Interpreter, StructFields};
 
 use super::canonical::{canonical_type, is_known_type};
 use super::cast::coerce_to;
 
-pub(crate) fn apply_type_annotation(val: &Value, ann: Option<&str>) -> Result<Value, String> {
-    match ann {
-        Some(a) if canonical_type(a) == "reciprocal" => coerce_to(&reciprocal(val)?, "rational"),
-        Some(a) if is_known_type(a) => coerce_to(val, a),
-        Some(a) => apply_unit_annotation(val, a),
-        None => Ok(val.clone()),
+impl Interpreter {
+    pub(crate) fn apply_annotation(&self, val: &Value, ann: Option<&str>) -> Result<Value, String> {
+        match ann {
+            None => Ok(val.clone()),
+            Some(a) if canonical_type(a) == "reciprocal" => coerce_to(&reciprocal(val)?, "rational"),
+            Some(a) if is_known_type(a) => coerce_to(val, a),
+            Some(a) => match self.structs.get(a) {
+                Some(fields) => self.build_declared_struct(val, a, fields),
+                None if self.units_enabled() => apply_unit_annotation(val, a),
+                None => coerce_to(val, a),
+            },
+        }
+    }
+
+    pub(crate) fn apply_return_annotation(
+        &self,
+        ret_ty: &Option<String>,
+        val: Value,
+        fn_name: &str,
+    ) -> Result<Value, String> {
+        match ret_ty {
+            Some(t) if !matches!(val, Value::Void) => self
+                .apply_annotation(&val, Some(t))
+                .map_err(|e| format!("{}() return: {}", fn_name, e)),
+            _ => Ok(val),
+        }
+    }
+
+    fn build_declared_struct(
+        &self,
+        val: &Value,
+        name: &str,
+        declared: &StructFields,
+    ) -> Result<Value, String> {
+        let Value::Struct(given) = val else {
+            return Err(format!(
+                "cannot coerce {} {} to {}",
+                type_name(val),
+                val.display(),
+                name
+            ));
+        };
+        let given = given.borrow();
+        for key in given.keys() {
+            if key != TYPE_TAG && !declared.iter().any(|(f, _)| f == key) {
+                return Err(format!("{} has no field '{}'", name, key));
+            }
+        }
+        let mut built: BTreeMap<String, Value> = BTreeMap::new();
+        for (field, field_ty) in declared {
+            let Some(v) = given.get(field) else {
+                return Err(format!("{} is missing field '{}'", name, field));
+            };
+            let v = self
+                .apply_annotation(v, field_ty.as_deref())
+                .map_err(|e| format!("{}.{}: {}", name, field, e))?;
+            built.insert(field.clone(), v);
+        }
+        built.insert(TYPE_TAG.to_string(), Value::Str(name.to_string()));
+        Ok(Value::Struct(Rc::new(RefCell::new(built))))
     }
 }
 
@@ -20,21 +79,13 @@ fn reciprocal(val: &Value) -> Result<Value, String> {
 
 pub(crate) fn apply_unit_annotation(val: &Value, unit: &str) -> Result<Value, String> {
     let (raw, _existing_unit) = unwrap_spice(val);
-    match raw {
-        Value::Number(n) => Ok(Value::Spice(n, unit.to_string())),
-        _ => Err(format!(
+    match crate::interp::value::Mag::of(&raw) {
+        Some(mag) => Ok(Value::Spice(mag, unit.to_string())),
+        None => Err(format!(
             "cannot apply unit '{}' to {} {}",
             unit,
             type_name(val),
             val.display()
         )),
-    }
-}
-
-pub(crate) fn apply_fn_return_type(ret_ty: &Option<String>, val: Value, fn_name: &str) -> Result<Value, String> {
-    match ret_ty {
-        Some(t) if !matches!(val, Value::Void) => apply_type_annotation(&val, Some(t))
-            .map_err(|e| format!("{}() return: {}", fn_name, e)),
-        _ => Ok(val),
     }
 }

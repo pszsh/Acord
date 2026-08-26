@@ -129,5 +129,7 @@ fn table() -> &'static HashMap<String, (f64, &'static str)> {
 }
 
 pub(crate) fn si_unit(name: &str) -> Option<Value> {
-    table().get(name).map(|&(scale, label)| Value::Spice(scale, label.to_string()))
+    table().get(name).map(|&(scale, label)| {
+        Value::Spice(crate::interp::value::Mag::Float(scale), label.to_string())
+    })
 }

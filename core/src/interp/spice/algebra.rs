@@ -1,18 +1,21 @@
-use crate::interp::value::Value;
+use crate::interp::value::{Mag, Value};
 
 /// extracts (scalar, unit) from a spice-shaped value.
 pub(crate) fn unwrap_spice(v: &Value) -> (Value, Option<String>) {
     if let Value::Spice(n, u) = v {
-        return (Value::Number(*n), Some(u.clone()));
+        return (n.value(), Some(u.clone()));
     }
     (v.clone(), None)
 }
 
 /// re-tags a numeric result with a carried unit.
 pub(crate) fn retag_spice(v: Value, unit: Option<String>) -> Value {
-    match (v, unit) {
-        (Value::Number(n), Some(u)) => Value::Spice(n, u),
-        (v, _) => v,
+    match unit {
+        Some(u) => match Mag::of(&v) {
+            Some(mag) => Value::Spice(mag, u),
+            None => v,
+        },
+        None => v,
     }
 }
 

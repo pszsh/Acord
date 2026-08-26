@@ -1,5 +1,4 @@
 use crate::interp::ast::{Expr, Stmt};
-use crate::interp::types::apply_type_annotation;
 use crate::interp::value::{type_name, Value};
 use crate::interp::{FnDef, Interpreter, TableWrite, MAX_ITERATIONS};
 
@@ -50,15 +49,14 @@ impl Interpreter {
                 } else {
                     self.eval_expr(expr, depth)?
                 };
-                let val = match apply_type_annotation(&val, type_ann.as_deref()) {
+                let val = match self.apply_annotation(&val, type_ann.as_deref()) {
                     Ok(v) => v,
-                    Err(_) => {
-                        let t = type_ann.as_deref().unwrap_or("?");
+                    Err(e) => {
                         return Err(format!(
-                            "cannot bind {} to '{}' as {}: not a clean conversion",
+                            "cannot bind {} to '{}': {}",
                             val.display(),
                             name,
-                            t
+                            e
                         ));
                     }
                 };
@@ -73,7 +71,7 @@ impl Interpreter {
             Stmt::Assign(name, expr) => {
                 let val = self.eval_expr(expr, depth)?;
                 if let Some(t) = self.var_types.get(name).cloned() {
-                    match apply_type_annotation(&val, Some(&t)) {
+                    match self.apply_annotation(&val, Some(&t)) {
                         Ok(v) => {
                             self.vars.insert(name.clone(), v);
                         }
@@ -272,15 +270,7 @@ impl Interpreter {
                 Ok(Value::Void)
             }
             Stmt::StructDef { name, fields } => {
-                let mut map: std::collections::BTreeMap<String, Value> =
-                    std::collections::BTreeMap::new();
-                for (fname, _fty) in fields {
-                    map.insert(fname.clone(), Value::Void);
-                }
-                self.vars.insert(
-                    name.clone(),
-                    Value::Struct(std::rc::Rc::new(std::cell::RefCell::new(map))),
-                );
+                self.structs.insert(name.clone(), fields.clone());
                 Ok(Value::Void)
             }
         }

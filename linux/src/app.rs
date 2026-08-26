@@ -35,6 +35,7 @@ pub struct App {
     scale: f32,
     modifiers: ModifiersState,
     current_file: Option<PathBuf>,
+    doc_id: String,
     last_autosave_attempt: Instant,
     last_autosaved_hash: Option<u64>,
 
@@ -54,6 +55,7 @@ impl App {
             scale: 1.0,
             modifiers: ModifiersState::empty(),
             current_file: None,
+            doc_id: acord_viewport::persist::new_document_id(),
             last_autosave_attempt: Instant::now(),
             last_autosaved_hash: None,
             browser_window: None,
@@ -240,6 +242,7 @@ impl App {
             w.focus_window();
         }
         self.current_file = Some(path.to_path_buf());
+        self.doc_id = acord_viewport::persist::new_document_id();
         self.last_autosaved_hash = None;
     }
 
@@ -450,6 +453,7 @@ impl App {
         };
         if std::fs::write(path, &file_bytes).is_ok() {
             self.last_autosaved_hash = Some(text_hash(&text));
+            let _ = acord_viewport::persist::record_save(&self.doc_id, &text);
         }
         if !in_library {
             self.write_external_sidecar(path, archive.as_deref());
@@ -508,6 +512,7 @@ impl App {
             w.set_title("Acord");
         }
         self.current_file = None;
+        self.doc_id = acord_viewport::persist::new_document_id();
         self.last_autosaved_hash = None;
     }
 
@@ -522,29 +527,10 @@ impl App {
 
         let hash = text_hash(&text);
         if Some(hash) == self.last_autosaved_hash { return; }
+        if self.current_file.is_none() && is_effectively_blank(&text) { return; }
 
-        // skip the empty launch stub to preserve last session's Untitled.md.
-        if self.current_file.is_none() && is_effectively_blank(&text) {
-            return;
-        }
-
-        let path = self.current_file.clone().unwrap_or_else(|| {
-            self.config.notes_dir().join("Untitled.md")
-        });
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let archive = self.take_archive_bytes();
-        let in_library = self.is_acord_note(&path);
-        let file_bytes: Vec<u8> = match (&archive, in_library) {
-            (Some(arc), true) => sidecar::embed_in_md(text.as_bytes(), arc),
-            _ => text.as_bytes().to_vec(),
-        };
-        if std::fs::write(&path, &file_bytes).is_ok() {
+        if acord_viewport::persist::record_autosave(&self.doc_id, &text).is_ok() {
             self.last_autosaved_hash = Some(hash);
-        }
-        if !in_library {
-            self.write_external_sidecar(&path, archive.as_deref());
         }
     }
 

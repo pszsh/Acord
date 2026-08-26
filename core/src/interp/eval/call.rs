@@ -77,7 +77,7 @@ impl Interpreter {
         let saved_types = self.var_types.clone();
         for ((pname, pty), val) in fdef.params.iter().zip(arg_vals) {
             let bound = match pty {
-                Some(t) => crate::interp::types::apply_type_annotation(&val, Some(t))
+                Some(t) => self.apply_annotation(&val, Some(t))
                     .map_err(|e| format!("{}(): parameter '{}': {}", name, pname, e))?,
                 None => val,
             };
@@ -97,7 +97,7 @@ impl Interpreter {
                     self.vars = saved_vars;
                     self.var_types = saved_types;
                     let raw = self.return_slot.take().unwrap_or(Value::Void);
-                    return crate::interp::types::apply_fn_return_type(&fdef.return_type, raw, name);
+                    return self.apply_return_annotation(&fdef.return_type, raw, name);
                 }
                 Err(e) => {
                     self.vars = saved_vars;
@@ -109,7 +109,7 @@ impl Interpreter {
 
         self.vars = saved_vars;
         self.var_types = saved_types;
-        crate::interp::types::apply_fn_return_type(&fdef.return_type, result, name)
+        self.apply_return_annotation(&fdef.return_type, result, name)
     }
 
     pub(crate) fn call_fndef(&mut self, fndef: &FnDef, arg_vals: &[Value], depth: u32) -> Result<Value, String> {
@@ -120,7 +120,7 @@ impl Interpreter {
         let saved_types = self.var_types.clone();
         for ((pname, pty), val) in fndef.params.iter().zip(arg_vals.iter()) {
             let bound = match pty {
-                Some(t) => crate::interp::types::apply_type_annotation(val, Some(t))
+                Some(t) => self.apply_annotation(val, Some(t))
                     .map_err(|e| format!("parameter '{}': {}", pname, e))?,
                 None => val.clone(),
             };

@@ -42,7 +42,7 @@ impl Interpreter {
                 let im = self.eval_expr(r, depth)?;
                 crate::interp::value_tower::make_complex(re, im)
             }
-            Expr::Spice(n, unit) => Ok(Value::Spice(*n, unit.clone())),
+            Expr::Spice(n, unit) => Ok(Value::Spice(crate::interp::value::Mag::Float(*n), unit.clone())),
             Expr::Str(s) => Ok(Value::Str(s.clone())),
             Expr::Bool(b) => Ok(Value::Bool(*b)),
             Expr::Ident(name) => {
@@ -190,10 +190,11 @@ impl Interpreter {
             }
             Expr::Field(target, name) => {
                 let target_val = self.eval_expr(target, depth)?;
+                let (target_val, unit) = crate::interp::spice::unwrap_spice(&target_val);
                 match target_val {
                     Value::Big(crate::interp::value::Num::Complex(re, im)) => match name.as_str() {
-                        "re" | "real" => Ok(*re),
-                        "im" | "imag" | "imaginary" => Ok(*im),
+                        "re" | "real" => Ok(crate::interp::spice::retag_spice(*re, unit)),
+                        "im" | "imag" | "imaginary" => Ok(crate::interp::spice::retag_spice(*im, unit)),
                         _ => Err(format!("a complex number has no field '{}'", name)),
                     },
                     Value::Struct(s) => s.borrow().get(name).cloned().ok_or_else(||

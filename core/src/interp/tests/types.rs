@@ -34,6 +34,37 @@ use super::helpers::*;
     }
 
     #[test]
+    fn an_unrecognised_annotation_is_a_type_error_until_units_are_asked_for() {
+        let mut i = Interpreter::new();
+        let err = i.exec("let x: F = 22").unwrap_err();
+        assert!(err.message.contains("unknown type"), "{}", err.message);
+    }
+
+    #[test]
+    fn use_spice_turns_an_unrecognised_annotation_into_a_unit() {
+        let mut i = Interpreter::new();
+        i.exec("use spice").unwrap();
+        i.exec("let x: F = 22").unwrap();
+        assert_eq!(i.eval("x").unwrap().display(), "22F");
+    }
+
+    #[test]
+    fn use_si_turns_an_unrecognised_annotation_into_a_unit() {
+        let mut i = Interpreter::new();
+        i.exec("use SI").unwrap();
+        i.exec("let d: km = 5").unwrap();
+        assert_eq!(i.eval("d").unwrap().display(), "5km");
+    }
+
+    #[test]
+    fn a_function_parameter_annotation_follows_the_same_gate() {
+        let mut i = Interpreter::new();
+        i.exec("fn charge(c: F) { c }").unwrap();
+        let err = i.eval("charge(22)").unwrap_err();
+        assert!(err.message.contains("unknown type"), "{}", err.message);
+    }
+
+    #[test]
     fn type_annotation_int_lossy_rejected() {
         let input = "let x: int = 3.7\n/= x";
         let result = eval(input);
@@ -175,6 +206,7 @@ use super::helpers::*;
     #[test]
     fn fn_param_type_wraps_arg_on_entry() {
         let mut i = Interpreter::new();
+        i.exec("use spice").unwrap();
         i.exec("fn f(c: F) { return c }").unwrap();
         let v = i.eval("f(5)").unwrap();
         assert_eq!(v.display(), "5F");
@@ -192,6 +224,7 @@ use super::helpers::*;
     #[test]
     fn fn_return_type_tags_raw_result() {
         let mut i = Interpreter::new();
+        i.exec("use spice").unwrap();
         i.exec("fn square(x) -> V { x * x }").unwrap();
         let v = i.eval("square(4)").unwrap();
         assert_eq!(v.display(), "16V");

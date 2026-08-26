@@ -104,6 +104,9 @@ pub(crate) fn fn_def(name: &str, f: &FnDef) -> Result<String, String> {
 pub(crate) fn value_source(v: &Value) -> Result<String, String> {
     match v {
         Value::Number(n) => fmt_num(*n),
+        Value::Big(crate::interp::value::Num::Complex(re, im)) => {
+            Ok(format!("{};{}", value_source(re)?, value_source(im)?))
+        }
         Value::Big(n) => Ok(n.display()),
         Value::Bool(b) => Ok(b.to_string()),
         Value::Str(s) => Ok(escape_str(s)),
@@ -115,14 +118,24 @@ pub(crate) fn value_source(v: &Value) -> Result<String, String> {
             let map = s.borrow();
             let mut parts = Vec::new();
             for (k, val) in map.iter() {
-                if k == "__type" {
+                if k == crate::interp::value::TYPE_TAG {
                     continue;
                 }
                 parts.push(format!("{}: {}", struct_key(k), value_source(val)?));
             }
             Ok(format!("{{{}}}", parts.join(", ")))
         }
-        Value::Spice(n, unit) => spice_literal(*n, unit),
+        Value::Spice(n, unit) => match n {
+            crate::interp::value::Mag::Float(f) => spice_literal(*f, unit),
+            crate::interp::value::Mag::Exact(crate::interp::value::Num::Int(i)) => {
+                Ok(format!("{}{}", i, unit))
+            }
+            crate::interp::value::Mag::Exact(e) => Err(format!(
+                "{} {} has no unit literal form",
+                e.display(),
+                unit
+            )),
+        },
         Value::Void => Err("void has no source form".into()),
         Value::Ring(_) => Err("ring has no source form".into()),
         Value::Extern(_) => Err("extern handle has no source form".into()),

@@ -14,6 +14,9 @@ const ARCHIVE_CLOSE: &str = "-->";
 
 const CONFIG_ENTRY: &str = "config.toml";
 const SRC_DIR: &str = "src/";
+fn archive_epoch() -> zip::DateTime {
+    zip::DateTime::from_date_and_time(1980, 1, 1, 0, 0, 0).expect("archive epoch")
+}
 
 /// top-level versioned schema of the sidecar config.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -278,8 +281,9 @@ fn write_zip(toml_text: &str, block_files: &[BlockFile]) -> Result<Vec<u8>, Stri
     {
         let cursor = Cursor::new(&mut buf);
         let mut zip = ZipWriter::new(cursor);
-        let opts: SimpleFileOptions =
-            SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        let opts: SimpleFileOptions = SimpleFileOptions::default()
+            .compression_method(CompressionMethod::Deflated)
+            .last_modified_time(archive_epoch());
 
         if !toml_text.is_empty() {
             zip.start_file(CONFIG_ENTRY, opts)
@@ -439,5 +443,37 @@ mod tests {
         let loaded = extract_archive(&embedded);
         // Trailing blank lines around the archive should not accumulate.
         assert_eq!(loaded.markdown.trim_end(), "Line");
+    }
+}
+
+#[cfg(test)]
+mod archive_bytes {
+    use super::*;
+
+    #[test]
+    fn identical_content_yields_identical_bytes() {
+        let sc = Sidecar::default();
+        let files = vec![BlockFile {
+            filename: "a.cord".into(),
+            content: "let x = 1".into(),
+        }];
+        let first = build_archive_bytes(&sc, &files).expect("first");
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let second = build_archive_bytes(&sc, &files).expect("second");
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    fn changed_content_yields_different_bytes() {
+        let sc = Sidecar::default();
+        let one = build_archive_bytes(&sc, &[BlockFile {
+            filename: "a.cord".into(),
+            content: "let x = 1".into(),
+        }]).expect("one");
+        let two = build_archive_bytes(&sc, &[BlockFile {
+            filename: "a.cord".into(),
+            content: "let x = 2".into(),
+        }]).expect("two");
+        assert_ne!(one, two);
     }
 }

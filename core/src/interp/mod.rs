@@ -41,7 +41,11 @@ pub use powi::pow_f64;
 pub use ring::RingBuf;
 pub use tables::{display_addr, parse_cell_address};
 pub use token::{tokenize, Lexicon, Token, TokenKind};
-pub use value::{display_value_with_type, ExternHandle, Value};
+pub use value::{display_value_with_type, ExternHandle, Value, TYPE_TAG};
+
+pub fn value_source(v: &Value) -> Option<String> {
+    unparse::value_source(v).ok()
+}
 
 use hooks::HookList;
 use spice::{source_enables_si, source_enables_spice};
@@ -74,6 +78,8 @@ pub struct TableWrite {
 
 pub(crate) type CustomBuiltin = Rc<dyn Fn(&mut Interpreter, &[Value]) -> Result<Value, String>>;
 
+pub type StructFields = Vec<(String, Option<String>)>;
+
 pub struct Interpreter {
     pub(crate) vars: HashMap<String, Value>,
     pub(crate) var_types: HashMap<String, String>,
@@ -90,6 +96,7 @@ pub struct Interpreter {
     pub(crate) current_block: Option<String>,
     pub(crate) table_writes: Vec<TableWrite>,
     pub(crate) methods: HashMap<(String, String), FnDef>,
+    pub(crate) structs: HashMap<String, StructFields>,
     pub(crate) traits: HashMap<String, Vec<String>>,
     pub(crate) hooks: HookList,
     pub(crate) shared: RefCell<HashMap<TypeId, Rc<dyn Any>>>,
@@ -123,6 +130,7 @@ impl Interpreter {
             current_block: None,
             table_writes: Vec::new(),
             methods: HashMap::new(),
+            structs: HashMap::new(),
             traits: HashMap::new(),
             hooks: HookList::new(),
             shared: RefCell::new(HashMap::new()),
@@ -495,6 +503,18 @@ impl Interpreter {
 
     pub fn si_enabled(&self) -> bool {
         self.si_enabled
+    }
+
+    pub fn units_enabled(&self) -> bool {
+        self.spice_enabled || self.si_enabled
+    }
+
+    pub fn struct_fields(&self, name: &str) -> Option<&StructFields> {
+        self.structs.get(name)
+    }
+
+    pub fn declared_structs(&self) -> impl Iterator<Item = (&String, &StructFields)> {
+        self.structs.iter()
     }
 
     /// installs an embedder-side builtin.

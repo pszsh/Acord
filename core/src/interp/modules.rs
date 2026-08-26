@@ -5,7 +5,7 @@ use crate::interp::ast::Stmt;
 use crate::interp::parse::Parser;
 use crate::interp::token::{tokenize, Lexicon};
 use crate::interp::value::Value;
-use crate::interp::{FnDef, Interpreter, SolvedFnDef};
+use crate::interp::{FnDef, Interpreter, SolvedFnDef, StructFields};
 
 #[derive(Debug, Clone, Default)]
 pub struct ModuleExports {
@@ -13,6 +13,7 @@ pub struct ModuleExports {
     pub fns: HashMap<String, FnDef>,
     pub solved_fns: HashMap<String, SolvedFnDef>,
     pub methods: HashMap<(String, String), FnDef>,
+    pub structs: HashMap<String, StructFields>,
     pub traits: HashMap<String, Vec<String>>,
 }
 
@@ -45,6 +46,7 @@ impl Interpreter {
             fns: self.fns.clone(),
             solved_fns: self.solved_fns.clone(),
             methods: self.methods.clone(),
+            structs: self.structs.clone(),
             traits: self.traits.clone(),
         }
     }
@@ -62,6 +64,9 @@ impl Interpreter {
         }
         for (key, fndef) in &exports.methods {
             self.methods.insert(key.clone(), fndef.clone());
+        }
+        for (name, fields) in &exports.structs {
+            self.structs.insert(name.clone(), fields.clone());
         }
         for (name, reqs) in &exports.traits {
             self.traits.insert(name.clone(), reqs.clone());
@@ -87,6 +92,10 @@ impl Interpreter {
                 self.methods.insert(key.clone(), fndef.clone());
                 found = true;
             }
+        }
+        if let Some(fields) = exports.structs.get(item) {
+            self.structs.insert(item.to_string(), fields.clone());
+            found = true;
         }
         if let Some(reqs) = exports.traits.get(item) {
             self.traits.insert(item.to_string(), reqs.clone());

@@ -28,6 +28,18 @@ typedef struct AcordDoc AcordDoc;
 
  char *acord_cache_save(const struct AcordDoc *doc);
 
+ bool acord_record_autosave(const char *uuid, const char *text);
+
+ bool acord_record_save(const char *uuid, const char *text);
+
+ char *acord_revisions(const char *uuid);
+
+ char *acord_unsaved_autosaves(void);
+
+ bool acord_forget_document(const char *uuid);
+
+ char *acord_new_document_id(void);
+
  struct AcordDoc *acord_cache_load(const char *uuid);
 
  char *acord_list_notes(void);

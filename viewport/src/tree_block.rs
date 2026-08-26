@@ -135,9 +135,17 @@ fn flatten_tree(
             }
         }
         serde_json::Value::Object(fields) => {
-            out.push(TreeNode::group(spines, format!("{prefix}{{object}}")));
-            let last = fields.len().saturating_sub(1);
-            for (i, (key, field)) in fields.iter().enumerate() {
+            let label = match fields.get(acord_core::interp::TYPE_TAG) {
+                Some(serde_json::Value::String(name)) => name.clone(),
+                _ => "{object}".to_string(),
+            };
+            out.push(TreeNode::group(spines, format!("{prefix}{label}")));
+            let data: Vec<(&String, &serde_json::Value)> = fields
+                .iter()
+                .filter(|(key, _)| key.as_str() != acord_core::interp::TYPE_TAG)
+                .collect();
+            let last = data.len().saturating_sub(1);
+            for (i, (key, field)) in data.iter().enumerate() {
                 spines.push(i != last);
                 flatten_tree(field, &format!("{key}: "), spines, out);
                 spines.pop();
@@ -539,6 +547,14 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_typed_object_is_labelled_by_its_type() {
+        assert_eq!(
+            rows("[{\"__type\": \"Point\", \"x\": 1}]"),
+            vec![(0, "Point".into()), (1, "x: 1".into())]
+        );
     }
 
     #[test]

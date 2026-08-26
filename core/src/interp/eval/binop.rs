@@ -43,7 +43,10 @@ impl Interpreter {
                 None
             };
             if let Some((Value::Number(reading), (scale, offset))) = affine {
-                return Ok(Value::Spice(reading * scale + offset, "K".to_string()));
+                return Ok(Value::Spice(
+                    crate::interp::value::Mag::Float(reading * scale + offset),
+                    "K".to_string(),
+                ));
             }
         }
         let unit_after: Option<String> = if !had_unit {
@@ -72,10 +75,7 @@ impl Interpreter {
             && crate::interp::value_tower::is_numeric(&r);
         if tower_op {
             let out = crate::interp::value_tower::eval_binop_tower(*op, &l, &r)?;
-            if let (Some(u), Value::Big(_)) = (&unit_after, &out) && !u.is_empty() {
-                return Err(format!("cannot attach unit '{}' to a {} result", u, type_name(&out)));
-            }
-            return Ok(out);
+            return Ok(retag_spice(out, unit_after.filter(|u| !u.is_empty())));
         }
 
         let result = match (op, &l, &r) {
@@ -137,7 +137,7 @@ impl Interpreter {
         -> Option<Result<Value, String>>
     {
         if let Value::Struct(s) = left {
-            let tag = s.borrow().get("__type").and_then(|v| match v {
+            let tag = s.borrow().get(crate::interp::value::TYPE_TAG).and_then(|v| match v {
                 Value::Str(s) => Some(s.clone()),
                 _ => None,
             });
@@ -163,7 +163,7 @@ impl Interpreter {
         -> Option<Result<Value, String>>
     {
         if let Value::Struct(s) = operand {
-            let tag = s.borrow().get("__type").and_then(|v| match v {
+            let tag = s.borrow().get(crate::interp::value::TYPE_TAG).and_then(|v| match v {
                 Value::Str(s) => Some(s.clone()),
                 _ => None,
             });

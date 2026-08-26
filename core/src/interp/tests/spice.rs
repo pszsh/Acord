@@ -1,4 +1,5 @@
 use crate::interp::*;
+use crate::interp::value::Mag;
 
 #[allow(unused_imports)]
 use super::helpers::*;
@@ -15,7 +16,7 @@ use super::helpers::*;
         i.exec("use spice").unwrap();
         let v = i.eval("100n").unwrap();
         let (n, u) = match v {
-            Value::Spice(n, u) => (n, u),
+            Value::Spice(n, u) => (n.to_f64(), u),
             Value::Array(a) if a.len() == 2 => match (&a[0], &a[1]) {
                 (Value::Number(n), Value::Str(u)) => (*n, u.clone()),
                 _ => panic!("not spice-shaped"),
@@ -95,7 +96,7 @@ use super::helpers::*;
         let mut i = Interpreter::new();
         i.exec("use spice").unwrap();
         let mut scale = |src: &str| match i.eval(src).unwrap() {
-            Value::Spice(n, _) => n,
+            Value::Spice(n, _) => n.to_f64(),
             Value::Number(n) => n,
             other => panic!("expected scalar, got {:?}", other),
         };
@@ -189,6 +190,7 @@ use super::helpers::*;
     #[test]
     fn unit_annotation_wraps_plain_number() {
         let mut i = Interpreter::new();
+        i.exec("use spice").unwrap();
         i.exec("let x: H = 5").unwrap();
         assert_eq!(i.eval("x").unwrap().display(), "5H");
     }
@@ -213,14 +215,14 @@ use super::helpers::*;
         i.exec("use SI").unwrap();
         match i.eval("5m").unwrap() {
             Value::Spice(n, u) => {
-                assert!(approx(n, 5.0), "5m must be five metres, got {}", n);
+                assert!(approx(n.to_f64(), 5.0), "5m must be five metres, got {}", n.to_f64());
                 assert_eq!(u, "m");
             }
             other => panic!("expected a spice quantity, got {:?}", other),
         }
         match i.eval("9.8N").unwrap() {
             Value::Spice(n, u) => {
-                assert!(approx(n, 9.8), "9.8N must be 9.8 newtons, got {}", n);
+                assert!(approx(n.to_f64(), 9.8), "9.8N must be 9.8 newtons, got {}", n.to_f64());
                 assert_eq!(u, "N");
             }
             other => panic!("expected a spice quantity, got {:?}", other),
@@ -260,21 +262,21 @@ use super::helpers::*;
 
     #[test]
     fn spice_display_upscales_large_magnitudes() {
-        assert_eq!(Value::Spice(2000.0, "m".into()).display(), "2km");
-        assert_eq!(Value::Spice(4.7e6, "ohm".into()).display(), "4.7Mohm");
+        assert_eq!(Value::Spice(Mag::Float(2000.0), "m".into()).display(), "2km");
+        assert_eq!(Value::Spice(Mag::Float(4.7e6), "ohm".into()).display(), "4.7Mohm");
     }
 
     #[test]
     fn spice_micro_and_nano_use_proper_si_signs() {
-        assert_eq!(Value::Spice(5e-6, "m".into()).display(), "5µm");
-        assert_eq!(Value::Spice(3e-9, "m".into()).display(), "3nm");
-        assert_eq!(Value::Spice(2.2e-6, "F".into()).display(), "2.2µF");
+        assert_eq!(Value::Spice(Mag::Float(5e-6), "m".into()).display(), "5µm");
+        assert_eq!(Value::Spice(Mag::Float(3e-9), "m".into()).display(), "3nm");
+        assert_eq!(Value::Spice(Mag::Float(2.2e-6), "F".into()).display(), "2.2µF");
     }
 
     #[test]
     fn spice_milliohm_and_megaohm_are_distinguishable() {
-        assert_eq!(Value::Spice(5e-3, "ohm".into()).display(), "5mohm");
-        assert_eq!(Value::Spice(5e6, "ohm".into()).display(), "5Mohm");
+        assert_eq!(Value::Spice(Mag::Float(5e-3), "ohm".into()).display(), "5mohm");
+        assert_eq!(Value::Spice(Mag::Float(5e6), "ohm".into()).display(), "5Mohm");
     }
 
     #[test]
@@ -284,7 +286,7 @@ use super::helpers::*;
         let mut k = |src: &str| match i.eval(src).unwrap() {
             Value::Spice(n, u) => {
                 assert_eq!(u, "K", "temperature must land in kelvin");
-                n
+                n.to_f64()
             }
             other => panic!("expected kelvin, got {:?}", other),
         };
@@ -300,7 +302,7 @@ use super::helpers::*;
         let mut k = |src: &str| match i.eval(src).unwrap() {
             Value::Spice(n, u) => {
                 assert_eq!(u, "K");
-                n
+                n.to_f64()
             }
             other => panic!("expected kelvin, got {:?}", other),
         };
@@ -315,7 +317,7 @@ use super::helpers::*;
         i.exec("use SI").unwrap();
         match i.eval("100degC - 212degF").unwrap() {
             Value::Spice(n, u) => {
-                assert!(approx(n, 0.0), "100C and 212F are the same temperature, got {}", n);
+                assert!(approx(n.to_f64(), 0.0), "100C and 212F are the same temperature, got {}", n.to_f64());
                 assert_eq!(u, "K");
             }
             Value::Number(n) => assert!(approx(n, 0.0), "got {}", n),
@@ -331,7 +333,7 @@ use super::helpers::*;
         let v = i.eval("L(2600, 1nF)").unwrap();
         let n = match v {
             Value::Number(n) => n,
-            Value::Spice(n, _) => n,
+            Value::Spice(n, _) => n.to_f64(),
             Value::Array(ref a) if a.len() == 2 => match &a[0] {
                 Value::Number(n) => *n,
                 _ => panic!("not numeric"),
@@ -348,11 +350,11 @@ use super::helpers::*;
         let mut i = Interpreter::new();
         i.exec("use SI").unwrap();
         let c = match i.eval("-40degC").unwrap() {
-            Value::Spice(n, _) => n,
+            Value::Spice(n, _) => n.to_f64(),
             o => panic!("{:?}", o),
         };
         let f = match i.eval("-40degF").unwrap() {
-            Value::Spice(n, _) => n,
+            Value::Spice(n, _) => n.to_f64(),
             o => panic!("{:?}", o),
         };
         assert!(approx(c, 233.15), "-40C -> {}", c);

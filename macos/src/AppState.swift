@@ -166,22 +166,10 @@ class AppState: ObservableObject {
 
         let text = documentText
         let noteID = currentNoteID
-        let url = resolveAutoSaveURL(noteID: noteID, text: text)
-        let archive = takeArchiveBytesFromViewport?()
-        let inLibrary = isAcordNote(url)
-        let payload: Data = {
-            let textData = Data(text.utf8)
-            if inLibrary, let archive = archive {
-                return AppState.embedArchiveInMd(text: textData, archive: archive)
-            }
-            return textData
-        }()
+        let bridge = self.bridge
 
-        autoSaveQueue.async { [weak self] in
-            try? payload.write(to: url, options: .atomic)
-            if !inLibrary {
-                self?.writeExternalSidecar(for: url, archive: archive)
-            }
+        autoSaveQueue.async {
+            _ = bridge.recordAutosave(noteID, text: text)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
                 guard let self = self else { return }
                 self.autoSaveCoolingDown = false
@@ -453,6 +441,7 @@ class AppState: ObservableObject {
         let format = FileFormat.from(filename: url.lastPathComponent)
         let textToSave = textForExternalSave(format: format)
         writeNoteFile(text: textToSave, to: url)
+        _ = bridge.recordSave(currentNoteID, text: textToSave)
         currentFileURL = url
         currentFileFormat = format
         // pins the autosave target, routing external destinations to a local shadow.
@@ -631,6 +620,7 @@ class AppState: ObservableObject {
         if let url = autoSavePaths.removeValue(forKey: id) {
             try? FileManager.default.removeItem(at: url)
         }
+        bridge.forgetDocument(id)
         if id == currentNoteID {
             newNote()
         }
@@ -669,21 +659,9 @@ class AppState: ObservableObject {
     /// writes a caller-provided text snapshot to disk, bypassing the documentText pipeline.
     func writeAutosavedCopy(text: String) {
         let noteID = currentNoteID
-        let url = resolveAutoSaveURL(noteID: noteID, text: text)
-        let archive = takeArchiveBytesFromViewport?()
-        let inLibrary = isAcordNote(url)
-        let payload: Data = {
-            let textData = Data(text.utf8)
-            if inLibrary, let archive = archive {
-                return AppState.embedArchiveInMd(text: textData, archive: archive)
-            }
-            return textData
-        }()
-        autoSaveQueue.async { [weak self] in
-            try? payload.write(to: url, options: .atomic)
-            if !inLibrary {
-                self?.writeExternalSidecar(for: url, archive: archive)
-            }
+        let bridge = self.bridge
+        autoSaveQueue.async {
+            _ = bridge.recordAutosave(noteID, text: text)
         }
     }
 

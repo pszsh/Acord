@@ -63,6 +63,7 @@ fn is_cordial(line: &str) -> bool {
     if line.starts_with("fn ") { return true; }
     if line.starts_with("impl ") { return true; }
     if line.starts_with("trait ") { return true; }
+    if line.starts_with("Struct ") { return true; }
     if line.starts_with("if ") || line.starts_with("if(") { return true; }
     if line.starts_with("else ") || line == "else" || line.starts_with("else{") { return true; }
     if line.starts_with("for ") { return true; }

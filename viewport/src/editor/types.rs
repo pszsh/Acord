@@ -236,6 +236,7 @@ pub struct Anchor {
 pub struct InlineResult {
     pub anchor: Anchor,
     pub text: String,
+    pub source: Option<String>,
     pub is_error: bool,
     pub is_warning: bool,
 }

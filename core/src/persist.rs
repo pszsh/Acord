@@ -146,6 +146,159 @@ pub fn list_notes() -> Vec<NoteMeta> {
         .collect()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RevisionKind {
+    Auto,
+    Save,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Revision {
+    pub uuid: String,
+    pub kind: RevisionKind,
+    pub at: u64,
+    pub title: String,
+    pub path: String,
+}
+
+const AUTO_FILE: &str = "auto.md";
+const SAVE_PREFIX: &str = "save-";
+
+pub fn revisions_dir() -> PathBuf {
+    acord_dir().join("revisions")
+}
+
+fn doc_dir(root: &Path, uuid: &str) -> PathBuf {
+    root.join(uuid)
+}
+
+fn read_revision(path: &Path, uuid: &str, kind: RevisionKind, at: u64) -> Option<Revision> {
+    let text = fs::read_to_string(path).ok()?;
+    Some(Revision {
+        uuid: uuid.to_string(),
+        kind,
+        at,
+        title: title_from_text(&text),
+        path: path.to_string_lossy().into_owned(),
+    })
+}
+
+fn modified_epoch(path: &Path) -> u64 {
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn save_revision_paths(root: &Path, uuid: &str) -> Vec<PathBuf> {
+    let dir = doc_dir(root, uuid);
+    let Ok(entries) = fs::read_dir(&dir) else { return Vec::new() };
+    let mut paths: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(SAVE_PREFIX))
+        })
+        .collect();
+    paths.sort();
+    paths
+}
+
+fn record_autosave_in(root: &Path, uuid: &str, text: &str) -> io::Result<()> {
+    let dir = doc_dir(root, uuid);
+    ensure_dir(&dir)?;
+    fs::write(dir.join(AUTO_FILE), text)
+}
+
+fn record_save_in(root: &Path, uuid: &str, text: &str) -> io::Result<bool> {
+    let dir = doc_dir(root, uuid);
+    ensure_dir(&dir)?;
+    if let Some(newest) = save_revision_paths(root, uuid).last()
+        && fs::read_to_string(newest).is_ok_and(|prev| prev == text)
+    {
+        return Ok(false);
+    }
+    let stamp = now_epoch();
+    let mut path = dir.join(format!("{}{}.md", SAVE_PREFIX, stamp));
+    let mut nth = 2;
+    while path.exists() {
+        path = dir.join(format!("{}{}-{}.md", SAVE_PREFIX, stamp, nth));
+        nth += 1;
+    }
+    fs::write(&path, text)?;
+    Ok(true)
+}
+
+fn revisions_in(root: &Path, uuid: &str) -> Vec<Revision> {
+    let dir = doc_dir(root, uuid);
+    let mut out: Vec<Revision> = save_revision_paths(root, uuid)
+        .iter()
+        .filter_map(|p| read_revision(p, uuid, RevisionKind::Save, modified_epoch(p)))
+        .collect();
+    let auto = dir.join(AUTO_FILE);
+    if auto.exists()
+        && let Some(rev) = read_revision(&auto, uuid, RevisionKind::Auto, modified_epoch(&auto))
+    {
+        out.push(rev);
+    }
+    out.sort_by_key(|r| std::cmp::Reverse(r.at));
+    out
+}
+
+fn unsaved_autosaves_in(root: &Path) -> Vec<Revision> {
+    let Ok(entries) = fs::read_dir(root) else { return Vec::new() };
+    let mut out: Vec<Revision> = entries
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().is_dir())
+        .filter_map(|e| {
+            let uuid = e.file_name().to_string_lossy().into_owned();
+            if !save_revision_paths(root, &uuid).is_empty() {
+                return None;
+            }
+            let auto = e.path().join(AUTO_FILE);
+            read_revision(&auto, &uuid, RevisionKind::Auto, modified_epoch(&auto))
+        })
+        .collect();
+    out.sort_by_key(|r| std::cmp::Reverse(r.at));
+    out
+}
+
+fn forget_document_in(root: &Path, uuid: &str) -> io::Result<()> {
+    let dir = doc_dir(root, uuid);
+    if dir.exists() {
+        fs::remove_dir_all(dir)?;
+    }
+    Ok(())
+}
+
+pub fn new_document_id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+pub fn record_autosave(uuid: &str, text: &str) -> io::Result<()> {
+    record_autosave_in(&revisions_dir(), uuid, text)
+}
+
+pub fn record_save(uuid: &str, text: &str) -> io::Result<bool> {
+    record_save_in(&revisions_dir(), uuid, text)
+}
+
+pub fn revisions(uuid: &str) -> Vec<Revision> {
+    revisions_in(&revisions_dir(), uuid)
+}
+
+pub fn unsaved_autosaves() -> Vec<Revision> {
+    unsaved_autosaves_in(&revisions_dir())
+}
+
+pub fn forget_document(uuid: &str) -> io::Result<()> {
+    forget_document_in(&revisions_dir(), uuid)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -156,6 +309,67 @@ mod tests {
         assert_eq!(title_from_text("Hello world"), "Hello world");
         assert_eq!(title_from_text(""), "Untitled");
         assert_eq!(title_from_text("\n\n## Section\nstuff"), "Section");
+    }
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("acord-rev-{}-{}", tag, std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    #[test]
+    fn one_autosave_slot_is_reused() {
+        let root = temp_root("auto");
+        record_autosave_in(&root, "doc", "first").unwrap();
+        record_autosave_in(&root, "doc", "second").unwrap();
+        let revs = revisions_in(&root, "doc");
+        assert_eq!(revs.len(), 1);
+        assert_eq!(revs[0].kind, RevisionKind::Auto);
+        assert_eq!(fs::read_to_string(&revs[0].path).unwrap(), "second");
+    }
+
+    #[test]
+    fn an_identical_manual_save_is_not_kept_twice() {
+        let root = temp_root("dedup");
+        assert!(record_save_in(&root, "doc", "same").unwrap());
+        assert!(!record_save_in(&root, "doc", "same").unwrap());
+        assert!(record_save_in(&root, "doc", "different").unwrap());
+        let saves = save_revision_paths(&root, "doc");
+        assert_eq!(saves.len(), 2);
+    }
+
+    #[test]
+    fn an_autosave_survives_alongside_manual_saves() {
+        let root = temp_root("both");
+        record_save_in(&root, "doc", "saved").unwrap();
+        record_autosave_in(&root, "doc", "unsaved edit").unwrap();
+        let revs = revisions_in(&root, "doc");
+        assert_eq!(revs.len(), 2);
+        assert!(revs.iter().any(|r| r.kind == RevisionKind::Auto));
+        assert!(revs.iter().any(|r| r.kind == RevisionKind::Save));
+    }
+
+    #[test]
+    fn only_never_saved_documents_surface_as_recoverable() {
+        let root = temp_root("recover");
+        record_autosave_in(&root, "forgotten", "# Forgotten\nbody").unwrap();
+        record_autosave_in(&root, "kept", "# Kept\nbody").unwrap();
+        record_save_in(&root, "kept", "# Kept\nbody").unwrap();
+
+        let loose = unsaved_autosaves_in(&root);
+        assert_eq!(loose.len(), 1);
+        assert_eq!(loose[0].uuid, "forgotten");
+        assert_eq!(loose[0].title, "Forgotten");
+    }
+
+    #[test]
+    fn forgetting_a_document_drops_its_revisions() {
+        let root = temp_root("forget");
+        record_autosave_in(&root, "doc", "body").unwrap();
+        record_save_in(&root, "doc", "body").unwrap();
+        forget_document_in(&root, "doc").unwrap();
+        assert!(revisions_in(&root, "doc").is_empty());
     }
 
     #[test]

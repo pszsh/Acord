@@ -21,7 +21,7 @@ impl Interpreter {
         match &recv_val {
             Value::Extern(_) => self.dispatch_extern_method(recv_val, method, args, depth),
             Value::Struct(s) => {
-                let type_tag = s.borrow().get("__type").and_then(|v| match v {
+                let type_tag = s.borrow().get(crate::interp::value::TYPE_TAG).and_then(|v| match v {
                     Value::Str(s) => Some(s.clone()),
                     _ => None,
                 });

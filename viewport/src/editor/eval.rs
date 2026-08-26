@@ -1198,6 +1198,7 @@ impl super::EditorState {
                 self.eval_results.push(InlineResult {
                     anchor,
                     text: format!("{}{}", RESULT_PREFIX, r.result),
+                    source: r.source.clone(),
                     is_error: false,
                     is_warning: false,
                 });
@@ -1210,6 +1211,7 @@ impl super::EditorState {
                         self.eval_results.push(InlineResult {
                             anchor,
                             text: format!("{}{}", RESULT_PREFIX, r.result),
+                            source: r.source.clone(),
                             is_error: false,
                             is_warning: false,
                         });
@@ -1219,6 +1221,7 @@ impl super::EditorState {
                 self.eval_results.push(InlineResult {
                     anchor,
                     text: format!("{}{}", RESULT_PREFIX, r.result),
+                    source: r.source.clone(),
                     is_error: false,
                     is_warning: false,
                 });
@@ -1239,6 +1242,7 @@ impl super::EditorState {
             self.eval_results.push(InlineResult {
                 anchor,
                 text: format!("{}{}", ERROR_PREFIX, e.error),
+                source: None,
                 is_error: true,
                 is_warning: false,
             });
@@ -1259,6 +1263,7 @@ impl super::EditorState {
             self.eval_results.push(InlineResult {
                 anchor,
                 text: output,
+                source: None,
                 is_error: !ok,
                 is_warning: ok,
             });
@@ -1311,6 +1316,7 @@ impl super::EditorState {
             self.eval_results.push(InlineResult {
                 anchor,
                 text,
+                source: None,
                 is_error,
                 is_warning: false,
             });
@@ -1363,7 +1369,12 @@ impl super::EditorState {
         Some(r.text.trim_start_matches(RESULT_PREFIX).trim().to_string())
     }
 
-    /// reads one line from the text block with the given id.
+    pub(super) fn inline_result_source(&self, block_id: crate::selection::BlockId, after_line: usize) -> Option<String> {
+        self.eval_results.iter().find(|r| {
+            r.anchor.block_id == block_id && r.anchor.after_line == after_line && !r.is_error && !r.is_warning
+        })?.source.clone()
+    }
+
     pub(super) fn read_line_at(&self, block_id: crate::selection::BlockId, line_idx: usize) -> Option<String> {
         let block = self.registry.get(&block_id)?;
         let tb = block.as_any().downcast_ref::<TextBlock>()?;
@@ -1383,7 +1394,7 @@ impl super::EditorState {
 
     /// copies the result and inserts a let binding below the source line.
     pub(super) fn handle_result_extract(&mut self, block_id: crate::selection::BlockId, after_line: usize) {
-        let value = match self.inline_result_value(block_id, after_line) {
+        let value = match self.inline_result_source(block_id, after_line) {
             Some(v) => v,
             None => return,
         };

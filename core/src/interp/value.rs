@@ -15,6 +15,58 @@ use super::spice::format_spice;
 
 pub(crate) type Cplx = CBig<HalfAway, 10>;
 
+pub const TYPE_TAG: &str = "__type";
+
+#[derive(Clone, Debug)]
+pub enum Mag {
+    Float(f64),
+    Exact(Num),
+}
+
+impl Mag {
+    pub fn of(v: &Value) -> Option<Mag> {
+        match v {
+            Value::Number(n) => Some(Mag::Float(*n)),
+            Value::Big(n) => Some(Mag::Exact(n.clone())),
+            _ => None,
+        }
+    }
+
+    pub fn value(&self) -> Value {
+        match self {
+            Mag::Float(n) => Value::Number(*n),
+            Mag::Exact(n) => Value::Big(n.clone()),
+        }
+    }
+
+    pub fn is_zero(&self) -> bool {
+        match self {
+            Mag::Float(n) => *n == 0.0,
+            Mag::Exact(n) => n.is_zero(),
+        }
+    }
+
+    pub fn to_f64(&self) -> f64 {
+        match self {
+            Mag::Float(n) => *n,
+            Mag::Exact(n) => n.to_f64(),
+        }
+    }
+
+    pub fn display_with(&self, unit: &str) -> String {
+        match self {
+            Mag::Float(n) => format_spice(*n, unit),
+            Mag::Exact(n) => {
+                let body = n.display();
+                let glue = matches!(n, Num::Int(_))
+                    && crate::interp::spice::unit_separator(unit).is_empty();
+                let sep = if glue { "" } else { " " };
+                format!("{}{}{}", body, sep, unit)
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Num {
     Int(IBig),
@@ -34,7 +86,7 @@ pub enum Value {
     Ring(Rc<RefCell<RingBuf>>),
     Extern(ExternHandle),
     /// scalar paired with a unit label, produced by SPICE literals like `1nF`.
-    Spice(f64, String),
+    Spice(Mag, String),
     Void,
     Error(String),
 }
@@ -61,20 +113,26 @@ impl Value {
                 }).collect();
                 format!("[{}]", inner.join(", "))
             }
-            Value::Spice(n, unit) => format_spice(*n, unit),
+            Value::Spice(n, unit) => n.display_with(unit),
             Value::Ring(r) => r.borrow().display(),
             Value::Extern(h) => format!("<{} #{}>", h.kind, h.id),
             Value::Struct(s) => {
                 let map = s.borrow();
-                let parts: Vec<String> = map.iter().map(|(k, v)| {
-                    let rendered = match v {
-                        Value::Str(s) => format!("\"{}\"", s),
-                        Value::Void => "null".to_string(),
-                        other => other.display(),
-                    };
-                    format!("{}: {}", k, rendered)
-                }).collect();
-                format!("{{{}}}", parts.join(", "))
+                let parts: Vec<String> = map.iter()
+                    .filter(|(k, _)| k.as_str() != TYPE_TAG)
+                    .map(|(k, v)| {
+                        let rendered = match v {
+                            Value::Str(s) => format!("\"{}\"", s),
+                            Value::Void => "null".to_string(),
+                            other => other.display(),
+                        };
+                        format!("{}: {}", k, rendered)
+                    }).collect();
+                let body = format!("{{{}}}", parts.join(", "));
+                match map.get(TYPE_TAG) {
+                    Some(Value::Str(name)) => format!("{} {}", name, body),
+                    _ => body,
+                }
             }
             Value::Void => String::new(),
             Value::Error(e) => format!("error: {}", e),
@@ -90,7 +148,7 @@ impl Value {
             Value::Bool(b) => *b,
             Value::Number(n) => *n != 0.0,
             Value::Big(n) => !n.is_zero(),
-            Value::Spice(n, _) => *n != 0.0,
+            Value::Spice(n, _) => !n.is_zero(),
             Value::Str(s) => !s.is_empty(),
             Value::Array(a) => !a.is_empty(),
             Value::Ring(r) => r.borrow().len > 0,

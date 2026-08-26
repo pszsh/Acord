@@ -43,7 +43,10 @@ pub(crate) fn format_spice(n: f64, unit: &str) -> String {
     } else {
         raw.as_str()
     };
+    format!("{}{}{}{}", trimmed, prefix, unit_separator(unit), unit)
+}
+
+pub(crate) fn unit_separator(unit: &str) -> &'static str {
     let compound = unit.chars().any(|c| !c.is_ascii_alphabetic());
-    let sep = if compound && !unit.is_empty() { " " } else { "" };
-    format!("{}{}{}{}", trimmed, prefix, sep, unit)
+    if compound && !unit.is_empty() { " " } else { "" }
 }

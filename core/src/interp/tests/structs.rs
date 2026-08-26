@@ -52,56 +52,119 @@ use super::helpers::*;
     }
 
     #[test]
-    fn struct_decl_binds_struct_with_declared_fields() {
+    fn a_struct_decl_names_a_type_and_binds_no_variable() {
         let mut i = Interpreter::new();
         i.exec("Struct Point { x, y }").unwrap();
-        assert_eq!(i.eval("Point is struct").unwrap().display(), "true");
-        assert!(i.eval("Point.x").is_ok());
-        assert!(i.eval("Point.y").is_ok());
-        assert!(i.eval("Point.z").is_err());
+        assert!(i.eval("Point").is_err());
+        assert_eq!(i.struct_fields("Point").unwrap().len(), 2);
     }
 
     #[test]
-    fn struct_decl_fields_writable_and_readable() {
+    fn a_declared_struct_annotation_builds_an_instance() {
         let mut i = Interpreter::new();
         i.exec("Struct Point { x, y }").unwrap();
-        i.exec("Point.x = 5").unwrap();
-        i.exec("Point.y = 7").unwrap();
-        assert_eq!(i.eval("Point.x").unwrap().display(), "5");
-        assert_eq!(i.eval("Point.y").unwrap().display(), "7");
+        i.exec("let p: Point = {x: 1, y: 2}").unwrap();
+        assert_eq!(i.eval("p.x").unwrap().display(), "1");
+        assert_eq!(i.eval("p.y").unwrap().display(), "2");
+        assert_eq!(i.eval("p").unwrap().display(), "Point {x: 1, y: 2}");
     }
 
     #[test]
-    fn struct_decl_typed_fields_accepted_multiline() {
+    fn instance_fields_are_writable() {
         let mut i = Interpreter::new();
-        i.exec("Struct OhmsLaw {\n    r: Ω,\n    i: A,\n    f: V,\n    p: W,\n}").unwrap();
-        assert_eq!(i.eval("OhmsLaw is struct").unwrap().display(), "true");
-        assert!(i.eval("OhmsLaw.r").is_ok());
-        assert!(i.eval("OhmsLaw.p").is_ok());
+        i.exec("Struct Point { x, y }").unwrap();
+        i.exec("let p: Point = {x: 1, y: 2}").unwrap();
+        i.exec("p.x = 5").unwrap();
+        assert_eq!(i.eval("p.x").unwrap().display(), "5");
     }
 
     #[test]
-    fn struct_decl_mixed_typed_and_untyped_fields() {
+    fn a_missing_field_is_rejected() {
         let mut i = Interpreter::new();
-        i.exec("Struct Mix { a, b: float, c }").unwrap();
-        assert!(i.eval("Mix.a").is_ok());
-        assert!(i.eval("Mix.b").is_ok());
-        assert!(i.eval("Mix.c").is_ok());
+        i.exec("Struct Point { x, y }").unwrap();
+        let err = i.exec("let p: Point = {x: 1}").unwrap_err();
+        assert!(err.message.contains("missing field 'y'"), "{}", err.message);
+    }
+
+    #[test]
+    fn an_undeclared_field_is_rejected() {
+        let mut i = Interpreter::new();
+        i.exec("Struct Point { x, y }").unwrap();
+        let err = i.exec("let p: Point = {x: 1, y: 2, z: 3}").unwrap_err();
+        assert!(err.message.contains("no field 'z'"), "{}", err.message);
+    }
+
+    #[test]
+    fn declared_field_types_apply_to_the_instance() {
+        let mut i = Interpreter::new();
+        i.exec("Struct Mix { a, b: str, c }").unwrap();
+        i.exec("let m: Mix = {a: 1, b: 2, c: 3}").unwrap();
+        assert_eq!(i.eval("m.b is str").unwrap().display(), "true");
+        assert_eq!(i.eval("m.a is str").unwrap().display(), "false");
+    }
+
+    #[test]
+    fn a_lossy_field_value_is_rejected() {
+        let mut i = Interpreter::new();
+        i.exec("Struct Counted { n: int }").unwrap();
+        let err = i.exec("let c: Counted = {n: 3.7}").unwrap_err();
+        assert!(err.message.contains("Counted.n"), "{}", err.message);
     }
 
     #[test]
     fn struct_decl_empty() {
         let mut i = Interpreter::new();
         i.exec("Struct Empty {}").unwrap();
-        assert_eq!(i.eval("Empty is struct").unwrap().display(), "true");
+        i.exec("let e: Empty = {}").unwrap();
+        assert_eq!(i.eval("e").unwrap().display(), "Empty {}");
+    }
+
+    #[test]
+    fn struct_decl_typed_fields_accepted_multiline() {
+        let mut i = Interpreter::new();
+        i.exec("Struct OhmsLaw {\n    r: Ω,\n    i: A,\n    f: V,\n    p: W,\n}").unwrap();
+        assert_eq!(i.struct_fields("OhmsLaw").unwrap().len(), 4);
     }
 
     #[test]
     fn struct_decl_with_spice_units_matches_original_report() {
         let mut i = Interpreter::new();
         i.exec("use spice").unwrap();
-        i.exec("Struct x {\n    ac: v,\n    dc: v,\n    z: Ω\n}").unwrap();
-        assert_eq!(i.eval("x is struct").unwrap().display(), "true");
-        assert!(i.eval("x.ac").is_ok());
-        assert!(i.eval("x.z").is_ok());
+        i.exec("Struct Rail {\n    ac: v,\n    dc: v,\n    z: Ω\n}").unwrap();
+        i.exec("let r: Rail = {ac: 5, dc: 12, z: 50}").unwrap();
+        assert_eq!(i.eval("r.ac").unwrap().display(), "5v");
+        assert_eq!(i.eval("r.z").unwrap().display(), "50 Ω");
+    }
+
+    #[test]
+    fn a_struct_type_travels_with_module_exports() {
+        let mut lib = Interpreter::new();
+        lib.exec("Struct Point { x, y }").unwrap();
+        let exports = lib.exports();
+
+        let mut app = Interpreter::new();
+        app.import_all(&exports);
+        app.exec("let p: Point = {x: 1, y: 2}").unwrap();
+        assert_eq!(app.eval("p").unwrap().display(), "Point {x: 1, y: 2}");
+    }
+
+    #[test]
+    fn a_struct_type_can_be_imported_by_name() {
+        let mut lib = Interpreter::new();
+        lib.exec("Struct Point { x, y }").unwrap();
+        let exports = lib.exports();
+
+        let mut app = Interpreter::new();
+        assert!(app.import_item(&exports, "Point"));
+        app.exec("let p: Point = {x: 1, y: 2}").unwrap();
+        assert_eq!(app.eval("p.x").unwrap().display(), "1");
+    }
+
+    #[test]
+    fn a_declared_struct_beats_a_unit_label_of_the_same_name() {
+        let mut i = Interpreter::new();
+        i.exec("use spice").unwrap();
+        i.exec("Struct F { n }").unwrap();
+        i.exec("let a: F = {n: 1}").unwrap();
+        assert_eq!(i.eval("a").unwrap().display(), "F {n: 1}");
     }

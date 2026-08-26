@@ -747,6 +747,8 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::cell::RefCell;
 
+pub const TYPE_TAG: &str = "__type";
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum V {
     Num(f64),
@@ -776,8 +778,11 @@ impl std::fmt::Display for V {
                 write!(f, "]")
             }
             V::Struct(m) => {
+                if let Some(V::Str(name)) = m.get(TYPE_TAG) {
+                    write!(f, "{} ", name)?;
+                }
                 write!(f, "{{")?;
-                for (i, (k, v)) in m.iter().enumerate() {
+                for (i, (k, v)) in m.iter().filter(|(k, _)| k.as_str() != TYPE_TAG).enumerate() {
                     if i > 0 { write!(f, ", ")?; }
                     write!(f, "{}: {}", k, v)?;
                 }
@@ -846,7 +851,7 @@ fn v_is_spice(v: &V) -> bool { matches!(v, V::Spice(_, _)) }
 
 fn v_struct_type(v: &V) -> Option<String> {
     if let V::Struct(m) = v {
-        if let Some(V::Str(t)) = m.get("__type") { return Some(t.clone()); }
+        if let Some(V::Str(t)) = m.get(TYPE_TAG) { return Some(t.clone()); }
     }
     None
 }

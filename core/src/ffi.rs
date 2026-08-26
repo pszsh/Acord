@@ -115,6 +115,45 @@ pub unsafe extern "C" fn acord_cache_save(doc: *const AcordDoc) -> *mut c_char {
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn acord_record_autosave(uuid: *const c_char, text: *const c_char) -> bool {
+    let (Some(uuid), Some(text)) =
+        (unsafe { cstr_to_str(uuid) }, unsafe { cstr_to_str(text) }) else { return false };
+    persist::record_autosave(uuid, text).is_ok()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn acord_record_save(uuid: *const c_char, text: *const c_char) -> bool {
+    let (Some(uuid), Some(text)) =
+        (unsafe { cstr_to_str(uuid) }, unsafe { cstr_to_str(text) }) else { return false };
+    persist::record_save(uuid, text).unwrap_or(false)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn acord_revisions(uuid: *const c_char) -> *mut c_char {
+    let Some(uuid) = (unsafe { cstr_to_str(uuid) }) else { return str_to_cstr("[]") };
+    let json = serde_json::to_string(&persist::revisions(uuid)).unwrap_or_else(|_| "[]".into());
+    str_to_cstr(&json)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn acord_unsaved_autosaves() -> *mut c_char {
+    let json = serde_json::to_string(&persist::unsaved_autosaves())
+        .unwrap_or_else(|_| "[]".into());
+    str_to_cstr(&json)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn acord_forget_document(uuid: *const c_char) -> bool {
+    let Some(uuid) = (unsafe { cstr_to_str(uuid) }) else { return false };
+    persist::forget_document(uuid).is_ok()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn acord_new_document_id() -> *mut c_char {
+    str_to_cstr(&persist::new_document_id())
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn acord_cache_load(uuid: *const c_char) -> *mut AcordDoc {
     let uuid = match unsafe { cstr_to_str(uuid) } {
         Some(s) => s,

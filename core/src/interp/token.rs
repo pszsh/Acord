@@ -188,12 +188,12 @@ fn finalize_number(
             return;
         }
     }
-    if exact && !spice && let Some(kind) = exact_literal(&digits, exponent.unwrap_or(0)) {
+    if exact && let Some(kind) = exact_literal(&digits, exponent.unwrap_or(0)) {
         tokens.push(Token::new(kind, Span::new(byte_offsets[num_start], byte_offsets[*i])));
         push_implicit_star(tokens, chars, *i, byte_offsets);
         return;
     }
-    if !spice && !exp_follows && !digits.contains('.') && value.abs() >= 2f64.powi(53)
+    if !exp_follows && !digits.contains('.') && value.abs() >= 2f64.powi(53)
         && let Ok(int_value) = IBig::from_str(&digits)
     {
         tokens.push(Token::new(
