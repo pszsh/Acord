@@ -13,7 +13,7 @@ use crate::text_block::TextBlock;
 use crate::tree_block::TreeBlock;
 
 use super::types::{
-    FreeNodeId, FreePlacement, LayoutMode, Message, PromoteDragState, RenderMode,
+    FreeNodeId, FreePlacement, ImageCacheEntry, LayoutMode, Message, PromoteDragState, RenderMode,
 };
 
 impl super::EditorState {
@@ -143,11 +143,12 @@ impl super::EditorState {
                 match img {
                     Some(img) => {
                         // width from the image's real aspect ratio
-                        let aspect = self
-                            .image_cache
-                            .get(&img.src)
-                            .map(|e| e.width as f32 / e.height.max(1) as f32)
-                            .unwrap_or(4.0 / 3.0);
+                        let aspect = match self.image_cache.get(&img.src) {
+                            Some(ImageCacheEntry::Picture(picture)) => {
+                                picture.width as f32 / picture.height.max(1) as f32
+                            }
+                            _ => 4.0 / 3.0,
+                        };
                         (img.display_height * aspect, img.display_height)
                     }
                     None => (default_w, 200.0),
@@ -452,8 +453,14 @@ impl super::EditorState {
                         && img.src == *src)
                     .map(|img| {
                         let inner: Element<'_, Message, Theme, iced_wgpu::Renderer> =
-                            if let Some(entry) = self.image_cache.get(&img.src) {
-                                iced_widget::image(entry.handle.clone())
+                            if let Some(prose) = &img.prose {
+                                iced_widget::text(prose.clone())
+                                    .font(syntax::EDITOR_FONT)
+                                    .size(self.font_size)
+                                    .color(palette::current().text)
+                                    .into()
+                            } else if let Some(ImageCacheEntry::Picture(picture)) = self.image_cache.get(&img.src) {
+                                iced_widget::image(picture.handle.clone())
                                     .width(Length::Fill)
                                     .height(Length::Fill)
                                     .into()

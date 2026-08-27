@@ -5,7 +5,7 @@ use crate::text_block::TextBlock;
 
 use super::types::{
     Anchor, ComputedImage, ComputedMath, FreeNodeId, FreePlacement, ImageCacheEntry, LayoutMode,
-    IMAGE_MAX_H, IMAGE_PADDING, IMAGE_PLACEHOLDER_H,
+    Picture, IMAGE_MAX_H, IMAGE_PADDING, IMAGE_PLACEHOLDER_H, IMAGE_VPAD,
 };
 use super::{strip_result_lines, RenderMode};
 
@@ -436,19 +436,30 @@ impl super::EditorState {
             {
                 self.image_cache.insert(src.clone(), entry);
             }
-            let display_height = if let Some(entry) = self.image_cache.get(&src) {
-                let max_w = (editor_w - IMAGE_PADDING).max(1.0);
-                let scale_w = max_w.min(entry.width as f32);
-                let aspect = entry.height as f32 / entry.width.max(1) as f32;
-                (scale_w * aspect).min(IMAGE_MAX_H)
-            } else {
-                IMAGE_PLACEHOLDER_H
+            let max_w = (editor_w - IMAGE_PADDING).max(1.0);
+            let (display_height, prose) = match self.image_cache.get(&src) {
+                Some(ImageCacheEntry::Picture(picture)) => {
+                    let aspect = picture.height as f32 / picture.width.max(1) as f32;
+                    let height = match picture.is_document {
+                        true => max_w * aspect,
+                        false => (max_w.min(picture.width as f32) * aspect).min(IMAGE_MAX_H),
+                    };
+                    (height, None)
+                }
+                Some(ImageCacheEntry::Prose(markdown)) => {
+                    let columns = (max_w / (self.font_size * 0.6)).max(20.0) as usize;
+                    let wrapped = wrap(markdown, columns);
+                    let height = wrapped.lines().count().max(1) as f32 * self.line_height() + IMAGE_VPAD * 2.0;
+                    (height, Some(wrapped))
+                }
+                None => (IMAGE_PLACEHOLDER_H, None),
             };
             self.computed_images.push(ComputedImage {
                 anchor,
                 src,
                 alt,
                 display_height,
+                prose,
             });
         }
     }
@@ -588,17 +599,59 @@ pub(super) fn load_image_from_path(src: &str) -> Option<ImageCacheEntry> {
         };
         std::fs::read(&path).ok()?
     };
-    let img = if looks_svg(src, &raw) {
-        rasterize_svg(&raw)?
+    let (img, is_document) = if looks_svg(src, &raw) {
+        let text = String::from_utf8_lossy(&raw);
+        if let Some(prose) = svgprose::to_markdown(&text) {
+            return Some(ImageCacheEntry::Prose(prose));
+        }
+        (rasterize_svg(&raw)?, carries_text(&text))
     } else {
-        image::load_from_memory(&raw).ok()?
+        (image::load_from_memory(&raw).ok()?, false)
     };
     let (width, height) = (img.width(), img.height());
     let rgba = img.into_rgba8();
     let pixels = rgba.into_raw();
     let handle = iced_widget::image::Handle::from_rgba(width, height, pixels);
-    Some(ImageCacheEntry { handle, width, height })
+    Some(ImageCacheEntry::Picture(Picture { handle, width, height, is_document }))
 }
+
+fn text_recolour() -> Option<String> {
+    if !crate::palette::is_dark() {
+        return None;
+    }
+    let ink = crate::palette::current().text;
+    Some(format!("text, tspan {{ fill: {}; }}", css_hex(ink)))
+}
+
+fn css_hex(c: iced_wgpu::core::Color) -> String {
+    let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    format!("#{:02x}{:02x}{:02x}", byte(c.r), byte(c.g), byte(c.b))
+}
+
+pub(super) fn wrap(text: &str, columns: usize) -> String {
+    let mut out: Vec<String> = Vec::new();
+    for paragraph in text.lines() {
+        let mut line = String::new();
+        for word in paragraph.split_whitespace() {
+            let room = columns.saturating_sub(line.chars().count());
+            if !line.is_empty() && word.chars().count() + 1 > room {
+                out.push(std::mem::take(&mut line));
+            }
+            if !line.is_empty() {
+                line.push(' ');
+            }
+            line.push_str(word);
+        }
+        out.push(line);
+    }
+    out.join("\n")
+}
+
+fn carries_text(svg: &str) -> bool {
+    svg.matches("<text").count() >= TEXT_PAGE_MIN
+}
+
+const TEXT_PAGE_MIN: usize = 8;
 
 /// detects SVG by extension or a leading-bytes sniff.
 fn looks_svg(src: &str, raw: &[u8]) -> bool {
@@ -614,8 +667,110 @@ fn looks_svg(src: &str, raw: &[u8]) -> bool {
 }
 
 /// rasterizes SVG bytes into a straight-alpha image via resvg.
+fn svg_fonts() -> std::sync::Arc<resvg::usvg::fontdb::Database> {
+    static FONTS: std::sync::OnceLock<std::sync::Arc<resvg::usvg::fontdb::Database>> =
+        std::sync::OnceLock::new();
+    FONTS
+        .get_or_init(|| {
+            let mut db = resvg::usvg::fontdb::Database::new();
+            db.load_system_fonts();
+            std::sync::Arc::new(db)
+        })
+        .clone()
+}
+
+struct EmbeddedFace {
+    family: String,
+    style: resvg::usvg::fontdb::Style,
+    weight: resvg::usvg::fontdb::Weight,
+    sfnt: Vec<u8>,
+}
+
+fn css_property(block: &str, key: &str) -> Option<String> {
+    let at = block.find(&format!("{}:", key))? + key.len() + 1;
+    let rest = &block[at..];
+    let end = rest.find(';').unwrap_or(rest.len());
+    Some(rest[..end].trim().trim_matches('"').trim_matches('\'').to_string())
+}
+
+fn is_sfnt(bytes: &[u8]) -> bool {
+    matches!(
+        bytes.get(..4),
+        Some(b"OTTO") | Some(b"true") | Some(b"ttcf") | Some(&[0x00, 0x01, 0x00, 0x00])
+    )
+}
+
+fn embedded_faces(svg: &str) -> Vec<EmbeddedFace> {
+    use base64::Engine;
+    let mut out = Vec::new();
+    for chunk in svg.split("@font-face").skip(1) {
+        let Some(open) = chunk.find('{') else { continue };
+        let Some(close) = chunk[open..].find('}') else { continue };
+        let block = &chunk[open + 1..open + close];
+
+        let Some(family) = css_property(block, "font-family") else { continue };
+        let style = match css_property(block, "font-style").as_deref() {
+            Some("italic") => resvg::usvg::fontdb::Style::Italic,
+            Some("oblique") => resvg::usvg::fontdb::Style::Oblique,
+            _ => resvg::usvg::fontdb::Style::Normal,
+        };
+        let weight = css_property(block, "font-weight")
+            .and_then(|w| w.parse::<u16>().ok())
+            .map(resvg::usvg::fontdb::Weight)
+            .unwrap_or(resvg::usvg::fontdb::Weight::NORMAL);
+
+        let Some(mark) = block.find("base64,") else { continue };
+        let tail = &block[mark + "base64,".len()..];
+        let end = tail
+            .find(|c: char| !c.is_ascii_alphanumeric() && c != '+' && c != '/' && c != '=')
+            .unwrap_or(tail.len());
+        let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&tail.as_bytes()[..end])
+        else { continue };
+
+        let sfnt = match awoff2::decode(&bytes) {
+            Ok(decoded) => decoded,
+            Err(awoff2::Error::NotWoff2) if is_sfnt(&bytes) => bytes,
+            Err(_) => continue,
+        };
+        out.push(EmbeddedFace { family, style, weight, sfnt });
+    }
+    out
+}
+
+fn database_with(faces: Vec<EmbeddedFace>) -> resvg::usvg::fontdb::Database {
+    let mut db = (*svg_fonts()).clone();
+    for face in faces {
+        let ids = db.load_font_source(resvg::usvg::fontdb::Source::Binary(
+            std::sync::Arc::new(face.sfnt),
+        ));
+        for id in ids {
+            let Some(info) = db.face(id).cloned() else { continue };
+            let mut alias = info;
+            alias.families = vec![(
+                face.family.clone(),
+                resvg::usvg::fontdb::Language::English_UnitedStates,
+            )];
+            alias.style = face.style;
+            alias.weight = face.weight;
+            db.push_face_info(alias);
+        }
+    }
+    db
+}
+
 fn rasterize_svg(raw: &[u8]) -> Option<image::DynamicImage> {
-    let opt = resvg::usvg::Options::default();
+    let text = String::from_utf8_lossy(raw);
+    let faces = embedded_faces(&text);
+    let fontdb = if faces.is_empty() {
+        svg_fonts()
+    } else {
+        std::sync::Arc::new(database_with(faces))
+    };
+    let opt = resvg::usvg::Options {
+        fontdb,
+        style_sheet: text_recolour(),
+        ..Default::default()
+    };
     let tree = resvg::usvg::Tree::from_data(raw, &opt).ok()?;
     let size = tree.size();
     let base = size.width().max(size.height()).max(1.0);
@@ -671,4 +826,211 @@ fn note_name_to_ident(stem: &str) -> String {
         out.insert_str(0, "n_");
     }
     out
+}
+
+#[cfg(test)]
+mod svg_text_rendering {
+    use super::*;
+
+    const TEXT_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="60" viewBox="0 0 200 60"><text x="10" y="40" font-family="serif" font-size="32" fill="black">Hg</text></svg>"##;
+
+    const SHAPE_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><rect x="5" y="5" width="30" height="30" fill="black"/></svg>"##;
+
+    fn lit_pixels(svg: &str) -> usize {
+        let img = rasterize_svg(svg.as_bytes()).expect("rasterized");
+        img.into_rgba8().pixels().filter(|p| p.0[3] != 0).count()
+    }
+
+    #[test]
+    fn a_shape_only_svg_rasterizes() {
+        assert!(lit_pixels(SHAPE_SVG) > 0);
+    }
+
+    #[test]
+    fn text_in_an_svg_actually_draws() {
+        assert!(
+            lit_pixels(TEXT_SVG) > 0,
+            "text rendered blank: no font database reached usvg"
+        );
+    }
+
+    fn page_of_words(rows: usize) -> String {
+        let mut svg = String::from("<svg xmlns=\"http://www.w3.org/2000/svg\">");
+        for row in 0..rows {
+            let y = 100 + row * 12;
+            svg.push_str(&format!(
+                "<text><tspan x=\"54.0 60.0 66.0 72.0\" y=\"{y}\" font-size=\"10\">a line of ordinary words</tspan></text>"
+            ));
+        }
+        svg.push_str("</svg>");
+        svg
+    }
+
+    #[test]
+    fn a_page_of_words_arrives_as_prose_not_pixels() {
+        let dir = std::env::temp_dir().join("acord-prose-page");
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        let path = dir.join("page.svg");
+        std::fs::write(&path, page_of_words(24)).expect("wrote the page");
+        let entry = load_image_from_path(path.to_str().expect("path")).expect("loaded");
+        match entry {
+            ImageCacheEntry::Prose(text) => assert!(text.contains("ordinary words"), "{text}"),
+            ImageCacheEntry::Picture(_) => panic!("a page of words rasterized"),
+        }
+    }
+
+    #[test]
+    fn a_drawing_still_arrives_as_pixels() {
+        let dir = std::env::temp_dir().join("acord-prose-page");
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        let path = dir.join("shape.svg");
+        std::fs::write(&path, SHAPE_SVG).expect("wrote the shape");
+        let entry = load_image_from_path(path.to_str().expect("path")).expect("loaded");
+        assert!(matches!(entry, ImageCacheEntry::Picture(_)));
+    }
+
+    #[test]
+    fn wrapping_keeps_every_line_within_the_column() {
+        let wrapped = wrap("one two three four five six seven eight nine ten", 12);
+        assert!(wrapped.lines().all(|l| l.chars().count() <= 12), "{wrapped}");
+        assert_eq!(wrapped.replace('\n', " "), "one two three four five six seven eight nine ten");
+    }
+
+    #[test]
+    fn wrapping_holds_the_blank_line_between_paragraphs() {
+        assert_eq!(wrap("one two\n\nthree", 40), "one two\n\nthree");
+    }
+
+    #[test]
+    fn the_font_database_is_built_once() {
+        let first = svg_fonts();
+        let second = svg_fonts();
+        assert!(std::sync::Arc::ptr_eq(&first, &second));
+        assert!(!first.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod embedded_svg_fonts {
+    use super::*;
+
+    #[test]
+    fn a_font_face_rule_is_read_from_the_style_block() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg"><style>@font-face{font-family:"Paper Serif";font-style:italic;font-weight:700;src:url(data:font/woff2;base64,d09GMg==)format("woff2")}</style></svg>"##;
+        let faces = embedded_faces(svg);
+        assert_eq!(faces.len(), 0, "an undecodable blob is skipped, not guessed at");
+    }
+
+    #[test]
+    fn css_properties_are_read_without_their_quoting() {
+        let block = r##"font-family:"Latin Modern Roman";font-style:italic;font-weight:normal"##;
+        assert_eq!(css_property(block, "font-family").as_deref(), Some("Latin Modern Roman"));
+        assert_eq!(css_property(block, "font-style").as_deref(), Some("italic"));
+    }
+
+    #[test]
+    fn an_svg_without_font_faces_shares_the_system_database() {
+        assert!(embedded_faces("<svg><text>hi</text></svg>").is_empty());
+    }
+
+    #[test]
+    fn the_papers_own_glyphs_render_without_any_system_font() {
+        let Ok(svg) = std::fs::read_to_string("/tmp/eq2.svg") else {
+            eprintln!("sample absent; skipping");
+            return;
+        };
+        let faces = embedded_faces(&svg);
+        assert_eq!(faces.len(), 2, "both @font-face rules found");
+        assert_eq!(faces[0].family, "Latin Modern Roman");
+
+        let mut bare = resvg::usvg::fontdb::Database::new();
+        for face in faces {
+            let ids = bare.load_font_source(resvg::usvg::fontdb::Source::Binary(
+                std::sync::Arc::new(face.sfnt),
+            ));
+            for id in ids {
+                let Some(info) = bare.face(id).cloned() else { continue };
+                let mut alias = info;
+                alias.families =
+                    vec![(face.family.clone(), resvg::usvg::fontdb::Language::English_UnitedStates)];
+                alias.style = face.style;
+                bare.push_face_info(alias);
+            }
+        }
+
+        let opt = resvg::usvg::Options { fontdb: std::sync::Arc::new(bare), ..Default::default() };
+        let tree = resvg::usvg::Tree::from_data(svg.as_bytes(), &opt).expect("parsed");
+        let size = tree.size();
+        let (w, h) = (size.width().ceil() as u32, size.height().ceil() as u32);
+        let mut pixmap = resvg::tiny_skia::Pixmap::new(w, h).unwrap();
+        resvg::render(&tree, resvg::tiny_skia::Transform::identity(), &mut pixmap.as_mut());
+        let lit = pixmap.pixels().iter().filter(|p| p.alpha() != 0).count();
+        assert!(lit > 100_000, "rendered from its own glyphs: {lit} lit pixels");
+    }
+}
+
+#[cfg(test)]
+mod svg_presentation {
+    use super::*;
+
+    const BLACK_TEXT: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="60"><text x="10" y="40" font-family="serif" font-size="32" fill="black">Hg</text></svg>"##;
+
+    fn colours(svg: &str) -> Vec<[u8; 3]> {
+        let img = rasterize_svg(svg.as_bytes()).expect("rasterized").into_rgba8();
+        let mut seen: Vec<[u8; 3]> = Vec::new();
+        for p in img.pixels() {
+            if p.0[3] > 200 {
+                let rgb = [p.0[0], p.0[1], p.0[2]];
+                if !seen.contains(&rgb) {
+                    seen.push(rgb);
+                }
+            }
+        }
+        seen
+    }
+
+    #[test]
+    fn a_dark_theme_repaints_paper_black_text() {
+        crate::palette::set_theme("mocha");
+        assert!(crate::palette::is_dark());
+        let ink = crate::palette::current().text;
+        let drawn = colours(BLACK_TEXT);
+        assert!(!drawn.is_empty(), "nothing drawn");
+        let expected = [
+            (ink.r * 255.0).round() as u8,
+            (ink.g * 255.0).round() as u8,
+            (ink.b * 255.0).round() as u8,
+        ];
+        assert!(
+            drawn.iter().any(|c| c.iter().zip(expected).all(|(a, b)| a.abs_diff(b) <= 2)),
+            "expected the theme ink {expected:?}, drew {drawn:?}"
+        );
+        assert!(
+            !drawn.contains(&[0, 0, 0]),
+            "paper black survived the recolour: {drawn:?}"
+        );
+    }
+
+    #[test]
+    fn a_light_theme_leaves_the_artwork_alone() {
+        crate::palette::set_theme("latte");
+        assert!(!crate::palette::is_dark());
+        assert!(text_recolour().is_none());
+    }
+
+    #[test]
+    fn a_page_of_text_is_recognised_and_a_figure_is_not() {
+        let page: String = (0..12)
+            .map(|i| format!("<text x='0' y='{}'>line</text>", i * 10))
+            .collect();
+        assert!(carries_text(&page));
+        assert!(!carries_text("<svg><rect width='10' height='10'/></svg>"));
+        assert!(!carries_text(BLACK_TEXT));
+    }
+
+    #[test]
+    fn css_hex_renders_a_colour_channelwise() {
+        let c = iced_wgpu::core::Color::from_rgb(1.0, 0.0, 0.5);
+        assert_eq!(css_hex(c), "#ff0080");
+    }
 }

@@ -699,9 +699,22 @@ impl EditorState {
                 }
                 LayerItem::Image(img) => {
                     let el: Element<'a, Message, Theme, iced_wgpu::Renderer> =
-                        if let Some(entry) = self.image_cache.get(&img.src) {
+                        if let Some(prose) = &img.prose {
                             iced_widget::container(
-                                iced_widget::image(entry.handle.clone())
+                                iced_widget::text(prose.clone())
+                                    .font(syntax::EDITOR_FONT)
+                                    .size(self.font_size)
+                                    .line_height(iced_wgpu::core::text::LineHeight::Absolute(
+                                        self.line_height().into(),
+                                    ))
+                                    .color(p.text)
+                            )
+                            .padding(Padding { top: IMAGE_VPAD, right: 8.0, bottom: IMAGE_VPAD, left: 40.0 })
+                            .width(Length::Fill)
+                            .into()
+                        } else if let Some(ImageCacheEntry::Picture(picture)) = self.image_cache.get(&img.src) {
+                            iced_widget::container(
+                                iced_widget::image(picture.handle.clone())
                                     .width(Length::Fill)
                                     .height(Length::Fixed(img.display_height))
                             )

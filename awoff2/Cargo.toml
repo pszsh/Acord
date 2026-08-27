@@ -1,0 +1,16 @@
+[package]
+name = "awoff2"
+version = "0.1.0"
+edition = "2024"
+description = "WOFF2 to sfnt decoder: turns a web font back into a plain OpenType or TrueType font"
+repository = "https://git.else-if.org/jess/Acord"
+license-file = "../LICENCE"
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+brotli = { version = "8", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+ttf-parser = "0.25"

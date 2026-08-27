@@ -292,8 +292,8 @@ pub struct ComputedImage {
     pub anchor: Anchor,
     pub src: String,
     pub alt: String,
-    /// pre-computed display height, or a placeholder while loading
     pub display_height: f32,
+    pub prose: Option<String>,
 }
 
 /// rendered LaTeX math, display or inline
@@ -311,10 +311,16 @@ pub struct ComputedMath {
 }
 
 /// cached image data keyed by source path or URL
-pub struct ImageCacheEntry {
+pub enum ImageCacheEntry {
+    Picture(Picture),
+    Prose(String),
+}
+
+pub struct Picture {
     pub handle: iced_widget::image::Handle,
     pub width: u32,
     pub height: u32,
+    pub is_document: bool,
 }
 
 pub(super) const IMAGE_PLACEHOLDER_H: f32 = 24.0;

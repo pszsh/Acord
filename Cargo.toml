@@ -1,7 +1,7 @@
 [workspace]
-members = ["core", "viewport", "windows", "linux", "xtask", "compile"]
+members = ["core", "viewport", "windows", "linux", "xtask", "compile", "awoff2", "svgprose"]
 # linux and xtask excluded from default; linux built explicitly on linux hosts.
-default-members = ["core", "viewport", "windows"]
+default-members = ["core", "viewport", "windows", "awoff2", "svgprose"]
 resolver = "2"
 
 [profile.release]

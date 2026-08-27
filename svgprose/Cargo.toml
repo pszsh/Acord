@@ -1,0 +1,14 @@
+[package]
+name = "svgprose"
+version = "0.1.0"
+edition = "2024"
+description = "Reads set text back out of an SVG: columns, styles and accents recovered as markdown"
+repository = "https://git.else-if.org/jess/Acord"
+license-file = "../LICENCE"
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+roxmltree = "0.21"
+unicode-normalization = "0.1"

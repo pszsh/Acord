@@ -33,6 +33,8 @@ ratex-layout = "0.1.11"
 ratex-types = "0.1.11"
 ratex-render = { version = "0.1.11", features = ["embed-fonts"] }
 resvg = "0.48.1"
+awoff2 = { path = "../awoff2" }
+svgprose = { path = "../svgprose" }
 
 [features]
 default = ["native-shell"]
