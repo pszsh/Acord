@@ -1149,6 +1149,9 @@ impl super::EditorState {
         let source = source_parts.join("\n");
 
         self.scan_images(&boundaries, &block_ids);
+        if self.settle_pages() {
+            return;
+        }
         self.scan_math(&boundaries, &block_ids);
 
         let has_text_eval = source.lines().any(|l| l.trim_start().starts_with("/="));

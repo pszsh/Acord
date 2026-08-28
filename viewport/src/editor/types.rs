@@ -293,7 +293,13 @@ pub struct ComputedImage {
     pub src: String,
     pub alt: String,
     pub display_height: f32,
-    pub prose: Option<String>,
+    pub slices: Vec<SliceLayout>,
+}
+
+#[derive(Debug, Clone)]
+pub enum SliceLayout {
+    Prose { text: String, height: f32 },
+    Art { index: usize, width: f32, height: f32 },
 }
 
 /// rendered LaTeX math, display or inline
@@ -313,7 +319,19 @@ pub struct ComputedMath {
 /// cached image data keyed by source path or URL
 pub enum ImageCacheEntry {
     Picture(Picture),
+    Page(Vec<Slice>),
+}
+
+pub enum Slice {
     Prose(String),
+    Art { picture: Picture, span: f32, file: String },
+}
+
+#[derive(Debug, Clone)]
+pub struct PageEdit {
+    pub block_id: crate::selection::BlockId,
+    pub line: usize,
+    pub markdown: String,
 }
 
 pub struct Picture {

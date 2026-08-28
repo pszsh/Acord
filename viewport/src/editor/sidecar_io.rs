@@ -5,7 +5,7 @@ use crate::text_block::TextBlock;
 
 use super::types::{
     Anchor, ComputedImage, ComputedMath, FreeNodeId, FreePlacement, ImageCacheEntry, LayoutMode,
-    Picture, IMAGE_MAX_H, IMAGE_PADDING, IMAGE_PLACEHOLDER_H, IMAGE_VPAD,
+    PageEdit, Picture, Slice, SliceLayout, IMAGE_MAX_H, IMAGE_PADDING, IMAGE_PLACEHOLDER_H, IMAGE_VPAD,
 };
 use super::{strip_result_lines, RenderMode};
 
@@ -429,6 +429,7 @@ impl super::EditorState {
         }
 
         let editor_w = 800.0f32;
+        let mut pages: Vec<PageEdit> = Vec::new();
 
         for (anchor, src, alt) in new_srcs {
             if !self.image_cache.contains_key(&src)
@@ -437,34 +438,99 @@ impl super::EditorState {
                 self.image_cache.insert(src.clone(), entry);
             }
             let max_w = (editor_w - IMAGE_PADDING).max(1.0);
-            let (display_height, prose) = match self.image_cache.get(&src) {
-                Some(ImageCacheEntry::Picture(picture)) => {
+            let slices = match self.image_cache.get(&src) {
+                Some(ImageCacheEntry::Page(cut)) => {
+                    pages.push(PageEdit {
+                        block_id: anchor.block_id,
+                        line: anchor.after_line,
+                        markdown: page_markdown(&src, cut),
+                    });
+                    self.lay_out_page(cut, max_w)
+                }
+                _ => Vec::new(),
+            };
+            let display_height = match (self.image_cache.get(&src), slices.is_empty()) {
+                (_, false) => slices.iter().map(slice_height).sum::<f32>() + IMAGE_VPAD * 2.0,
+                (Some(ImageCacheEntry::Picture(picture)), _) => {
                     let aspect = picture.height as f32 / picture.width.max(1) as f32;
-                    let height = match picture.is_document {
+                    match picture.is_document {
                         true => max_w * aspect,
                         false => (max_w.min(picture.width as f32) * aspect).min(IMAGE_MAX_H),
-                    };
-                    (height, None)
+                    }
                 }
-                Some(ImageCacheEntry::Prose(markdown)) => {
-                    let columns = (max_w / (self.font_size * 0.6)).max(20.0) as usize;
-                    let wrapped = wrap(markdown, columns);
-                    let height = wrapped.lines().count().max(1) as f32 * self.line_height() + IMAGE_VPAD * 2.0;
-                    (height, Some(wrapped))
-                }
-                None => (IMAGE_PLACEHOLDER_H, None),
+                _ => IMAGE_PLACEHOLDER_H,
             };
             self.computed_images.push(ComputedImage {
                 anchor,
                 src,
                 alt,
                 display_height,
-                prose,
+                slices,
             });
         }
+        self.pending_pages = pages;
     }
 
-    /// scans text blocks for display math, rendering each into math_cache.
+    pub(super) fn settle_pages(&mut self) -> bool {
+        if self.pending_pages.is_empty() {
+            return false;
+        }
+        let mut edits = std::mem::take(&mut self.pending_pages);
+        edits.sort_by_key(|edit| std::cmp::Reverse(edit.line));
+
+        let mut settled = false;
+        for edit in edits {
+            let Some(index) = self.index_of_block_id(edit.block_id) else {
+                continue;
+            };
+            let Some(tb) = self.text_block_at_mut(index) else {
+                continue;
+            };
+            let text = tb.content.text();
+            if edit.line >= text.split('\n').count() {
+                continue;
+            }
+            let rewritten: Vec<&str> = text.split('\n').collect();
+            let mut out = String::with_capacity(text.len() + edit.markdown.len());
+            for (li, line) in rewritten.iter().enumerate() {
+                if li > 0 {
+                    out.push('\n');
+                }
+                match li == edit.line {
+                    true => out.push_str(&edit.markdown),
+                    false => out.push_str(line),
+                }
+            }
+            tb.content = crate::text_widget::Content::with_text(&out);
+            settled = true;
+        }
+        if settled {
+            self.eval_dirty = true;
+            self.last_edit = std::time::Instant::now();
+            self.reparse();
+        }
+        settled
+    }
+
+    fn lay_out_page(&self, cut: &[Slice], max_w: f32) -> Vec<SliceLayout> {
+        let columns = (max_w / (self.font_size * 0.6)).max(20.0) as usize;
+        cut.iter()
+            .enumerate()
+            .map(|(index, slice)| match slice {
+                Slice::Prose(prose) => {
+                    let text = wrap(prose, columns);
+                    let height = text.lines().count().max(1) as f32 * self.line_height();
+                    SliceLayout::Prose { text, height }
+                }
+                Slice::Art { picture, span, .. } => {
+                    let width = (max_w * span).clamp(1.0, max_w);
+                    let aspect = picture.height as f32 / picture.width.max(1) as f32;
+                    SliceLayout::Art { index, width, height: width * aspect }
+                }
+            })
+            .collect()
+    }
+
     pub(super) fn scan_math(
         &mut self,
         boundaries: &[(usize, crate::selection::BlockId)],
@@ -601,18 +667,14 @@ pub(super) fn load_image_from_path(src: &str) -> Option<ImageCacheEntry> {
     };
     let (img, is_document) = if looks_svg(src, &raw) {
         let text = String::from_utf8_lossy(&raw);
-        if let Some(prose) = svgprose::to_markdown(&text) {
-            return Some(ImageCacheEntry::Prose(prose));
+        if let Some(slices) = read_page(src, &raw, &text) {
+            return Some(ImageCacheEntry::Page(slices));
         }
         (rasterize_svg(&raw)?, carries_text(&text))
     } else {
         (image::load_from_memory(&raw).ok()?, false)
     };
-    let (width, height) = (img.width(), img.height());
-    let rgba = img.into_rgba8();
-    let pixels = rgba.into_raw();
-    let handle = iced_widget::image::Handle::from_rgba(width, height, pixels);
-    Some(ImageCacheEntry::Picture(Picture { handle, width, height, is_document }))
+    Some(ImageCacheEntry::Picture(into_picture(img, is_document)))
 }
 
 fn text_recolour() -> Option<String> {
@@ -626,6 +688,13 @@ fn text_recolour() -> Option<String> {
 fn css_hex(c: iced_wgpu::core::Color) -> String {
     let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
     format!("#{:02x}{:02x}{:02x}", byte(c.r), byte(c.g), byte(c.b))
+}
+
+pub(super) fn slice_height(slice: &SliceLayout) -> f32 {
+    match slice {
+        SliceLayout::Prose { height, .. } => *height,
+        SliceLayout::Art { height, .. } => *height,
+    }
 }
 
 pub(super) fn wrap(text: &str, columns: usize) -> String {
@@ -758,7 +827,7 @@ fn database_with(faces: Vec<EmbeddedFace>) -> resvg::usvg::fontdb::Database {
     db
 }
 
-fn rasterize_svg(raw: &[u8]) -> Option<image::DynamicImage> {
+fn svg_tree(raw: &[u8]) -> Option<resvg::usvg::Tree> {
     let text = String::from_utf8_lossy(raw);
     let faces = embedded_faces(&text);
     let fontdb = if faces.is_empty() {
@@ -771,20 +840,169 @@ fn rasterize_svg(raw: &[u8]) -> Option<image::DynamicImage> {
         style_sheet: text_recolour(),
         ..Default::default()
     };
-    let tree = resvg::usvg::Tree::from_data(raw, &opt).ok()?;
+    resvg::usvg::Tree::from_data(raw, &opt).ok()
+}
+
+fn rasterize(tree: &resvg::usvg::Tree, clip: Option<resvg::usvg::Rect>) -> Option<image::DynamicImage> {
     let size = tree.size();
     let base = size.width().max(size.height()).max(1.0);
     let scale = 2.0_f32.min(3000.0 / base).max(0.1);
-    let w = (size.width() * scale).ceil().max(1.0) as u32;
-    let h = (size.height() * scale).ceil().max(1.0) as u32;
+    let area = match clip {
+        Some(rect) => rect,
+        None => resvg::usvg::Rect::from_xywh(0.0, 0.0, size.width(), size.height())?,
+    };
+    let w = (area.width() * scale).ceil().max(1.0) as u32;
+    let h = (area.height() * scale).ceil().max(1.0) as u32;
     let mut pixmap = resvg::tiny_skia::Pixmap::new(w, h)?;
     resvg::render(
-        &tree,
-        resvg::tiny_skia::Transform::from_scale(scale, scale),
+        tree,
+        resvg::tiny_skia::Transform::from_scale(scale, scale).pre_translate(-area.x(), -area.y()),
         &mut pixmap.as_mut(),
     );
     let png = pixmap.encode_png().ok()?;
     image::load_from_memory(&png).ok()
+}
+
+fn rasterize_svg(raw: &[u8]) -> Option<image::DynamicImage> {
+    rasterize(&svg_tree(raw)?, None)
+}
+
+fn drawn_boxes(group: &resvg::usvg::Group, out: &mut Vec<resvg::usvg::Rect>) {
+    for node in group.children() {
+        match node {
+            resvg::usvg::Node::Text(_) => {}
+            resvg::usvg::Node::Group(inner) => drawn_boxes(inner, out),
+            resvg::usvg::Node::Path(path) => out.push(path.abs_bounding_box()),
+            resvg::usvg::Node::Image(image) => out.push(image.abs_bounding_box()),
+        }
+    }
+}
+
+fn coalesce_boxes(boxes: &[resvg::usvg::Rect], reach: f32) -> Vec<resvg::usvg::Rect> {
+    let mut out: Vec<resvg::usvg::Rect> = Vec::new();
+    for held in boxes {
+        let mut grown = *held;
+        let mut apart: Vec<resvg::usvg::Rect> = Vec::new();
+        for other in out.drain(..) {
+            let touching = grown.x() < other.right() + reach
+                && other.x() < grown.right() + reach
+                && grown.y() < other.bottom() + reach
+                && other.y() < grown.bottom() + reach;
+            match touching {
+                true => {
+                    grown = resvg::usvg::Rect::from_ltrb(
+                        grown.x().min(other.x()),
+                        grown.y().min(other.y()),
+                        grown.right().max(other.right()),
+                        grown.bottom().max(other.bottom()),
+                    )
+                    .unwrap_or(grown)
+                }
+                false => apart.push(other),
+            }
+        }
+        apart.push(grown);
+        out = apart;
+    }
+    out
+}
+
+fn drawings(tree: &resvg::usvg::Tree) -> Vec<resvg::usvg::Rect> {
+    let (w, h) = (tree.size().width(), tree.size().height());
+    let page = w * h;
+    let mut raw = Vec::new();
+    drawn_boxes(tree.root(), &mut raw);
+
+    let mut kept: Vec<resvg::usvg::Rect> = raw
+        .into_iter()
+        .filter_map(|r| {
+            resvg::usvg::Rect::from_ltrb(r.x().max(0.0), r.y().max(0.0), r.right().min(w), r.bottom().min(h))
+        })
+        .filter(|r| r.width() > 4.0 && r.height() > 4.0 && r.width() * r.height() < page * 0.9)
+        .collect();
+
+    let reach = w.min(h) * 0.025;
+    loop {
+        let settled = coalesce_boxes(&kept, reach);
+        let done = settled.len() == kept.len();
+        kept = settled;
+        if done {
+            break;
+        }
+    }
+    kept.retain(|r| r.width() * r.height() > page * 0.01);
+    kept
+}
+
+fn into_frame(rect: resvg::usvg::Rect, frame: svgprose::Rect, scale: f32) -> svgprose::Rect {
+    svgprose::Rect {
+        x: frame.x + rect.x() * scale,
+        y: frame.y + rect.y() * scale,
+        w: rect.width() * scale,
+        h: rect.height() * scale,
+    }
+}
+
+fn read_page(src: &str, raw: &[u8], text: &str) -> Option<Vec<Slice>> {
+    let frame = svgprose::frame(text)?;
+    let tree = svg_tree(raw)?;
+    let scale = frame.w / tree.size().width();
+    let boxes = drawings(&tree);
+    let offered: Vec<svgprose::Rect> = boxes.iter().map(|r| into_frame(*r, frame, scale)).collect();
+
+    let pieces = svgprose::read(text, &offered);
+    if pieces.is_empty() {
+        return None;
+    }
+    let mut slices = Vec::new();
+    for piece in pieces {
+        match piece {
+            svgprose::Piece::Prose(prose) => slices.push(Slice::Prose(prose)),
+            svgprose::Piece::Drawing(rect) => {
+                let index = offered.iter().position(|held| *held == rect)?;
+                let img = rasterize(&tree, Some(boxes[index]))?;
+                let file = stow(src, index, &img)?;
+                slices.push(Slice::Art {
+                    picture: into_picture(img, false),
+                    span: rect.w / frame.w,
+                    file,
+                });
+            }
+        }
+    }
+    Some(slices)
+}
+
+fn stow(src: &str, index: usize, img: &image::DynamicImage) -> Option<String> {
+    use std::hash::{Hash, Hasher};
+    let dir = dirs::home_dir()?.join(".acord").join("cache").join("images");
+    std::fs::create_dir_all(&dir).ok()?;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    src.hash(&mut hasher);
+    index.hash(&mut hasher);
+    let name = format!("{:016x}.png", hasher.finish());
+    let path = dir.join(&name);
+    if !path.exists() {
+        img.save_with_format(&path, image::ImageFormat::Png).ok()?;
+    }
+    Some(format!("~/.acord/cache/images/{name}"))
+}
+
+pub(super) fn page_markdown(src: &str, cut: &[Slice]) -> String {
+    cut.iter()
+        .map(|slice| match slice {
+            Slice::Prose(prose) => prose.clone(),
+            Slice::Art { file, .. } => format!("![{src}]({file})"),
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+fn into_picture(img: image::DynamicImage, is_document: bool) -> Picture {
+    let (width, height) = (img.width(), img.height());
+    let pixels = img.into_rgba8().into_raw();
+    let handle = iced_widget::image::Handle::from_rgba(width, height, pixels);
+    Picture { handle, width, height, is_document }
 }
 
 /// encodes a clipboard image to PNG and writes it into the on-disk cache
@@ -854,10 +1072,13 @@ mod svg_text_rendering {
         );
     }
 
-    fn page_of_words(rows: usize) -> String {
-        let mut svg = String::from("<svg xmlns=\"http://www.w3.org/2000/svg\">");
+    fn page_of_words(rows: usize, drawing: &str) -> String {
+        let mut svg = String::from(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"600\" height=\"800\" viewBox=\"0 0 600 800\">",
+        );
+        svg.push_str(drawing);
         for row in 0..rows {
-            let y = 100 + row * 12;
+            let y = 300 + row * 12;
             svg.push_str(&format!(
                 "<text><tspan x=\"54.0 60.0 66.0 72.0\" y=\"{y}\" font-size=\"10\">a line of ordinary words</tspan></text>"
             ));
@@ -866,17 +1087,43 @@ mod svg_text_rendering {
         svg
     }
 
-    #[test]
-    fn a_page_of_words_arrives_as_prose_not_pixels() {
+    fn loaded(name: &str, svg: &str) -> ImageCacheEntry {
         let dir = std::env::temp_dir().join("acord-prose-page");
         std::fs::create_dir_all(&dir).expect("scratch dir");
-        let path = dir.join("page.svg");
-        std::fs::write(&path, page_of_words(24)).expect("wrote the page");
-        let entry = load_image_from_path(path.to_str().expect("path")).expect("loaded");
+        let path = dir.join(name);
+        std::fs::write(&path, svg).expect("wrote the page");
+        load_image_from_path(path.to_str().expect("path")).expect("loaded")
+    }
+
+    fn prose_of(entry: &ImageCacheEntry) -> String {
         match entry {
-            ImageCacheEntry::Prose(text) => assert!(text.contains("ordinary words"), "{text}"),
-            ImageCacheEntry::Picture(_) => panic!("a page of words rasterized"),
+            ImageCacheEntry::Page(cut) => cut
+                .iter()
+                .filter_map(|slice| match slice {
+                    Slice::Prose(text) => Some(text.clone()),
+                    Slice::Art { .. } => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+            ImageCacheEntry::Picture(_) => String::new(),
         }
+    }
+
+    #[test]
+    fn a_page_of_words_arrives_as_prose_not_pixels() {
+        let entry = loaded("page.svg", &page_of_words(24, ""));
+        assert!(prose_of(&entry).contains("ordinary words"), "a page of words rasterized");
+    }
+
+    #[test]
+    fn a_page_keeps_its_drawing_and_reads_the_words_beside_it() {
+        let figure = "<rect x=\"60\" y=\"40\" width=\"300\" height=\"200\" fill=\"black\"/>";
+        let entry = loaded("mixed.svg", &page_of_words(24, figure));
+        let ImageCacheEntry::Page(cut) = &entry else { panic!("a mixed page rasterized whole") };
+        let Some(Slice::Art { file, .. }) = cut.first() else { panic!("the drawing was dropped") };
+        let stem = file.strip_prefix("~/").expect("a home-relative cache path");
+        assert!(dirs::home_dir().expect("home").join(stem).exists(), "{file} never reached the cache");
+        assert!(prose_of(&entry).contains("ordinary words"));
     }
 
     #[test]
@@ -887,6 +1134,37 @@ mod svg_text_rendering {
         std::fs::write(&path, SHAPE_SVG).expect("wrote the shape");
         let entry = load_image_from_path(path.to_str().expect("path")).expect("loaded");
         assert!(matches!(entry, ImageCacheEntry::Picture(_)));
+    }
+
+    #[test]
+    fn a_read_page_becomes_a_cached_picture_and_plain_prose() {
+        let cut = vec![
+            Slice::Art {
+                picture: into_picture(image::DynamicImage::new_rgba8(4, 4), false),
+                span: 0.5,
+                file: "~/.acord/cache/images/beef.png".into(),
+            },
+            Slice::Prose("the caption\n\nthe body".into()),
+        ];
+        assert_eq!(
+            page_markdown("https://host/eq4.svg", &cut),
+            "![https://host/eq4.svg](~/.acord/cache/images/beef.png)\n\nthe caption\n\nthe body"
+        );
+    }
+
+    #[test]
+    fn settling_a_page_swaps_the_link_in_the_document() {
+        let mut ed = crate::editor::EditorState::new();
+        ed.set_text("![](https://host/eq4.svg)");
+        let replacement = "![https://host/eq4.svg](~/.acord/cache/images/beef.png)\n\nthe body";
+        ed.pending_pages = vec![PageEdit {
+            block_id: ed.layout[0],
+            line: 0,
+            markdown: replacement.into(),
+        }];
+        assert!(ed.settle_pages());
+        assert_eq!(ed.get_clean_text().trim(), replacement);
+        assert!(ed.pending_pages.is_empty());
     }
 
     #[test]

@@ -453,12 +453,8 @@ impl super::EditorState {
                         && img.src == *src)
                     .map(|img| {
                         let inner: Element<'_, Message, Theme, iced_wgpu::Renderer> =
-                            if let Some(prose) = &img.prose {
-                                iced_widget::text(prose.clone())
-                                    .font(syntax::EDITOR_FONT)
-                                    .size(self.font_size)
-                                    .color(palette::current().text)
-                                    .into()
+                            if let Some(page) = self.build_page_widget(img) {
+                                page
                             } else if let Some(ImageCacheEntry::Picture(picture)) = self.image_cache.get(&img.src) {
                                 iced_widget::image(picture.handle.clone())
                                     .width(Length::Fill)

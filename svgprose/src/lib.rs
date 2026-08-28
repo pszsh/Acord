@@ -5,7 +5,36 @@ use columns::{Band, Span};
 use std::collections::HashSet;
 use std::ops::Range;
 
-const SVG_NS: &str = "http://www.w3.org/2000/svg";
+const PROSE_MIN: usize = 20;
+const DRAWING_PAGE: f32 = 0.6;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl Rect {
+    pub fn right(&self) -> f32 {
+        self.x + self.w
+    }
+
+    pub fn bottom(&self) -> f32 {
+        self.y + self.h
+    }
+
+    fn area(&self) -> f32 {
+        self.w * self.h
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Piece {
+    Prose(String),
+    Drawing(Rect),
+}
 
 #[derive(Clone, Debug)]
 struct Run {
@@ -35,46 +64,54 @@ struct Row {
     text: String,
     start: f32,
     end: f32,
+    art: Option<Rect>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Makeup {
-    pub runs: usize,
-    pub paths: usize,
-    pub images: usize,
+enum Slab {
+    Text(Vec<usize>),
+    Art(Rect),
 }
 
-impl Makeup {
-    pub fn is_prose(&self) -> bool {
-        self.runs >= 20 && self.images == 0 && self.paths * 10 <= self.runs
-    }
+pub fn frame(svg: &str) -> Option<Rect> {
+    let doc = roxmltree::Document::parse(svg).ok()?;
+    let mut edges = doc
+        .root_element()
+        .attribute("viewBox")?
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|piece| !piece.is_empty())
+        .filter_map(|piece| piece.parse().ok());
+    let rect = Rect { x: edges.next()?, y: edges.next()?, w: edges.next()?, h: edges.next()? };
+    (rect.w > 0.0 && rect.h > 0.0).then_some(rect)
 }
 
-pub fn makeup(svg: &str) -> Makeup {
-    let Ok(doc) = roxmltree::Document::parse(svg) else {
-        return Makeup { runs: 0, paths: 0, images: 0 };
+pub fn read(svg: &str, drawings: &[Rect]) -> Vec<Piece> {
+    let Some(page) = frame(svg) else {
+        return Vec::new();
     };
-    let count = |tag: &str| {
-        doc.descendants()
-            .filter(|n| n.is_element() && n.tag_name().name() == tag && n.tag_name().namespace() == Some(SVG_NS))
-            .count()
+    let covered: f32 = drawings.iter().map(Rect::area).sum();
+    if covered > page.area() * DRAWING_PAGE {
+        return Vec::new();
+    }
+    let Some(mut runs) = collect(svg) else {
+        return Vec::new();
     };
-    Makeup { runs: count("tspan").max(count("text")), paths: count("path"), images: count("image") }
-}
-
-pub fn to_markdown(svg: &str) -> Option<String> {
-    if !makeup(svg).is_prose() {
-        return None;
-    }
-    let mut runs = collect(svg)?;
-    if runs.len() < 2 {
-        return None;
-    }
     settle_accents(&mut runs);
     for run in &mut runs {
         run.text = glyphs::normalise(&run.text);
     }
-    Some(assemble(&runs)).filter(|md| !md.is_empty())
+    runs.retain(|run| !drawings.iter().any(|rect| rides(rect, run)));
+    if runs.len() < PROSE_MIN {
+        return Vec::new();
+    }
+    assemble(&runs, drawings)
+}
+
+fn rides(rect: &Rect, run: &Run) -> bool {
+    let slack = run.size;
+    run.end() > rect.x - slack
+        && run.start() < rect.right() + slack
+        && run.y > rect.y - slack
+        && run.y < rect.bottom() + slack
 }
 
 fn collect(svg: &str) -> Option<Vec<Run>> {
@@ -156,111 +193,161 @@ fn settle_accents(runs: &mut Vec<Run>) {
     }
 }
 
-fn assemble(runs: &[Run]) -> String {
+fn assemble(runs: &[Run], drawings: &[Rect]) -> Vec<Piece> {
     let body = median_size(runs);
-    let rows = fold_scripts(runs, &rows_of(runs), body);
-    let spans: Vec<Vec<Span>> = rows.iter().map(|row| row.iter().map(|&i| runs[i].span()).collect()).collect();
     let words = vocabulary(runs);
+    let slabs = stack(runs, drawings, body);
+    let spans: Vec<Vec<Span>> = slabs.iter().map(|slab| spans_of(runs, slab)).collect();
 
     let cut = columns::gutter(&spans, body);
     let bands = match cut {
         Some(at) => columns::bands(&spans, at, body),
-        None => vec![Band { rows: 0..rows.len(), split: false }],
+        None => vec![Band { rows: 0..slabs.len(), split: false }],
     };
 
-    let mut lanes: Vec<Vec<Row>> = Vec::new();
+    let mut pieces: Vec<Piece> = Vec::new();
     for band in bands {
         match cut.filter(|_| band.split) {
             Some(at) => {
-                lanes.push(lane(runs, &rows, &band.rows, |run| run.start() < at));
-                lanes.push(lane(runs, &rows, &band.rows, |run| run.start() >= at));
+                let left = lane(runs, &slabs, &band.rows, |start| start < at);
+                let right = lane(runs, &slabs, &band.rows, |start| start >= at);
+                pieces.extend(paragraphs(&left, body, &words));
+                pieces.extend(paragraphs(&right, body, &words));
             }
-            None => lanes.push(lane(runs, &rows, &band.rows, |_| true)),
+            None => {
+                let whole = lane(runs, &slabs, &band.rows, |_| true);
+                pieces.extend(paragraphs(&whole, body, &words));
+            }
         }
     }
-
-    lanes
-        .iter()
-        .filter(|lane| !lane.is_empty())
-        .map(|lane| paragraphs(lane, body, &words))
-        .filter(|block| !block.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n\n")
+    coalesce(pieces)
 }
 
-fn fold_scripts(runs: &[Run], rows: &[Vec<usize>], body: f32) -> Vec<Vec<usize>> {
-    let baseline = |row: &Vec<usize>| runs[row[0]].y;
-    let script = |row: &Vec<usize>| row.iter().all(|&i| runs[i].size < body * 0.85);
-    let reach = body * 0.6;
+fn stack(runs: &[Run], drawings: &[Rect], body: f32) -> Vec<Slab> {
+    let rows = rows_of(runs, body);
+    let mut slabs: Vec<Slab> = rows.into_iter().map(Slab::Text).collect();
+    slabs.extend(drawings.iter().copied().map(Slab::Art));
+    slabs.sort_by(|a, b| match (top(runs, a) - top(runs, b)).abs() < body * 0.5 {
+        true => left(runs, a).total_cmp(&left(runs, b)),
+        false => top(runs, a).total_cmp(&top(runs, b)),
+    });
+    slabs
+}
 
-    let mut host: Vec<usize> = (0..rows.len()).collect();
-    for (i, row) in rows.iter().enumerate() {
-        if !script(row) {
-            continue;
-        }
-        let near = |j: usize| (baseline(row) - baseline(&rows[j])).abs();
-        let above = i.checked_sub(1).filter(|&j| !script(&rows[j]) && near(j) < reach);
-        let below = (i + 1 < rows.len()).then_some(i + 1).filter(|&j| !script(&rows[j]) && near(j) < reach);
-        host[i] = match (above, below) {
-            (Some(up), Some(down)) if near(down) < near(up) => down,
-            (Some(up), _) => up,
-            (None, Some(down)) => down,
-            (None, None) => i,
-        };
+fn left(runs: &[Run], slab: &Slab) -> f32 {
+    match slab {
+        Slab::Art(rect) => rect.x,
+        Slab::Text(row) => row.iter().map(|&i| runs[i].start()).fold(f32::MAX, f32::min),
     }
+}
 
-    let mut out: Vec<Vec<usize>> = Vec::new();
-    let mut slot: Vec<Option<usize>> = vec![None; rows.len()];
-    for (i, row) in rows.iter().enumerate() {
-        match slot[host[i]] {
-            Some(taken) => out[taken].extend(row.iter().copied()),
-            None => {
-                slot[host[i]] = Some(out.len());
-                out.push(row.clone());
+fn top(runs: &[Run], slab: &Slab) -> f32 {
+    match slab {
+        Slab::Art(rect) => rect.y,
+        Slab::Text(row) => row.iter().map(|&i| runs[i].y - runs[i].size).fold(f32::MAX, f32::min),
+    }
+}
+
+fn spans_of(runs: &[Run], slab: &Slab) -> Vec<Span> {
+    match slab {
+        Slab::Art(rect) => vec![Span { start: rect.x, end: rect.right() }],
+        Slab::Text(row) => row.iter().map(|&i| runs[i].span()).collect(),
+    }
+}
+
+fn coalesce(pieces: Vec<Piece>) -> Vec<Piece> {
+    let mut out: Vec<Piece> = Vec::new();
+    for piece in pieces {
+        match (out.last_mut(), piece) {
+            (Some(Piece::Prose(held)), Piece::Prose(next)) => {
+                held.push_str("\n\n");
+                held.push_str(&next);
             }
+            (_, piece) => out.push(piece),
         }
-    }
-    for row in &mut out {
-        row.sort_by(|&a, &b| runs[a].start().total_cmp(&runs[b].start()));
     }
     out
 }
 
-fn rows_of(runs: &[Run]) -> Vec<Vec<usize>> {
+fn rows_of(runs: &[Run], body: f32) -> Vec<Vec<usize>> {
     let mut order: Vec<usize> = (0..runs.len()).collect();
     order.sort_by(|&a, &b| runs[a].y.total_cmp(&runs[b].y).then(runs[a].start().total_cmp(&runs[b].start())));
+    let full = |i: usize| runs[i].size >= body * 0.85;
 
-    let mut rows: Vec<Vec<usize>> = Vec::new();
-    let mut baseline = f32::MIN;
-    for index in order {
-        let run = &runs[index];
-        if rows.is_empty() || (run.y - baseline).abs() > run.size * 0.3 {
-            rows.push(Vec::new());
-            baseline = run.y;
+    let mut lines: Vec<(f32, Vec<usize>)> = Vec::new();
+    for &i in order.iter().filter(|&&i| full(i)) {
+        match lines.last_mut() {
+            Some((baseline, row)) if (runs[i].y - *baseline).abs() <= runs[i].size * 0.3 => row.push(i),
+            _ => lines.push((runs[i].y, vec![i])),
         }
-        rows.last_mut().expect("a row").push(index);
+    }
+
+    let mut orphans: Vec<(f32, Vec<usize>)> = Vec::new();
+    for &i in order.iter().filter(|&&i| !full(i)) {
+        match adopter(runs, &lines, i, body) {
+            Some(j) => lines[j].1.push(i),
+            None => match orphans.last_mut() {
+                Some((baseline, row)) if (runs[i].y - *baseline).abs() <= runs[i].size * 0.3 => row.push(i),
+                _ => orphans.push((runs[i].y, vec![i])),
+            },
+        }
+    }
+
+    lines.extend(orphans);
+    lines.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut rows: Vec<Vec<usize>> = lines.into_iter().map(|(_, row)| row).collect();
+    for row in &mut rows {
+        row.sort_by(|&a, &b| runs[a].start().total_cmp(&runs[b].start()));
     }
     rows
 }
 
-fn lane(runs: &[Run], rows: &[Vec<usize>], range: &Range<usize>, keep: impl Fn(&Run) -> bool) -> Vec<Row> {
-    let mut out = Vec::new();
-    for row in &rows[range.clone()] {
-        let mut text = String::new();
-        let mut end = f32::MIN;
-        for &index in row {
-            let run = &runs[index];
-            if !keep(run) {
-                continue;
-            }
-            text.push_str(&emphasis(run));
-            end = end.max(run.end());
-        }
-        if text.trim().is_empty() {
+fn adopter(runs: &[Run], lines: &[(f32, Vec<usize>)], index: usize, body: f32) -> Option<usize> {
+    let run = &runs[index];
+    let mut best: Option<(usize, f32)> = None;
+    for (j, (baseline, row)) in lines.iter().enumerate() {
+        let gap = (run.y - baseline).abs();
+        if gap > body * 0.6 {
             continue;
         }
-        let start = row.iter().map(|&i| &runs[i]).filter(|run| keep(run)).fold(f32::MAX, |m, run| m.min(run.start()));
-        out.push(Row { text: text.trim().to_string(), start, end });
+        let start = row.iter().map(|&i| runs[i].start()).fold(f32::MAX, f32::min);
+        let end = row.iter().map(|&i| runs[i].end()).fold(f32::MIN, f32::max);
+        if run.start() < start - body || run.end() > end + body {
+            continue;
+        }
+        if best.is_none_or(|(_, held)| gap < held) {
+            best = Some((j, gap));
+        }
+    }
+    best.map(|(j, _)| j)
+}
+fn lane(runs: &[Run], slabs: &[Slab], range: &Range<usize>, keep: impl Fn(f32) -> bool) -> Vec<Row> {
+    let mut out = Vec::new();
+    for slab in &slabs[range.clone()] {
+        match slab {
+            Slab::Art(rect) => {
+                if keep(rect.x) {
+                    out.push(Row { text: String::new(), start: rect.x, end: rect.right(), art: Some(*rect) });
+                }
+            }
+            Slab::Text(row) => {
+                let mut text = String::new();
+                let mut start = f32::MAX;
+                let mut end = f32::MIN;
+                for &index in row {
+                    let run = &runs[index];
+                    if !keep(run.start()) {
+                        continue;
+                    }
+                    text.push_str(&emphasis(run));
+                    start = start.min(run.start());
+                    end = end.max(run.end());
+                }
+                if !text.trim().is_empty() {
+                    out.push(Row { text: text.trim().to_string(), start, end, art: None });
+                }
+            }
+        }
     }
     out
 }
@@ -285,18 +372,34 @@ fn wordy(text: &str) -> bool {
     longest >= 3
 }
 
-fn paragraphs(rows: &[Row], body: f32, words: &HashSet<String>) -> String {
-    let right = rows.iter().fold(f32::MIN, |m, row| m.max(row.end));
-    if !justified(rows, right, body) {
-        return rows.iter().map(|row| row.text.as_str()).collect::<Vec<_>>().join("\n");
-    }
-    let opener = opener(rows, body);
+fn paragraphs(rows: &[Row], body: f32, words: &HashSet<String>) -> Vec<Piece> {
+    let text: Vec<&Row> = rows.iter().filter(|row| row.art.is_none()).collect();
+    let right = text.iter().fold(f32::MIN, |m, row| m.max(row.end));
+    let flowing = justified(&text, right, body);
+    let edge = opener(&text, body);
+    let gap = if flowing { "\n\n" } else { "\n" };
 
+    let mut out: Vec<Piece> = Vec::new();
     let mut blocks: Vec<String> = Vec::new();
     let mut para = String::new();
+
     for row in rows {
-        let opens = opener.is_some_and(|edge| (row.start - edge).abs() <= body * 0.5);
-        if opens && !para.is_empty() {
+        if let Some(rect) = row.art {
+            if !para.is_empty() {
+                blocks.push(std::mem::take(&mut para));
+            }
+            if !blocks.is_empty() {
+                out.push(Piece::Prose(blocks.join(gap)));
+                blocks.clear();
+            }
+            out.push(Piece::Drawing(rect));
+            continue;
+        }
+        if !flowing {
+            blocks.push(row.text.clone());
+            continue;
+        }
+        if edge.is_some_and(|at| (row.start - at).abs() <= body * 0.5) && !para.is_empty() {
             blocks.push(std::mem::take(&mut para));
         }
         if para.is_empty() {
@@ -311,10 +414,13 @@ fn paragraphs(rows: &[Row], body: f32, words: &HashSet<String>) -> String {
     if !para.is_empty() {
         blocks.push(para);
     }
-    blocks.join("\n\n")
+    if !blocks.is_empty() {
+        out.push(Piece::Prose(blocks.join(gap)));
+    }
+    out
 }
 
-fn opener(rows: &[Row], body: f32) -> Option<f32> {
+fn opener(rows: &[&Row], body: f32) -> Option<f32> {
     let mut levels: Vec<(f32, usize)> = Vec::new();
     for row in rows {
         match levels.iter_mut().find(|(edge, _)| (*edge - row.start).abs() <= body * 0.5) {
@@ -332,7 +438,7 @@ fn opener(rows: &[Row], body: f32) -> Option<f32> {
     Some(if far.1 >= near.1 { near.0 } else { far.0 })
 }
 
-fn justified(rows: &[Row], right: f32, body: f32) -> bool {
+fn justified(rows: &[&Row], right: f32, body: f32) -> bool {
     rows.len() >= 4 && rows.iter().filter(|row| right - row.end <= body * 0.5).count() * 2 >= rows.len()
 }
 
@@ -349,11 +455,23 @@ fn weld(para: &mut String, next: &str, words: &HashSet<String>) {
     }
     let head = bare(para[..para.len() - 1].rsplit(char::is_whitespace).next().unwrap_or(""));
     let tail = bare(rest.split_whitespace().next().unwrap_or(""));
-    let broken = format!("{head}-{tail}");
-    if !words.contains(&broken) || words.contains(&format!("{head}{tail}")) {
+    if !compound(&head, &tail, words) {
         para.pop();
     }
     para.push_str(rest);
+}
+
+fn compound(head: &str, tail: &str, words: &HashSet<String>) -> bool {
+    if words.contains(&format!("{head}-{tail}")) {
+        return true;
+    }
+    if words.contains(&format!("{head}{tail}")) {
+        return false;
+    }
+    if tail.contains('-') {
+        return true;
+    }
+    head.chars().count() >= 4 && words.contains(head) && words.contains(tail)
 }
 
 fn vocabulary(runs: &[Run]) -> HashSet<String> {
@@ -381,15 +499,16 @@ fn median_size(runs: &[Run]) -> f32 {
 mod tests {
     use super::*;
 
-    struct Piece {
+    struct Piece_ {
         y: f32,
         start: f32,
         end: f32,
         text: String,
     }
 
-    fn page(pieces: &[Piece]) -> String {
-        let mut svg = String::from("<svg xmlns=\"http://www.w3.org/2000/svg\">");
+    fn page(pieces: &[Piece_]) -> String {
+        let mut svg =
+            String::from("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 600 800\">");
         for piece in pieces {
             let letters = piece.text.chars().count().max(1);
             let step = (piece.end - piece.start) / letters as f32;
@@ -410,35 +529,45 @@ mod tests {
         let mut pieces = Vec::new();
         for i in 0..rows {
             let y = 100.0 + 12.0 * i as f32;
-            pieces.push(Piece { y, start: 54.0, end: 292.0, text: format!("left {i}") });
-            pieces.push(Piece { y, start: 305.0, end: 543.0, text: format!("right {i}") });
+            pieces.push(Piece_ { y, start: 54.0, end: 292.0, text: format!("left {i}") });
+            pieces.push(Piece_ { y, start: 305.0, end: 543.0, text: format!("right {i}") });
         }
         page(&pieces)
     }
 
-    #[test]
-    fn a_drawing_is_left_alone() {
-        let figure = format!(
-            "<svg xmlns=\"http://www.w3.org/2000/svg\">{}{}</svg>",
-            "<text><tspan x=\"1\" y=\"1\">caption</tspan></text>",
-            "<path d=\"M0 0\"/>".repeat(200)
-        );
-        assert!(to_markdown(&figure).is_none());
+    fn prose_of(pieces: &[Piece]) -> String {
+        pieces
+            .iter()
+            .filter_map(|piece| match piece {
+                Piece::Prose(text) => Some(text.clone()),
+                Piece::Drawing(_) => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n")
     }
 
     #[test]
-    fn a_raster_bearing_svg_is_left_alone() {
-        let mut svg = String::from("<svg xmlns=\"http://www.w3.org/2000/svg\"><image href=\"x\"/>");
-        for i in 0..40 {
-            svg.push_str(&format!("<text><tspan x=\"1\" y=\"{i}\">line</tspan></text>"));
-        }
-        svg.push_str("</svg>");
-        assert!(to_markdown(&svg).is_none());
+    fn a_page_without_a_frame_is_left_alone() {
+        let svg = two_column(12).replacen(" viewBox=\"0 0 600 800\"", "", 1);
+        assert!(read(&svg, &[]).is_empty());
+    }
+
+    #[test]
+    fn too_little_text_is_left_alone() {
+        let svg = page(&[Piece_ { y: 10.0, start: 54.0, end: 100.0, text: "a caption".into() }]);
+        assert!(read(&svg, &[]).is_empty());
+    }
+
+    #[test]
+    fn a_page_the_drawings_cover_is_left_alone() {
+        let svg = two_column(12);
+        let all = Rect { x: 0.0, y: 0.0, w: 600.0, h: 700.0 };
+        assert!(read(&svg, &[all]).is_empty());
     }
 
     #[test]
     fn text_is_read_once_not_once_per_nesting_level() {
-        let svg = page(&[Piece { y: 10.0, start: 54.0, end: 100.0, text: "hello there".into() }]);
+        let svg = page(&[Piece_ { y: 10.0, start: 54.0, end: 100.0, text: "hello there".into() }]);
         let runs = collect(&svg).expect("runs");
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].text, "hello there");
@@ -446,7 +575,7 @@ mod tests {
 
     #[test]
     fn a_column_is_read_to_its_foot_before_the_next_one_starts() {
-        let md = to_markdown(&two_column(12)).expect("prose");
+        let md = prose_of(&read(&two_column(12), &[]));
         let last_left = md.find("left 11").expect("the foot of the left column");
         let first_right = md.find("right 0").expect("the head of the right column");
         assert!(last_left < first_right, "{md}");
@@ -454,16 +583,25 @@ mod tests {
 
     #[test]
     fn a_headline_across_the_gutter_reads_before_the_columns_below_it() {
-        let mut svg = two_column(12);
         let headline = "<text><tspan x=\"54.000 200.000 400.000\" y=\"88\" font-size=\"10\">a headline</tspan></text>";
-        svg = svg.replacen("<text>", &format!("{headline}<text>"), 1);
-        let md = to_markdown(&svg).expect("prose");
-        assert!(md.starts_with("a headline"), "{md}");
+        let svg = two_column(12).replacen("<text>", &format!("{headline}<text>"), 1);
+        assert!(prose_of(&read(&svg, &[])).starts_with("a headline"));
+    }
+
+    #[test]
+    fn a_drawing_holds_its_place_in_the_column_it_sits_in() {
+        let figure = Rect { x: 54.0, y: 90.0, w: 200.0, h: 60.0 };
+        let pieces = read(&two_column(16), &[figure]);
+        assert_eq!(pieces.first(), Some(&Piece::Drawing(figure)), "{pieces:?}");
+        let md = prose_of(&pieces);
+        assert!(!md.contains("left 0"), "text under the drawing stayed with it: {md}");
+        assert!(md.contains("left 15") && md.contains("right 0"), "{md}");
     }
 
     #[test]
     fn a_superscript_settles_between_the_glyphs_it_rides_over() {
-        let mut svg = String::from("<svg xmlns=\"http://www.w3.org/2000/svg\">");
+        let mut svg =
+            String::from("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 600 800\">");
         for step in 0..24 {
             let y = 100 + step * 12;
             svg.push_str(&format!(
@@ -474,8 +612,7 @@ mod tests {
             ));
         }
         svg.push_str("</svg>");
-        let md = to_markdown(&svg).expect("prose");
-        assert!(md.starts_with("m\u{2032} m 2"), "{md}");
+        assert!(prose_of(&read(&svg, &[])).starts_with("m\u{2032} m 2"));
     }
 
     #[test]
@@ -494,8 +631,40 @@ mod tests {
         assert_eq!(para, "the identification of compounds");
     }
 
+    #[test]
+    fn a_hyphen_before_a_hyphenated_tail_holds_the_compound_together() {
+        let words: HashSet<String> = ["state".to_string()].into_iter().collect();
+        let mut para = String::from("the state-");
+        weld(&mut para, "of-the-art analyses", &words);
+        assert_eq!(para, "the state-of-the-art analyses");
+    }
+
+    #[test]
+    fn a_hyphen_between_two_words_the_page_uses_alone_is_a_compound() {
+        let words: HashSet<String> = ["spin".to_string(), "split".to_string()].into_iter().collect();
+        let mut para = String::from("bands that are spin-");
+        weld(&mut para, "split here", &words);
+        assert_eq!(para, "bands that are spin-split here");
+    }
+
+    #[test]
+    fn a_short_stem_never_holds_a_hyphen() {
+        let words: HashSet<String> = ["in".to_string(), "teresting".to_string()].into_iter().collect();
+        let mut para = String::from("this is in-");
+        weld(&mut para, "teresting work", &words);
+        assert_eq!(para, "this is interesting work");
+    }
+
+    #[test]
+    fn emphasis_reaches_across_the_line_it_broke_on() {
+        let words: HashSet<String> = ["theory".to_string()].into_iter().collect();
+        let mut para = String::from("*the mathematical the-*");
+        weld(&mut para, "*ory of symmetry*", &words);
+        assert_eq!(para, "*the mathematical theory of symmetry*");
+    }
+
     fn row(text: &str, start: f32, end: f32) -> Row {
-        Row { text: text.into(), start, end }
+        Row { text: text.into(), start, end, art: None }
     }
 
     #[test]
@@ -506,7 +675,10 @@ mod tests {
             row("three", 54.0, 180.0),
             row("four", 54.0, 240.0),
         ];
-        assert_eq!(paragraphs(&rows, 10.0, &HashSet::new()), "one\ntwo\nthree\nfour");
+        assert_eq!(
+            paragraphs(&rows, 10.0, &HashSet::new()),
+            vec![Piece::Prose("one\ntwo\nthree\nfour".into())]
+        );
     }
 
     #[test]
@@ -518,7 +690,10 @@ mod tests {
             row("four", 54.0, 300.0),
             row("five", 54.0, 300.0),
         ];
-        assert_eq!(paragraphs(&rows, 10.0, &HashSet::new()), "one two three.\n\nfour five");
+        assert_eq!(
+            paragraphs(&rows, 10.0, &HashSet::new()),
+            vec![Piece::Prose("one two three.\n\nfour five".into())]
+        );
     }
 
     #[test]
@@ -533,7 +708,7 @@ mod tests {
         ];
         assert_eq!(
             paragraphs(&rows, 10.0, &HashSet::new()),
-            "[1] first entry runs on and on\n\n[2] second entry runs on and on"
+            vec![Piece::Prose("[1] first entry runs on and on\n\n[2] second entry runs on and on".into())]
         );
     }
 
@@ -549,16 +724,48 @@ mod tests {
         ];
         assert_eq!(
             paragraphs(&rows, 10.0, &HashSet::new()),
-            "first line carries on and on\n\na fresh start carries on and on"
+            vec![Piece::Prose("first line carries on and on\n\na fresh start carries on and on".into())]
         );
     }
 
     #[test]
-    fn emphasis_reaches_across_the_line_it_broke_on() {
-        let words: HashSet<String> = ["theory".to_string()].into_iter().collect();
-        let mut para = String::from("*the mathematical the-*");
-        weld(&mut para, "*ory of symmetry*", &words);
-        assert_eq!(para, "*the mathematical theory of symmetry*");
+    fn a_drawing_breaks_the_prose_around_it_in_two() {
+        let art = Rect { x: 54.0, y: 200.0, w: 100.0, h: 50.0 };
+        let rows = vec![
+            row("one", 54.0, 300.0),
+            row("two.", 54.0, 120.0),
+            Row { text: String::new(), start: 54.0, end: 154.0, art: Some(art) },
+            row("three", 54.0, 300.0),
+            row("four", 54.0, 300.0),
+        ];
+        assert_eq!(
+            paragraphs(&rows, 10.0, &HashSet::new()),
+            vec![
+                Piece::Prose("one two.".into()),
+                Piece::Drawing(art),
+                Piece::Prose("three four".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_subscript_joins_the_line_it_sits_under_not_the_nearer_one_across_the_gutter() {
+        let runs = vec![
+            Run { x: vec![54.0, 200.0], y: 100.0, size: 10.0, italic: false, text: "left line".into() },
+            Run { x: vec![205.0], y: 102.6, size: 6.0, italic: false, text: "k".into() },
+            Run { x: vec![320.0, 500.0], y: 104.0, size: 10.0, italic: false, text: "right line".into() },
+        ];
+        let rows = rows_of(&runs, 10.0);
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert!(rows[0].contains(&1), "the subscript crossed the gutter: {rows:?}");
+    }
+
+    #[test]
+    fn only_words_take_emphasis_not_single_letter_maths() {
+        let word = Run { x: vec![1.0], y: 1.0, size: 10.0, italic: true, text: " ab-initio ".into() };
+        let symbol = Run { x: vec![1.0], y: 1.0, size: 10.0, italic: true, text: " m ".into() };
+        assert_eq!(emphasis(&word), " *ab-initio* ");
+        assert_eq!(emphasis(&symbol), " m ");
     }
 
     #[test]
@@ -572,22 +779,5 @@ mod tests {
         assert_eq!(runs.len(), 3);
         assert_eq!(runs[1].text, " ");
         assert_eq!(glyphs::normalise(&runs[2].text), "\u{160}mejkal");
-    }
-
-    #[test]
-    fn only_words_take_emphasis_not_single_letter_maths() {
-        let word = Run { x: vec![1.0], y: 1.0, size: 10.0, italic: true, text: " ab-initio ".into() };
-        let symbol = Run { x: vec![1.0], y: 1.0, size: 10.0, italic: true, text: " m ".into() };
-        assert_eq!(emphasis(&word), " *ab-initio* ");
-        assert_eq!(emphasis(&symbol), " m ");
-    }
-
-    #[test]
-    fn makeup_counts_what_the_drawing_is_made_of() {
-        let m = makeup(&two_column(12));
-        assert_eq!(m.runs, 24);
-        assert_eq!(m.paths, 0);
-        assert_eq!(m.images, 0);
-        assert!(m.is_prose());
     }
 }

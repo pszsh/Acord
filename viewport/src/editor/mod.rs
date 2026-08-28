@@ -20,7 +20,7 @@ pub use types::{
     Anchor, ColorPickerState, ComputedImage, ComputedTable, ComputedTree, ContextMenuState, CtxTarget, FindState,
     FreeNodeId, FreePlacement, ImageCacheEntry, InlinePressState, InlineResult,
     LayoutMode, LineIndicator, MenuCategory, Message, PromoteDragState, RenderMode,
-    ResizeDragState, SettingsView, ShellAction, TableIndex,
+    ResizeDragState, SettingsView, ShellAction, Slice, SliceLayout, TableIndex,
     DOC_SCROLLABLE_ID, ERROR_PREFIX, FIND_INPUT_ID, REPLACE_INPUT_ID, RESULT_PREFIX,
 };
 use types::{
@@ -699,19 +699,11 @@ impl EditorState {
                 }
                 LayerItem::Image(img) => {
                     let el: Element<'a, Message, Theme, iced_wgpu::Renderer> =
-                        if let Some(prose) = &img.prose {
-                            iced_widget::container(
-                                iced_widget::text(prose.clone())
-                                    .font(syntax::EDITOR_FONT)
-                                    .size(self.font_size)
-                                    .line_height(iced_wgpu::core::text::LineHeight::Absolute(
-                                        self.line_height().into(),
-                                    ))
-                                    .color(p.text)
-                            )
-                            .padding(Padding { top: IMAGE_VPAD, right: 8.0, bottom: IMAGE_VPAD, left: 40.0 })
-                            .width(Length::Fill)
-                            .into()
+                        if let Some(page) = self.build_page_widget(img) {
+                            iced_widget::container(page)
+                                .padding(Padding { top: IMAGE_VPAD, right: 8.0, bottom: IMAGE_VPAD, left: 40.0 })
+                                .width(Length::Fill)
+                                .into()
                         } else if let Some(ImageCacheEntry::Picture(picture)) = self.image_cache.get(&img.src) {
                             iced_widget::container(
                                 iced_widget::image(picture.handle.clone())
@@ -844,7 +836,44 @@ impl EditorState {
             .into()
     }
 
-    /// builds a column of cell rows from a computed table.
+    pub(super) fn build_page_widget<'a>(
+        &self,
+        img: &'a ComputedImage,
+    ) -> Option<Element<'a, Message, Theme, iced_wgpu::Renderer>> {
+        if img.slices.is_empty() {
+            return None;
+        }
+        let Some(ImageCacheEntry::Page(cut)) = self.image_cache.get(&img.src) else {
+            return None;
+        };
+        let p = palette::current();
+        let mut stack: Vec<Element<'a, Message, Theme, iced_wgpu::Renderer>> = Vec::new();
+        for slice in &img.slices {
+            match slice {
+                SliceLayout::Prose { text, .. } => stack.push(
+                    iced_widget::text(text.clone())
+                        .font(syntax::EDITOR_FONT)
+                        .size(self.font_size)
+                        .line_height(iced_wgpu::core::text::LineHeight::Absolute(
+                            self.line_height().into(),
+                        ))
+                        .color(p.text)
+                        .into(),
+                ),
+                SliceLayout::Art { index, width, height } => {
+                    let Some(Slice::Art { picture, .. }) = cut.get(*index) else { continue };
+                    stack.push(
+                        iced_widget::image(picture.handle.clone())
+                            .width(Length::Fixed(*width))
+                            .height(Length::Fixed(*height))
+                            .into(),
+                    );
+                }
+            }
+        }
+        Some(iced_widget::column(stack).width(Length::Fill).into())
+    }
+
     fn build_computed_table_widget<'a>(
         &self,
         ct: &'a ComputedTable,

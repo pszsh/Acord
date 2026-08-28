@@ -12,7 +12,7 @@ use crate::text_widget;
 
 use super::types::{
     ComputedImage, ComputedMath, ComputedTable, ComputedTree, ContextMenuState, EditKind, FindState,
-    FreeNodeId, FreePlacement, ImageCacheEntry, InlinePressState, InlineResult, LayoutMode,
+    FreeNodeId, FreePlacement, ImageCacheEntry, InlinePressState, InlineResult, LayoutMode, PageEdit,
     LineDiagnostic, LineIndicator, MenuCategory, PromoteDragState, RenderMode, ResizeDragState,
     SettingsView, ShellAction, UndoSnapshot,
 };
@@ -95,6 +95,7 @@ pub struct EditorState {
 
     pub computed_images: Vec<ComputedImage>,
     pub image_cache: HashMap<String, ImageCacheEntry>,
+    pub pending_pages: Vec<PageEdit>,
 
     pub computed_maths: Vec<ComputedMath>,
     pub math_cache: HashMap<String, crate::math::MathFragment>,
@@ -200,6 +201,7 @@ impl EditorState {
             pending_clipboard: None,
             computed_images: Vec::new(),
             image_cache: HashMap::new(),
+            pending_pages: Vec::new(),
             computed_maths: Vec::new(),
             math_cache: HashMap::new(),
             prev_cursor_line: 0,
