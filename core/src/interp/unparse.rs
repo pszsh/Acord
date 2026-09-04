@@ -1,5 +1,5 @@
-use crate::interp::ast::{CellRefTarget, Expr, Op, Stmt};
-use crate::interp::value::Value;
+use crate::interp::ast::{CellRefTarget, Expr, LambdaDef, Op, Stmt};
+use crate::interp::value::{FnRef, Value};
 use crate::interp::{FnDef, Interpreter};
 
 pub(crate) fn expr(e: &Expr) -> Result<String, String> {
@@ -104,6 +104,10 @@ pub(crate) fn fn_def(name: &str, f: &FnDef) -> Result<String, String> {
 pub(crate) fn value_source(v: &Value) -> Result<String, String> {
     match v {
         Value::Number(n) => fmt_num(*n),
+        Value::Fn(f) => match f.as_ref() {
+            FnRef::Named(n) => Ok(n.clone()),
+            FnRef::Lambda { def, .. } => lambda_source(def),
+        },
         Value::Big(crate::interp::value::Num::Complex(re, im)) => {
             Ok(format!("{};{}", value_source(re)?, value_source(im)?))
         }
@@ -206,6 +210,14 @@ fn guarded(src: String) -> String {
     }
 }
 
+fn lambda_source(def: &LambdaDef) -> Result<String, String> {
+    let head = format!("|{}|", def.params.join(", "));
+    match def.body.as_slice() {
+        [Stmt::Return(e)] => Ok(format!("{} {}", head, emit(e, 1)?)),
+        stmts => Ok(format!("{} {{\n{}\n}}", head, block(stmts, 1)?)),
+    }
+}
+
 fn block(stmts: &[Stmt], indent: usize) -> Result<String, String> {
     let mut lines = Vec::with_capacity(stmts.len());
     for s in stmts {
@@ -234,6 +246,7 @@ fn emit(e: &Expr, min_prec: u8) -> Result<String, String> {
 fn emit_inner(e: &Expr) -> Result<String, String> {
     match e {
         Expr::Num(n) => fmt_num(*n),
+        Expr::Lambda(def) => lambda_source(def),
         Expr::ComplexPair(l, r) => Ok(format!("{} ; {}", emit(l, 1)?, emit(r, 1)?)),
         Expr::BigInt(i) => Ok(i.to_string()),
         Expr::Rational(r) => Ok(r.to_string()),

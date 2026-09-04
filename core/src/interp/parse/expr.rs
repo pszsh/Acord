@@ -1,4 +1,6 @@
-use crate::interp::ast::{CellRefTarget, Expr, Op};
+use std::rc::Rc;
+
+use crate::interp::ast::{CellRefTarget, Expr, LambdaDef, Op, Stmt};
 use crate::interp::diagnostic::Diagnostic;
 use crate::interp::tables::parse_cell_address;
 use crate::interp::token::TokenKind;
@@ -8,6 +10,9 @@ use super::Parser;
 impl Parser {
     pub fn parse_expr(&mut self) -> Result<Expr, Diagnostic> {
         let left = self.parse_or()?;
+        if self.peek() == &TokenKind::Pipe {
+            return self.err_here("unexpected '|', did you mean '||'?");
+        }
         if self.peek() == &TokenKind::DotDot {
             self.advance();
             let right = self.parse_or()?;
@@ -138,6 +143,8 @@ impl Parser {
 
     fn parse_unary(&mut self) -> Result<Expr, Diagnostic> {
         match self.peek() {
+            TokenKind::Pipe => self.parse_lambda(),
+            TokenKind::Or => self.parse_lambda(),
             TokenKind::Bang => {
                 self.advance();
                 let expr = self.parse_unary()?;
@@ -155,6 +162,32 @@ impl Parser {
             }
             _ => self.parse_call(),
         }
+    }
+
+    fn parse_lambda(&mut self) -> Result<Expr, Diagnostic> {
+        let mut params = Vec::new();
+        if self.peek() == &TokenKind::Or {
+            self.advance();
+        } else {
+            self.expect(&TokenKind::Pipe)?;
+            loop {
+                match self.advance() {
+                    TokenKind::Ident(p) => params.push(p),
+                    t => return self.err_prev(format!("expected closure parameter name, got {:?}", t)),
+                }
+                match self.peek() {
+                    TokenKind::Comma => { self.advance(); }
+                    TokenKind::Pipe => { self.advance(); break; }
+                    t => return self.err_prev(format!("expected ',' or '|' in closure parameters, got {:?}", t)),
+                }
+            }
+        }
+        let body = if self.peek() == &TokenKind::LBrace {
+            self.parse_block()?
+        } else {
+            vec![Stmt::Return(self.parse_expr()?)]
+        };
+        Ok(Expr::Lambda(Rc::new(LambdaDef { params, body })))
     }
 
     fn parse_call(&mut self) -> Result<Expr, Diagnostic> {

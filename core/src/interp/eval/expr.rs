@@ -27,6 +27,9 @@ impl Interpreter {
     pub fn eval_expr(&mut self, expr: &Expr, depth: u32) -> Result<Value, String> {
         match expr {
             Expr::Num(n) => Ok(Value::Number(*n)),
+            Expr::Lambda(def) => Ok(Value::Fn(std::rc::Rc::new(
+                crate::interp::value::FnRef::Lambda { def: def.clone(), captured: self.vars.clone() },
+            ))),
             Expr::BigInt(i) => {
                 if !self.dashu_enabled {
                     return Err("integer literal exceeds f64 precision — add `use dashu` for exact bignums".into());
@@ -63,6 +66,15 @@ impl Interpreter {
                     if let Some(r) = hook.resolve_ident(self, name) {
                         return r;
                     }
+                }
+                if self.fns.contains_key(name)
+                    || self.solved_fns.contains_key(name)
+                    || self.custom_builtins.contains_key(name)
+                    || crate::interp::builtins::is_builtin(name)
+                {
+                    return Ok(Value::Fn(std::rc::Rc::new(
+                        crate::interp::value::FnRef::Named(name.clone()),
+                    )));
                 }
                 Err(format!("undefined variable '{}'", name))
             }

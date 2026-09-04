@@ -52,52 +52,88 @@ use super::helpers::*;
     }
 
     #[test]
-    fn ring_false_volume_form() {
+    fn ring_rejects_a_second_argument() {
         let mut i = Interpreter::new();
         i.exec("use ring").unwrap();
-        let r = i.eval("ring(false, 5)").unwrap();
-        match r {
-            Value::Ring(buf) => {
-                let b = buf.borrow();
-                assert_eq!(b.volume, 5);
-                assert!(b.shape.is_none());
-            }
-            _ => panic!("expected ring"),
-        }
+        let e = i.eval("ring(false, 5)").unwrap_err();
+        assert!(e.to_string().contains("ring(8)"), "{e:?}");
     }
 
     #[test]
-    fn iter_fills_ring_in_order() {
+    fn ring_names_its_forms_when_given_the_wrong_shape() {
         let mut i = Interpreter::new();
         i.exec("use ring").unwrap();
-        i.exec("fn double(x) {\n    return x * 2\n}").unwrap();
+        let e = i.eval("ring(\"eight\")").unwrap_err();
+        assert!(e.to_string().contains("[length, width]"), "{e:?}");
+    }
+
+    #[test]
+    fn push_fills_ring_in_order() {
+        let mut i = Interpreter::new();
+        i.exec("use ring").unwrap();
         i.exec("let buf = ring!(3)").unwrap();
-        i.exec("iter([1, 2, 3], double, buf)").unwrap();
-        let v = i.eval("buf").unwrap();
-        assert!(v.display().contains("2") && v.display().contains("4") && v.display().contains("6"));
+        i.exec("buf.push([1, 2, 3].map(|x| x * 2))").unwrap();
+        assert_eq!(i.eval("peek(buf)").unwrap().display(), "[2, 4, 6]");
     }
 
     #[test]
-    fn iter_overwrites_oldest_when_full() {
+    fn push_overwrites_oldest_when_full() {
         let mut i = Interpreter::new();
         i.exec("use ring").unwrap();
-        i.exec("fn id(x) {\n    return x\n}").unwrap();
         i.exec("let buf = ring!(3)").unwrap();
-        i.exec("iter([1, 2, 3, 4, 5], id, buf)").unwrap();
-        let v = i.eval("buf").unwrap();
-        let s = v.display();
-        // expect [3, 4, 5]
-        assert!(s.contains("3") && s.contains("4") && s.contains("5"));
-        assert!(!s.contains("1, 2"));
+        i.exec("buf.push([1, 2, 3])").unwrap();
+        i.exec("buf.push([4, 5])").unwrap();
+        assert_eq!(i.eval("peek(buf)").unwrap().display(), "[3, 4, 5]");
     }
 
     #[test]
-    fn iter_rejects_push_into_zero_volume() {
+    fn push_accepts_a_bare_scalar() {
         let mut i = Interpreter::new();
         i.exec("use ring").unwrap();
-        i.exec("fn id(x) {\n    return x\n}").unwrap();
+        i.exec("let buf = ring!(3)").unwrap();
+        i.exec("buf.push(7)").unwrap();
+        assert_eq!(i.eval("peek(buf)").unwrap().display(), "[7]");
+    }
+
+    #[test]
+    fn push_rejects_a_run_wider_than_the_ring() {
+        let mut i = Interpreter::new();
+        i.exec("use ring").unwrap();
         i.exec("let buf = ring!(0)").unwrap();
-        assert!(i.exec("iter([1], id, buf)").is_err());
+        assert!(i.exec("buf.push([1])").is_err());
+    }
+
+    #[test]
+    fn a_ring_and_a_chain_work_together_in_one_function() {
+        let mut i = Interpreter::new();
+        i.exec("use ring").unwrap();
+        i.exec("let ringer = ring(8)").unwrap();
+        i.exec(
+            "fn main() {\n    \
+             let numbers = [10, 20, 30]\n    \
+             ringer.push(numbers.iter().filter(|n| n > 10).map(|n| n * 2))\n    \
+             return peek(ringer)\n\
+             }",
+        )
+        .unwrap();
+        assert_eq!(i.eval("main()").unwrap().display(), "[40, 60]");
+    }
+
+    #[test]
+    fn iter_walks_an_array_in_a_for_loop() {
+        let mut i = Interpreter::new();
+        i.exec("let total = 0").unwrap();
+        i.exec("for n in [1, 2, 3].iter() {\n    total = total + n\n}").unwrap();
+        assert_eq!(i.eval("total").unwrap().display(), "6");
+    }
+
+    #[test]
+    fn iter_on_a_ring_snapshots_it() {
+        let mut i = Interpreter::new();
+        i.exec("use ring").unwrap();
+        i.exec("let buf = ring!(5)").unwrap();
+        i.exec("buf.push([1, 2, 3])").unwrap();
+        assert_eq!(i.eval("buf.iter().map(|n| n * 10)").unwrap().display(), "[10, 20, 30]");
     }
 
     #[test]
@@ -111,9 +147,8 @@ use super::helpers::*;
     fn peek_clones_full_ring() {
         let mut i = Interpreter::new();
         i.exec("use ring").unwrap();
-        i.exec("fn id(x) {\n    return x\n}").unwrap();
         i.exec("let buf = ring!(5)").unwrap();
-        i.exec("iter([1, 2, 3], id, buf)").unwrap();
+        i.exec("buf.push([1, 2, 3])").unwrap();
         assert_eq!(i.eval("peek(buf)").unwrap().display(), "[1, 2, 3]");
         assert_eq!(i.eval("peek(buf)").unwrap().display(), "[1, 2, 3]");
     }
@@ -122,23 +157,21 @@ use super::helpers::*;
     fn peek_with_count_returns_tail() {
         let mut i = Interpreter::new();
         i.exec("use ring").unwrap();
-        i.exec("fn id(x) {\n    return x\n}").unwrap();
         i.exec("let buf = ring!(5)").unwrap();
-        i.exec("iter([1, 2, 3, 4, 5], id, buf)").unwrap();
+        i.exec("buf.push([1, 2, 3, 4, 5])").unwrap();
         assert_eq!(i.eval("peek(buf, 3)").unwrap().display(), "[3, 4, 5]");
         assert_eq!(i.eval("peek(buf, 99)").unwrap().display(), "[1, 2, 3, 4, 5]");
         assert_eq!(i.eval("peek(buf, 0)").unwrap().display(), "[]");
     }
 
     #[test]
-    fn peek_does_not_consume_during_iter() {
+    fn peek_does_not_consume_between_pushes() {
         let mut i = Interpreter::new();
         i.exec("use ring").unwrap();
-        i.exec("fn step(x) {\n    return x * 10\n}").unwrap();
         i.exec("let buf = ring!(3)").unwrap();
-        i.exec("iter([1, 2, 3], step, buf)").unwrap();
+        i.exec("buf.push([1, 2, 3].map(|x| x * 10))").unwrap();
         i.eval("peek(buf)").unwrap();
-        i.exec("iter([4], step, buf)").unwrap();
+        i.exec("buf.push([4].map(|x| x * 10))").unwrap();
         assert_eq!(i.eval("peek(buf)").unwrap().display(), "[20, 30, 40]");
     }
 
@@ -146,9 +179,8 @@ use super::helpers::*;
     fn history_matches_peek_semantics() {
         let mut i = Interpreter::new();
         i.exec("use ring").unwrap();
-        i.exec("fn id(x) {\n    return x\n}").unwrap();
         i.exec("let buf = ring!(5)").unwrap();
-        i.exec("iter([1, 2, 3], id, buf)").unwrap();
+        i.exec("buf.push([1, 2, 3])").unwrap();
         assert_eq!(i.eval("history(buf)").unwrap().display(), "[1, 2, 3]");
         assert_eq!(i.eval("history(buf, 2)").unwrap().display(), "[2, 3]");
     }

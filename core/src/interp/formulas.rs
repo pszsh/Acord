@@ -1,4 +1,4 @@
-use crate::interp::ast::{CellRefTarget, Expr};
+use crate::interp::ast::{CellRefTarget, Expr, Stmt};
 use crate::interp::parse::Parser;
 use crate::interp::tables::parse_cell_address;
 use crate::interp::token::{tokenize, Lexicon};
@@ -127,8 +127,52 @@ fn collect_formula_refs(expr: &Expr, current_table: &str, out: &mut Vec<FormulaR
             collect_formula_refs(l, current_table, out);
             collect_formula_refs(r, current_table, out);
         }
+        Expr::Lambda(def) => {
+            for st in &def.body {
+                collect_stmt_formula_refs(st, current_table, out);
+            }
+        }
         Expr::Qualified(_, _)
         | Expr::Num(_) | Expr::BigInt(_) | Expr::Rational(_) | Expr::Spice(_, _)
         | Expr::Str(_) | Expr::Bool(_) | Expr::SolveMacro { .. } => {}
+    }
+}
+
+fn collect_stmt_formula_refs(stmt: &Stmt, current_table: &str, out: &mut Vec<FormulaRef>) {
+    let walk_block = |stmts: &[Stmt], out: &mut Vec<FormulaRef>| {
+        for st in stmts {
+            collect_stmt_formula_refs(st, current_table, out);
+        }
+    };
+    match stmt {
+        Stmt::Let(_, _, e) | Stmt::Assign(_, e) | Stmt::Return(e) | Stmt::ExprStmt(e) => {
+            collect_formula_refs(e, current_table, out);
+        }
+        Stmt::PathAssign(target, e) => {
+            collect_formula_refs(target, current_table, out);
+            collect_formula_refs(e, current_table, out);
+        }
+        Stmt::While(cond, body) => {
+            collect_formula_refs(cond, current_table, out);
+            walk_block(body, out);
+        }
+        Stmt::IfElse(cond, then_body, else_body) => {
+            collect_formula_refs(cond, current_table, out);
+            walk_block(then_body, out);
+            if let Some(b) = else_body {
+                walk_block(b, out);
+            }
+        }
+        Stmt::ForLoop(_, iterable, body) => {
+            collect_formula_refs(iterable, current_table, out);
+            walk_block(body, out);
+        }
+        Stmt::FnDef { body, .. } => walk_block(body, out),
+        Stmt::CellAssign { value, .. } => collect_formula_refs(value, current_table, out),
+        Stmt::ImplBlock { methods, .. } => walk_block(methods, out),
+        Stmt::Use(_, _, _)
+        | Stmt::SolveDef { .. }
+        | Stmt::TraitDef { .. }
+        | Stmt::StructDef { .. } => {}
     }
 }

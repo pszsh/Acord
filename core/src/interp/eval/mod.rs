@@ -99,6 +99,14 @@ impl Interpreter {
             return r;
         }
 
+        if let Some(bound @ Value::Fn(_)) = self.vars.get(name).cloned() {
+            let mut arg_vals = Vec::with_capacity(args.len());
+            for a in args {
+                arg_vals.push(self.eval_expr(a, depth)?);
+            }
+            return self.apply_fn(&bound, arg_vals, depth);
+        }
+
         Err(format!("undefined function '{}'", name))
     }
 }

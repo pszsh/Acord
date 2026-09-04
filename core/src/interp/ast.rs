@@ -1,3 +1,5 @@
+use std::rc::Rc;
+
 use dashu::integer::IBig;
 use dashu::rational::RBig;
 
@@ -87,7 +89,14 @@ pub enum CellRefTarget {
 }
 
 #[derive(Debug, Clone)]
+pub struct LambdaDef {
+    pub params: Vec<String>,
+    pub body: Vec<Stmt>,
+}
+
+#[derive(Debug, Clone)]
 pub enum Expr {
+    Lambda(Rc<LambdaDef>),
     Num(f64),
     ComplexPair(Box<Expr>, Box<Expr>),
     BigInt(IBig),

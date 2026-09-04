@@ -20,7 +20,7 @@ use crate::interp::Interpreter;
 pub const NAMES: &[&str] = &[
     "abs", "acos", "all", "any", "asin", "atan", "atan2", "avg", "big", "cbrt", "ceil", "chunk",
     "complex", "copysign", "cos", "count", "delta", "distinct", "drop", "each", "filter", "find",
-    "flat_map", "flatten", "floor", "fmod", "fold", "hooks", "hypot", "inspect", "len", "ln",
+    "flat_map", "flatten", "floor", "fmod", "fold", "hooks", "hypot", "inspect", "iter", "len", "ln",
     "log", "map", "max", "min", "module_paths", "module_subpaths", "pow", "push", "rand", "range",
     "rational", "real", "reduce", "round", "scan", "seed", "sin", "skip", "skip_while", "sort",
     "sort_by", "sqrt", "std_devp", "std_devs", "sum", "take", "take_while", "tan", "tap", "unique",

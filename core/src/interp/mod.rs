@@ -25,7 +25,7 @@ pub(crate) mod unparse;
 pub(crate) mod value;
 pub(crate) mod value_tower;
 
-pub use ast::{CellRefTarget, Expr, Op, Stmt};
+pub use ast::{CellRefTarget, Expr, LambdaDef, Op, Stmt};
 pub use builtins::seed_rng;
 pub use diagnostic::{Diagnostic, Span};
 pub use formulas::{parse_formula, parse_formula_with, FormulaRef, ParsedFormula};

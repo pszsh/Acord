@@ -148,3 +148,142 @@ use super::helpers::*;
         assert_eq!(i.eval("scan([1, 2, 3, 4], 0, add)").unwrap().display(),
                    "[1, 3, 6, 10]");
     }
+
+    #[test]
+    fn named_fn_works_in_method_position() {
+        let mut i = Interpreter::new();
+        i.exec("fn double(x) {\n    return x * 2\n}").unwrap();
+        let v = i.eval("[1, 2, 3].map(double)").unwrap();
+        assert_eq!(v.display(), "[2, 4, 6]");
+    }
+
+    #[test]
+    fn named_fns_chain_in_method_position() {
+        let mut i = Interpreter::new();
+        i.exec("fn double(x) {\n    return x * 2\n}").unwrap();
+        i.exec("fn big(x) {\n    return x > 2\n}").unwrap();
+        let v = i.eval("[1, 2, 3].filter(big).map(double)").unwrap();
+        assert_eq!(v.display(), "[6]");
+    }
+
+    #[test]
+    fn lambda_maps() {
+        let mut i = Interpreter::new();
+        let v = i.eval("[1, 2, 3].map(|n| n * 2)").unwrap();
+        assert_eq!(v.display(), "[2, 4, 6]");
+    }
+
+    #[test]
+    fn lambda_chain_from_iter() {
+        let mut i = Interpreter::new();
+        let v = i.eval("[10, 20, 30].iter().filter(|n| n > 10).map(|n| n * 2)").unwrap();
+        assert_eq!(v.display(), "[40, 60]");
+    }
+
+    #[test]
+    fn lambda_reduces() {
+        let mut i = Interpreter::new();
+        let v = i.eval("[1, 2, 3, 4].reduce(|a, b| a + b)").unwrap();
+        assert_eq!(v.display(), "10");
+    }
+
+    #[test]
+    fn lambda_captures_enclosing_scope() {
+        let mut i = Interpreter::new();
+        i.exec("let lim = 15").unwrap();
+        let v = i.eval("[10, 20, 30].filter(|n| n > lim)").unwrap();
+        assert_eq!(v.display(), "[20, 30]");
+    }
+
+    #[test]
+    fn lambda_captures_function_locals() {
+        let mut i = Interpreter::new();
+        i.exec("fn over(xs, lim) {\n    return xs.filter(|n| n > lim)\n}").unwrap();
+        assert_eq!(i.eval("over([1, 5, 9], 4)").unwrap().display(), "[5, 9]");
+    }
+
+    #[test]
+    fn lambda_takes_a_block_body() {
+        let mut i = Interpreter::new();
+        let v = i.eval("[1, 2, 3].map(|n| {\n    let d = n * 2\n    return d + 1\n})").unwrap();
+        assert_eq!(v.display(), "[3, 5, 7]");
+    }
+
+    #[test]
+    fn builtin_name_is_a_function_value() {
+        let mut i = Interpreter::new();
+        let v = i.eval("[-1, -4, 9].map(abs)").unwrap();
+        assert_eq!(v.display(), "[1, 4, 9]");
+    }
+
+    #[test]
+    fn lambda_sorts_by_key() {
+        let mut i = Interpreter::new();
+        let v = i.eval("[3, 1, 2].sort_by(|n| 0 - n)").unwrap();
+        assert_eq!(v.display(), "[3, 2, 1]");
+    }
+
+    #[test]
+    fn lambda_flat_maps_then_maps() {
+        let mut i = Interpreter::new();
+        let v = i.eval("[[1, 2], [3]].flat_map(|a| a).map(|n| n * 10)").unwrap();
+        assert_eq!(v.display(), "[10, 20, 30]");
+    }
+
+    #[test]
+    fn lambda_arity_mismatch_is_reported() {
+        let mut i = Interpreter::new();
+        let e = i.eval("[1, 2].map(|a, b| a + b)").unwrap_err();
+        assert!(e.to_string().contains("expects 2 arguments"), "{e:?}");
+    }
+
+    #[test]
+    fn non_function_in_fn_slot_is_reported() {
+        let mut i = Interpreter::new();
+        let e = i.eval("[1, 2].map(3)").unwrap_err();
+        assert!(e.to_string().contains("must be a function"), "{e:?}");
+    }
+
+    #[test]
+    fn lambda_is_a_value_that_can_be_bound() {
+        let mut i = Interpreter::new();
+        i.exec("let twice = |n| n * 2").unwrap();
+        assert_eq!(i.eval("[1, 2, 3].map(twice)").unwrap().display(), "[2, 4, 6]");
+    }
+
+    #[test]
+    fn a_bound_closure_can_be_called_directly() {
+        let mut i = Interpreter::new();
+        i.exec("let g = |n| n * 2").unwrap();
+        assert_eq!(i.eval("g(5)").unwrap().display(), "10");
+    }
+
+    #[test]
+    fn a_stray_pipe_is_still_reported() {
+        let mut i = Interpreter::new();
+        let e = i.eval("1 | 2").unwrap_err();
+        assert!(e.to_string().contains("did you mean '||'"), "{e:?}");
+    }
+
+    #[test]
+    fn a_closure_round_trips_through_spit() {
+        let mut i = Interpreter::new();
+        i.exec("fn f(xs) {\n    return xs.map(|n| n * 2)\n}").unwrap();
+        assert_eq!(
+            i.eval("f.spit()").unwrap().display(),
+            "fn f(xs) {\n    return xs.map(|n| n * 2)\n}"
+        );
+    }
+
+    #[test]
+    fn a_closure_displays_as_its_parameter_list() {
+        let mut i = Interpreter::new();
+        i.exec("let g = |n| n * 2").unwrap();
+        assert_eq!(i.eval("g").unwrap().display(), "|n|");
+    }
+
+    #[test]
+    fn lambda_each_returns_void() {
+        let mut i = Interpreter::new();
+        assert!(matches!(i.eval("[1, 2].each(|n| n)").unwrap(), Value::Void));
+    }

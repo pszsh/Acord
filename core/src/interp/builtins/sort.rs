@@ -2,7 +2,7 @@ use crate::interp::ast::Expr;
 use crate::interp::value::{scalar_of, values_equal, Value};
 use crate::interp::Interpreter;
 
-use super::helpers::ident_arg;
+use super::helpers::fn_arg;
 
 /// sort builtins.
 pub(crate) fn try_call(
@@ -32,14 +32,14 @@ fn call_sort(interp: &mut Interpreter, args: &[Expr], depth: u32) -> Result<Valu
 fn call_sort_by(interp: &mut Interpreter, args: &[Expr], depth: u32) -> Result<Value, String> {
     if args.len() != 2 { return Err("sort_by() expects 2 arguments (array, fn)".into()); }
     let arr_val = interp.eval_expr(&args[0], depth)?;
-    let fn_name = ident_arg(&args[1], "sort_by", "second")?;
+    let f = fn_arg(interp, &args[1], "sort_by", "second", depth)?;
     let items = match arr_val {
         Value::Array(a) => a,
         _ => return Err("sort_by() first argument must be an array".into()),
     };
     let mut keyed: Vec<(Value, Value)> = Vec::with_capacity(items.len());
     for v in items {
-        let key = interp.apply_unary_fn(&fn_name, v.clone(), depth)?;
+        let key = interp.apply_fn(&f, vec![v.clone()], depth)?;
         keyed.push((key, v));
     }
     let mut keys: Vec<Value> = keyed.iter().map(|(k, _)| k.clone()).collect();

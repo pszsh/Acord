@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
 use serde_json::json;
@@ -10,6 +10,7 @@ use dashu::float::DBig;
 use dashu::integer::IBig;
 use dashu::rational::RBig;
 
+use super::ast::LambdaDef;
 use super::ring::RingBuf;
 use super::spice::format_spice;
 
@@ -76,6 +77,21 @@ pub enum Num {
 }
 
 #[derive(Clone, Debug)]
+pub enum FnRef {
+    Named(String),
+    Lambda { def: Rc<LambdaDef>, captured: HashMap<String, Value> },
+}
+
+impl FnRef {
+    pub fn label(&self) -> String {
+        match self {
+            FnRef::Named(n) => format!("fn {}", n),
+            FnRef::Lambda { def, .. } => format!("|{}|", def.params.join(", ")),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 pub enum Value {
     Number(f64),
     Big(Num),
@@ -84,6 +100,7 @@ pub enum Value {
     Array(Vec<Value>),
     Struct(Rc<RefCell<BTreeMap<String, Value>>>),
     Ring(Rc<RefCell<RingBuf>>),
+    Fn(Rc<FnRef>),
     Extern(ExternHandle),
     /// scalar paired with a unit label, produced by SPICE literals like `1nF`.
     Spice(Mag, String),
@@ -115,6 +132,7 @@ impl Value {
             }
             Value::Spice(n, unit) => n.display_with(unit),
             Value::Ring(r) => r.borrow().display(),
+            Value::Fn(f) => f.label(),
             Value::Extern(h) => format!("<{} #{}>", h.kind, h.id),
             Value::Struct(s) => {
                 let map = s.borrow();
@@ -152,6 +170,7 @@ impl Value {
             Value::Str(s) => !s.is_empty(),
             Value::Array(a) => !a.is_empty(),
             Value::Ring(r) => r.borrow().len > 0,
+            Value::Fn(_) => true,
             Value::Struct(s) => !s.borrow().is_empty(),
             Value::Extern(_) => true,
             Value::Void => false,
@@ -219,6 +238,7 @@ pub(crate) fn type_name(v: &Value) -> &'static str {
         Value::Str(_) => "str",
         Value::Array(_) => "array",
         Value::Ring(_) => "ring",
+        Value::Fn(_) => "fn",
         Value::Struct(_) => "struct",
         Value::Extern(_) => "extern",
         Value::Void => "void",

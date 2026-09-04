@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use acord_core::interp::{parse_program, read_module_source, Expr, Op, Stmt};
+use acord_core::interp::{parse_program, read_module_source, Expr, LambdaDef, Op, Stmt};
 
 mod decomposer;
 pub use decomposer::crate_shim;
@@ -421,7 +421,7 @@ const VALUE_BUILTINS: &[&str] = &[
     "atan2", "hypot", "pow", "copysign", "fmod",
     "floor", "ceil", "round", "rand", "seed",
     "sum", "avg", "min", "max", "count", "std_devp", "std_devs",
-    "len", "range", "push",
+    "len", "range", "push", "iter",
     "take", "skip", "drop", "chunk", "window", "zip", "flatten", "distinct", "unique", "delta",
     "sort", "hooks", "module_paths", "module_subpaths",
     "ring", "peek", "history",
@@ -480,23 +480,15 @@ fn emit_hof_core(vname: &str, val_args: &[Expr], fn_arg: &str, cx: &Ctx) -> Resu
 
 /// lowers a free-call higher-order builtin to the runtime function.
 fn try_hof_call(lname: &str, args: &[Expr], cx: &Ctx) -> Result<Option<String>, String> {
-    // ring iter takes the function as the middle of three arguments.
-    if lname == "iter" && args.len() == 3 {
-        let Expr::Ident(fname) = &args[1] else {
-            return Err("iter() expects a function name as its second argument".into());
-        };
-        let arr = emit_expr(&args[0], cx)?;
-        let ring = emit_expr(&args[2], cx)?;
-        return Ok(Some(format!("v_ring_iter(&{}, {}, &{})", arr, hof_fn_arg(fname, false, cx), ring)));
-    }
     let Some(vname) = hof_vname(lname) else { return Ok(None); };
     let Some((fn_arg, val_args)) = args.split_last() else {
         return Err(format!("{}() requires arguments", lname));
     };
-    let Expr::Ident(fname) = fn_arg else {
-        return Err(format!("{}() expects a function name as its last argument", lname));
+    let resolved = match fn_arg {
+        Expr::Ident(fname) => hof_fn_arg(fname, hof_is_binary(lname), cx),
+        Expr::Lambda(def) => emit_lambda(def, cx)?,
+        _ => return Err(format!("{}() expects a closure or a function name as its last argument", lname)),
     };
-    let resolved = hof_fn_arg(fname, hof_is_binary(lname), cx);
     Ok(Some(emit_hof_core(vname, val_args, &resolved, cx)?))
 }
 
@@ -504,12 +496,35 @@ fn try_hof_call(lname: &str, args: &[Expr], cx: &Ctx) -> Result<Option<String>, 
 fn try_hof_method(lname: &str, recv: &Expr, args: &[Expr], cx: &Ctx) -> Result<Option<String>, String> {
     let Some(vname) = hof_vname(lname) else { return Ok(None); };
     let Some((fn_arg, mid)) = args.split_last() else { return Ok(None); };
-    let Expr::Ident(fname) = fn_arg else { return Ok(None); };
-    if !cx.user_fns.contains(fname) { return Ok(None); }
+    let resolved = match fn_arg {
+        Expr::Ident(fname) if cx.user_fns.contains(fname) => hof_fn_arg(fname, hof_is_binary(lname), cx),
+        Expr::Lambda(def) => emit_lambda(def, cx)?,
+        _ => return Ok(None),
+    };
     let mut val_args = vec![recv.clone()];
     val_args.extend(mid.iter().cloned());
-    let resolved = hof_fn_arg(fname, hof_is_binary(lname), cx);
     Ok(Some(emit_hof_core(vname, &val_args, &resolved, cx)?))
+}
+
+fn emit_lambda(def: &LambdaDef, cx: &Ctx) -> Result<String, String> {
+    let params: String = def
+        .params
+        .iter()
+        .map(|p| format!("mut {}: V", ident(p)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if let [Stmt::Return(e)] = def.body.as_slice() {
+        return Ok(format!("(move |{}| -> V {{ {} }})", params, emit_expr(e, cx)?));
+    }
+    let mut body = String::new();
+    let mut nested_deps = Vec::new();
+    for s in &def.body {
+        emit_stmt(&mut body, s, 3, &mut nested_deps, cx)?;
+    }
+    if !nested_deps.is_empty() {
+        return Err("a closure body cannot contain `use`".into());
+    }
+    Ok(format!("(move |{}| -> V {{\n{}            V::Void\n        }})", params, body))
 }
 
 fn emit_expr(expr: &Expr, cx: &Ctx) -> Result<String, String> {
@@ -517,6 +532,7 @@ fn emit_expr(expr: &Expr, cx: &Ctx) -> Result<String, String> {
         return Ok(custom);
     }
     Ok(match expr {
+        Expr::Lambda(def) => emit_lambda(def, cx)?,
         Expr::Num(n) => format!("V::Num({})", fmt_num(*n)),
         Expr::ComplexPair(l, r) => {
             if cx.dashu {
@@ -987,20 +1003,20 @@ fn v_delta(v: &V) -> V { match v { V::Array(a) => { let nums: Vec<f64> = a.iter(
 fn v_rng_state(set: Option<u64>) -> u64 { use std::cell::Cell; thread_local!(static S: Cell<u64> = Cell::new({ use std::time::{SystemTime, UNIX_EPOCH}; let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0x9E3779B97F4A7C15); nanos.wrapping_mul(0x9E3779B97F4A7C15) ^ 0xDEADBEEFCAFEBABE })); S.with(|c| { if let Some(v) = set { c.set(if v == 0 { 0x9E3779B97F4A7C15 } else { v }); return 0; } let mut x = c.get(); if x == 0 { x = 0x9E3779B97F4A7C15; } x ^= x >> 12; x ^= x << 25; x ^= x >> 27; c.set(x); x.wrapping_mul(0x2545F4914F6CDD1D) }) }
 fn v_rng_unit() -> f64 { (v_rng_state(None) >> 11) as f64 / (1u64 << 53) as f64 }
 fn v_rand(a: &[V]) -> V { match a.len() { 0 => V::Num(v_rng_unit()), 1 => match v_arg(a, 0) { V::Num(n) => { if n <= 0.0 { V::Void } else { V::Num((v_rng_unit() * n).floor()) } }, V::Array(x) => { if x.is_empty() { V::Void } else { let i = (v_rng_unit() * x.len() as f64) as usize; x[i.min(x.len() - 1)].clone() } }, _ => V::Void }, _ => { let lo = v_num(&v_arg(a, 0)); let hi = v_num(&v_arg(a, 1)); if hi <= lo { V::Void } else { V::Num(lo + v_rng_unit() * (hi - lo)) } } } }
-fn v_map(a: &V, f: fn(V) -> V) -> V { match a { V::Array(x) => V::Array(x.iter().cloned().map(f).collect()), _ => V::Void } }
-fn v_each(a: &V, f: fn(V) -> V) -> V { if let V::Array(x) = a { for v in x { f(v.clone()); } } V::Void }
-fn v_filter(a: &V, f: fn(V) -> V) -> V { match a { V::Array(x) => V::Array(x.iter().filter(|v| v_truthy(&f((*v).clone()))).cloned().collect()), _ => V::Void } }
-fn v_find(a: &V, f: fn(V) -> V) -> V { if let V::Array(x) = a { for v in x { if v_truthy(&f(v.clone())) { return v.clone(); } } } V::Void }
-fn v_all(a: &V, f: fn(V) -> V) -> V { if let V::Array(x) = a { for v in x { if !v_truthy(&f(v.clone())) { return V::Bool(false); } } } V::Bool(true) }
-fn v_any(a: &V, f: fn(V) -> V) -> V { if let V::Array(x) = a { for v in x { if v_truthy(&f(v.clone())) { return V::Bool(true); } } } V::Bool(false) }
-fn v_take_while(a: &V, f: fn(V) -> V) -> V { let mut out = Vec::new(); if let V::Array(x) = a { for v in x { if !v_truthy(&f(v.clone())) { break; } out.push(v.clone()); } } V::Array(out) }
-fn v_skip_while(a: &V, f: fn(V) -> V) -> V { let mut out = Vec::new(); let mut dropping = true; if let V::Array(x) = a { for v in x { if dropping { if v_truthy(&f(v.clone())) { continue; } dropping = false; } out.push(v.clone()); } } V::Array(out) }
-fn v_inspect(a: &V, f: fn(V) -> V) -> V { if let V::Array(x) = a { for v in x { f(v.clone()); } } a.clone() }
-fn v_flat_map(a: &V, f: fn(V) -> V) -> V { let mut out = Vec::new(); if let V::Array(x) = a { for v in x { match f(v.clone()) { V::Array(inner) => out.extend(inner), V::Void => {}, o => out.push(o) } } } V::Array(out) }
-fn v_sort_by(a: &V, f: fn(V) -> V) -> V { match a { V::Array(x) => { let mut keyed: Vec<(V, V)> = x.iter().map(|v| (f(v.clone()), v.clone())).collect(); let mut keys: Vec<V> = keyed.iter().map(|(k, _)| k.clone()).collect(); v_sort_vals(&mut keys); let mut out = Vec::new(); for k in keys { if let Some(p) = keyed.iter().position(|(kk, _)| v_vals_equal(kk, &k)) { out.push(keyed.remove(p).1); } } V::Array(out) }, _ => V::Void } }
-fn v_reduce(a: &V, f: fn(V, V) -> V) -> V { match a { V::Array(x) => { let mut it = x.iter().cloned(); let mut acc = match it.next() { Some(v) => v, None => return V::Void }; for v in it { acc = f(acc, v); } acc }, _ => V::Void } }
-fn v_fold(a: &V, seed: V, f: fn(V, V) -> V) -> V { let mut acc = seed; if let V::Array(x) = a { for v in x { acc = f(acc, v.clone()); } } acc }
-fn v_scan(a: &V, seed: V, f: fn(V, V) -> V) -> V { let mut acc = seed; let mut out = Vec::new(); if let V::Array(x) = a { for v in x { acc = f(acc, v.clone()); out.push(acc.clone()); } } V::Array(out) }
+fn v_map(a: &V, f: impl Fn(V) -> V) -> V { match a { V::Array(x) => V::Array(x.iter().cloned().map(f).collect()), _ => V::Void } }
+fn v_each(a: &V, f: impl Fn(V) -> V) -> V { if let V::Array(x) = a { for v in x { f(v.clone()); } } V::Void }
+fn v_filter(a: &V, f: impl Fn(V) -> V) -> V { match a { V::Array(x) => V::Array(x.iter().filter(|v| v_truthy(&f((*v).clone()))).cloned().collect()), _ => V::Void } }
+fn v_find(a: &V, f: impl Fn(V) -> V) -> V { if let V::Array(x) = a { for v in x { if v_truthy(&f(v.clone())) { return v.clone(); } } } V::Void }
+fn v_all(a: &V, f: impl Fn(V) -> V) -> V { if let V::Array(x) = a { for v in x { if !v_truthy(&f(v.clone())) { return V::Bool(false); } } } V::Bool(true) }
+fn v_any(a: &V, f: impl Fn(V) -> V) -> V { if let V::Array(x) = a { for v in x { if v_truthy(&f(v.clone())) { return V::Bool(true); } } } V::Bool(false) }
+fn v_take_while(a: &V, f: impl Fn(V) -> V) -> V { let mut out = Vec::new(); if let V::Array(x) = a { for v in x { if !v_truthy(&f(v.clone())) { break; } out.push(v.clone()); } } V::Array(out) }
+fn v_skip_while(a: &V, f: impl Fn(V) -> V) -> V { let mut out = Vec::new(); let mut dropping = true; if let V::Array(x) = a { for v in x { if dropping { if v_truthy(&f(v.clone())) { continue; } dropping = false; } out.push(v.clone()); } } V::Array(out) }
+fn v_inspect(a: &V, f: impl Fn(V) -> V) -> V { if let V::Array(x) = a { for v in x { f(v.clone()); } } a.clone() }
+fn v_flat_map(a: &V, f: impl Fn(V) -> V) -> V { let mut out = Vec::new(); if let V::Array(x) = a { for v in x { match f(v.clone()) { V::Array(inner) => out.extend(inner), V::Void => {}, o => out.push(o) } } } V::Array(out) }
+fn v_sort_by(a: &V, f: impl Fn(V) -> V) -> V { match a { V::Array(x) => { let mut keyed: Vec<(V, V)> = x.iter().map(|v| (f(v.clone()), v.clone())).collect(); let mut keys: Vec<V> = keyed.iter().map(|(k, _)| k.clone()).collect(); v_sort_vals(&mut keys); let mut out = Vec::new(); for k in keys { if let Some(p) = keyed.iter().position(|(kk, _)| v_vals_equal(kk, &k)) { out.push(keyed.remove(p).1); } } V::Array(out) }, _ => V::Void } }
+fn v_reduce(a: &V, f: impl Fn(V, V) -> V) -> V { match a { V::Array(x) => { let mut it = x.iter().cloned(); let mut acc = match it.next() { Some(v) => v, None => return V::Void }; for v in it { acc = f(acc, v); } acc }, _ => V::Void } }
+fn v_fold(a: &V, seed: V, f: impl Fn(V, V) -> V) -> V { let mut acc = seed; if let V::Array(x) = a { for v in x { acc = f(acc, v.clone()); } } acc }
+fn v_scan(a: &V, seed: V, f: impl Fn(V, V) -> V) -> V { let mut acc = seed; let mut out = Vec::new(); if let V::Array(x) = a { for v in x { acc = f(acc, v.clone()); out.push(acc.clone()); } } V::Array(out) }
 fn v_unwrap_spice(v: &V) -> (f64, Option<String>) { match v { V::Spice(n, u) => (*n, Some(u.clone())), _ => (v_num(v), None) } }
 fn v_retag_spice(n: f64, unit: Option<String>) -> V { match unit { Some(u) => V::Spice(n, u), None => V::Num(n) } }
 fn v_unit_mul(a: &str, b: &str) -> Option<String> { match (a.is_empty(), b.is_empty()) { (true, true) => None, (true, false) => Some(b.to_string()), (false, true) => Some(a.to_string()), (false, false) if a == b => Some(format!("{}\u{b2}", a)), (false, false) => Some(format!("{}\u{b7}{}", a, b)) } }
@@ -1053,16 +1069,6 @@ fn v_ring_peek(a: &[V]) -> V {
     let snapshot = r.borrow().snapshot();
     if a.len() >= 2 { let n = v_num(&v_arg(a, 1)).max(0.0) as usize; let take = n.min(snapshot.len()); V::Array(snapshot[snapshot.len() - take..].to_vec()) } else { V::Array(snapshot) }
 }
-fn v_ring_iter(arr: &V, f: fn(V) -> V, ring: &V) -> V {
-    let r = match ring { V::Ring(r) => r.clone(), _ => return V::Void };
-    if let V::Array(items) = arr {
-        for v in items {
-            let pushed = match f(v.clone()) { V::Array(a) => a, V::Void => Vec::new(), other => vec![other] };
-            r.borrow_mut().push_run(&pushed);
-        }
-    }
-    V::Ring(r)
-}
 fn v_builtin_call(name: &str, a: &[V]) -> Option<V> {
     let r = match name {
         "sin" => V::Num(v_num(&v_arg(a, 0)).sin()),
@@ -1087,7 +1093,8 @@ fn v_builtin_call(name: &str, a: &[V]) -> Option<V> {
         "sum" | "avg" | "min" | "max" | "count" | "std_devp" | "std_devs" => { let mut nums = Vec::new(); v_flatten_nums(&v_arg(a, 0), &mut nums); v_aggregate(name, &nums) }
         "len" => match v_arg(a, 0) { V::Str(s) => V::Num(s.len() as f64), V::Array(x) => V::Num(x.len() as f64), _ => V::Void },
         "range" => { let s = v_num(&v_arg(a, 0)) as i64; let e = v_num(&v_arg(a, 1)) as i64; V::Array((s..e).map(|n| V::Num(n as f64)).collect()) }
-        "push" => match v_arg(a, 0) { V::Array(mut x) => { x.push(v_arg(a, 1)); V::Array(x) }, _ => V::Void },
+        "push" => match v_arg(a, 0) { V::Array(mut x) => { x.push(v_arg(a, 1)); V::Array(x) }, V::Ring(r) => { let run = match v_arg(a, 1) { V::Array(items) => items, V::Void => Vec::new(), o => vec![o] }; r.borrow_mut().push_run(&run); V::Ring(r) }, _ => V::Void },
+        "iter" => match v_arg(a, 0) { V::Array(x) => V::Array(x), V::Ring(r) => V::Array(r.borrow().snapshot()), _ => V::Void },
         "take" => match v_arg(a, 0) { V::Array(x) => V::Array(x.into_iter().take(v_num(&v_arg(a, 1)).max(0.0) as usize).collect()), _ => V::Void },
         "skip" | "drop" => match v_arg(a, 0) { V::Array(x) => V::Array(x.into_iter().skip(v_num(&v_arg(a, 1)).max(0.0) as usize).collect()), _ => V::Void },
         "chunk" => v_chunk(&v_arg(a, 0), v_num(&v_arg(a, 1)).max(0.0) as usize),
@@ -1537,11 +1544,22 @@ fn voltage() {
 }
 fn ringo() {
     let r = ring(3)
-    let filled = iter([1, 2, 3, 4], sq, r)
+    let filled = r.push([1, 2, 3, 4].map(sq))
     return peek(filled)
 }
 fn mapped() {
     return map([1, 4, 9], sqrt)
+}
+fn lambdas() {
+    return [1, 2, 3].iter().filter(|n| n > 1).map(|n| n * 10)
+}
+fn capturing() {
+    let lim = 1
+    return [1, 2, 3].filter(|n| n > lim)
+}
+fn bound_closure() {
+    let g = |n| n * 2
+    return g(5)
 }
 ";
         let mut code = decompose(src).unwrap().code;
@@ -1552,6 +1570,9 @@ fn main() {
     assert_eq!(voltage(), V::Spice(10.0, "V\u{b7}A".into()));
     assert_eq!(ringo(), V::Array(vec![V::Num(4.0), V::Num(9.0), V::Num(16.0)]));
     assert_eq!(mapped(), V::Array(vec![V::Num(1.0), V::Num(2.0), V::Num(3.0)]));
+    assert_eq!(lambdas(), V::Array(vec![V::Num(20.0), V::Num(30.0)]));
+    assert_eq!(capturing(), V::Array(vec![V::Num(2.0), V::Num(3.0)]));
+    assert_eq!(bound_closure(), V::Num(10.0));
     println!("OK");
 }
 "#);

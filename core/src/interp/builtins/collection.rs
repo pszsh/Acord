@@ -54,10 +54,19 @@ fn call_push(interp: &mut Interpreter, args: &[Expr], depth: u32) -> Result<Valu
     if args.len() != 2 {
         return Err("push() expects 2 arguments (array, value)".into());
     }
-    let arr = interp.eval_expr(&args[0], depth)?;
+    let target = interp.eval_expr(&args[0], depth)?;
     let val = interp.eval_expr(&args[1], depth)?;
-    match arr {
+    match target {
         Value::Array(mut a) => { a.push(val); Ok(Value::Array(a)) }
-        _ => Err("push() expects an array as first argument".into()),
+        Value::Ring(r) => {
+            let run = match val {
+                Value::Array(items) => items,
+                Value::Void => Vec::new(),
+                other => vec![other],
+            };
+            r.borrow_mut().push_run(&run)?;
+            Ok(Value::Ring(r))
+        }
+        _ => Err("push() expects an array or a ring as first argument".into()),
     }
 }

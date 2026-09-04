@@ -1,40 +1,92 @@
-use crate::interp::ast::Expr;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use crate::interp::ast::{Expr, LambdaDef};
 use crate::interp::spice::unwrap_spice;
-use crate::interp::value::Value;
+use crate::interp::value::{FnRef, Value};
 use crate::interp::{FnDef, Interpreter, SolvedFnDef, MAX_CALL_DEPTH};
 
 impl Interpreter {
-    pub(crate) fn apply_unary_fn(&mut self, fn_name: &str, value: Value, depth: u32) -> Result<Value, String> {
-        let tmp = format!("__hof_arg_{}", depth);
-        let saved = self.vars.insert(tmp.clone(), value);
-        let result = self.eval_call(fn_name, &[Expr::Ident(tmp.clone())], depth + 1);
-        match saved {
-            Some(prev) => { self.vars.insert(tmp, prev); }
-            None => { self.vars.remove(&tmp); }
+    pub(crate) fn apply_fn(&mut self, f: &Value, args: Vec<Value>, depth: u32) -> Result<Value, String> {
+        let fref = match f {
+            Value::Fn(r) => r.clone(),
+            other => {
+                return Err(format!(
+                    "expected a function, got {}",
+                    crate::interp::value::type_name(other)
+                ))
+            }
+        };
+        match fref.as_ref() {
+            FnRef::Named(name) => self.call_named_with_values(name, args, depth),
+            FnRef::Lambda { def, captured } => self.call_lambda(def, captured, args, depth),
+        }
+    }
+
+    fn call_named_with_values(&mut self, name: &str, args: Vec<Value>, depth: u32) -> Result<Value, String> {
+        let slots: Vec<String> = (0..args.len())
+            .map(|i| format!("__fn_arg_{}_{}", depth, i))
+            .collect();
+        let saved: Vec<Option<Value>> = slots
+            .iter()
+            .cloned()
+            .zip(args)
+            .map(|(slot, v)| self.vars.insert(slot, v))
+            .collect();
+        let call_args: Vec<Expr> = slots.iter().map(|s| Expr::Ident(s.clone())).collect();
+        let result = self.eval_call(name, &call_args, depth + 1);
+        for (slot, prev) in slots.iter().zip(saved) {
+            match prev {
+                Some(v) => { self.vars.insert(slot.clone(), v); }
+                None => { self.vars.remove(slot); }
+            }
         }
         result
     }
 
-    /// invokes a named function with two argument values.
-    pub(crate) fn apply_binary_fn(&mut self, fn_name: &str, a: Value, b: Value, depth: u32) -> Result<Value, String> {
-        let tmp_a = format!("__hof_a_{}", depth);
-        let tmp_b = format!("__hof_b_{}", depth);
-        let saved_a = self.vars.insert(tmp_a.clone(), a);
-        let saved_b = self.vars.insert(tmp_b.clone(), b);
-        let result = self.eval_call(
-            fn_name,
-            &[Expr::Ident(tmp_a.clone()), Expr::Ident(tmp_b.clone())],
-            depth + 1,
-        );
-        match saved_b {
-            Some(prev) => { self.vars.insert(tmp_b.clone(), prev); }
-            None => { self.vars.remove(&tmp_b); }
+    fn call_lambda(
+        &mut self,
+        def: &Rc<LambdaDef>,
+        captured: &HashMap<String, Value>,
+        args: Vec<Value>,
+        depth: u32,
+    ) -> Result<Value, String> {
+        if depth >= MAX_CALL_DEPTH {
+            return Err("maximum call depth exceeded".into());
         }
-        match saved_a {
-            Some(prev) => { self.vars.insert(tmp_a, prev); }
-            None => { self.vars.remove(&tmp_a); }
+        if args.len() != def.params.len() {
+            return Err(format!(
+                "closure |{}| expects {} argument{}, got {}",
+                def.params.join(", "),
+                def.params.len(),
+                if def.params.len() == 1 { "" } else { "s" },
+                args.len()
+            ));
         }
-        result
+        let saved_vars = std::mem::replace(&mut self.vars, captured.clone());
+        let saved_types = self.var_types.clone();
+        for (pname, val) in def.params.iter().zip(args) {
+            self.var_types.remove(pname);
+            self.vars.insert(pname.clone(), val);
+        }
+        let mut result = Value::Void;
+        let mut failure = None;
+        for stmt in &def.body {
+            match self.exec_stmt(stmt, depth + 1) {
+                Ok(v) => result = v,
+                Err(e) if e.starts_with('\x00') => {
+                    result = self.return_slot.take().unwrap_or(Value::Void);
+                    break;
+                }
+                Err(e) => { failure = Some(e); break; }
+            }
+        }
+        self.vars = saved_vars;
+        self.var_types = saved_types;
+        match failure {
+            Some(e) => Err(e),
+            None => Ok(result),
+        }
     }
 
     pub(crate) fn call_user_fn(&mut self, name: &str, args: &[Expr], depth: u32) -> Result<Value, String> {

@@ -38,6 +38,7 @@ pub enum TokenKind {
     GtEq,
     And,
     Or,
+    Pipe,
     Bang,
     Tilde,
     Colon,
@@ -260,7 +261,7 @@ pub fn tokenize(input: &str, lex: Lexicon) -> Result<Vec<Token>, Diagnostic> {
                             TokenKind::Percent | TokenKind::Caret | TokenKind::LParen | TokenKind::LBracket |
                             TokenKind::Comma | TokenKind::Eq | TokenKind::EqEq | TokenKind::BangEq |
                             TokenKind::Lt | TokenKind::Gt | TokenKind::LtEq | TokenKind::GtEq |
-                            TokenKind::And | TokenKind::Or | TokenKind::Bang | TokenKind::Tilde |
+                            TokenKind::And | TokenKind::Or | TokenKind::Pipe | TokenKind::Bang | TokenKind::Tilde |
                             TokenKind::Newline | TokenKind::Colon
                         ))
                     };
@@ -354,7 +355,7 @@ pub fn tokenize(input: &str, lex: Lexicon) -> Result<Vec<Token>, Diagnostic> {
                 if i + 1 < len && chars[i + 1] == '|' {
                     tokens.push(Token::new(TokenKind::Or, span(start, start + 2))); i += 2;
                 } else {
-                    return Err(Diagnostic::spanned("unexpected '|', did you mean '||'?", span(start, start + 1)));
+                    tokens.push(Token::new(TokenKind::Pipe, span(start, start + 1))); i += 1;
                 }
             }
             '"' => {

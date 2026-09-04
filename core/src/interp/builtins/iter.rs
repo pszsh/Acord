@@ -12,6 +12,7 @@ pub(crate) fn try_call(
     depth: u32,
 ) -> Option<Result<Value, String>> {
     match name {
+        "iter" => Some(call_iter(interp, args, depth)),
         "take" => Some(call_take(interp, args, depth)),
         "skip" | "drop" => Some(call_skip(interp, name, args, depth)),
         "chunk" => Some(call_chunk(interp, args, depth)),
@@ -21,6 +22,18 @@ pub(crate) fn try_call(
         "distinct" | "unique" => Some(call_distinct(interp, name, args, depth)),
         "delta" => Some(call_delta(interp, args, depth)),
         _ => None,
+    }
+}
+
+fn call_iter(interp: &mut Interpreter, args: &[Expr], depth: u32) -> Result<Value, String> {
+    if args.len() != 1 { return Err("iter() expects 1 argument (array or ring)".into()); }
+    match interp.eval_expr(&args[0], depth)? {
+        Value::Array(a) => Ok(Value::Array(a)),
+        Value::Ring(r) => Ok(Value::Array(r.borrow().snapshot())),
+        other => Err(format!(
+            "iter() expects an array or a ring, got {}",
+            crate::interp::value::type_name(&other)
+        )),
     }
 }
 

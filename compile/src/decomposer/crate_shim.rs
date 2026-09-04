@@ -340,6 +340,12 @@ fn rewrite_stmt(s: &mut Stmt, aliases: &Aliases) {
 
 fn rewrite_expr(e: &mut Expr, aliases: &Aliases) {
     match e {
+        Expr::Lambda(def) => {
+            std::rc::Rc::make_mut(def)
+                .body
+                .iter_mut()
+                .for_each(|s| rewrite_stmt(s, aliases));
+        }
         Expr::StaticCall(base, member, args) => {
             args.iter_mut().for_each(|a| rewrite_expr(a, aliases));
             if let Some(segments) = expand_head(&[base.clone(), member.clone()], aliases) {
