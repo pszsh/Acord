@@ -19,7 +19,7 @@ pub mod bridge;
 pub mod browser;
 pub mod color_picker;
 pub mod editor;
-pub mod export;
+pub(crate) mod gpu;
 pub mod handle;
 pub mod heading_block;
 pub mod hr_block;
@@ -27,9 +27,12 @@ pub mod math;
 pub mod module;
 pub mod oklab;
 pub mod palette;
+pub mod pane_handle;
+pub mod panes;
 pub mod print;
 pub mod selection;
 pub mod sidecar;
+pub mod disk;
 pub mod syntax;
 pub mod table_block;
 pub mod text_block;
@@ -37,33 +40,26 @@ pub mod text_widget;
 pub mod tree_block;
 pub mod widgets;
 pub mod embed;
+pub mod fonts;
 
 pub use acord_core::*;
 
 // curated re-exports for downstream apps that want to pull individual pieces.
 pub use crate::block::{Block, BlockCommand, LayeredView, ViewCtx};
-pub use crate::editor::{EditorState, Message, RenderMode, ShellAction};
+pub use crate::editor::{EditorState, Message, Notice, RenderMode, ShellAction, Spore};
 pub use crate::palette::{Palette, current as current_palette, set_theme as set_palette_theme};
+pub use crate::pane_handle::PanesHandle;
+pub use crate::panes::{Axis, Control, Layout, PaneEvent, Panes, Share};
 pub use crate::selection::{BlockId, InnerPath, NodePath, Selection, TextPos};
-pub use crate::syntax::{SyntaxHighlight, SyntaxHighlighter, SyntaxRules, SyntaxSettings, EDITOR_FONT};
+pub use crate::syntax::{SyntaxHighlight, SyntaxHighlighter, SyntaxRules, SyntaxSettings};
 pub use crate::text_widget::{Content, TextEditor};
 
-use iced_graphics::Viewport;
 use iced_runtime::user_interface;
 use iced_wgpu::core::Event;
 
 #[allow(dead_code)]
 pub struct ViewportHandle {
-    surface: wgpu::Surface<'static>,
-    device: wgpu::Device,
-    queue: wgpu::Queue,
-    format: wgpu::TextureFormat,
-    width: u32,
-    height: u32,
-    scale: f32,
-
-    renderer: iced_wgpu::Renderer,
-    viewport: Viewport,
+    gpu: crate::gpu::Gpu,
     cache: user_interface::Cache,
     pub state: EditorState,
     pub events: Vec<Event>,
@@ -126,7 +122,7 @@ pub unsafe extern "C" fn viewport_create(
     scale: f32,
 ) -> *mut ViewportHandle {
     install_panic_hook();
-    ios_dlog!("viewport_create: w={width} h={height} scale={scale} font={:?}", crate::syntax::EDITOR_FONT);
+    ios_dlog!("viewport_create: w={width} h={height} scale={scale} font={:?}", crate::fonts::TEXT_FONT);
     if nsview.is_null() {
         ios_dlog!("viewport_create: nsview NULL — bailing");
         return std::ptr::null_mut();
@@ -247,6 +243,38 @@ pub unsafe extern "C" fn viewport_set_text(handle: *mut ViewportHandle, text: *c
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn viewport_open_conflict(
+    handle: *mut ViewportHandle,
+    base: *const c_char,
+    acord: *const c_char,
+    disk: *const c_char,
+) {
+    let Some(h) = (unsafe { handle.as_mut() }) else { return };
+    let text = |p: *const c_char| match p.is_null() {
+        true => "",
+        false => unsafe { CStr::from_ptr(p) }.to_str().unwrap_or(""),
+    };
+    h.state.open_conflict(text(base), text(acord), text(disk));
+    h.needs_redraw = true;
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn viewport_settle_conflict(handle: *mut ViewportHandle, refused: *const c_char) {
+    let Some(h) = (unsafe { handle.as_mut() }) else { return };
+    let refused = match refused.is_null() {
+        true => None,
+        false => Some(unsafe { CStr::from_ptr(refused) }.to_string_lossy().into_owned()),
+    };
+    h.state.settle_conflict(refused);
+    h.needs_redraw = true;
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn viewport_has_conflict(handle: *mut ViewportHandle) -> bool {
+    unsafe { handle.as_ref() }.is_some_and(|h| h.state.has_conflict())
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn viewport_set_lang(handle: *mut ViewportHandle, ext: *const c_char) {
     let h = match unsafe { handle.as_mut() } {
         Some(h) => h,
@@ -254,6 +282,7 @@ pub unsafe extern "C" fn viewport_set_lang(handle: *mut ViewportHandle, ext: *co
     };
     if ext.is_null() {
         h.state.lang = None;
+        h.state.source_file = false;
     } else {
         let s = unsafe { CStr::from_ptr(ext) }.to_str().unwrap_or("");
         h.state.set_lang_from_ext(s);
@@ -322,6 +351,19 @@ pub unsafe extern "C" fn viewport_apply_sidecar_bytes(
 }
 
 /// frees byte buffers returned by viewport_take_sidecar_bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn viewport_bundled_font(index: usize, len_out: *mut usize) -> *mut u8 {
+    let Some(sfnt) = fonts::decoded(index) else {
+        if !len_out.is_null() { unsafe { *len_out = 0; } }
+        return std::ptr::null_mut();
+    };
+    let mut boxed = sfnt.into_boxed_slice();
+    if !len_out.is_null() { unsafe { *len_out = boxed.len(); } }
+    let ptr = boxed.as_mut_ptr();
+    std::mem::forget(boxed);
+    ptr
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn viewport_free_bytes(ptr: *mut u8, len: usize) {
     if ptr.is_null() || len == 0 { return; }
@@ -440,6 +482,7 @@ pub unsafe extern "C" fn viewport_set_settings_view(
     line_indicator: *const c_char,
     gutter_rainbow: bool,
     auto_save_dir: *const c_char,
+    unsaved_on_quit: *const c_char,
 ) {
     let h = match unsafe { handle.as_mut() } {
         Some(h) => h,
@@ -454,7 +497,16 @@ pub unsafe extern "C" fn viewport_set_settings_view(
         line_indicator: read(line_indicator),
         gutter_rainbow,
         auto_save_dir: read(auto_save_dir),
+        unsaved_on_quit: (!unsaved_on_quit.is_null()).then(|| read(unsaved_on_quit)),
     };
+    h.needs_redraw = true;
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn viewport_set_review(handle: *mut ViewportHandle, position: usize, count: usize, saved: bool) {
+    let Some(h) = (unsafe { handle.as_mut() }) else { return };
+    let review = (count > 0).then_some(editor::Review { position, count, saved });
+    h.state.set_review(review);
     h.needs_redraw = true;
 }
 
@@ -474,46 +526,18 @@ pub unsafe extern "C" fn viewport_take_shell_action(handle: *mut ViewportHandle)
         editor::ShellAction::SaveAs => "save_as".to_string(),
         editor::ShellAction::Quit => "quit".to_string(),
         editor::ShellAction::Settings => "settings".to_string(),
-        editor::ShellAction::ExportCrate => "export_crate".to_string(),
         editor::ShellAction::Print => "print".to_string(),
         editor::ShellAction::ToggleBrowser => "toggle_browser".to_string(),
         editor::ShellAction::SetThemeMode(v) => format!("set_theme_mode:{}", v),
         editor::ShellAction::SetLineIndicator(v) => format!("set_line_indicator:{}", v),
         editor::ShellAction::SetGutterRainbow(b) => format!("set_gutter_rainbow:{}", b),
+        editor::ShellAction::SetUnsavedOnQuit(v) => format!("set_unsaved_on_quit:{}", v),
+        editor::ShellAction::Review(step) => format!("review:{}", step.tag()),
         editor::ShellAction::PickAutoSaveDir => "pick_auto_save_dir".to_string(),
+        editor::ShellAction::Resolved { choice, conflicted: true } => format!("resolve:{}_conflicted", choice.tag()),
+        editor::ShellAction::Resolved { choice, conflicted: false } => format!("resolve:{}", choice.tag()),
     };
     CString::new(s).map(|c| c.into_raw()).unwrap_or(std::ptr::null_mut())
-}
-
-/// exports the note as a Rust crate at out_dir/name/; returns the path or null.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn viewport_export_crate(
-    handle: *mut ViewportHandle,
-    out_dir: *const c_char,
-    name: *const c_char,
-) -> *mut c_char {
-    let h = match unsafe { handle.as_ref() } {
-        Some(h) => h,
-        None => return std::ptr::null_mut(),
-    };
-    if out_dir.is_null() || name.is_null() {
-        return std::ptr::null_mut();
-    }
-    let out_dir_str = match unsafe { CStr::from_ptr(out_dir) }.to_str() {
-        Ok(s) => s,
-        Err(_) => return std::ptr::null_mut(),
-    };
-    let name_str = match unsafe { CStr::from_ptr(name) }.to_str() {
-        Ok(s) => s,
-        Err(_) => return std::ptr::null_mut(),
-    };
-    match export::export_crate(&h.state, std::path::Path::new(out_dir_str), name_str) {
-        Ok(path) => {
-            let s = path.to_string_lossy().into_owned();
-            CString::new(s).map(|c| c.into_raw()).unwrap_or(std::ptr::null_mut())
-        }
-        Err(_) => std::ptr::null_mut(),
-    }
 }
 
 use browser::BrowserHandle;

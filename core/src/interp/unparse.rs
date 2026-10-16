@@ -1,4 +1,5 @@
-use crate::interp::ast::{CellRefTarget, Expr, LambdaDef, Op, Stmt};
+use crate::interp::ast::{CellRefTarget, Doc, Expr, LambdaDef, Op, Stmt};
+use crate::interp::docs::member_list;
 use crate::interp::value::{FnRef, Value};
 use crate::interp::{FnDef, Interpreter};
 
@@ -30,6 +31,7 @@ pub(crate) fn stmt(s: &Stmt, indent: usize) -> Result<String, String> {
             }
             s
         }
+        Stmt::Enable(name, on) => format!("{}{} {}", pad, if *on { "enable" } else { "disable" }, name),
         Stmt::While(c, body) => {
             format!("{}while {} {{\n{}\n{}}}", pad, expr(c)?, block(body, indent + 1)?, pad)
         }
@@ -43,9 +45,9 @@ pub(crate) fn stmt(s: &Stmt, indent: usize) -> Result<String, String> {
         Stmt::ForLoop(v, it, body) => {
             format!("{}for {} in {} {{\n{}\n{}}}", pad, v, expr(it)?, block(body, indent + 1)?, pad)
         }
-        Stmt::FnDef { name, params, return_type, body } => {
-            let f = FnDef { params: params.clone(), return_type: return_type.clone(), body: body.clone() };
-            reindent(&fn_def(name, &f)?, indent)
+        Stmt::FnDef { name, params, return_type, body, doc, public } => {
+            let f = FnDef::new(params.clone(), return_type.clone(), body.clone());
+            reindent(&fn_def(name, &f, doc, *public)?, indent)
         }
         Stmt::CellAssign { block, table, cell, value } => {
             format!("{}@{}:{} = {}", pad, table_ref(block.as_deref(), table), addr(cell.0, cell.1), expr(value)?)
@@ -56,12 +58,21 @@ pub(crate) fn stmt(s: &Stmt, indent: usize) -> Result<String, String> {
                 pad, name, params.join(", "), target_var, source_fn, source_args.join(", "), result_var
             )
         }
-        Stmt::TraitDef { name, methods } => {
+        Stmt::TraitDef { name, methods, doc, public } => {
+            let method_pad = format!("{pad}    ");
             let inner = methods.iter()
-                .map(|m| format!("{}    fn {}()", pad, m))
+                .map(|m| format!("{}{}fn {}()", doc_lines(doc.member(m), &method_pad), method_pad, m))
                 .collect::<Vec<_>>()
                 .join("\n");
-            format!("{}trait {} {{\n{}\n{}}}", pad, name, inner, pad)
+            format!(
+                "{}{}{}trait {} {{\n{}\n{}}}",
+                doc_lines(doc.text.as_deref(), &pad),
+                pad,
+                visibility(*public),
+                name,
+                inner,
+                pad
+            )
         }
         Stmt::ImplBlock { type_name, trait_name, methods } => {
             let head = match trait_name {
@@ -71,25 +82,46 @@ pub(crate) fn stmt(s: &Stmt, indent: usize) -> Result<String, String> {
             let inner = block(methods, indent + 1)?;
             format!("{}{} {{\n{}\n{}}}", pad, head, inner, pad)
         }
-        Stmt::StructDef { name, fields } => {
+        Stmt::StructDef { name, fields, doc, public } => {
             let inner = fields.iter()
-                .map(|(f, ty)| match ty {
-                    Some(t) => format!("{}    {}: {},", pad, f, t),
-                    None => format!("{}    {},", pad, f),
-                })
+                .map(|field| format!("{}    {},", pad, member_list(std::slice::from_ref(field), Some(doc))))
                 .collect::<Vec<_>>()
                 .join("\n");
-            format!("{}Struct {} {{\n{}\n{}}}", pad, name, inner, pad)
+            format!(
+                "{}{}{}Struct {} {{\n{}\n{}}}",
+                doc_lines(doc.text.as_deref(), &pad),
+                pad,
+                visibility(*public),
+                name,
+                inner,
+                pad
+            )
         }
     };
     Ok(out)
 }
 
-pub(crate) fn fn_def(name: &str, f: &FnDef) -> Result<String, String> {
-    let params: Vec<String> = f.params.iter().map(|(p, ty)| match ty {
-        Some(t) => format!("{}: {}", p, t),
-        None => p.clone(),
-    }).collect();
+fn doc_lines(doc: Option<&str>, pad: &str) -> String {
+    doc.map(|text| {
+        text.lines()
+            .map(|line| match line.is_empty() {
+                true => format!("{pad}///\n"),
+                false => format!("{pad}/// {line}\n"),
+            })
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+pub(crate) fn visibility(public: bool) -> &'static str {
+    match public {
+        true => "pub ",
+        false => "",
+    }
+}
+
+pub(crate) fn fn_def(name: &str, f: &FnDef, doc: &Doc, public: bool) -> Result<String, String> {
+    let params = member_list(&f.params, Some(doc));
     let ret = match &f.return_type {
         Some(t) => format!(" -> {}", t),
         None => String::new(),
@@ -98,7 +130,35 @@ pub(crate) fn fn_def(name: &str, f: &FnDef) -> Result<String, String> {
         [Stmt::Return(e)] | [Stmt::ExprStmt(e)] => format!("    return {}", expr(e)?),
         stmts => block(stmts, 1)?,
     };
-    Ok(format!("fn {}({}){} {{\n{}\n}}", name, params.join(", "), ret, body))
+    let mut body: Vec<String> = body.lines().map(|line| with_local_doc(line, doc)).collect();
+    let tail_returns = matches!(f.body.last(), Some(Stmt::Return(_) | Stmt::ExprStmt(_)));
+    let return_line = match tail_returns {
+        true => body.len().checked_sub(1),
+        false => body.iter().position(|line| line.trim_start().starts_with("return ")),
+    };
+    if let (Some(text), Some(at)) = (&doc.returns, return_line) {
+        body[at] = format!("{} \\\\ {text} \\\\", body[at]);
+    }
+    Ok(format!(
+        "{}{}fn {}({}){} {{\n{}\n}}",
+        doc_lines(doc.text.as_deref(), ""),
+        visibility(public),
+        name,
+        params,
+        ret,
+        body.join("\n")
+    ))
+}
+
+fn with_local_doc(line: &str, doc: &Doc) -> String {
+    let bound = line
+        .trim_start()
+        .strip_prefix("let ")
+        .map(|rest| rest.split([' ', ':', '=']).next().unwrap_or(""));
+    match bound.and_then(|name| doc.local(name)) {
+        Some(text) => format!("{line} \\\\ {text} \\\\"),
+        None => line.to_string(),
+    }
 }
 
 pub(crate) fn value_source(v: &Value) -> Result<String, String> {
@@ -109,7 +169,7 @@ pub(crate) fn value_source(v: &Value) -> Result<String, String> {
             FnRef::Lambda { def, .. } => lambda_source(def),
         },
         Value::Big(crate::interp::value::Num::Complex(re, im)) => {
-            Ok(format!("{};{}", value_source(re)?, value_source(im)?))
+            Ok(format!("{};;{}", value_source(re)?, value_source(im)?))
         }
         Value::Big(n) => Ok(n.display()),
         Value::Bool(b) => Ok(b.to_string()),
@@ -156,7 +216,8 @@ impl Interpreter {
     pub(crate) fn spit_source(&mut self, arg: &Expr, depth: u32) -> Result<String, String> {
         if let Expr::Ident(name) = arg {
             if let Some(fdef) = self.fns.get(name).cloned() {
-                return Ok(guarded(fn_def(name, &fdef)?));
+                let doc = self.docs.get(name).cloned().unwrap_or_default();
+                return Ok(guarded(fn_def(name, &fdef, &doc, self.public.contains(name))?));
             }
             if self.solved_fns.contains_key(name) {
                 return self.spit_solved(name);
@@ -167,6 +228,15 @@ impl Interpreter {
     }
 
     fn spit_solved(&self, name: &str) -> Result<String, String> {
+        let form = self.solved_form(name)?;
+        let source = self.solved_source(name, &form)?;
+        Ok(match form.rearranged {
+            Some(_) => guarded(source),
+            None => source,
+        })
+    }
+
+    pub(crate) fn solved_form(&self, name: &str) -> Result<SolvedForm, String> {
         let def = self.solved_fns.get(name)
             .ok_or_else(|| format!("undefined solved function '{}'", name))?;
         let fdef = self.fns.get(&def.source_fn)
@@ -174,37 +244,43 @@ impl Interpreter {
         let solve_var = fdef.params.get(def.solve_param_idx)
             .map(|(p, _)| p.clone())
             .ok_or_else(|| format!("solve parameter index out of range for '{}'", def.source_fn))?;
-
-        let single_body = match fdef.body.as_slice() {
-            [Stmt::Return(e)] | [Stmt::ExprStmt(e)] => Some(e),
+        let result_sym = if def.new_params.first().map(|s| s.as_str()) == Some("target") {
+            def.source_fn.clone()
+        } else {
+            def.new_params.first().cloned().unwrap_or_else(|| def.source_fn.clone())
+        };
+        let rearranged = match fdef.body.as_slice() {
+            [Stmt::Return(e)] | [Stmt::ExprStmt(e)] => crate::interp::cas::solve_expr(e, &solve_var, &result_sym).ok(),
             _ => None,
         };
-        if let Some(body) = single_body {
-            let result_sym = if def.new_params.first().map(|s| s.as_str()) == Some("target") {
-                def.source_fn.clone()
-            } else {
-                def.new_params.first().cloned().unwrap_or_else(|| def.source_fn.clone())
-            };
-            if let Ok(rearranged) = crate::interp::cas::solve_expr(body, &solve_var, &result_sym) {
-                let mut params = vec![(result_sym, None)];
-                for p in def.new_params.iter().skip(1) {
-                    params.push((p.clone(), None));
-                }
-                let solved = FnDef {
-                    params,
-                    return_type: fdef.return_type.clone(),
-                    body: vec![Stmt::Return(rearranged)],
-                };
-                return Ok(guarded(fn_def(name, &solved)?));
-            }
-        }
-        Ok(format!("let {} = solve!({}, {})", name, solve_var, def.source_fn))
+        let mut params = vec![result_sym];
+        params.extend(def.new_params.iter().skip(1).cloned());
+        Ok(SolvedForm { params, rearranged, solve_var, source_fn: def.source_fn.clone(), return_type: fdef.return_type.clone() })
     }
+
+    pub(crate) fn solved_source(&self, name: &str, form: &SolvedForm) -> Result<String, String> {
+        match &form.rearranged {
+            Some(body) => {
+                let params = form.params.iter().map(|p| (p.clone(), None)).collect();
+                let solved = FnDef::new(params, form.return_type.clone(), vec![Stmt::Return(body.clone())]);
+                fn_def(name, &solved, &Doc::default(), false)
+            }
+            None => Ok(format!("let {} = solve!({}, {})", name, form.solve_var, form.source_fn)),
+        }
+    }
+}
+
+pub(crate) struct SolvedForm {
+    pub params: Vec<String>,
+    pub rearranged: Option<Expr>,
+    pub solve_var: String,
+    pub source_fn: String,
+    return_type: Option<String>,
 }
 
 fn guarded(src: String) -> String {
     if needs_spice_guard(&src) {
-        format!("use spice\n{}", src)
+        format!("enable spice\n{}", src)
     } else {
         src
     }
@@ -247,7 +323,7 @@ fn emit_inner(e: &Expr) -> Result<String, String> {
     match e {
         Expr::Num(n) => fmt_num(*n),
         Expr::Lambda(def) => lambda_source(def),
-        Expr::ComplexPair(l, r) => Ok(format!("{} ; {}", emit(l, 1)?, emit(r, 1)?)),
+        Expr::ComplexPair(l, r) => Ok(format!("{} ;; {}", emit(l, 1)?, emit(r, 1)?)),
         Expr::BigInt(i) => Ok(i.to_string()),
         Expr::Rational(r) => Ok(r.to_string()),
         Expr::Spice(n, unit) => spice_literal(*n, unit),
@@ -283,8 +359,11 @@ fn emit_inner(e: &Expr) -> Result<String, String> {
             Ok(format!("{}::{}({})", ty, method, emit_args(args)?))
         }
         Expr::Qualified(base, seg) => Ok(format!("{}::{}", base, seg)),
-        Expr::Path { segments, args } => {
-            let base = segments.join("::");
+        Expr::Path { segments, type_args, args } => {
+            let mut base = segments.join("::");
+            if !type_args.is_empty() {
+                base.push_str(&format!("::<{}>", type_args.join(", ")));
+            }
             match args {
                 Some(a) => Ok(format!("{}({})", base, emit_args(a)?)),
                 None => Ok(base),

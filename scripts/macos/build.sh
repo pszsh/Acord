@@ -30,7 +30,7 @@ if [ ! -f "$RUST_LIB/libacord_viewport.a" ]; then
     exit 1
 fi
 
-RUST_FLAGS=(-import-objc-header "$ROOT/viewport/include/acord.h" -L "$RUST_LIB" -lacord_viewport)
+RUST_FLAGS=(-import-objc-header "$ROOT/viewport/include/acord.h" -L "$RUST_LIB" -lacord_viewport -lcurl -liconv -framework Security)
 
 # App icon from SVG via rsvg-convert.
 SVG="$ROOT/assets/Acord.svg"
@@ -81,4 +81,3 @@ swiftc \
 codesign --force --sign - "$APP"
 
 echo "Built: $APP"
-open "$APP"

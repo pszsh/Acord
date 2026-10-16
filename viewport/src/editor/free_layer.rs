@@ -7,10 +7,8 @@ use crate::block::ViewCtx;
 use crate::heading_block::HeadingBlock;
 use crate::hr_block::HrBlock;
 use crate::palette;
-use crate::syntax;
 use crate::table_block::{self, TableBlock};
 use crate::text_block::TextBlock;
-use crate::tree_block::TreeBlock;
 
 use super::types::{
     FreeNodeId, FreePlacement, ImageCacheEntry, LayoutMode, Message, PromoteDragState, RenderMode,
@@ -357,6 +355,7 @@ impl super::EditorState {
             editing: self.editing.as_ref(),
             font_size: self.font_size,
             is_dark: true,
+            font: self.text_font(),
             on_text_action: |idx, action| Message::BlockAction(idx, action),
             on_table_msg: |idx, tmsg| Message::TableMsg(idx, tmsg),
             computed_cells: &self.computed_cells,
@@ -366,9 +365,6 @@ impl super::EditorState {
         }
         if let Some(hr) = any.downcast_ref::<HrBlock>() {
             return Some(<HrBlock as BlockTrait<Message>>::view(hr, &ctx).base);
-        }
-        if let Some(tree) = any.downcast_ref::<TreeBlock>() {
-            return Some(<TreeBlock as BlockTrait<Message>>::view(tree, &ctx).base);
         }
         None
     }
@@ -463,7 +459,7 @@ impl super::EditorState {
                             } else {
                                 let p = palette::current();
                                 iced_widget::text(format!("[image: {}]", img.alt))
-                                    .font(syntax::EDITOR_FONT)
+                                    .font(crate::fonts::TEXT_FONT)
                                     .size(self.font_size)
                                     .color(p.overlay0)
                                     .into()

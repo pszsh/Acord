@@ -7,37 +7,117 @@ use std::rc::Rc;
 use super::ast::Stmt;
 use super::diagnostic::{Diagnostic, Span};
 use super::hooks::InterpreterHook;
-use super::token::{tokenize, Lexicon, Token, TokenKind};
+use super::token::{lex_source, InlineDoc, Lexicon, Token, TokenKind};
 
 static EOF_KIND: TokenKind = TokenKind::Eof;
 
 pub struct Parser {
     pub(super) tokens: Vec<Token>,
     pub(super) pos: usize,
+    pub(super) group_depth: usize,
     pub(super) hooks: Vec<Rc<dyn InterpreterHook>>,
+    pub(super) inline_docs: Vec<InlineDoc>,
+    pub(super) body_docs: Vec<BodyDocs>,
+}
+
+#[derive(Default)]
+pub(super) struct BodyDocs {
+    pub(super) locals: Vec<(String, String)>,
+    pub(super) returns: Option<String>,
 }
 
 impl Parser {
     pub fn new(tokens: Vec<Token>) -> Self {
-        Parser { tokens, pos: 0, hooks: Vec::new() }
+        Parser { tokens, pos: 0, group_depth: 0, hooks: Vec::new(), inline_docs: Vec::new(), body_docs: Vec::new() }
     }
 
     pub fn with_hooks(tokens: Vec<Token>, hooks: Vec<Rc<dyn InterpreterHook>>) -> Self {
-        Parser { tokens, pos: 0, hooks }
+        Parser { tokens, pos: 0, group_depth: 0, hooks, inline_docs: Vec::new(), body_docs: Vec::new() }
+    }
+
+    pub fn with_inline_docs(mut self, docs: Vec<InlineDoc>) -> Self {
+        self.inline_docs = docs;
+        self
+    }
+
+    pub(super) fn inline_doc_after_last(&self) -> Option<String> {
+        let last = self.tokens.get(self.pos.checked_sub(1)?)?;
+        if !last.span.is_positioned() {
+            return None;
+        }
+        let next_start = self.tokens.get(self.pos).map_or(usize::MAX, |t| t.span.start);
+        self.inline_docs
+            .iter()
+            .find(|d| d.span.start >= last.span.end && d.span.end <= next_start)
+            .map(|d| d.text.clone())
+    }
+
+    pub(super) fn note_member(&self, name: &str, members: &mut Vec<(String, String)>) {
+        if let Some(text) = self.inline_doc_after_last() {
+            members.push((name.to_string(), text));
+        }
+    }
+
+    pub(super) fn note_local(&mut self, name: &str) {
+        if let Some(text) = self.inline_doc_after_last()
+            && let Some(frame) = self.body_docs.last_mut()
+        {
+            frame.locals.push((name.to_string(), text));
+        }
+    }
+
+    pub(super) fn note_return(&mut self) {
+        if let Some(text) = self.inline_doc_after_last()
+            && let Some(frame) = self.body_docs.last_mut()
+        {
+            frame.returns = Some(text);
+        }
+    }
+
+    pub(super) fn doc_before_closing_brace(&self) -> Option<String> {
+        let close_at = self.pos.checked_sub(1)?;
+        let close = self.tokens.get(close_at)?;
+        let before = self.tokens[..close_at].iter().rev().find(|t| t.kind != TokenKind::Newline)?;
+        if !before.span.is_positioned() || !close.span.is_positioned() {
+            return None;
+        }
+        self.inline_docs
+            .iter()
+            .find(|d| d.span.start >= before.span.end && d.span.end <= close.span.start)
+            .map(|d| d.text.clone())
+    }
+
+    pub(super) fn cursor(&self) -> usize {
+        let mut at = self.pos;
+        if self.group_depth > 0 {
+            while matches!(self.tokens.get(at).map(|t| &t.kind), Some(TokenKind::Newline | TokenKind::DocComment(_))) {
+                at += 1;
+            }
+        }
+        at
+    }
+
+    pub(super) fn enter_group(&mut self) {
+        self.group_depth += 1;
+    }
+
+    pub(super) fn leave_group(&mut self) {
+        self.group_depth -= 1;
     }
 
     pub fn peek(&self) -> &TokenKind {
-        self.tokens.get(self.pos).map(|t| &t.kind).unwrap_or(&EOF_KIND)
+        self.tokens.get(self.cursor()).map(|t| &t.kind).unwrap_or(&EOF_KIND)
     }
 
     pub fn advance(&mut self) -> TokenKind {
+        self.pos = self.cursor();
         let kind = self.tokens.get(self.pos).map(|t| t.kind.clone()).unwrap_or(TokenKind::Eof);
         self.pos += 1;
         kind
     }
 
     pub(super) fn peek_span(&self) -> Span {
-        self.tokens.get(self.pos).map(|t| t.span)
+        self.tokens.get(self.cursor()).map(|t| t.span)
             .or_else(|| self.tokens.last().map(|t| t.span))
             .unwrap_or(Span::zero())
     }
@@ -94,29 +174,88 @@ impl Parser {
         }
     }
 
+    pub(super) fn kind_past_newlines(&self) -> &TokenKind {
+        let mut at = self.cursor();
+        while matches!(self.tokens.get(at).map(|t| &t.kind), Some(TokenKind::Newline)) {
+            at += 1;
+        }
+        self.tokens.get(at).map(|t| &t.kind).unwrap_or(&EOF_KIND)
+    }
+
+    pub(super) fn end_stmt(&mut self) {
+        loop {
+            self.skip_newlines();
+            if self.peek() == &TokenKind::Semicolon {
+                self.advance();
+            } else if self.doc_documents_nothing() {
+                self.take_doc();
+            } else {
+                break;
+            }
+        }
+    }
+
+    pub(super) fn take_doc(&mut self) -> Option<String> {
+        let mut lines: Vec<String> = Vec::new();
+        loop {
+            match self.peek() {
+                TokenKind::DocComment(text) => {
+                    lines.push(text.clone());
+                    self.advance();
+                }
+                TokenKind::Newline if !lines.is_empty() => {
+                    self.advance();
+                }
+                _ => break,
+            }
+        }
+        (!lines.is_empty()).then(|| lines.join("\n"))
+    }
+
+    fn doc_documents_nothing(&self) -> bool {
+        let mut at = self.cursor();
+        let mut saw_doc = false;
+        loop {
+            match self.tokens.get(at).map(|t| &t.kind) {
+                Some(TokenKind::DocComment(_)) => saw_doc = true,
+                Some(TokenKind::Newline) => {}
+                Some(TokenKind::RBrace | TokenKind::Eof) | None => return saw_doc,
+                Some(_) => return false,
+            }
+            at += 1;
+        }
+    }
+
     pub fn parse_program(&mut self) -> Result<Vec<Stmt>, Diagnostic> {
         Ok(self.parse_program_spanned()?.into_iter().map(|(s, _)| s).collect())
     }
 
     pub fn parse_program_spanned(&mut self) -> Result<Vec<(Stmt, Span)>, Diagnostic> {
         let mut stmts = Vec::new();
-        self.skip_newlines();
+        self.end_stmt();
         while self.peek() != &TokenKind::Eof {
             let from = self.pos;
             let stmt = self.parse_stmt()?;
             stmts.push((stmt, self.source_span(from, self.pos)));
-            self.skip_newlines();
+            self.end_stmt();
         }
         Ok(stmts)
     }
 
     pub fn parse_block(&mut self) -> Result<Vec<Stmt>, Diagnostic> {
         self.expect(&TokenKind::LBrace)?;
-        self.skip_newlines();
+        let outer = std::mem::take(&mut self.group_depth);
+        let body = self.parse_block_body();
+        self.group_depth = outer;
+        body
+    }
+
+    fn parse_block_body(&mut self) -> Result<Vec<Stmt>, Diagnostic> {
+        self.end_stmt();
         let mut stmts = Vec::new();
         while self.peek() != &TokenKind::RBrace && self.peek() != &TokenKind::Eof {
             stmts.push(self.parse_stmt()?);
-            self.skip_newlines();
+            self.end_stmt();
         }
         self.expect(&TokenKind::RBrace)?;
         Ok(stmts)
@@ -128,7 +267,7 @@ pub fn parse_program(source: &str) -> Result<Vec<Stmt>, Diagnostic> {
     if trimmed.is_empty() {
         return Ok(Vec::new());
     }
-    let tokens = tokenize(trimmed, Lexicon::for_source(trimmed))?;
-    let mut parser = Parser::new(tokens);
+    let lexed = lex_source(trimmed, Lexicon::for_source(trimmed))?;
+    let mut parser = Parser::new(lexed.tokens).with_inline_docs(lexed.inline_docs);
     parser.parse_program()
 }

@@ -73,16 +73,16 @@ pub unsafe extern "C" fn acord_eval_line(text: *const c_char) -> *mut c_char {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn acord_doc_save(doc: *const AcordDoc, path: *const c_char) -> bool {
-    let doc = match unsafe { doc.as_ref() } {
-        Some(d) => d,
-        None => return false,
+pub unsafe extern "C" fn acord_write_document(path: *const c_char, bytes: *const u8, len: usize) -> *mut c_char {
+    let Some(path) = (unsafe { cstr_to_str(path) }) else { return str_to_cstr("The path is not valid UTF-8.") };
+    let bytes = match bytes.is_null() {
+        true => &[][..],
+        false => unsafe { std::slice::from_raw_parts(bytes, len) },
     };
-    let path = match unsafe { cstr_to_str(path) } {
-        Some(s) => s,
-        None => return false,
-    };
-    persist::save_to_file(&doc.text, Path::new(path)).is_ok()
+    match persist::write_document(Path::new(path), bytes) {
+        Ok(()) => std::ptr::null_mut(),
+        Err(refused) => str_to_cstr(&refused.to_string()),
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -195,4 +195,30 @@ pub unsafe extern "C" fn acord_highlight(source: *const c_char, lang: *const c_c
 pub unsafe extern "C" fn acord_free_string(s: *mut c_char) {
     if s.is_null() { return; }
     unsafe { drop(CString::from_raw(s)); }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn acord_needs_merge(
+    baseline_modified: f64,
+    baseline_text: *const c_char,
+    disk_modified: f64,
+    disk_text: *const c_char,
+    open_text: *const c_char,
+) -> bool {
+    let (Some(baseline), Some(disk), Some(open)) =
+        (unsafe { cstr_to_str(baseline_text) }, unsafe { cstr_to_str(disk_text) }, unsafe { cstr_to_str(open_text) })
+    else {
+        return false;
+    };
+    crate::merge::needs_merge(baseline_modified, baseline, disk_modified, disk, open)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn acord_conflict_sibling(path: *const c_char, keeps_acord: bool) -> *mut c_char {
+    let Some(path) = (unsafe { cstr_to_str(path) }) else { return std::ptr::null_mut() };
+    let tag = match keeps_acord {
+        true => crate::merge::ACORD_TAG,
+        false => crate::merge::DISK_TAG,
+    };
+    str_to_cstr(&crate::merge::sibling(Path::new(path), tag).display().to_string())
 }

@@ -14,7 +14,7 @@ use crate::block::{Block, BlockCommand, LayeredView, ViewCtx};
 use crate::oklab;
 use crate::palette;
 use crate::selection::{BlockId, InnerPath};
-use crate::syntax::EDITOR_FONT;
+use crate::fonts::TEXT_FONT;
 
 const MIN_COL_WIDTH: f32 = 60.0;
 const DEFAULT_COL_WIDTH: f32 = 120.0;
@@ -48,6 +48,12 @@ pub enum SelectionMode {
     Subtract,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Line {
+    Row(usize),
+    Col(usize),
+}
+
 #[derive(Debug, Clone)]
 pub enum TableMessage {
     CellChanged(usize, usize, String),
@@ -75,8 +81,8 @@ pub enum TableMessage {
     CursorMove(f32, f32),
     BeginColResize(usize),
     BeginRowResize(usize),
-    BeginColReorder(usize),
-    BeginRowReorder(usize),
+    ColHeaderPress(usize),
+    RowHeaderPress(usize),
     EndDrag,
     /// double-click auto-fits column width to content at given font_size.
     AutoFitCol(usize, f32),
@@ -101,6 +107,72 @@ pub fn parse_check_cell(s: &str) -> Option<bool> {
         return Some(true);
     }
     None
+}
+
+/// quotes as spreadsheets do when the text would split a row or open a quote
+fn tsv_field(cell: &str) -> String {
+    match cell.starts_with('"') || cell.contains(['\t', '\n']) {
+        true => format!("\"{}\"", cell.replace('"', "\"\"")),
+        false => cell.to_string(),
+    }
+}
+
+/// pads every row to the widest
+pub fn parse_tsv(text: &str) -> Vec<Vec<String>> {
+    let text = text.replace("\r\n", "\n");
+    let text = text.strip_suffix('\n').unwrap_or(&text);
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut row: Vec<String> = Vec::new();
+    let mut field = String::new();
+    let mut quoted = false;
+    let mut at_field_start = true;
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if quoted {
+            match ch {
+                '"' if chars.peek() == Some(&'"') => {
+                    field.push('"');
+                    chars.next();
+                }
+                '"' => quoted = false,
+                _ => field.push(ch),
+            }
+            continue;
+        }
+        match ch {
+            '"' if at_field_start => {
+                quoted = true;
+                at_field_start = false;
+            }
+            '\t' => {
+                row.push(std::mem::take(&mut field));
+                at_field_start = true;
+            }
+            '\n' => {
+                row.push(std::mem::take(&mut field));
+                rows.push(std::mem::take(&mut row));
+                at_field_start = true;
+            }
+            _ => {
+                field.push(ch);
+                at_field_start = false;
+            }
+        }
+    }
+    row.push(field);
+    rows.push(row);
+    let width = rows.iter().map(Vec::len).max().unwrap_or(0);
+    for row in &mut rows {
+        row.resize(width, String::new());
+    }
+    rows
+}
+
+fn cell_from_clipboard(value: &str) -> String {
+    value.replace('\n', " ").trim().to_string()
 }
 
 fn write_check_cell(checked: bool) -> String {
@@ -234,33 +306,148 @@ impl TableBlock {
         !self.wrap && self.hover_armed.is_some()
     }
 
-    /// builds a TSV clipboard payload from the current cell selection.
+    /// inclusive (r0, c0, r1, c1) around the selection
+    pub fn selection_bounds(&self) -> Option<(usize, usize, usize, usize)> {
+        let r0 = self.selection.iter().map(|&(r, _)| r).min()?;
+        let r1 = self.selection.iter().map(|&(r, _)| r).max()?;
+        let c0 = self.selection.iter().map(|&(_, c)| c).min()?;
+        let c1 = self.selection.iter().map(|&(_, c)| c).max()?;
+        Some((r0, c0, r1, c1))
+    }
+
+    /// half-open rows r0..r_end and columns c0..c_end
+    fn cells_in(
+        &self,
+        r0: usize,
+        c0: usize,
+        r_end: usize,
+        c_end: usize,
+    ) -> std::collections::HashSet<(usize, usize)> {
+        (r0..r_end).flat_map(|r| (c0..c_end).map(move |c| (r, c))).collect()
+    }
+
     pub fn copy_selection_payload(&self) -> Option<String> {
-        if self.selection.is_empty() {
-            return None;
-        }
-        if self.selection.len() == 1 {
-            let &(r, c) = self.selection.iter().next()?;
-            return self.rows.get(r).and_then(|row| row.get(c)).cloned();
-        }
-        let r_min = self.selection.iter().map(|&(r, _)| r).min()?;
-        let r_max = self.selection.iter().map(|&(r, _)| r).max()?;
-        let c_min = self.selection.iter().map(|&(_, c)| c).min()?;
-        let c_max = self.selection.iter().map(|&(_, c)| c).max()?;
-        let mut lines: Vec<String> = Vec::with_capacity(r_max - r_min + 1);
-        for r in r_min..=r_max {
-            let mut cells: Vec<String> = Vec::with_capacity(c_max - c_min + 1);
-            for c in c_min..=c_max {
-                let cell = if self.selection.contains(&(r, c)) {
-                    self.rows.get(r).and_then(|row| row.get(c)).cloned().unwrap_or_default()
-                } else {
-                    String::new()
-                };
-                cells.push(cell);
-            }
-            lines.push(cells.join("\t"));
-        }
+        let (r0, c0, r1, c1) = self.selection_bounds()?;
+        let lines: Vec<String> = (r0..=r1)
+            .map(|r| {
+                (c0..=c1)
+                    .map(|c| match self.selection.contains(&(r, c)) {
+                        true => tsv_field(self.rows.get(r).and_then(|row| row.get(c)).map_or("", |s| s.as_str())),
+                        false => String::new(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\t")
+            })
+            .collect();
         Some(lines.join("\n"))
+    }
+
+    pub fn apply_line_selection(&mut self, line: Line, mode: SelectionMode) {
+        let (rows, cols) = (self.rows.len(), self.col_count());
+        let (home, cells) = match line {
+            Line::Row(r) if r < rows => ((r, 0), self.cells_in(r, 0, r + 1, cols)),
+            Line::Col(c) if c < cols => ((0, c), self.cells_in(0, c, rows, c + 1)),
+            _ => return,
+        };
+        match mode {
+            SelectionMode::Replace => {
+                self.selection = cells;
+                self.selection_anchor = Some(home);
+            }
+            SelectionMode::Extend => {
+                let anchor = self.selection_anchor.unwrap_or(home);
+                self.selection = match line {
+                    Line::Row(r) => self.cells_in(anchor.0.min(r), 0, anchor.0.max(r) + 1, cols),
+                    Line::Col(c) => self.cells_in(0, anchor.1.min(c), rows, anchor.1.max(c) + 1),
+                };
+                self.selection_anchor = Some(anchor);
+            }
+            SelectionMode::Toggle => {
+                if cells.is_subset(&self.selection) {
+                    self.selection.retain(|cell| !cells.contains(cell));
+                } else {
+                    self.selection.extend(cells);
+                }
+            }
+            SelectionMode::Subtract => {
+                self.selection.retain(|cell| !cells.contains(cell));
+            }
+        }
+        if self.selection.is_empty() {
+            self.selection_anchor = None;
+        } else if self.selection_anchor.is_none() {
+            self.selection_anchor = Some(home);
+        }
+        self.focused_cell = Some(home);
+        self.is_active = true;
+        self.table_selected = false;
+        self.end_drag_select();
+    }
+
+    /// fills, tiles or grows from the top-left, by the grid's shape against the selection
+    pub fn paste_grid(&mut self, grid: &[Vec<String>]) {
+        if self.read_only {
+            return;
+        }
+        let h = grid.len();
+        let w = grid.iter().map(Vec::len).max().unwrap_or(0);
+        if h == 0 || w == 0 {
+            return;
+        }
+        let Some((r0, c0, r1, c1)) = self
+            .selection_bounds()
+            .or(self.focused_cell.map(|(r, c)| (r, c, r, c)))
+        else {
+            return;
+        };
+        self.normalize_row_widths();
+
+        if h == 1 && w == 1 {
+            let value = cell_from_clipboard(&grid[0][0]);
+            let targets: Vec<(usize, usize)> = match self.selection.is_empty() {
+                true => vec![(r0, c0)],
+                false => self.selection.iter().copied().collect(),
+            };
+            for (r, c) in targets {
+                self.rows[r][c] = value.clone();
+            }
+            return;
+        }
+
+        let (sel_h, sel_w) = (r1 - r0 + 1, c1 - c0 + 1);
+        let (span_h, span_w) = match sel_h % h == 0 && sel_w % w == 0 {
+            true => (sel_h, sel_w),
+            false => (h, w),
+        };
+        self.grow_to(r0 + span_h, c0 + span_w);
+        for dr in 0..span_h {
+            for dc in 0..span_w {
+                let source = grid[dr % h].get(dc % w).map_or("", |s| s.as_str());
+                self.rows[r0 + dr][c0 + dc] = cell_from_clipboard(source);
+            }
+        }
+        self.selection = self.cells_in(r0, c0, r0 + span_h, c0 + span_w);
+        self.selection_anchor = Some((r0, c0));
+        self.focused_cell = Some((r0, c0));
+    }
+
+    fn normalize_row_widths(&mut self) {
+        let cols = self.col_count();
+        for row in &mut self.rows {
+            if row.len() < cols {
+                row.resize(cols, String::new());
+            }
+        }
+    }
+
+    fn grow_to(&mut self, rows: usize, cols: usize) {
+        while self.col_count() < cols {
+            self.insert_column_at(self.col_count());
+        }
+        while self.rows.len() < rows {
+            self.rows.push(vec![String::new(); self.col_count()]);
+            self.row_heights.push(None);
+        }
     }
 
     /// resizes column to fit widest cell content at the given font_size.
@@ -483,6 +670,8 @@ impl TableBlock {
                 if self.focused_cell.is_none() {
                     self.focused_cell = Some((0, 0));
                 }
+                self.selection = self.cells_in(0, 0, self.rows.len(), self.col_count());
+                self.selection_anchor = Some((0, 0));
             }
             TableMessage::ClearAll => {
                 if self.read_only {
@@ -678,7 +867,7 @@ impl TableBlock {
                 }
                 self.row_resize_drag = Some((row, None));
             }
-            TableMessage::BeginColReorder(col) => {
+            TableMessage::ColHeaderPress(col) => {
                 if self.read_only || col >= self.col_widths.len() {
                     return;
                 }
@@ -688,7 +877,7 @@ impl TableBlock {
                     start_x: self.last_cursor_x,
                 });
             }
-            TableMessage::BeginRowReorder(row) => {
+            TableMessage::RowHeaderPress(row) => {
                 if self.read_only || row == 0 || row >= self.rows.len() || self.rows.len() <= 2 {
                     return;
                 }
@@ -1000,10 +1189,13 @@ impl<Message: Clone + 'static> Block<Message> for TableBlock {
         if self.is_eval_result || self.rows.is_empty() {
             return String::new();
         }
+        let md_row = |row: &[String]| -> String {
+            let cells: Vec<String> = row.iter().map(|s| s.replace('|', "\\|")).collect();
+            format!("| {} |", cells.join(" | "))
+        };
         let mut lines: Vec<String> = Vec::new();
         if let Some(header) = self.rows.first() {
-            let cells: Vec<&str> = header.iter().map(|s| s.as_str()).collect();
-            lines.push(format!("| {} |", cells.join(" | ")));
+            lines.push(md_row(header));
             let sep = header
                 .iter()
                 .map(|c| "-".repeat(c.len().max(3)))
@@ -1011,8 +1203,7 @@ impl<Message: Clone + 'static> Block<Message> for TableBlock {
                 .join(" | ");
             lines.push(format!("| {} |", sep));
             for row in self.rows.iter().skip(1) {
-                let cells: Vec<&str> = row.iter().map(|s| s.as_str()).collect();
-                lines.push(format!("| {} |", cells.join(" | ")));
+                lines.push(md_row(row));
             }
         }
         lines.join("\n")
@@ -1149,7 +1340,7 @@ where
             let inner = container(
                 text("\u{25A0}")
                     .size(corner_font)
-                    .font(EDITOR_FONT)
+                    .font(TEXT_FONT)
             )
             .width(Length::Fixed(ROW_NUMBER_WIDTH))
             .height(Length::Fixed(header_h))
@@ -1201,11 +1392,11 @@ where
             let arrows: Element<'a, Message, Theme, iced_wgpu::Renderer> = if chrome_active {
                 let up_glyph = text("\u{25B2}")
                     .size(chrome_font * 0.7)
-                    .font(EDITOR_FONT)
+                    .font(TEXT_FONT)
                     .color(arrow_color(up_active));
                 let down_glyph = text("\u{25BC}")
                     .size(chrome_font * 0.7)
-                    .font(EDITOR_FONT)
+                    .font(TEXT_FONT)
                     .color(arrow_color(down_active));
                 let stack = iced_widget::row![up_glyph, down_glyph]
                     .spacing(2.0)
@@ -1225,13 +1416,13 @@ where
                     container(
                         text(letter)
                             .size(chrome_font)
-                            .font(EDITOR_FONT)
+                            .font(TEXT_FONT)
                             .color(oklab::lighten_for_size(p.overlay0, chrome_font))
                     )
                     .width(Length::Fill)
                     .padding(Padding { top: 0.0, right: 0.0, bottom: 0.0, left: 6.0 })
                 )
-                    .on_press(on_msg(TableMessage::BeginColReorder(ci))),
+                    .on_press(on_msg(TableMessage::ColHeaderPress(ci))),
                 arrows,
             ]
             .spacing(0.0)
@@ -1285,7 +1476,7 @@ where
             let row_num_container = container(
                 text(label)
                     .size(chrome_font)
-                    .font(EDITOR_FONT)
+                    .font(TEXT_FONT)
                     .color(oklab::lighten_for_size(p.overlay0, chrome_font))
             )
             .width(Length::Fixed(ROW_NUMBER_WIDTH))
@@ -1298,9 +1489,9 @@ where
                 snap: false,
             });
             let row_num_cell: Element<'a, Message, Theme, iced_wgpu::Renderer> =
-                if chrome_active && ri > 0 {
+                if chrome_active {
                     MouseArea::new(row_num_container)
-                        .on_press(on_msg(TableMessage::BeginRowReorder(ri)))
+                        .on_press(on_msg(TableMessage::RowHeaderPress(ri)))
                         .into()
                 } else {
                     row_num_container.into()
@@ -1318,9 +1509,9 @@ where
                 || block.table_selected;
 
             let font = if is_header {
-                Font { weight: iced_wgpu::core::font::Weight::Bold, ..EDITOR_FONT }
+                Font { weight: iced_wgpu::core::font::Weight::Bold, ..TEXT_FONT }
             } else {
-                EDITOR_FONT
+                TEXT_FONT
             };
 
             let is_check_cell = checkbox_col && ci == 0;
@@ -1517,7 +1708,7 @@ where
         let right_plus = iced_widget::button(
             text("+")
                 .size(plus_font)
-                .font(EDITOR_FONT)
+                .font(TEXT_FONT)
         )
         .width(Length::Fixed(PLUS_BUTTON_THICKNESS))
         .height(Length::Fill)
@@ -1533,7 +1724,7 @@ where
         let bottom_plus = iced_widget::button(
             text("+")
                 .size(plus_font)
-                .font(EDITOR_FONT)
+                .font(TEXT_FONT)
         )
         .width(Length::Fill)
         .height(Length::Fixed(PLUS_BUTTON_THICKNESS))
@@ -1792,5 +1983,210 @@ mod checkbox_tests {
         t.handle(TableMessage::ToggleCheckAll);
         assert_eq!(t.rows[1][0], "[ ]");
         assert_eq!(t.rows[2][0], "[x]");
+    }
+}
+
+#[cfg(test)]
+mod clipboard_tests {
+    use super::*;
+    use crate::block::Block;
+    use crate::editor::Message;
+
+    fn grid(rows: &[&[&str]]) -> Vec<Vec<String>> {
+        rows.iter().map(|r| r.iter().map(|c| c.to_string()).collect()).collect()
+    }
+
+    fn table(rows: &[&[&str]]) -> TableBlock {
+        TableBlock::new(1, grid(rows), 0)
+    }
+
+    fn select_rect(t: &mut TableBlock, from: (usize, usize), to: (usize, usize)) {
+        t.apply_click_selection(from.0, from.1, SelectionMode::Replace);
+        t.apply_drag_to(to.0, to.1);
+        t.end_drag_select();
+    }
+
+    fn sorted(t: &TableBlock) -> Vec<(usize, usize)> {
+        let mut cells: Vec<(usize, usize)> = t.selection.iter().copied().collect();
+        cells.sort();
+        cells
+    }
+
+    #[test]
+    fn a_copied_rectangle_reads_back_as_the_same_grid() {
+        let mut t = table(&[
+            &["name", "note"],
+            &["\"quoted\" start", "say \"hi\""],
+            &["tab\there", "plain"],
+        ]);
+        select_rect(&mut t, (0, 0), (2, 1));
+        let payload = t.copy_selection_payload().expect("a selection always yields a payload");
+        assert_eq!(parse_tsv(&payload), t.rows);
+    }
+
+    #[test]
+    fn the_same_cells_joined_without_quoting_read_back_wrong() {
+        let raw = "\"quoted\" start\tsay \"hi\"\ntab\there\tplain";
+        assert_eq!(
+            parse_tsv(raw),
+            grid(&[&["quoted start", "say \"hi\"", ""], &["tab", "here", "plain"]]),
+        );
+    }
+
+    #[test]
+    fn a_spreadsheet_trailing_newline_adds_no_row() {
+        assert_eq!(parse_tsv("a\tb\r\nc\td\r\n"), grid(&[&["a", "b"], &["c", "d"]]));
+    }
+
+    #[test]
+    fn a_blank_line_inside_the_text_is_a_row() {
+        assert_eq!(parse_tsv("a\n\nb"), grid(&[&["a"], &[""], &["b"]]));
+    }
+
+    #[test]
+    fn one_value_fills_every_selected_cell() {
+        let mut t = table(&[&["h1", "h2", "h3"], &["a", "b", "c"], &["d", "e", "f"]]);
+        select_rect(&mut t, (1, 0), (2, 1));
+        t.paste_grid(&grid(&[&["x"]]));
+        assert_eq!(t.rows, grid(&[&["h1", "h2", "h3"], &["x", "x", "c"], &["x", "x", "f"]]));
+    }
+
+    #[test]
+    fn two_values_land_once_at_the_top_left_rather_than_filling() {
+        let mut t = table(&[&["h1", "h2", "h3"], &["a", "b", "c"], &["d", "e", "f"]]);
+        select_rect(&mut t, (1, 0), (2, 0));
+        t.paste_grid(&grid(&[&["x", "y"]]));
+        assert_eq!(t.rows, grid(&[&["h1", "h2", "h3"], &["x", "y", "c"], &["d", "e", "f"]]));
+        assert_eq!(sorted(&t), vec![(1, 0), (1, 1)]);
+    }
+
+    #[test]
+    fn a_grid_that_divides_the_selection_is_tiled_across_it() {
+        let mut t = table(&[&["a", "b", "c", "d"], &["e", "f", "g", "h"]]);
+        select_rect(&mut t, (0, 0), (1, 3));
+        t.paste_grid(&grid(&[&["x", "y"]]));
+        assert_eq!(t.rows, grid(&[&["x", "y", "x", "y"], &["x", "y", "x", "y"]]));
+    }
+
+    #[test]
+    fn a_grid_that_does_not_divide_the_selection_lands_once() {
+        let mut t = table(&[&["a", "b", "c", "d"], &["e", "f", "g", "h"]]);
+        select_rect(&mut t, (0, 0), (1, 2));
+        t.paste_grid(&grid(&[&["x", "y"]]));
+        assert_eq!(t.rows, grid(&[&["x", "y", "c", "d"], &["e", "f", "g", "h"]]));
+    }
+
+    #[test]
+    fn a_grid_past_the_edge_grows_the_table_to_hold_it() {
+        let mut t = table(&[&["h1", "h2"], &["a", "b"]]);
+        select_rect(&mut t, (1, 1), (1, 1));
+        t.paste_grid(&grid(&[&["p", "q"], &["r", "s"]]));
+        assert_eq!(t.rows, grid(&[&["h1", "h2", ""], &["a", "p", "q"], &["", "r", "s"]]));
+        assert_eq!((t.col_widths.len(), t.row_heights.len()), (3, 3));
+    }
+
+    #[test]
+    fn a_grid_inside_the_edge_leaves_the_size_alone() {
+        let mut t = table(&[&["h1", "h2"], &["a", "b"]]);
+        select_rect(&mut t, (0, 0), (0, 0));
+        t.paste_grid(&grid(&[&["p", "q"], &["r", "s"]]));
+        assert_eq!(t.rows, grid(&[&["p", "q"], &["r", "s"]]));
+        assert_eq!((t.col_widths.len(), t.row_heights.len()), (2, 2));
+    }
+
+    #[test]
+    fn a_pasted_newline_becomes_a_space() {
+        let mut t = table(&[&["h"], &["a"]]);
+        select_rect(&mut t, (1, 0), (1, 0));
+        t.paste_grid(&parse_tsv("\"two\nlines\""));
+        assert_eq!(t.rows[1][0], "two lines");
+    }
+
+    #[test]
+    fn an_eval_table_takes_no_paste() {
+        let mut t = TableBlock::new_eval(2, grid(&[&["h"], &["a"]]), 0);
+        select_rect(&mut t, (1, 0), (1, 0));
+        t.paste_grid(&grid(&[&["x"]]));
+        assert_eq!(t.rows, grid(&[&["h"], &["a"]]));
+    }
+
+    #[test]
+    fn a_copied_row_pasted_at_one_cell_duplicates_the_row() {
+        let mut t = table(&[&["h1", "h2"], &["a", "b"], &["", ""]]);
+        t.apply_line_selection(Line::Row(1), SelectionMode::Replace);
+        let payload = t.copy_selection_payload().expect("a selected row yields a payload");
+        select_rect(&mut t, (2, 0), (2, 0));
+        t.paste_grid(&parse_tsv(&payload));
+        assert_eq!(t.rows, grid(&[&["h1", "h2"], &["a", "b"], &["a", "b"]]));
+    }
+
+    #[test]
+    fn a_copied_column_pasted_at_one_cell_fills_the_column() {
+        let mut t = table(&[&["h1", "h2"], &["a", ""], &["b", ""]]);
+        t.apply_line_selection(Line::Col(0), SelectionMode::Replace);
+        let payload = t.copy_selection_payload().expect("a selected column yields a payload");
+        select_rect(&mut t, (0, 1), (0, 1));
+        t.paste_grid(&parse_tsv(&payload));
+        assert_eq!(t.rows, grid(&[&["h1", "h1"], &["a", "a"], &["b", "b"]]));
+    }
+
+    #[test]
+    fn shift_on_a_row_number_selects_every_row_back_to_the_anchor() {
+        let mut t = table(&[&["h1", "h2"], &["a", "b"], &["c", "d"], &["e", "f"]]);
+        t.apply_line_selection(Line::Row(1), SelectionMode::Replace);
+        t.apply_line_selection(Line::Row(3), SelectionMode::Extend);
+        assert_eq!(sorted(&t), vec![(1, 0), (1, 1), (2, 0), (2, 1), (3, 0), (3, 1)]);
+    }
+
+    #[test]
+    fn a_plain_press_on_a_row_number_selects_only_that_row() {
+        let mut t = table(&[&["h1", "h2"], &["a", "b"], &["c", "d"], &["e", "f"]]);
+        t.apply_line_selection(Line::Row(1), SelectionMode::Replace);
+        t.apply_line_selection(Line::Row(3), SelectionMode::Replace);
+        assert_eq!(sorted(&t), vec![(3, 0), (3, 1)]);
+    }
+
+    #[test]
+    fn cmd_on_a_selected_column_takes_it_back_out() {
+        let mut t = table(&[&["h1", "h2"], &["a", "b"]]);
+        t.apply_line_selection(Line::Col(0), SelectionMode::Replace);
+        t.apply_line_selection(Line::Col(1), SelectionMode::Toggle);
+        t.apply_line_selection(Line::Col(0), SelectionMode::Toggle);
+        assert_eq!(sorted(&t), vec![(0, 1), (1, 1)]);
+    }
+
+    #[test]
+    fn select_all_copies_the_whole_table() {
+        let mut t = table(&[&["h1", "h2"], &["a", "b"]]);
+        t.handle(TableMessage::SelectAll);
+        assert_eq!(t.copy_selection_payload().as_deref(), Some("h1\th2\na\tb"));
+    }
+
+    fn reparsed(t: &TableBlock) -> Vec<Vec<String>> {
+        let md = <TableBlock as Block<Message>>::to_md(t);
+        let blocks = crate::blocks::parse_blocks(&md, "");
+        blocks[0]
+            .as_any()
+            .downcast_ref::<TableBlock>()
+            .expect("the markdown reparses as a table")
+            .rows
+            .clone()
+    }
+
+    #[test]
+    fn a_pipe_in_a_cell_survives_markdown() {
+        let t = table(&[&["h1", "h2"], &["a|b", "c"]]);
+        assert_eq!(reparsed(&t), t.rows);
+    }
+
+    #[test]
+    fn an_unescaped_pipe_splits_the_cell() {
+        let blocks = crate::blocks::parse_blocks("| h1 | h2 |\n| --- | --- |\n| a|b | c |", "");
+        let rows = &blocks[0]
+            .as_any()
+            .downcast_ref::<TableBlock>()
+            .expect("the markdown parses as a table")
+            .rows;
+        assert_eq!(rows, &grid(&[&["h1", "h2"], &["a", "b", "c"]]));
     }
 }

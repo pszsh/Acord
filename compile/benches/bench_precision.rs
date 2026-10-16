@@ -38,7 +38,7 @@ tenths()
 "#;
 
 const TENTH_SUM_EXACT: &str = r#"
-use dashu
+enable bignum
 fn tenths() {
     let s = 0
     let i = 0
@@ -53,7 +53,7 @@ tenths()
 "#;
 
 const FACT_100_EXACT: &str = r#"
-use dashu
+enable bignum
 fn fact(k) {
     let acc = 1
     let i = 2
@@ -67,7 +67,7 @@ fact(100)
 "#;
 
 const EULER25_EXACT: &str = r#"
-use dashu
+enable bignum
 fn euler25() {
     let a = 1
     let b = 1
@@ -113,7 +113,7 @@ fn main() {
     println!("{:<44} {}", "0.1 summed ten times == 1", run(TENTH_SUM_F64));
     println!("{:<44} {}", "literal 2^53 + 1", run("let n = 9007199254740993\nn"));
 
-    println!("\n-- use dashu: exact tower --");
+    println!("\n-- enable bignum: exact tower --");
     println!("{:<44} {}", "1/10 summed ten times == 1", run(TENTH_SUM_EXACT));
     timed("100! exact", FACT_100_EXACT, 3);
     timed("euler 25: first 1000-digit fibonacci", EULER25_EXACT, 3);

@@ -26,8 +26,8 @@ pub(crate) fn try_call(
 }
 
 fn call_ring(interp: &mut Interpreter, args: &[Expr], depth: u32) -> Result<Value, String> {
-    if !interp.ring_enabled() {
-        return Err("ring(): enable with `use ring`".into());
+    if !interp.on(crate::interp::enables::RING) {
+        return Err("ring(): enable with `enable ring`".into());
     }
     if args.len() != 1 {
         return Err(format!("{}, got {} arguments", RING_SHAPE, args.len()));
@@ -47,8 +47,8 @@ fn call_ring(interp: &mut Interpreter, args: &[Expr], depth: u32) -> Result<Valu
 }
 
 fn call_peek(interp: &mut Interpreter, args: &[Expr], depth: u32) -> Result<Value, String> {
-    if !interp.ring_enabled() {
-        return Err("peek(): enable with `use ring`".into());
+    if !interp.on(crate::interp::enables::RING) {
+        return Err("peek(): enable with `enable ring`".into());
     }
     if args.is_empty() || args.len() > 2 {
         return Err("peek() expects 1 or 2 arguments (ring [, count])".into());
@@ -71,8 +71,8 @@ fn call_peek(interp: &mut Interpreter, args: &[Expr], depth: u32) -> Result<Valu
 }
 
 fn call_history(interp: &mut Interpreter, args: &[Expr], depth: u32) -> Result<Value, String> {
-    if !interp.ring_enabled() {
-        return Err("history(): enable with `use ring`".into());
+    if !interp.on(crate::interp::enables::RING) {
+        return Err("history(): enable with `enable ring`".into());
     }
     if args.is_empty() || args.len() > 2 {
         return Err("history() expects 1 or 2 arguments (ring [, count])".into());

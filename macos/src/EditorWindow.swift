@@ -12,6 +12,11 @@ class EditorWindow: NSObject {
     private var autosaveTimer: Timer?
     private var lastAutosavedHash: Int?
     private var observers: [NSObjectProtocol] = []
+    private var closeAfterResolving = false
+    private(set) var isHeld = false
+    var onHold: ((EditorWindow) -> Void)?
+    var onReview: ((EditorWindow, String) -> Void)?
+    var onEdited: ((EditorWindow) -> Void)?
 
     init(frameAutosaveName: String?) {
         self.appState = AppState()
@@ -37,6 +42,7 @@ class EditorWindow: NSObject {
 
         super.init()
 
+        window.delegate = self
         setupTitleBar()
         observeDocumentText()
         observeDocumentTitle()
@@ -53,6 +59,24 @@ class EditorWindow: NSObject {
     func loadFromURL(_ url: URL) {
         appState.loadNoteFromFile(url)
         viewport.setLang(url.pathExtension)
+        appState.markClean(viewport.getText())
+    }
+
+    func hasUnsavedFile() -> Bool {
+        syncTextFromViewport()
+        return appState.hasUnsavedFile
+    }
+
+    func hide() {
+        isHeld = true
+        window.isExcludedFromWindowsMenu = true
+        window.orderOut(nil)
+    }
+
+    func show() {
+        isHeld = false
+        window.isExcludedFromWindowsMenu = false
+        window.makeKeyAndOrderFront(nil)
     }
 
     // MARK: - Title bar
@@ -134,6 +158,66 @@ class EditorWindow: NSObject {
         appState.applyArchiveBytesToViewport = { [weak self] data in
             self?.viewport.applySidecarBytes(data)
         }
+        appState.onConflict = { [weak self] conflict in
+            self?.showConflict(conflict)
+        }
+        appState.onRefused = { [weak self] reason in
+            self?.showRefusal(reason)
+        }
+    }
+
+    private func showConflict(_ conflict: AppState.Conflict) {
+        viewport.openConflict(conflict)
+        window.makeKeyAndOrderFront(nil)
+    }
+
+    private func showRefusal(_ reason: String) {
+        let alert = NSAlert()
+        alert.messageText = "Save failed"
+        alert.informativeText = reason
+        window.makeKeyAndOrderFront(nil)
+        alert.beginSheetModal(for: window)
+    }
+
+    func holdsClose() -> Bool {
+        if viewport.hasConflict {
+            closeAfterResolving = true
+            window.makeKeyAndOrderFront(nil)
+            return true
+        }
+        syncTextFromViewport()
+        if appState.hasUnsavedFile {
+            onHold?(self)
+            return true
+        }
+        if appState.saveOnClose() { return false }
+        closeAfterResolving = viewport.hasConflict
+        return true
+    }
+
+    private func resolve(_ tag: String) {
+        syncTextFromViewport()
+        var refused: String? = nil
+        switch tag {
+        case "merge":
+            appState.acknowledgeDisk()
+            refused = appState.keepAcordCopy()
+        case "merge_conflicted":
+            appState.acknowledgeDisk()
+            closeAfterResolving = false
+        case "keep_acord":
+            refused = appState.keepAcordCopy()
+        case "keep_disk":
+            appState.keepDiskCopy()
+        case "keep_both":
+            refused = appState.keepBothCopies()
+        default:
+            return
+        }
+        viewport.settleConflict(refused: refused)
+        guard refused == nil, closeAfterResolving else { return }
+        closeAfterResolving = false
+        window.performClose(nil)
     }
 
     // MARK: - Notifications
@@ -177,7 +261,8 @@ class EditorWindow: NSObject {
             themeMode: ConfigManager.shared.themeMode,
             lineIndicator: ConfigManager.shared.lineIndicatorMode,
             gutterRainbow: ConfigManager.shared.gutterRainbow,
-            autoSaveDir: ConfigManager.shared.autoSaveDirectory
+            autoSaveDir: ConfigManager.shared.autoSaveDirectory,
+            unsavedOnQuit: ConfigManager.shared.unsavedOnQuit
         )
     }
 
@@ -235,7 +320,6 @@ class EditorWindow: NSObject {
         case "save_as": saveNoteAs()
         case "quit": NSApp.terminate(nil)
         case "settings": break
-        case "export_crate": exportCrate()
         case "toggle_browser": DocumentBrowserController.shared?.toggle()
         case "set_theme_mode":
             ConfigManager.shared.themeMode = value
@@ -243,11 +327,18 @@ class EditorWindow: NSObject {
         case "set_line_indicator":
             ConfigManager.shared.lineIndicatorMode = value
             NotificationCenter.default.post(name: .settingsChanged, object: nil)
+        case "set_unsaved_on_quit":
+            ConfigManager.shared.unsavedOnQuit = value
+            NotificationCenter.default.post(name: .settingsChanged, object: nil)
+        case "review":
+            onReview?(self, value)
         case "set_gutter_rainbow":
             ConfigManager.shared.gutterRainbow = (value == "true")
             NotificationCenter.default.post(name: .settingsChanged, object: nil)
         case "pick_auto_save_dir":
             pickAutoSaveDirectory()
+        case "resolve":
+            resolve(value)
         default:
             break
         }
@@ -260,6 +351,12 @@ class EditorWindow: NSObject {
         if hash == lastAutosavedHash { return }
         appState.writeAutosavedCopy(text: text)
         lastAutosavedHash = hash
+        onEdited?(self)
+        guard !viewport.hasConflict else { return }
+        appState.checkDisk(openText: text) { [weak self] conflict in
+            guard let self, !self.viewport.hasConflict else { return }
+            self.showConflict(conflict)
+        }
     }
 
     // MARK: - Actions
@@ -338,36 +435,6 @@ class EditorWindow: NSObject {
         }
     }
 
-    func exportCrate() {
-        syncTextFromViewport()
-        guard let handle = viewport.viewportHandle else { return }
-
-        let panel = NSSavePanel()
-        panel.title = "Export as Rust Library"
-        panel.message = "Choose a location and name for your exported crate"
-        panel.prompt = "Export"
-        panel.nameFieldLabel = "Crate name:"
-        panel.nameFieldStringValue = defaultCrateName()
-        panel.canCreateDirectories = true
-
-        panel.beginSheetModal(for: window) { [weak self] response in
-            guard response == .OK, let url = panel.url else { return }
-            let parentDir = url.deletingLastPathComponent().path
-            let name = url.lastPathComponent
-            parentDir.withCString { pd in
-                name.withCString { n in
-                    if let cstr = viewport_export_crate(handle, pd, n) {
-                        let resultPath = String(cString: cstr)
-                        viewport_free_string(cstr)
-                        self?.notifyExportComplete(at: resultPath)
-                    } else {
-                        self?.notifyExportFailed()
-                    }
-                }
-            }
-        }
-    }
-
     func pickAutoSaveDirectory() {
         let panel = NSOpenPanel()
         panel.canChooseFiles = false
@@ -383,38 +450,6 @@ class EditorWindow: NSObject {
     }
 
     // MARK: - Helpers
-
-    private func notifyExportComplete(at path: String) {
-        let alert = NSAlert()
-        alert.messageText = "Export complete"
-        alert.informativeText = "Crate written to:\n\(path)\n\nCheck the README for build and install instructions."
-        alert.addButton(withTitle: "Reveal in Finder")
-        alert.addButton(withTitle: "OK")
-        if alert.runModal() == .alertFirstButtonReturn {
-            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
-        }
-    }
-
-    private func notifyExportFailed() {
-        let alert = NSAlert()
-        alert.messageText = "Export failed"
-        alert.informativeText = "Could not export the note. Check the folder permissions and that the crate name doesn't collide with an existing folder."
-        alert.addButton(withTitle: "OK")
-        alert.runModal()
-    }
-
-    private func defaultCrateName() -> String {
-        let firstLine = appState.documentText
-            .components(separatedBy: "\n").first?
-            .trimmingCharacters(in: .whitespaces) ?? ""
-        let stripped = firstLine.replacingOccurrences(
-            of: "^#+\\s*", with: "", options: .regularExpression
-        )
-        let words = stripped.split(separator: " ").prefix(2).joined(separator: "-")
-        let sanitized = words.lowercased()
-            .map { $0.isLetter || $0.isNumber || $0 == "-" ? String($0) : "" }.joined()
-        return sanitized.isEmpty ? "my-note" : sanitized
-    }
 
     private func defaultFilename() -> String {
         if let url = appState.currentFileURL {
@@ -445,5 +480,11 @@ class EditorWindow: NSObject {
         titleCancellable = nil
         textCancellable = nil
         viewport.teardown()
+    }
+}
+
+extension EditorWindow: NSWindowDelegate {
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        !holdsClose()
     }
 }

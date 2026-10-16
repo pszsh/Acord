@@ -13,19 +13,18 @@ bench-extras = []
 [dependencies]
 acord-core = { path = "../core" }
 libloading = "0.9"
-cranelift-codegen = "0.134.3"
-cranelift-frontend = "0.134.3"
-cranelift-jit = "0.134.3"
-cranelift-module = "0.134.3"
-cranelift-native = "0.134.3"
+clif-optimize = { path = "../clif-optimize" }
+cranelift-codegen = "0.135.0"
+cranelift-frontend = "0.135.0"
+cranelift-jit = "0.135.0"
+cranelift-module = "0.135.0"
+cranelift-native = "0.135.0"
+
+[dev-dependencies]
+acord-benchmarks = { path = "../benchmarks" }
 
 [[bench]]
 name = "bench_jit"
-harness = false
-test = false
-
-[[bench]]
-name = "bench_memo_safety"
 harness = false
 test = false
 
@@ -41,5 +40,10 @@ test = false
 
 [[bench]]
 name = "shim_bench"
+harness = false
+test = false
+
+[[bench]]
+name = "reference"
 harness = false
 test = false

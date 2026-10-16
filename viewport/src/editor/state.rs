@@ -19,6 +19,9 @@ use super::types::{
 
 pub type InterpSetup = std::rc::Rc<dyn Fn(&mut acord_core::interp::Interpreter)>;
 
+pub const EDITOR_LIMITS: acord_core::interp::limits::Limits =
+    acord_core::interp::limits::Limits { call_depth: Some(1_000), iterations: Some(1_000_000) };
+
 pub struct EditorState {
     pub registry: HashMap<crate::selection::BlockId, BoxedBlock>,
     pub layout: Vec<crate::selection::BlockId>,
@@ -29,7 +32,10 @@ pub struct EditorState {
     pub render_mode: RenderMode,
     pub parsed: Vec<markdown::Item>,
     pub lang: Option<String>,
+    pub(super) lang_ext: Option<String>,
+    pub source_file: bool,
     pub(super) scroll_offset: f32,
+    pub ids: crate::editor::types::EditorIds,
     pub(super) eval_dirty: bool,
     pub(super) last_edit: Instant,
 
@@ -40,6 +46,8 @@ pub struct EditorState {
 
     pub find: FindState,
     pub pending_focus: Option<WidgetId>,
+    pending_frames: Vec<String>,
+    framed: std::collections::HashMap<String, Vec<(String, Vec<usize>)>>,
 
     pub(super) fallback_text: text_widget::Content,
 
@@ -64,6 +72,13 @@ pub struct EditorState {
     pub context_menu: Option<ContextMenuState>,
 
     pub eval_results: Vec<InlineResult>,
+    pub(super) acts: Vec<acord_core::interp::Act>,
+    pub(super) refused_act: Option<String>,
+    pub link_line: Option<usize>,
+    pub(super) conflict: Option<super::conflict::Conflict>,
+    pub(super) review: Option<super::review::Review>,
+    pub(super) expanded_errors: std::collections::HashSet<(crate::selection::BlockId, usize)>,
+    pub(super) notices: Vec<crate::editor::types::Notice>,
     pub(super) cargo_output: HashMap<String, (bool, String)>,
     pub(super) crate_warning_shown: bool,
     pub(super) crate_error: Option<String>,
@@ -75,12 +90,14 @@ pub struct EditorState {
     pub(super) in_eval_all: bool,
     pub(super) crate_polled: Instant,
     pub(super) crate_cache_dir: Option<std::path::PathBuf>,
+    pub(super) spore: super::eval::Spore,
     pub(super) doc_layer: Option<acord_compile::DocumentLayer>,
     pub(super) crate_shim: Option<(acord_compile::LoadedShim, u64)>,
     pub(super) crate_job: Option<super::eval::CrateJob>,
     pub diagnostics: Vec<LineDiagnostic>,
     pub computed_tables: Vec<ComputedTable>,
     pub computed_trees: Vec<ComputedTree>,
+    pub tree_folds: HashMap<(crate::selection::BlockId, usize, Vec<usize>), bool>,
     /// per-cell evaluated formula results, keyed by (block_id, col, row)
     pub computed_cells: HashMap<(crate::selection::BlockId, u32, u32), acord_core::interp::Value>,
 
@@ -158,7 +175,10 @@ impl EditorState {
             render_mode: RenderMode::Live,
             parsed: Vec::new(),
             lang: None,
+            lang_ext: None,
+            source_file: false,
             scroll_offset: 0.0,
+            ids: crate::editor::types::EditorIds::prefixed(""),
             eval_dirty: false,
             last_edit: Instant::now(),
             undo_stack: Vec::new(),
@@ -167,6 +187,8 @@ impl EditorState {
             last_edit_time: Instant::now(),
             find: FindState::new(),
             pending_focus: None,
+            pending_frames: Vec::new(),
+            framed: std::collections::HashMap::new(),
             fallback_text: text_widget::Content::with_text(""),
             mods: Modifiers::default(),
             selection: crate::selection::Selection::None,
@@ -178,6 +200,13 @@ impl EditorState {
             context_menu: None,
             pending_scroll: 0.0,
             eval_results: Vec::new(),
+            acts: Vec::new(),
+            refused_act: None,
+            link_line: None,
+            conflict: None,
+            review: None,
+            expanded_errors: std::collections::HashSet::new(),
+            notices: Vec::new(),
             cargo_output: HashMap::new(),
             crate_warning_shown: false,
             crate_error: None,
@@ -188,12 +217,14 @@ impl EditorState {
             in_eval_all: false,
             crate_polled: Instant::now(),
             crate_cache_dir: None,
+            spore: super::eval::Spore::default(),
             doc_layer: None,
             crate_shim: None,
             crate_job: None,
             diagnostics: Vec::new(),
             computed_tables: Vec::new(),
             computed_trees: Vec::new(),
+            tree_folds: HashMap::new(),
             computed_cells: HashMap::new(),
             inline_press: None,
             line_indicator: LineIndicator::On,
@@ -238,6 +269,10 @@ impl EditorState {
         self.crate_cache_dir = Some(dir.into());
     }
 
+    pub fn set_spore(&mut self, spore: super::eval::Spore) {
+        self.spore = spore;
+    }
+
     /// installs a routine run on each fresh eval interpreter — register hooks,
     /// provide shared state, seed vars, add module paths.
     pub fn set_interpreter_setup<F>(&mut self, setup: F)
@@ -256,6 +291,7 @@ impl EditorState {
     /// bare interpreter with the project setup applied: enough to tokenize, classify and parse.
     pub(super) fn new_setup_interpreter(&self) -> acord_core::interp::Interpreter {
         let mut i = acord_core::interp::Interpreter::new();
+        i.set_limits(EDITOR_LIMITS);
         if let Some(setup) = &self.interp_setup {
             setup(&mut i);
         }
@@ -263,7 +299,7 @@ impl EditorState {
     }
 
     /// interpreter equipped to run the document: project setup, crate calls, compiled dispatch.
-    pub(super) fn new_eval_interpreter(&self) -> acord_core::interp::Interpreter {
+    pub fn new_eval_interpreter(&self) -> acord_core::interp::Interpreter {
         let mut i = self.new_setup_interpreter();
         if let Some(layer) = &self.doc_layer {
             let _ = layer.apply(&mut i);
@@ -287,8 +323,62 @@ impl EditorState {
         self.pending_shell_action.take()
     }
 
+    pub fn take_pending_frames(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.pending_frames)
+    }
+
+    pub(super) fn frame_if_reshaped(&mut self, anchor: &crate::editor::Anchor, tree: &acord_core::interp::Tree) {
+        if !tree.is_diagram() {
+            return;
+        }
+        let id = self.ids.graph_for(anchor);
+        let shape: Vec<(String, Vec<usize>)> = tree.nodes.iter().map(|n| (n.label.clone(), n.links.clone())).collect();
+        if self.framed.get(&id) != Some(&shape) {
+            self.framed.insert(id.clone(), shape);
+            self.pending_frames.push(id);
+        }
+    }
+
+    pub(super) fn graph_room(&self) -> f32 {
+        self.viewport_size.1 - crate::editor::TITLE_BAR_H - self.line_height() - crate::editor::TEXT_BOTTOM_PAD
+    }
+
     pub fn take_pending_focus(&mut self) -> Option<WidgetId> {
         self.pending_focus.take()
+    }
+
+    pub fn with_ids(mut self, prefix: &str) -> Self {
+        self.ids = crate::editor::types::EditorIds::prefixed(prefix);
+        self
+    }
+
+    pub fn scroll_line(&self) -> usize {
+        self.content().scroll_line()
+    }
+
+    pub fn scroll_to_line(&mut self, line: usize) {
+        self.content_mut().jump_to_line(line);
+    }
+
+    pub fn last_line(&self) -> usize {
+        self.content().line_count().saturating_sub(1)
+    }
+
+    pub fn take_acts(&mut self) -> Vec<acord_core::interp::Act> {
+        std::mem::take(&mut self.acts)
+    }
+
+    pub(super) fn take_up_act(&mut self, act: acord_core::interp::Act) {
+        match act.undeclared {
+            true => {
+                self.refused_act =
+                    Some(format!("`{}` is not an act its host declared, so nothing was done", act.name));
+            }
+            false => {
+                self.refused_act = None;
+                self.acts.push(act);
+            }
+        }
     }
 
     /// drains the accumulated wheel-scroll delta
@@ -303,11 +393,28 @@ impl EditorState {
     }
 
     pub fn set_lang_from_ext(&mut self, ext: &str) {
-        self.lang = super::lang_from_extension(ext);
+        self.lang_ext = super::lang_from_extension(ext);
+        self.source_file = self.lang_ext.is_some() || matches!(ext, "cord" | "cordial");
+        let text = self.get_clean_text();
+        self.resolve_lang(&text);
+    }
+
+    pub(super) fn resolve_lang(&mut self, text: &str) {
+        self.lang = match &self.lang_ext {
+            Some(from_ext) => Some(from_ext.clone()),
+            None => super::lang_from_text(text),
+        };
     }
 
     pub(super) fn lang_str(&self) -> String {
         self.lang.clone().unwrap_or_default()
+    }
+
+    pub fn text_font(&self) -> iced_wgpu::core::Font {
+        match self.source_file || self.lang.is_some() {
+            true => crate::fonts::CODE_FONT,
+            false => crate::fonts::TEXT_FONT,
+        }
     }
 
     /// returns the tab width in spaces
@@ -339,5 +446,29 @@ impl EditorState {
 
     pub fn get_clean_text(&self) -> String {
         self.full_text()
+    }
+}
+
+#[cfg(test)]
+mod limits {
+    use super::*;
+    use acord_core::interp::limits::Limits;
+
+    const RUNAWAY: &str = "let i = 0\nwhile (true) {\n    i = i + 1\n}";
+
+    fn ran(ed: &EditorState, src: &str) -> Result<(), String> {
+        ed.new_setup_interpreter().exec(src).map(|_| ()).map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn the_editor_stops_a_runaway_loop_instead_of_freezing() {
+        assert_eq!(ran(&EditorState::new(), RUNAWAY), Err("loop exceeded 1000000 iterations".to_string()));
+    }
+
+    #[test]
+    fn a_host_sets_its_own_limits_over_the_editors() {
+        let mut ed = EditorState::new();
+        ed.set_interpreter_setup(|i| i.set_limits(Limits { call_depth: None, iterations: Some(5) }));
+        assert_eq!(ran(&ed, RUNAWAY), Err("loop exceeded 5 iterations".to_string()));
     }
 }

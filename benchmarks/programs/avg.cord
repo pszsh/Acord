@@ -1,0 +1,47 @@
+fn avg_c(dst, at, dst_stride, tmp1, tmp2, from, w, h) {
+    let rnd = 16
+    let y = 0
+    while (y < h) {
+        let x = 0
+        while (x < w) {
+            let v = floor((tmp1[from + y * w + x] + tmp2[from + y * w + x] + rnd) / 32)
+            if (v < 0) { v = 0 }
+            if (v > 255) { v = 255 }
+            dst[at + y * dst_stride + x] = v
+            x = x + 1
+        }
+        y = y + 1
+    }
+    return dst
+}
+
+fn avg(calls) {
+    let sets = 64
+    let n = 256
+    let drawn = 42
+    let tmp1 = []
+    let tmp2 = []
+    let i = 0
+    while (i < sets * n) {
+        drawn = (drawn * 3877 + 29573) % 139968
+        tmp1 = push(tmp1, drawn % 14345 - 5132)
+        drawn = (drawn * 3877 + 29573) % 139968
+        tmp2 = push(tmp2, drawn % 14345 - 5132)
+        i = i + 1
+    }
+    let dst = map(range(0, sets * n), |k| 0)
+    let c = 0
+    while (c < calls) {
+        let s = c % sets
+        dst = avg_c(dst, s * n, 16, tmp1, tmp2, s * n, 16, 16)
+        c = c + 1
+    }
+    let folded = 0
+    let k = 0
+    while (k < sets * n) {
+        folded = (folded * 31 + dst[k]) % 2147483648
+        k = k + 1
+    }
+    return folded
+}
+/= avg(64)

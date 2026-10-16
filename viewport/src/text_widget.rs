@@ -123,6 +123,27 @@ pub struct DiagUnderline {
 const SCROLLBAR_WIDTH: f32 = 6.0;
 const SCROLLBAR_MIN_THUMB: f32 = 24.0;
 const SCROLLBAR_REVEAL_MS: u128 = 900;
+const LINK_BAND_ALPHA: f32 = 0.16;
+const LINK_BAR_WIDTH: f32 = 3.0;
+
+pub fn wheel_lines(delta: mouse::ScrollDelta) -> f32 {
+    match delta {
+        mouse::ScrollDelta::Lines { y, .. } if y.abs() > 0.0 => y.signum() * -(y.abs() * 4.0).max(1.0),
+        mouse::ScrollDelta::Lines { .. } => 0.0,
+        mouse::ScrollDelta::Pixels { y, .. } => -y / 4.0,
+    }
+}
+
+fn split_scroll(pixels: f32, tail: f32, cosmic_room: f32, below: f32) -> (f32, f32) {
+    if pixels >= 0.0 {
+        let allowed = pixels.min(below.max(0.0));
+        let to_cosmic = allowed.min(cosmic_room);
+        (to_cosmic, tail + allowed - to_cosmic)
+    } else {
+        let given_back = (-pixels).min(tail);
+        (pixels + given_back, tail - given_back)
+    }
+}
 
 fn scrollbar_rects(
     text_bounds: Rectangle,
@@ -517,6 +538,7 @@ pub struct TextEditor<
     is_focused_block: bool,
     show_gutter: bool,
     cursor_line: Option<usize>,
+    link_line: Option<usize>,
     line_indicator: crate::editor::LineIndicator,
     gutter_rainbow: bool,
     line_decors: Vec<crate::syntax::LineDecor>,
@@ -524,6 +546,7 @@ pub struct TextEditor<
     tasks: Vec<TaskBox>,
     wrap_cutouts: Vec<iced_wgpu::core::Rectangle>,
     diagnostics: Vec<DiagUnderline>,
+    conceal: bool,
 }
 
 type KeyBinder<'a, Message> = Box<dyn Fn(KeyPress) -> Option<Binding<Message>> + 'a>;
@@ -561,6 +584,7 @@ where
             is_focused_block: false,
             show_gutter: false,
             cursor_line: None,
+            link_line: None,
             line_indicator: crate::editor::LineIndicator::On,
             gutter_rainbow: false,
             line_decors: Vec::new(),
@@ -568,6 +592,7 @@ where
             tasks: Vec::new(),
             wrap_cutouts: Vec::new(),
             diagnostics: Vec::new(),
+            conceal: true,
         }
     }
 
@@ -696,6 +721,7 @@ where
             is_focused_block: self.is_focused_block,
             show_gutter: self.show_gutter,
             cursor_line: self.cursor_line,
+            link_line: self.link_line,
             line_indicator: self.line_indicator,
             gutter_rainbow: self.gutter_rainbow,
             line_decors: self.line_decors,
@@ -703,6 +729,7 @@ where
             tasks: self.tasks,
             wrap_cutouts: self.wrap_cutouts,
             diagnostics: self.diagnostics,
+            conceal: self.conceal,
         }
     }
 
@@ -765,6 +792,30 @@ where
         self
     }
 
+    pub fn conceal(mut self, conceal: bool) -> Self {
+        self.conceal = conceal;
+        self
+    }
+
+    fn conceals_line(&self, line_i: usize) -> bool {
+        let editing_this_line = self.is_focused_block && self.cursor_line == Some(line_i);
+        self.conceal && !editing_this_line
+    }
+
+    fn hidden_ranges(
+        &self,
+        line_i: usize,
+        line_text: &str,
+        syntax: Option<&crate::syntax::SyntaxHighlighter>,
+    ) -> Vec<ops::Range<usize>> {
+        if !self.conceals_line(line_i) {
+            return Vec::new();
+        }
+        syntax
+            .map(|h| h.line_marker_ranges(line_i, line_text))
+            .unwrap_or_default()
+    }
+
     /// sets the global line offset for gutter numbering.
     pub fn gutter_offset(mut self, offset: usize) -> Self {
         self.gutter_offset = offset;
@@ -786,6 +837,11 @@ where
     /// cursor's current line within the block, driving cursorline tint and gutter rainbow.
     pub fn cursor_line(mut self, line: Option<usize>) -> Self {
         self.cursor_line = line;
+        self
+    }
+
+    pub fn link_line(mut self, line: Option<usize>) -> Self {
+        self.link_line = line;
         self
     }
 
@@ -813,7 +869,7 @@ where
         let font_size: f32 = self.text_size
             .map(f32::from)
             .unwrap_or(14.0);
-        let char_width = font_size * 0.6;
+        let char_width = font_size * crate::fonts::CODE_ADVANCE;
         (digits.max(2) as f32 * char_width + 16.0).ceil()
     }
 
@@ -928,7 +984,7 @@ where
                 bounds: Size::new(gw, line_h),
                 size: Pixels(font_size),
                 line_height: self.line_height,
-                font: Font::MONOSPACE,
+                font: crate::fonts::CODE_FONT,
                 align_x: text::Alignment::Right,
                 align_y: alignment::Vertical::Top,
                 shaping: text::Shaping::Basic,
@@ -1102,10 +1158,21 @@ impl Content {
 
     /// repositions cosmic-text's scroll to the given logical line.
     pub fn jump_to_line(&mut self, target: usize) {
-        let current = self.scroll_line() as i32;
-        let delta = target as i32 - current;
-        if delta != 0 {
-            self.perform(Action::Scroll { lines: delta });
+        let rows = {
+            let internal = self.0.borrow();
+            let buffer = internal.editor.buffer();
+            let current = buffer.scroll().line;
+            let target = target.min(buffer.lines.len().saturating_sub(1));
+            let rows_of = |i: usize| {
+                buffer.lines[i].layout_opt().map(|l| l.len()).unwrap_or(1).max(1) as i32
+            };
+            match target >= current {
+                true => (current..target).map(rows_of).sum::<i32>(),
+                false => -(target..current).map(rows_of).sum::<i32>(),
+            }
+        };
+        if rows != 0 {
+            self.perform(Action::Scroll { lines: rows });
         }
     }
 }
@@ -1141,6 +1208,9 @@ pub struct State<Highlighter: text::Highlighter> {
     last_click: Option<mouse::Click>,
     drag_click: Option<mouse::click::Kind>,
     partial_scroll: f32,
+    tail: f32,
+    cosmic_room: f32,
+    below: f32,
     last_theme: RefCell<Option<String>>,
     highlighter: RefCell<Highlighter>,
     highlighter_settings: Highlighter::Settings,
@@ -1224,6 +1294,9 @@ where
             last_click: None,
             drag_click: None,
             partial_scroll: 0.0,
+            tail: 0.0,
+            cosmic_room: 0.0,
+            below: 0.0,
             last_theme: RefCell::default(),
             highlighter: RefCell::new(Highlighter::new(
                 &self.highlighter_settings,
@@ -1316,7 +1389,8 @@ where
         let line_count = buffer.lines.len();
         let scroll = buffer.scroll();
         let mut metrics: Vec<LineMetric> = Vec::with_capacity(line_count + 1);
-        let mut widget_y = -scroll.vertical;
+        let tail = state.tail;
+        let mut widget_y = -scroll.vertical - tail;
         let mut viewport_y = -scroll.vertical;
         for _ in 0..scroll.line.min(line_count) {
             metrics.push(LineMetric { widget_y, viewport_y, visual_rows: 0 });
@@ -1356,8 +1430,8 @@ where
             child_nodes.push(node);
             next_child += 1;
         }
-        for line in scroll.line..line_count {
-            let cosmic_rows = buffer.lines[line]
+        for (line, text_line) in buffer.lines.iter().enumerate().take(line_count).skip(scroll.line) {
+            let cosmic_rows = text_line
                 .layout_opt()
                 .map(|v| v.len())
                 .unwrap_or(1)
@@ -1367,8 +1441,8 @@ where
                 let line_bot = widget_y + cosmic_rows as f32 * line_h;
                 let hit = walls.iter().any(|w| w.y < line_bot && w.y + w.height > widget_y);
                 if hit {
-                    let text = buffer.lines[line].text();
-                    let glyphs: Vec<cosmic_text::LayoutGlyph> = buffer.lines[line]
+                    let text = text_line.text();
+                    let glyphs: Vec<cosmic_text::LayoutGlyph> = text_line
                         .layout_opt()
                         .map(|ls| ls.iter().flat_map(|l| l.glyphs.iter().cloned()).collect())
                         .unwrap_or_default();
@@ -1426,7 +1500,13 @@ where
             self.anchored_children.len(),
             "one layout node per anchored child; draw and hit-testing index both with one cursor",
         );
-        let extra = widget_y - viewport_y;
+        let extra = widget_y + tail - viewport_y;
+        let view_h = limits.shrink(effective_padding).max().height;
+        state.cosmic_room = (viewport_y - view_h).max(0.0);
+        state.below = widget_y - view_h;
+        if state.below < 0.0 && tail > 0.0 {
+            state.tail = (tail + state.below).max(0.0);
+        }
         *state.line_metrics.borrow_mut() = metrics;
 
         match self.height {
@@ -1652,12 +1732,25 @@ where
                         return;
                     }
 
-                    let lines = lines + state.partial_scroll;
+                    let line_h: f32 = self
+                        .line_height
+                        .to_absolute(self.text_size.unwrap_or_else(|| renderer.default_size()))
+                        .into();
+                    let (cosmic_px, tail) =
+                        split_scroll(lines * line_h, state.tail, state.cosmic_room, state.below);
+                    if tail != state.tail {
+                        state.tail = tail;
+                        shell.invalidate_layout();
+                    }
+
+                    let lines = cosmic_px / line_h + state.partial_scroll;
                     state.partial_scroll = lines.fract();
 
-                    shell.publish(on_edit(Action::Scroll {
-                        lines: lines as i32,
-                    }));
+                    if lines as i32 != 0 {
+                        shell.publish(on_edit(Action::Scroll {
+                            lines: lines as i32,
+                        }));
+                    }
                     state.scrollbar_shown_at.set(Some(Instant::now()));
                     shell.request_redraw();
                     shell.capture_event();
@@ -1925,11 +2018,6 @@ where
                 "one layout node per anchored child, or every later child draws on the wrong rectangle",
             );
 
-            let active_cursor_line = if self.is_focused_block {
-                self.cursor_line
-            } else {
-                None
-            };
             let highlighter_borrow = state.highlighter.borrow();
             let highlighter_any: &dyn std::any::Any = &*highlighter_borrow;
             let syntax_highlighter = highlighter_any.downcast_ref::<crate::syntax::SyntaxHighlighter>();
@@ -1944,7 +2032,7 @@ where
             let view_top = viewport.y;
             let view_bot = viewport.y + viewport.height;
 
-            for line_i in 0..line_count {
+            for (line_i, text_line) in buffer.lines.iter().enumerate().take(line_count) {
                 let m = match metrics.get(line_i) {
                     Some(m) => m,
                     None => continue,
@@ -1958,19 +2046,14 @@ where
                 let visible = y + row_h > view_top && y < view_bot;
 
                 if visible {
-                    let line_text = buffer.lines[line_i].text();
-                    let attrs_list = buffer.lines[line_i].attrs_list();
+                    let line_text = text_line.text();
+                    let attrs_list = text_line.attrs_list();
                     let glyphs: Vec<cosmic_text::LayoutGlyph> =
-                        buffer.lines[line_i].layout_opt()
+                        text_line.layout_opt()
                             .map(|layouts| layouts.iter().flat_map(|l| l.glyphs.iter().cloned()).collect())
                             .unwrap_or_default();
-                    let marker_ranges = if active_cursor_line == Some(line_i) {
-                        Vec::new()
-                    } else {
-                        syntax_highlighter
-                            .map(|h| h.line_marker_ranges(line_i, line_text))
-                            .unwrap_or_default()
-                    };
+                    let concealed = self.conceals_line(line_i);
+                    let marker_ranges = self.hidden_ranges(line_i, line_text, syntax_highlighter);
                     if self.is_focused_block
                         && self.cursor_line == Some(line_i)
                         && self.line_indicator != crate::editor::LineIndicator::Off
@@ -1986,6 +2069,24 @@ where
                                 ..renderer::Quad::default()
                             },
                             Background::Color(band),
+                        );
+                    }
+                    if self.link_line == Some(line_i) {
+                        renderer.fill_quad(
+                            renderer::Quad {
+                                bounds: Rectangle::new(Point::new(bounds.x, y), Size::new(bounds.width, row_h)),
+                                border: Border::default(),
+                                ..renderer::Quad::default()
+                            },
+                            Background::Color(Color { a: LINK_BAND_ALPHA, ..p.teal }),
+                        );
+                        renderer.fill_quad(
+                            renderer::Quad {
+                                bounds: Rectangle::new(Point::new(bounds.x, y), Size::new(LINK_BAR_WIDTH, row_h)),
+                                border: Border::default(),
+                                ..renderer::Quad::default()
+                            },
+                            Background::Color(p.teal),
                         );
                     }
 
@@ -2059,13 +2160,13 @@ where
 
                     // erases the raw math glyphs and draws the fragment on the baseline
                     // skipped on the cursor line, where raw source stays editable
-                    if active_cursor_line != Some(line_i)
+                    if concealed
                         && self.inline_math.iter().any(|im| im.line == line_i)
                     {
                         use iced_wgpu::core::image::{Image as MathImage, Renderer as _};
                         for im in self.inline_math.iter().filter(|m| m.line == line_i) {
                             let mut span: Option<(f32, f32, usize, f32)> = None;
-                            if let Some(lines) = buffer.lines[line_i].layout_opt() {
+                            if let Some(lines) = text_line.layout_opt() {
                                 for (row, lline) in lines.iter().enumerate() {
                                     for g in lline.glyphs.iter() {
                                         if g.start >= im.byte_start && g.start < im.byte_end {
@@ -2114,12 +2215,12 @@ where
                         }
                     }
 
-                    if active_cursor_line != Some(line_i)
+                    if concealed
                         && self.tasks.iter().any(|t| t.line == line_i)
                     {
                         for tb in self.tasks.iter().filter(|t| t.line == line_i) {
                             let mut span: Option<(f32, f32, usize, f32)> = None;
-                            if let Some(lines) = buffer.lines[line_i].layout_opt() {
+                            if let Some(lines) = text_line.layout_opt() {
                                 for (row, lline) in lines.iter().enumerate() {
                                     for g in lline.glyphs.iter() {
                                         if g.start >= tb.byte_start && g.start < tb.byte_end {
@@ -2194,7 +2295,7 @@ where
                         let mut span: Option<(f32, f32, usize)> = None;
                         let mut anchor: Option<(f32, usize)> = None;
                         let mut line_end: Option<(f32, usize)> = None;
-                        if let Some(lines) = buffer.lines[line_i].layout_opt() {
+                        if let Some(lines) = text_line.layout_opt() {
                             for (row, lline) in lines.iter().enumerate() {
                                 for g in lline.glyphs.iter() {
                                     if anchor.is_none() && g.start >= diag.col_start {
@@ -2396,12 +2497,22 @@ where
         &mut self,
         tree: &mut widget::Tree,
         layout: Layout<'_>,
-        _renderer: &iced_wgpu::Renderer,
+        renderer: &iced_wgpu::Renderer,
         operation: &mut dyn widget::Operation,
     ) {
         let state = tree.state.downcast_mut::<State<Highlighter>>();
 
         operation.focusable(self.id.as_ref(), layout.bounds(), state);
+        operation.traverse(&mut |operation| {
+            for ((child, child_tree), child_layout) in self
+                .anchored_children
+                .iter_mut()
+                .zip(&mut tree.children)
+                .zip(layout.children())
+            {
+                child.element.as_widget_mut().operate(child_tree, child_layout, renderer, operation);
+            }
+        });
     }
 }
 
@@ -2624,16 +2735,7 @@ impl<Message> Update<Message> {
                 mouse::Event::WheelScrolled { delta }
                     if cursor.is_over(bounds) =>
                 {
-                    Some(Update::Scroll(match delta {
-                        mouse::ScrollDelta::Lines { y, .. } => {
-                            if y.abs() > 0.0 {
-                                y.signum() * -(y.abs() * 4.0).max(1.0)
-                            } else {
-                                0.0
-                            }
-                        }
-                        mouse::ScrollDelta::Pixels { y, .. } => -y / 4.0,
-                    }))
+                    Some(Update::Scroll(wheel_lines(*delta)))
                 }
                 _ => None,
             },
@@ -2895,5 +2997,111 @@ mod anchor_slot_tests {
             emitted, children,
             "one layout node per anchored child; draw and hit-testing index both with one cursor",
         );
+    }
+}
+
+#[cfg(test)]
+mod scrolling_past_the_text {
+    use super::split_scroll;
+
+    fn is<T: PartialEq + std::fmt::Debug>(got: T, wanted: T, what: &str) -> Result<(), String> {
+        if got == wanted {
+            return Ok(());
+        }
+        Err(format!("{what}: got {got:?}, wanted {wanted:?}"))
+    }
+
+    #[test]
+    fn output_below_the_last_line_can_be_scrolled_to() {
+        is(split_scroll(100.0, 0.0, 0.0, 500.0), (0.0, 100.0), "a one-line page with 500 of tree below the view")
+            .expect("the text cannot move, so the scroll is carried past it and the tree comes up");
+
+        is(split_scroll(100.0, 0.0, 0.0, 40.0), (0.0, 40.0), "the same page with only 40 left below the view")
+            .expect("the scroll stops where the last of the output meets the bottom of the view");
+    }
+
+    mod from_output_below_the_last_line_can_be_scrolled_to {
+        use super::*;
+
+        #[test]
+        fn text_with_room_to_scroll_takes_the_scroll_itself() {
+            is(split_scroll(100.0, 0.0, 300.0, 300.0), (100.0, 0.0), "a long page with 300 of text below the view")
+                .expect("while the text itself can move, it does, and nothing is carried past it");
+
+            is(split_scroll(100.0, 0.0, 30.0, 300.0), (30.0, 70.0), "the same page with 30 of text left and 270 of output after it")
+                .expect("the text takes what it can and the rest is carried into the output below it");
+        }
+
+        #[test]
+        fn scrolling_back_gives_up_the_carried_part_first() {
+            is(split_scroll(-100.0, 80.0, 0.0, 0.0), (-20.0, 0.0), "scrolling up 100 with 80 carried")
+                .expect("the 80 carried past the text comes back first, and only the last 20 moves the text");
+
+            is(split_scroll(-50.0, 80.0, 0.0, 0.0), (0.0, 30.0), "scrolling up 50 with 80 carried")
+                .expect("less than what is carried leaves the text where it was");
+        }
+    }
+}
+
+#[cfg(test)]
+mod concealment {
+    use super::*;
+    use crate::editor::RenderMode;
+    use crate::syntax::{SyntaxHighlighter, SyntaxRules, SyntaxSettings};
+
+    const SOURCE: &str = "spore ***run***\nspore ***run***";
+
+    fn drawn_lines(mode: RenderMode) -> Vec<String> {
+        let content = Content::with_text(SOURCE);
+        let editor = TextEditor::<highlighter::PlainText, (), Theme>::new(&content)
+            .focused(true)
+            .cursor_line(Some(0))
+            .conceal(mode.conceals_source());
+        let syntax = SyntaxHighlighter::new(&SyntaxSettings {
+            lang: String::new(),
+            source: SOURCE.to_string(),
+            user_idents: Default::default(),
+            rules: SyntaxRules::cordial(),
+            heavy_token: 0,
+        });
+        let attrs = cosmic_text::AttrsList::new(&cosmic_text::Attrs::new());
+        SOURCE
+            .split('\n')
+            .enumerate()
+            .map(|(line_i, line)| {
+                let hidden = editor.hidden_ranges(line_i, line, Some(&syntax));
+                build_color_spans(line, &[], &attrs, crate::fonts::CODE_FONT, 14.0, &hidden)
+                    .iter()
+                    .map(|span| span.text.as_ref())
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn is<T: PartialEq + fmt::Debug>(got: T, wanted: T, what: &str) -> Result<(), String> {
+        if got == wanted {
+            return Ok(());
+        }
+        Err(format!("{what}: got {got:?}, wanted {wanted:?}"))
+    }
+
+    #[test]
+    fn editor_mode_draws_every_token_on_every_line() {
+        is(
+            drawn_lines(RenderMode::Editor),
+            vec!["spore ***run***".to_string(), "spore ***run***".to_string()],
+            "two copies of a bold italic line in Editor mode, the cursor on the first",
+        )
+        .expect("the line away from the cursor draws its markers exactly as the cursor line does");
+    }
+
+    #[test]
+    fn live_mode_hides_markers_away_from_the_cursor() {
+        is(
+            drawn_lines(RenderMode::Live),
+            vec!["spore ***run***".to_string(), "spore run".to_string()],
+            "the same two lines in Live mode, the cursor on the first",
+        )
+        .expect("the cursor line keeps its markers and the other line drops them");
     }
 }

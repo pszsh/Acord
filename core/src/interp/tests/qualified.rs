@@ -145,7 +145,7 @@ fn qualified_without_hook_errors_unresolved() {
 #[test]
 fn parses_three_segment_path() {
     match parse_one("a::b::c") {
-        Expr::Path { segments, args } => {
+        Expr::Path { segments, args, .. } => {
             assert_eq!(segments, vec!["a".to_string(), "b".to_string(), "c".to_string()]);
             assert!(args.is_none());
         }
@@ -164,7 +164,7 @@ fn parses_four_segment_path() {
 #[test]
 fn parses_path_with_call_args() {
     match parse_one("a::b::c(1, 2)") {
-        Expr::Path { segments, args } => {
+        Expr::Path { segments, args, .. } => {
             assert_eq!(segments.len(), 3);
             assert_eq!(args.expect("args").len(), 2);
         }

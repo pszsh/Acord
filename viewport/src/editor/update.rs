@@ -10,7 +10,7 @@ use crate::text_widget::{self, Action, Cursor, Motion, Position};
 
 use super::types::{
     ContextMenuState, CtxTarget, InlinePressState, LayoutMode, Message, RenderMode,
-    ResizeDragState, ShellAction, FIND_INPUT_ID,
+    ResizeDragState, ShellAction,
 };
 use super::block_editor_id;
 use super::eval::parse_let_binding;
@@ -41,7 +41,7 @@ impl super::EditorState {
             | Message::PinObject(_)
             | Message::UnpinObject(_)
             | Message::SetObjectMode { .. } => true,
-            Message::ToggleMenu(_) | Message::CloseMenu | Message::Shell(_) => true,
+            Message::ToggleMenu(_) | Message::CloseMenu | Message::Shell(_) | Message::Resolve(_) => true,
             Message::CopyLiteral(_) | Message::CopyFocusedTableSelection => true,
             Message::InlineResultPress { .. } | Message::InlineResultRelease => true,
             Message::EvalAll => true,
@@ -369,6 +369,16 @@ impl super::EditorState {
         self.update_find_matches();
     }
 
+    fn selection_mode(&self) -> table_block::SelectionMode {
+        use table_block::SelectionMode;
+        match (self.mods.logo(), self.mods.shift()) {
+            (true, true) => SelectionMode::Subtract,
+            (true, false) => SelectionMode::Toggle,
+            (false, true) => SelectionMode::Extend,
+            (false, false) => SelectionMode::Replace,
+        }
+    }
+
     /// dispatches a TableMessage at block index, intercepting promote, delete, and context-menu cases.
     pub(super) fn handle_table_msg(&mut self, idx: usize, tmsg: TableMessage) {
         match &tmsg {
@@ -419,6 +429,10 @@ impl super::EditorState {
         if let TableMessage::ContextMenu(r, c) = &tmsg {
             let (r, c) = (*r, *c);
             if let Some(tb) = self.table_block_at_mut(idx) {
+                if !tb.selection.contains(&(r, c)) {
+                    tb.apply_click_selection(r, c, table_block::SelectionMode::Replace);
+                    tb.end_drag_select();
+                }
                 tb.focused_cell = Some((r, c));
                 tb.is_active = true;
             }
@@ -454,27 +468,32 @@ impl super::EditorState {
         } else {
             None
         };
+        let line_target = match &tmsg {
+            TableMessage::RowHeaderPress(r) => Some(table_block::Line::Row(*r)),
+            TableMessage::ColHeaderPress(c) => Some(table_block::Line::Col(*c)),
+            _ => None,
+        };
 
-        let mods = self.mods;
+        let mode = self.selection_mode();
 
         if let Some(tb) = self.table_block_at_mut(idx) {
             tb.handle(tmsg);
         }
 
         if let Some((r, c)) = select_target {
-            let mode = if mods.logo() && mods.shift() {
-                crate::table_block::SelectionMode::Subtract
-            } else if mods.logo() {
-                crate::table_block::SelectionMode::Toggle
-            } else if mods.shift() {
-                crate::table_block::SelectionMode::Extend
-            } else {
-                crate::table_block::SelectionMode::Replace
-            };
             if let Some(tb) = self.table_block_at_mut(idx) {
                 tb.apply_click_selection(r, c, mode);
             }
             self.set_selected_cell(idx, r, c);
+        }
+        if let Some(line) = line_target
+            && let Some(tb) = self.table_block_at_mut(idx)
+            && !tb.is_eval_result
+        {
+            tb.apply_line_selection(line, mode);
+            if let Some((r, c)) = tb.focused_cell {
+                self.set_selected_cell(idx, r, c);
+            }
         }
         if let Some((r, c)) = edit_target {
             self.set_editing_cell(idx, r, c);
@@ -506,7 +525,9 @@ impl super::EditorState {
     pub fn update(&mut self, message: Message) {
         #[cfg(debug_assertions)]
         println!("Received message: {:?}", message);
-        if self.render_mode == RenderMode::View && !Self::message_is_view_safe(&message) {
+        if (self.render_mode == RenderMode::View || self.conflict.is_some())
+            && !Self::message_is_view_safe(&message)
+        {
             return;
         }
 
@@ -625,7 +646,7 @@ impl super::EditorState {
             Message::ToggleFind => {
                 self.find.visible = !self.find.visible;
                 if self.find.visible {
-                    self.pending_focus = Some(WidgetId::new(FIND_INPUT_ID));
+                    self.pending_focus = Some(WidgetId::from(self.ids.find.clone()));
                 }
             }
             Message::HideFind => {
@@ -926,6 +947,10 @@ impl super::EditorState {
             Message::CloseMenu => {
                 self.menu_open = None;
             }
+            Message::Resolve(choice) => {
+                let conflicted = self.apply_resolution(choice);
+                self.pending_shell_action = Some(ShellAction::Resolved { choice, conflicted });
+            }
             Message::Shell(action) => {
                 self.menu_open = None;
                 match action {
@@ -944,6 +969,29 @@ impl super::EditorState {
                 if let Some(text) = self.copy_focused_table_selection() {
                     self.pending_clipboard = Some(text);
                 }
+            }
+            Message::CutFocusedTableSelection => {
+                if let Some(text) = self.copy_focused_table_selection() {
+                    self.pending_clipboard = Some(text);
+                    self.update(Message::ClearSelectedCell);
+                }
+            }
+            Message::PasteIntoFocusedTable => {
+                let Some(idx) = self.focused_table_index() else { return };
+                let Some(text) = crate::handle::clipboard_text() else { return };
+                let grid = table_block::parse_tsv(&text);
+                if grid.is_empty() {
+                    return;
+                }
+                self.push_undo_snapshot();
+                self.redo_stack.clear();
+                if let Some(tb) = self.table_block_at_mut(idx) {
+                    tb.paste_grid(&grid);
+                }
+                self.recount_block_lines();
+                self.eval_dirty = true;
+                self.last_edit = Instant::now();
+                self.reparse();
             }
             Message::DeleteAllBlocks => {
                 self.push_undo_snapshot();
@@ -1037,6 +1085,12 @@ impl super::EditorState {
             Message::InlineResultDoubleClick { block_id, after_line } => {
                 self.inline_press = None;
                 self.handle_result_extract(block_id, after_line);
+            }
+            Message::TreeToggle { block_id, after_line, path } => {
+                self.toggle_tree_fold(block_id, after_line, path);
+            }
+            Message::TreeAct(act) => {
+                self.take_up_act(act);
             }
             Message::BlockPromotePress(block_id) => {
                 self.begin_promote_block(block_id);

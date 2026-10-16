@@ -1,0 +1,167 @@
+use std::path::{Path, PathBuf};
+
+use crate::call::Call;
+use crate::command::{Flavor, Plan};
+use crate::read::{self, Kind};
+use crate::workspace::{Compiler, Settings, Task};
+use crate::{jobs, toolchain, units};
+
+pub fn provide(backend: &Path, fork: &Compiler, home: &Path, call: &Call) -> Result<PathBuf, String> {
+    let staged = backend
+        .parent()
+        .and_then(Path::file_name)
+        .ok_or_else(|| format!("{} is not a staged code generator", backend.display()))?;
+    let root = home.join("sysroot").join(staged);
+    let ready = root.join("ready");
+    let _lock = read::locked(&root, call)?;
+    if ready.is_file() {
+        return Ok(root);
+    }
+    call.line("spore is building the standard library through its code generator");
+    let source = prepared(&root, call)?;
+    let settings = Settings {
+        profile: "release",
+        locked: false,
+        offline: false,
+        quiet: true,
+        target_dir: Some(root.join("build")),
+        call: call.clone(),
+    };
+    let mut read = read::read_standard_library(&source, fork, &settings)?;
+    for package in &mut read.packages {
+        let profiles = &mut package.profiles;
+        for profile in [&mut profiles.normal, &mut profiles.script, &mut profiles.host, &mut profiles.run_normal, &mut profiles.run_host] {
+            profile.debuginfo = Some("2".to_string());
+            if cfg!(target_vendor = "apple") {
+                profile.split_debuginfo = Some("packed".to_string());
+            }
+        }
+    }
+    let units = units::units(&read, Task::Build)?;
+    let jobs = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let plan = Plan::new(&read, &units, fork, call, jobs);
+    jobs::execute(&plan, true).map_err(|why| format!("spore could not build the standard library: {why}"))?;
+    let rustlib = root.join("lib").join("rustlib").join(&read.host);
+    let lib = rustlib.join("lib");
+    std::fs::create_dir_all(&lib).map_err(|e| format!("{}: {e}", lib.display()))?;
+    for (at, unit) in units.units.iter().enumerate() {
+        if unit.run || read.packages[unit.package].targets[unit.target].kind == Kind::Script {
+            continue;
+        }
+        for produced in plan.produced(at).into_iter().filter(|p| p.flavor != Flavor::Metadata) {
+            let name = produced.path.file_name().ok_or_else(|| format!("{} names no file", produced.path.display()))?;
+            let to = lib.join(name);
+            std::fs::copy(&produced.path, &to).map_err(|e| format!("{}: {e}", to.display()))?;
+        }
+    }
+    let tools = toolchain::sysroot(call)?.join("lib").join("rustlib").join(&read.host).join("bin");
+    let linked = rustlib.join("bin");
+    if !linked.exists() {
+        symlink(&tools, &linked)?;
+    }
+    std::fs::write(&ready, "").map_err(|e| format!("{}: {e}", ready.display()))?;
+    Ok(root)
+}
+
+fn prepared(root: &Path, call: &Call) -> Result<PathBuf, String> {
+    let from = toolchain::library_source(call)?;
+    let source = root.join("src").join("library");
+    if source.exists() {
+        std::fs::remove_dir_all(&source).map_err(|e| format!("{}: {e}", source.display()))?;
+    }
+    copied(&from, &source)?;
+    let patches = toolchain::sysroot(call)?.join("lib").join("rustlib").join("rustc-src").join("rust").join("compiler").join("rustc_codegen_cranelift").join("patches");
+    let mut stdlib: Vec<PathBuf> = std::fs::read_dir(&patches)
+        .map_err(|e| format!("{}: {e}", patches.display()))?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.file_name().is_some_and(|n| n.to_string_lossy().contains("-stdlib-")))
+        .collect();
+    stdlib.sort();
+    for patch in stdlib {
+        let text = std::fs::read_to_string(&patch).map_err(|e| format!("{}: {e}", patch.display()))?;
+        applied(&root.join("src"), &text).map_err(|why| format!("{}: {why}", patch.display()))?;
+    }
+    Ok(source)
+}
+
+fn copied(from: &Path, to: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(to).map_err(|e| format!("{}: {e}", to.display()))?;
+    for entry in std::fs::read_dir(from).map_err(|e| format!("{}: {e}", from.display()))?.flatten() {
+        let path = entry.path();
+        let into = to.join(entry.file_name());
+        match entry.file_type().map_err(|e| format!("{}: {e}", path.display()))?.is_dir() {
+            true => copied(&path, &into)?,
+            false => std::fs::copy(&path, &into).map(drop).map_err(|e| format!("{}: {e}", into.display()))?,
+        }
+    }
+    Ok(())
+}
+
+pub fn applied(root: &Path, patch: &str) -> Result<(), String> {
+    let mut file: Option<(PathBuf, String)> = None;
+    let mut hunk: Option<(Vec<String>, Vec<String>)> = None;
+    let finish_hunk = |file: &mut Option<(PathBuf, String)>, hunk: &mut Option<(Vec<String>, Vec<String>)>| -> Result<(), String> {
+        let (Some((path, text)), Some((old, new))) = (file.as_mut(), hunk.take()) else { return Ok(()) };
+        let old = old.join("\n") + "\n";
+        let new = new.join("\n") + "\n";
+        match text.matches(&old).count() {
+            1 => {
+                *text = text.replacen(&old, &new, 1);
+                Ok(())
+            }
+            found => Err(format!("a change to {} matches {found} places, not one", path.display())),
+        }
+    };
+    let write = |file: &mut Option<(PathBuf, String)>| -> Result<(), String> {
+        if let Some((path, text)) = file.take() {
+            std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+        Ok(())
+    };
+    for line in patch.lines() {
+        if line.starts_with("diff --git ") || line == "-- " {
+            finish_hunk(&mut file, &mut hunk)?;
+            write(&mut file)?;
+            continue;
+        }
+        if let Some(path) = line.strip_prefix("+++ b/") {
+            let path = root.join(path);
+            let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            file = Some((path, text));
+            continue;
+        }
+        if line.starts_with("@@") {
+            finish_hunk(&mut file, &mut hunk)?;
+            hunk = Some((Vec::new(), Vec::new()));
+            continue;
+        }
+        let Some((old, new)) = hunk.as_mut() else { continue };
+        match line.split_at_checked(1) {
+            Some((" ", rest)) => {
+                old.push(rest.to_string());
+                new.push(rest.to_string());
+            }
+            Some(("-", rest)) => old.push(rest.to_string()),
+            Some(("+", rest)) => new.push(rest.to_string()),
+            Some(("\\", _)) => {}
+            _ if line.is_empty() => {
+                old.push(String::new());
+                new.push(String::new());
+            }
+            _ => {}
+        }
+    }
+    finish_hunk(&mut file, &mut hunk)?;
+    write(&mut file)
+}
+
+#[cfg(unix)]
+fn symlink(from: &Path, to: &Path) -> Result<(), String> {
+    std::os::unix::fs::symlink(from, to).map_err(|e| format!("{}: {e}", to.display()))
+}
+
+#[cfg(windows)]
+fn symlink(from: &Path, to: &Path) -> Result<(), String> {
+    std::os::windows::fs::symlink_dir(from, to).map_err(|e| format!("{}: {e}", to.display()))
+}

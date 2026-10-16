@@ -1,20 +1,21 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use crate::interp::ast::Stmt;
+use crate::interp::ast::{Doc, Stmt};
 use crate::interp::parse::Parser;
 use crate::interp::token::{tokenize, Lexicon};
-use crate::interp::value::Value;
 use crate::interp::{FnDef, Interpreter, SolvedFnDef, StructFields};
 
 #[derive(Debug, Clone, Default)]
 pub struct ModuleExports {
-    pub vars: HashMap<String, Value>,
+    pub vars: crate::interp::Vars,
     pub fns: HashMap<String, FnDef>,
     pub solved_fns: HashMap<String, SolvedFnDef>,
     pub methods: HashMap<(String, String), FnDef>,
     pub structs: HashMap<String, StructFields>,
     pub traits: HashMap<String, Vec<String>>,
+    pub trait_impls: HashMap<String, Vec<String>>,
+    pub docs: HashMap<String, Doc>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -48,6 +49,8 @@ impl Interpreter {
             methods: self.methods.clone(),
             structs: self.structs.clone(),
             traits: self.traits.clone(),
+            trait_impls: self.trait_impls.clone(),
+            docs: self.docs.clone(),
         }
     }
 
@@ -70,6 +73,14 @@ impl Interpreter {
         }
         for (name, reqs) in &exports.traits {
             self.traits.insert(name.clone(), reqs.clone());
+        }
+        for (trait_name, types) in &exports.trait_impls {
+            for type_name in types {
+                self.record_impl(trait_name, type_name);
+            }
+        }
+        for (name, doc) in &exports.docs {
+            self.docs.insert(name.clone(), doc.clone());
         }
     }
 
@@ -101,6 +112,15 @@ impl Interpreter {
             self.traits.insert(item.to_string(), reqs.clone());
             found = true;
         }
+        for type_name in exports.trait_impls.get(item).into_iter().flatten() {
+            self.record_impl(item, type_name);
+        }
+        for (key, doc) in &exports.docs {
+            let owner = key.split("::").next().unwrap_or(key);
+            if owner == item {
+                self.docs.insert(key.clone(), doc.clone());
+            }
+        }
         found
     }
 }
@@ -129,6 +149,7 @@ impl Interpreter {
         let source = read_module_source(&path)
             .map_err(|e| format!("loading '{}': {}", path.display(), e))?;
         let exports = self.exec_in_subinterp(&source)?;
+        self.record_module_doc(segments, &source);
         match item {
             None | Some("*") => self.import_all(&exports),
             Some(name) => {
@@ -150,6 +171,7 @@ impl Interpreter {
             Err(_) => return Ok(false),
         };
         let exports = self.exec_in_subinterp(&source)?;
+        self.record_module_doc(segments, &source);
         self.import_all(&exports);
         Ok(true)
     }

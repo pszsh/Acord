@@ -8,14 +8,17 @@ use iced_widget::markdown;
 use crate::blocks;
 use crate::table_block::TableBlock;
 use crate::text_block::TextBlock;
-use crate::text_widget::{self, Action, Motion};
+use crate::text_widget::{self, Action, Cursor, Position};
 
 use super::types::{
-    Anchor, ComputedTable, ComputedTree, InlineResult, LineDiagnostic, TableIndex,
+    Anchor, ComputedTable, ComputedTree, InlineResult, LineDiagnostic, ResultKind, TableIndex,
     EVAL_DEBOUNCE_MS, LONG_PRESS_MS,
 };
 use super::types::{resolve_ref_key, ERROR_PREFIX, RESULT_PREFIX};
 use super::{block_editor_id, RenderMode};
+
+const BINDING_LEAD: &str = "\n\n";
+const BINDING_PREFIX: &str = "let ";
 
 fn parse_cargo_eval(line: &str) -> Option<String> {
     let body = line.trim_start().strip_prefix("/=")?.trim_start();
@@ -37,11 +40,11 @@ fn cargo_home() -> Option<PathBuf> {
 }
 
 fn cargo_path() -> PathBuf {
-    if let Some(explicit) = std::env::var_os("CARGO") {
-        return PathBuf::from(explicit);
-    }
     if let Some(shim) = cargo_home().map(|h| h.join("bin").join(CARGO_BIN)) && shim.exists() {
         return shim;
+    }
+    if let Some(explicit) = std::env::var_os("CARGO") {
+        return PathBuf::from(explicit);
     }
     if let Some(built_with) = option_env!("CARGO").map(PathBuf::from) && built_with.exists() {
         return built_with;
@@ -49,14 +52,65 @@ fn cargo_path() -> PathBuf {
     PathBuf::from(CARGO_BIN)
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Spore {
+    #[cfg(all(not(target_os = "ios"), feature = "spore"))]
+    #[default]
+    Library,
+    #[cfg_attr(any(target_os = "ios", not(feature = "spore")), default)]
+    Packaged,
+    Global,
+    At(PathBuf),
+}
+
+const SPORE_BIN: &str = if cfg!(windows) { "spore.exe" } else { "spore" };
+
+const UNSET_FOR_SPORE: [&str; 1] = ["CARGO_TARGET_DIR"];
+
+impl Spore {
+    fn asked(&self, dir: &std::path::Path, args: &[&str]) -> Result<(bool, String), String> {
+        let program = match self {
+            #[cfg(all(not(target_os = "ios"), feature = "spore"))]
+            Spore::Library => {
+                let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+                let called = spore_cli::called(dir, &args, &UNSET_FOR_SPORE);
+                return Ok((called.succeeded, called.said));
+            }
+            Spore::Packaged => {
+                let exe = std::env::current_exe().map_err(|e| format!("the program cannot find its own executable: {e}"))?;
+                let dir = exe.parent().ok_or_else(|| format!("{} sits in no directory", exe.display()))?;
+                dir.join(SPORE_BIN)
+            }
+            Spore::Global => PathBuf::from(SPORE_BIN),
+            Spore::At(path) => path.clone(),
+        };
+        let mut command = std::process::Command::new(&program);
+        command.current_dir(dir).args(args);
+        for name in UNSET_FOR_SPORE {
+            command.env_remove(name);
+        }
+        let out = command.output().map_err(|e| format!("spore could not start from {}: {e}", program.display()))?;
+        let mut said = String::from_utf8_lossy(&out.stdout).into_owned();
+        said.push_str(&String::from_utf8_lossy(&out.stderr));
+        Ok((out.status.success(), said))
+    }
+}
+
+fn run_spore(spore: &Spore, dir: &std::path::Path, args: &[&str]) -> (bool, String) {
+    let shown = format!("spore {}", args.join(" "));
+    match spore.asked(dir, args) {
+        Ok((succeeded, said)) => {
+            let said = said.trim_end().to_string();
+            let text = if said.is_empty() { format!("$ {shown} — ok") } else { said };
+            (succeeded, text)
+        }
+        Err(e) => (false, format!("$ {shown} — {e}")),
+    }
+}
+
 fn run_cargo(dir: &std::path::Path, cmd: &str) -> (bool, String) {
     let args: Vec<&str> = cmd.split_whitespace().skip(1).collect();
-    match std::process::Command::new(cargo_path())
-        .args(&args)
-        .current_dir(dir)
-        .env_remove("CARGO_TARGET_DIR")
-        .output()
-    {
+    match acord_compile::crate_shim::shim_cargo(cargo_path(), dir).args(&args).output() {
         Ok(o) => {
             let mut s = String::new();
             s.push_str(&String::from_utf8_lossy(&o.stdout));
@@ -76,6 +130,8 @@ const CRATE_OUTPUT_LINES: usize = 12;
 const CRATE_POLL_MS: u128 = 100;
 const CRATE_READY: &str = "✓";
 const CRATE_WORKING: &str = "…";
+
+const SHIM_PACKAGE: &str = "acord_compilercache";
 
 const SHIM_LIB: &str = if cfg!(target_os = "windows") {
     "acord_compilercache.dll"
@@ -135,6 +191,8 @@ fn parse_crate_use(line: &str) -> Option<String> {
 
 fn ensure_compilercache(dir: &std::path::Path) {
     let _ = std::fs::create_dir_all(dir.join("src"));
+    let _ = std::fs::remove_file(dir.join("rust-toolchain.toml"));
+    let _ = std::fs::remove_file(dir.join(".cargo").join("config.toml"));
     let manifest = dir.join("Cargo.toml");
     if !manifest.exists() {
         let _ = std::fs::write(
@@ -959,19 +1017,13 @@ impl super::EditorState {
         self.doc_layer = Some(acord_compile::DocumentLayer::new(&src, shim));
     }
 
-    fn spawn_cargo_build(build_dir: PathBuf, tag: u64) -> std::thread::JoinHandle<Result<PathBuf, String>> {
+    fn spawn_shim_build(spore: Spore, build_dir: PathBuf, tag: u64) -> std::thread::JoinHandle<Result<PathBuf, String>> {
         std::thread::spawn(move || -> Result<PathBuf, String> {
-            let out = std::process::Command::new(cargo_path())
-                .arg("build")
-                .arg("--quiet")
-                .current_dir(&build_dir)
-                .env_remove("CARGO_TARGET_DIR")
-                .output()
-                .map_err(|e| e.to_string())?;
-            if !out.status.success() {
-                return Err(String::from_utf8_lossy(&out.stderr).to_string());
+            let (succeeded, said) = spore.asked(&build_dir, &["build", "--llvm", SHIM_PACKAGE])?;
+            if !succeeded {
+                return Err(said);
             }
-            let debug = build_dir.join("target").join("debug");
+            let debug = build_dir.join("target").join("spore");
             let built = debug.join(SHIM_LIB);
             if !built.exists() {
                 return Err("no dynamic library produced".to_string());
@@ -1018,7 +1070,7 @@ impl super::EditorState {
             return;
         }
         self.set_crate_error(None);
-        let handle = Self::spawn_cargo_build(dir, source_tag(&probe_src));
+        let handle = Self::spawn_shim_build(self.spore.clone(), dir, source_tag(&probe_src));
         self.crate_job = Some(CrateJob {
             handle,
             calls: calls.to_vec(),
@@ -1074,7 +1126,7 @@ impl super::EditorState {
                     self.crate_failed_key = Some(job.failure_key);
                     return;
                 }
-                let handle = Self::spawn_cargo_build(dir, source_tag(&real_src));
+                let handle = Self::spawn_shim_build(self.spore.clone(), dir, source_tag(&real_src));
                 self.crate_job = Some(CrateJob {
                     handle,
                     calls,
@@ -1202,31 +1254,34 @@ impl super::EditorState {
                     anchor,
                     text: format!("{}{}", RESULT_PREFIX, r.result),
                     source: r.source.clone(),
-                    is_error: false,
-                    is_warning: false,
+                    kind: ResultKind::Value,
                 });
             } else if r.format == "tree" {
-                match serde_json::from_str::<serde_json::Value>(&r.result) {
-                    Ok(data) => {
-                        self.computed_trees.push(ComputedTree { anchor, data });
+                match serde_json::from_str::<acord_core::interp::Tree>(&r.result) {
+                    Ok(mut tree) => {
+                        self.apply_tree_folds(&anchor, &mut tree);
+                        self.frame_if_reshaped(&anchor, &tree);
+                        self.computed_trees.push(ComputedTree { anchor, tree });
                     }
                     Err(_) => {
                         self.eval_results.push(InlineResult {
                             anchor,
                             text: format!("{}{}", RESULT_PREFIX, r.result),
                             source: r.source.clone(),
-                            is_error: false,
-                            is_warning: false,
+                            kind: ResultKind::Value,
                         });
                     }
                 }
             } else {
+                let kind = match r.format.as_str() {
+                    "doc" => ResultKind::Doc,
+                    _ => ResultKind::Value,
+                };
                 self.eval_results.push(InlineResult {
                     anchor,
                     text: format!("{}{}", RESULT_PREFIX, r.result),
                     source: r.source.clone(),
-                    is_error: false,
-                    is_warning: false,
+                    kind,
                 });
             }
         }
@@ -1242,12 +1297,16 @@ impl super::EditorState {
                     label: None,
                 });
             }
+            let detail = self.detail_at(e.line);
+            let text = match self.expanded_errors.contains(&(anchor.block_id, anchor.after_line)) {
+                true => self.error_in_full(&anchor, &e.error, e.span, detail.as_deref()),
+                false => format!("{}{}", ERROR_PREFIX, e.error),
+            };
             self.eval_results.push(InlineResult {
                 anchor,
-                text: format!("{}{}", ERROR_PREFIX, e.error),
-                source: None,
-                is_error: true,
-                is_warning: false,
+                text,
+                source: detail,
+                kind: ResultKind::Error,
             });
         }
 
@@ -1267,8 +1326,10 @@ impl super::EditorState {
                 anchor,
                 text: output,
                 source: None,
-                is_error: !ok,
-                is_warning: ok,
+                kind: match ok {
+                    true => ResultKind::Warning,
+                    false => ResultKind::Error,
+                },
             });
         }
 
@@ -1291,7 +1352,7 @@ impl super::EditorState {
                 let entry = if crate_in_manifest(&cache_dir, name) {
                     (true, CRATE_READY.to_string())
                 } else {
-                    let (ok, out) = run_cargo(&cache_dir, &format!("cargo add {}", name));
+                    let (ok, out) = run_spore(&self.spore, &cache_dir, &["add", name]);
                     // the manifest just gained a crate, so the shim build that declined to start
                     // without it gets another go.
                     if ok {
@@ -1320,8 +1381,10 @@ impl super::EditorState {
                 anchor,
                 text,
                 source: None,
-                is_error,
-                is_warning: false,
+                kind: match is_error {
+                    true => ResultKind::Error,
+                    false => ResultKind::Value,
+                },
             });
         }
     }
@@ -1331,8 +1394,8 @@ impl super::EditorState {
             if crate_uses.iter().any(|(_, name)| *name == stale) {
                 continue;
             }
-            let _ = run_cargo(cache_dir, &format!("cargo clean -p {}", stale));
-            let (ok, _) = run_cargo(cache_dir, &format!("cargo remove {}", stale));
+            let _ = run_spore(&self.spore, cache_dir, &["clean", &stale]);
+            let (ok, _) = run_spore(&self.spore, cache_dir, &["remove", &stale]);
             if ok {
                 self.cargo_output.remove(&format!("crate:{}", stale));
                 self.crate_failed_key = None;
@@ -1367,15 +1430,96 @@ impl super::EditorState {
     /// returns the inline result text for a given anchor
     pub(super) fn inline_result_value(&self, block_id: crate::selection::BlockId, after_line: usize) -> Option<String> {
         let r = self.eval_results.iter().find(|r| {
-            r.anchor.block_id == block_id && r.anchor.after_line == after_line && !r.is_error && !r.is_warning
+            r.anchor.block_id == block_id && r.anchor.after_line == after_line && r.kind == ResultKind::Value
         })?;
         Some(r.text.trim_start_matches(RESULT_PREFIX).trim().to_string())
     }
 
     pub(super) fn inline_result_source(&self, block_id: crate::selection::BlockId, after_line: usize) -> Option<String> {
         self.eval_results.iter().find(|r| {
-            r.anchor.block_id == block_id && r.anchor.after_line == after_line && !r.is_error && !r.is_warning
+            r.anchor.block_id == block_id && r.anchor.after_line == after_line && r.kind == ResultKind::Value
         })?.source.clone()
+    }
+
+    pub(super) fn apply_tree_folds(&self, anchor: &Anchor, tree: &mut acord_core::interp::Tree) {
+        for ((block_id, after_line, path), folded) in &self.tree_folds {
+            if *block_id == anchor.block_id
+                && *after_line == anchor.after_line
+                && let Some(node) = tree.at_mut(path)
+            {
+                node.folded = *folded;
+            }
+        }
+    }
+
+    pub(super) fn toggle_tree_fold(
+        &mut self,
+        block_id: crate::selection::BlockId,
+        after_line: usize,
+        path: Vec<usize>,
+    ) {
+        let Some(ct) = self.computed_trees.iter_mut().find(|ct| {
+            ct.anchor.block_id == block_id && ct.anchor.after_line == after_line
+        }) else {
+            return;
+        };
+        let Some(node) = ct.tree.at_mut(&path) else {
+            return;
+        };
+        node.folded = !node.folded;
+        self.tree_folds.insert((block_id, after_line, path), node.folded);
+    }
+
+    pub fn set_notices(&mut self, notices: Vec<crate::editor::types::Notice>) {
+        self.notices = notices;
+        self.eval_dirty = true;
+    }
+
+    fn detail_at(&self, line: usize) -> Option<String> {
+        self.notices.iter().find(|n| n.line == line).map(|n| n.detail.clone())
+    }
+
+    pub(super) fn error_in_full(
+        &self,
+        anchor: &Anchor,
+        message: &str,
+        span: Option<acord_core::interp::Span>,
+        detail: Option<&str>,
+    ) -> String {
+        let mut out = format!("{}{}", ERROR_PREFIX, message);
+        if let Some(detail) = detail {
+            out.push('\n');
+            out.push_str(detail.trim_end());
+            return out;
+        }
+        let Some(line) = self.read_line_at(anchor.block_id, anchor.after_line) else {
+            return out;
+        };
+        out.push('\n');
+        out.push_str(&line);
+        let Some(span) = span else { return out };
+        let start = span.start.min(line.len());
+        let end = span.end.clamp(start, line.len());
+        let lead: usize = line[..start].chars().count();
+        let under: usize = line[start..end].chars().count().max(1);
+        out.push('\n');
+        out.push_str(&" ".repeat(lead));
+        out.push_str(&"^".repeat(under));
+        out
+    }
+
+    pub(super) fn toggle_error_in_full(&mut self, block_id: crate::selection::BlockId, after_line: usize) {
+        let at = (block_id, after_line);
+        if !self.expanded_errors.remove(&at) {
+            self.expanded_errors.insert(at);
+        }
+        self.eval_dirty = true;
+    }
+
+    pub(super) fn holds_error_at(&self, block_id: crate::selection::BlockId, after_line: usize) -> bool {
+        self.eval_results.iter().any(|r| {
+            r.is_error() && r.anchor.block_id == block_id && r.anchor.after_line == after_line
+        })
     }
 
     pub(super) fn read_line_at(&self, block_id: crate::selection::BlockId, line_idx: usize) -> Option<String> {
@@ -1397,6 +1541,10 @@ impl super::EditorState {
 
     /// copies the result and inserts a let binding below the source line.
     pub(super) fn handle_result_extract(&mut self, block_id: crate::selection::BlockId, after_line: usize) {
+        if self.holds_error_at(block_id, after_line) {
+            self.toggle_error_in_full(block_id, after_line);
+            return;
+        }
         let value = match self.inline_result_source(block_id, after_line) {
             Some(v) => v,
             None => return,
@@ -1413,20 +1561,23 @@ impl super::EditorState {
         self.redo_stack.clear();
         self.set_focused_block(block_idx);
 
-        let content = self.content_mut();
-        content.perform(Action::Move(Motion::DocumentStart));
-        for _ in 0..after_line {
-            content.perform(Action::Move(Motion::Down));
-        }
-        content.perform(Action::Move(Motion::End));
+        let source_end = self.read_line_at(block_id, after_line).map(|l| l.len()).unwrap_or(0);
+        self.safe_move_to(Cursor {
+            position: Position { line: after_line, column: source_end },
+            selection: None,
+        });
 
-        let paste = format!("\n\nlet  = {value}");
-        content.perform(Action::Edit(text_widget::Edit::Paste(Arc::new(paste))));
+        let paste = format!("{BINDING_LEAD}{BINDING_PREFIX} = {value}");
+        self.content_mut()
+            .perform(Action::Edit(text_widget::Edit::Paste(Arc::new(paste))));
 
-        let back = 3 + value.chars().count();
-        for _ in 0..back {
-            content.perform(Action::Move(Motion::Left));
-        }
+        self.safe_move_to(Cursor {
+            position: Position {
+                line: after_line + BINDING_LEAD.matches('\n').count(),
+                column: BINDING_PREFIX.len(),
+            },
+            selection: None,
+        });
 
         self.last_edit = Instant::now();
         self.eval_dirty = true;
@@ -1477,4 +1628,20 @@ pub(super) fn parse_let_binding(line: &str) -> Option<String> {
         return None;
     }
     Some(name.to_string())
+}
+
+#[cfg(all(test, unix))]
+mod spore_tests {
+    use super::*;
+
+    #[test]
+    fn a_spore_that_is_not_where_the_program_said_is_reported_by_its_path() {
+        let missing = std::env::temp_dir().join("no-spore-here").join("spore");
+        let ran = run_spore(&Spore::At(missing.clone()), &std::env::temp_dir(), &["add", "libm"]);
+        assert_eq!(
+            ran,
+            (false, format!("$ spore add libm — spore could not start from {}: No such file or directory (os error 2)", missing.display())),
+            "the note shows what it asked spore for and the path nothing answered at"
+        );
+    }
 }

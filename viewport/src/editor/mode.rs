@@ -50,6 +50,7 @@ impl super::EditorState {
         self.eval_results.clear();
         self.computed_tables.clear();
         self.computed_trees.clear();
+        self.tree_folds.clear();
         self.computed_cells.clear();
         self.content_mut().perform(Action::Move(Motion::DocumentStart));
         self.content_mut().perform(Action::Select(Motion::DocumentEnd));

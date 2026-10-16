@@ -42,6 +42,7 @@ pub struct ViewCtx<'a, Message: 'a> {
     pub focus: Option<&'a NodePath>,
     pub editing: Option<&'a NodePath>,
     pub font_size: f32,
+    pub font: iced_wgpu::core::Font,
     pub is_dark: bool,
     pub on_text_action: fn(usize, text_widget::Action) -> Message,
     pub on_table_msg: fn(usize, TableMessage) -> Message,

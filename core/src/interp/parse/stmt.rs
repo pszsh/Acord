@@ -1,4 +1,4 @@
-use crate::interp::ast::{is_lvalue, CellRefTarget, Expr, Stmt};
+use crate::interp::ast::{is_lvalue, CellRefTarget, Doc, Expr, Stmt};
 use crate::interp::diagnostic::Diagnostic;
 use crate::interp::token::TokenKind;
 
@@ -7,13 +7,20 @@ use super::Parser;
 impl Parser {
     pub fn parse_stmt(&mut self) -> Result<Stmt, Diagnostic> {
         self.skip_newlines();
+        let doc = self.take_doc();
+        Ok(self.parse_undocumented_stmt()?.with_doc_text(doc))
+    }
+
+    fn parse_undocumented_stmt(&mut self) -> Result<Stmt, Diagnostic> {
         for hook_idx in 0..self.hooks.len() {
             let hook = self.hooks[hook_idx].clone();
             let saved = self.pos;
+            let depth = self.group_depth;
             if let Some(result) = hook.try_parse_stmt(self) {
                 return result.map_err(Into::into);
             }
             self.pos = saved;
+            self.group_depth = depth;
         }
         match self.peek().clone() {
             TokenKind::Let => self.parse_let(),
@@ -23,9 +30,13 @@ impl Parser {
             TokenKind::Return => self.parse_return(),
             TokenKind::Fn => self.parse_fn_def(),
             TokenKind::Use => self.parse_use(),
+            TokenKind::Ident(word) if (word == "enable" || word == "disable") && self.names_an_enable() => {
+                self.parse_enable()
+            }
             TokenKind::Trait => self.parse_trait_def(),
             TokenKind::Impl => self.parse_impl_block(),
             TokenKind::Struct => self.parse_struct_def(),
+            TokenKind::Pub => self.parse_public(),
             TokenKind::At => {
                 let saved = self.pos;
                 let cref = self.parse_cell_ref()?;
@@ -58,14 +69,19 @@ impl Parser {
                         let paren_saved = self.pos;
                         self.advance();
                         let mut params = Vec::new();
+                        let mut members: Vec<(String, String)> = Vec::new();
                         let mut valid = true;
                         if self.peek() != &TokenKind::RParen {
                             match self.peek() {
                                 TokenKind::Ident(_) => {
-                                    if let TokenKind::Ident(p) = self.advance() { params.push(p); }
+                                    if let TokenKind::Ident(p) = self.advance() {
+                                        self.note_member(&p, &mut members);
+                                        params.push(p);
+                                    }
                                     while self.peek() == &TokenKind::Comma {
                                         self.advance();
                                         if let TokenKind::Ident(p) = self.advance() {
+                                            self.note_member(&p, &mut members);
                                             params.push(p);
                                         } else {
                                             valid = false;
@@ -89,6 +105,8 @@ impl Parser {
                                     params: typed_params,
                                     return_type: None,
                                     body: vec![Stmt::ExprStmt(body_expr)],
+                                    doc: Doc { members, ..Doc::default() },
+                                    public: false,
                                 });
                             }
                         }
@@ -96,6 +114,7 @@ impl Parser {
                     }
                     if self.peek() == &TokenKind::Eq {
                         self.advance();
+                        self.skip_newlines();
                         let expr = self.parse_expr()?;
                         self.skip_newlines();
                         return Ok(Stmt::Assign(name, expr));
@@ -105,6 +124,7 @@ impl Parser {
                 let expr = self.parse_expr()?;
                 if self.peek() == &TokenKind::Eq && is_lvalue(&expr) {
                     self.advance();
+                    self.skip_newlines();
                     let rhs = self.parse_expr()?;
                     self.skip_newlines();
                     if let Expr::Ident(name) = expr {
@@ -139,7 +159,9 @@ impl Parser {
             None
         };
         self.expect(&TokenKind::Eq)?;
+        self.skip_newlines();
         let expr = self.parse_expr()?;
+        self.note_local(&name);
         self.skip_newlines();
         Ok(Stmt::Let(name, type_ann, expr))
     }
@@ -147,17 +169,20 @@ impl Parser {
     fn parse_let_with_params(&mut self, name: String) -> Result<Stmt, Diagnostic> {
         self.expect(&TokenKind::LParen)?;
         let mut params = Vec::new();
+        let mut members: Vec<(String, String)> = Vec::new();
         if self.peek() != &TokenKind::RParen {
-            match self.advance() {
-                TokenKind::Ident(p) => params.push(p),
-                t => return self.err_prev(format!("expected parameter name, got {:?}", t)),
-            }
-            while self.peek() == &TokenKind::Comma {
-                self.advance();
+            loop {
                 match self.advance() {
-                    TokenKind::Ident(p) => params.push(p),
+                    TokenKind::Ident(p) => {
+                        self.note_member(&p, &mut members);
+                        params.push(p);
+                    }
                     t => return self.err_prev(format!("expected parameter name, got {:?}", t)),
                 }
+                if self.peek() != &TokenKind::Comma {
+                    break;
+                }
+                self.advance();
             }
         }
         self.expect(&TokenKind::RParen)?;
@@ -215,6 +240,8 @@ impl Parser {
             params: typed_params,
             return_type: None,
             body: vec![Stmt::ExprStmt(rhs)],
+            doc: Doc { members, ..Doc::default() },
+            public: false,
         })
     }
 
@@ -222,6 +249,7 @@ impl Parser {
         self.expect(&TokenKind::While)?;
         let has_paren = if self.peek() == &TokenKind::LParen {
             self.advance();
+            self.enter_group();
             true
         } else {
             false
@@ -229,6 +257,7 @@ impl Parser {
         let cond = self.parse_expr()?;
         if has_paren {
             self.expect(&TokenKind::RParen)?;
+            self.leave_group();
         }
         self.skip_newlines();
         let body = self.parse_block()?;
@@ -239,6 +268,7 @@ impl Parser {
         self.expect(&TokenKind::If)?;
         let has_paren = if self.peek() == &TokenKind::LParen {
             self.advance();
+            self.enter_group();
             true
         } else {
             false
@@ -246,6 +276,7 @@ impl Parser {
         let cond = self.parse_expr()?;
         if has_paren {
             self.expect(&TokenKind::RParen)?;
+            self.leave_group();
         }
         self.skip_newlines();
         let then_body = self.parse_block()?;
@@ -283,8 +314,20 @@ impl Parser {
             return Ok(Stmt::Return(Expr::Bool(false)));
         }
         let expr = self.parse_expr()?;
+        self.note_return();
         self.skip_newlines();
         Ok(Stmt::Return(expr))
+    }
+
+    fn names_an_enable(&self) -> bool {
+        matches!(self.tokens.get(self.cursor() + 1).map(|t| &t.kind), Some(TokenKind::Ident(_)))
+    }
+
+    fn parse_enable(&mut self) -> Result<Stmt, Diagnostic> {
+        let on = matches!(self.advance(), TokenKind::Ident(word) if word == "enable");
+        let TokenKind::Ident(name) = self.advance() else { unreachable!() };
+        self.skip_newlines();
+        Ok(Stmt::Enable(name, on))
     }
 
     pub(crate) fn parse_use(&mut self) -> Result<Stmt, Diagnostic> {
@@ -327,11 +370,18 @@ impl Parser {
         self.expect(&TokenKind::LBrace)?;
         self.skip_newlines();
         let mut methods = Vec::new();
+        let mut members: Vec<(String, String)> = Vec::new();
         while self.peek() != &TokenKind::RBrace && self.peek() != &TokenKind::Eof {
+            let doc = self.take_doc();
             if self.peek() == &TokenKind::Fn {
                 self.advance();
                 match self.advance() {
-                    TokenKind::Ident(m) => methods.push(m),
+                    TokenKind::Ident(m) => {
+                        if let Some(text) = doc {
+                            members.push((m.clone(), text));
+                        }
+                        methods.push(m)
+                    }
                     other => return self.err_prev(format!("expected method name in trait, got {:?}", other)),
                 }
                 while !matches!(self.peek(), TokenKind::Newline | TokenKind::LBrace | TokenKind::RBrace | TokenKind::Eof) {
@@ -353,7 +403,7 @@ impl Parser {
         }
         self.expect(&TokenKind::RBrace)?;
         self.skip_newlines();
-        Ok(Stmt::TraitDef { name, methods })
+        Ok(Stmt::TraitDef { name, methods, doc: Doc { members, ..Doc::default() }, public: false })
     }
 
     fn parse_impl_block(&mut self) -> Result<Stmt, Diagnostic> {
@@ -377,8 +427,11 @@ impl Parser {
         self.skip_newlines();
         let mut methods = Vec::new();
         while self.peek() != &TokenKind::RBrace && self.peek() != &TokenKind::Eof {
-            if self.peek() == &TokenKind::Fn {
-                methods.push(self.parse_fn_def()?);
+            let doc = self.take_doc();
+            if self.peek() == &TokenKind::Pub {
+                methods.push(self.parse_public()?.with_doc_text(doc));
+            } else if self.peek() == &TokenKind::Fn {
+                methods.push(self.parse_fn_def()?.with_doc_text(doc));
             } else {
                 self.skip_newlines();
                 if self.peek() != &TokenKind::Fn && self.peek() != &TokenKind::RBrace {
@@ -401,15 +454,25 @@ impl Parser {
         self.expect(&TokenKind::LBrace)?;
         self.skip_newlines();
         let mut fields: Vec<(String, Option<String>)> = Vec::new();
+        let mut members: Vec<(String, String)> = Vec::new();
         while self.peek() != &TokenKind::RBrace && self.peek() != &TokenKind::Eof {
-            fields.push(self.parse_typed_param()?);
+            let above = self.take_doc();
+            if self.peek() == &TokenKind::RBrace {
+                break;
+            }
+            let field = self.parse_typed_param()?;
+            let inline = self.inline_doc_after_last();
+            if let Some(text) = inline.or(above) {
+                members.push((field.0.clone(), text));
+            }
+            fields.push(field);
             while self.peek() == &TokenKind::Comma || self.peek() == &TokenKind::Newline {
                 self.advance();
             }
         }
         self.expect(&TokenKind::RBrace)?;
         self.skip_newlines();
-        Ok(Stmt::StructDef { name, fields })
+        Ok(Stmt::StructDef { name, fields, doc: Doc { members, ..Doc::default() }, public: false })
     }
 
     pub(super) fn parse_fn_def(&mut self) -> Result<Stmt, Diagnostic> {
@@ -419,15 +482,22 @@ impl Parser {
             t => return self.err_prev(format!("expected function name, got {:?}", t)),
         };
         self.expect(&TokenKind::LParen)?;
+        self.enter_group();
         let mut params: Vec<(String, Option<String>)> = Vec::new();
+        let mut members: Vec<(String, String)> = Vec::new();
         if self.peek() != &TokenKind::RParen {
-            params.push(self.parse_typed_param()?);
-            while self.peek() == &TokenKind::Comma {
+            loop {
+                let param = self.parse_typed_param()?;
+                self.note_member(&param.0, &mut members);
+                params.push(param);
+                if self.peek() != &TokenKind::Comma {
+                    break;
+                }
                 self.advance();
-                params.push(self.parse_typed_param()?);
             }
         }
         self.expect(&TokenKind::RParen)?;
+        self.leave_group();
         let return_type = if self.peek() == &TokenKind::Arrow {
             self.advance();
             Some(self.parse_type_name()?)
@@ -435,8 +505,37 @@ impl Parser {
             None
         };
         self.skip_newlines();
-        let body = self.parse_block()?;
-        Ok(Stmt::FnDef { name, params, return_type, body })
+        self.body_docs.push(Default::default());
+        let body = self.parse_block();
+        let frame = self.body_docs.pop().unwrap_or_default();
+        let body = body?;
+        let returns = match (frame.returns, body.last()) {
+            (Some(text), _) => Some(text),
+            (None, Some(Stmt::ExprStmt(_))) => self.doc_before_closing_brace(),
+            (None, _) => None,
+        };
+        Ok(Stmt::FnDef {
+            name,
+            params,
+            return_type,
+            body,
+            doc: Doc { members, locals: frame.locals, returns, ..Doc::default() },
+            public: false,
+        })
+    }
+
+    fn parse_public(&mut self) -> Result<Stmt, Diagnostic> {
+        self.expect(&TokenKind::Pub)?;
+        let item = match self.peek() {
+            TokenKind::Fn => self.parse_fn_def()?,
+            TokenKind::Struct => self.parse_struct_def()?,
+            TokenKind::Trait => self.parse_trait_def()?,
+            other => {
+                let other = other.clone();
+                return self.err_prev(format!("`pub` goes before `fn`, `Struct` or `trait`, not {other:?}"));
+            }
+        };
+        Ok(item.made_public())
     }
 
     fn parse_typed_param(&mut self) -> Result<(String, Option<String>), Diagnostic> {

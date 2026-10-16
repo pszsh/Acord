@@ -38,7 +38,7 @@ cp "$ROOT/macos/Info.plist" "$CONTENTS/Info.plist"
 
 echo "Compiling Swift (Universal)..."
 SWIFT_FILES=("$ROOT"/macos/src/*.swift)
-RUST_INCLUDES=(-import-objc-header "$ROOT/viewport/include/acord.h" -L "$CARGO_TARGET_DIR/universal" -lacord_viewport)
+RUST_INCLUDES=(-import-objc-header "$ROOT/viewport/include/acord.h" -L "$CARGO_TARGET_DIR/universal" -lacord_viewport -lcurl -liconv -framework Security)
 
 swiftc -target arm64-apple-macosx14.0 -sdk "$SDK" "${RUST_INCLUDES[@]}" \
   -framework Cocoa -framework SwiftUI -framework Metal -framework MetalKit -O \

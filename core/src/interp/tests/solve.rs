@@ -111,9 +111,26 @@ use super::helpers::*;
     }
 
     #[test]
+    fn a_target_and_a_source_value_past_two_to_the_fifty_third_are_solved_for() {
+        let mut i = Interpreter::new();
+        i.exec("fn grow(x) { x * 2^60 }\nlet g = solve!(x, grow)").unwrap();
+        assert_eq!(i.eval("g(2^61)").map(|v| v.display()).map_err(|e| e.message), Ok("2".to_string()));
+    }
+
+    #[test]
+    fn a_target_that_is_not_a_number_is_refused() {
+        let mut i = Interpreter::new();
+        i.exec("fn grow(x) { x * 2^60 }\nlet g = solve!(x, grow)").unwrap();
+        assert_eq!(
+            i.eval("g(\"a\")").map(|v| v.display()).map_err(|e| e.message),
+            Err("g() target must be a number, got a".to_string())
+        );
+    }
+
+    #[test]
     fn solve_through_typed_source_fn() {
         let mut i = Interpreter::new();
-        i.exec("use spice").unwrap();
+        i.exec("enable spice").unwrap();
         i.exec("fn f0(l: H, c: F) -> Hz {\n    return 1 / ((2 * pi) * (sqrt(l * c)))\n}").unwrap();
         i.exec("let L_solved = solve!(l, f0)").unwrap();
         let v = i.eval("L_solved(2600, 1nF)").unwrap();

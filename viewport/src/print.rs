@@ -11,7 +11,6 @@ use crate::heading_block::{HeadingBlock, HeadingLevel};
 use crate::hr_block::HrBlock;
 use crate::table_block::TableBlock;
 use crate::text_block::TextBlock;
-use crate::tree_block::TreeBlock;
 
 const PAGE_W_MM: f32 = 215.9;
 const PAGE_H_MM: f32 = 279.4;
@@ -66,9 +65,6 @@ fn collect_print_blocks(editor: &EditorState) -> Vec<PrintBlock> {
             out.push(PrintBlock::Table { rows: t.rows.clone() });
         } else if let Some(t) = block.as_any().downcast_ref::<TextBlock>() {
             push_text_block(&mut out, t);
-        } else if let Some(t) = block.as_any().downcast_ref::<TreeBlock>() {
-            let md = <TreeBlock as BlockTrait<Message>>::to_md(t);
-            push_paragraph(&mut out, &md);
         }
     }
     out

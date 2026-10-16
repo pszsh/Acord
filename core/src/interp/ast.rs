@@ -3,7 +3,7 @@ use std::rc::Rc;
 use dashu::integer::IBig;
 use dashu::rational::RBig;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Op {
     Add, Sub, Mul, Div, Mod, Pow,
     Eq, Neq, Lt, Gt, Lte, Gte,
@@ -48,9 +48,12 @@ pub enum Stmt {
         params: Vec<(String, Option<String>)>,
         return_type: Option<String>,
         body: Vec<Stmt>,
+        doc: Doc,
+        public: bool,
     },
     Return(Expr),
     Use(Vec<String>, bool, Option<String>),
+    Enable(String, bool),
     CellAssign {
         block: Option<String>,
         table: String,
@@ -69,6 +72,8 @@ pub enum Stmt {
     TraitDef {
         name: String,
         methods: Vec<String>,
+        doc: Doc,
+        public: bool,
     },
     ImplBlock {
         type_name: String,
@@ -78,7 +83,96 @@ pub enum Stmt {
     StructDef {
         name: String,
         fields: Vec<(String, Option<String>)>,
+        doc: Doc,
+        public: bool,
     },
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Doc {
+    pub text: Option<String>,
+    pub members: Vec<(String, String)>,
+    pub locals: Vec<(String, String)>,
+    pub returns: Option<String>,
+}
+
+impl Doc {
+    pub fn is_empty(&self) -> bool {
+        self.text.is_none() && self.members.is_empty() && self.locals.is_empty() && self.returns.is_none()
+    }
+
+    pub fn member(&self, name: &str) -> Option<&str> {
+        self.members.iter().find(|(n, _)| n == name).map(|(_, d)| d.as_str())
+    }
+
+    pub fn local(&self, name: &str) -> Option<&str> {
+        self.locals.iter().find(|(n, _)| n == name).map(|(_, d)| d.as_str())
+    }
+
+    pub fn returned<'a>(&'a self, body: &[Stmt]) -> Option<&'a str> {
+        self.returns.as_deref().or_else(|| tail_ident(body).and_then(|name| self.local(name)))
+    }
+
+    pub fn inheriting(&self, trait_doc: Option<&Doc>, method: &str) -> Doc {
+        let mut doc = self.clone();
+        if doc.text.is_none() {
+            doc.text = trait_doc.and_then(|t| t.member(method)).map(str::to_string);
+        }
+        doc
+    }
+}
+
+pub fn tail_ident(body: &[Stmt]) -> Option<&str> {
+    match body.last() {
+        Some(Stmt::ExprStmt(Expr::Ident(name))) => Some(name),
+        _ => None,
+    }
+}
+
+impl Stmt {
+    pub(crate) fn with_doc_text(mut self, text: Option<String>) -> Stmt {
+        match &mut self {
+            Stmt::FnDef { doc, .. } | Stmt::StructDef { doc, .. } | Stmt::TraitDef { doc, .. } => {
+                doc.text = text;
+            }
+            _ => {}
+        }
+        self
+    }
+
+    pub(crate) fn undocumented(&self) -> Stmt {
+        match self.clone() {
+            Stmt::ImplBlock { type_name, trait_name, methods } => Stmt::ImplBlock {
+                type_name,
+                trait_name,
+                methods: methods.iter().map(Stmt::undocumented).collect(),
+            },
+            Stmt::FnDef { name, params, return_type, body, public, .. } => Stmt::FnDef {
+                name,
+                params,
+                return_type,
+                body: body.iter().map(Stmt::undocumented).collect(),
+                doc: Doc::default(),
+                public,
+            },
+            Stmt::StructDef { name, fields, public, .. } => {
+                Stmt::StructDef { name, fields, doc: Doc::default(), public }
+            }
+            Stmt::TraitDef { name, methods, public, .. } => {
+                Stmt::TraitDef { name, methods, doc: Doc::default(), public }
+            }
+            other => other,
+        }
+    }
+
+    pub(crate) fn made_public(mut self) -> Stmt {
+        if let Stmt::FnDef { public, .. } | Stmt::StructDef { public, .. } | Stmt::TraitDef { public, .. } =
+            &mut self
+        {
+            *public = true;
+        }
+        self
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -92,6 +186,14 @@ pub enum CellRefTarget {
 pub struct LambdaDef {
     pub params: Vec<String>,
     pub body: Vec<Stmt>,
+    pub identity: u64,
+}
+
+impl LambdaDef {
+    pub fn new(params: Vec<String>, body: Vec<Stmt>) -> LambdaDef {
+        let identity = crate::interp::jit::closure_identity(&params, &body);
+        LambdaDef { params, body, identity }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -128,6 +230,7 @@ pub enum Expr {
     Qualified(String, String),
     Path {
         segments: Vec<String>,
+        type_args: Vec<String>,
         args: Option<Vec<Expr>>,
     },
 }

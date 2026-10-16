@@ -22,10 +22,17 @@ use super::helpers::*;
     }
 
     #[test]
-    fn while_loop_guard() {
-        let input = "let i = 0\nwhile (true) {\n    i = i + 1\n}\n/= i";
-        let result = eval(input);
-        assert!(result.contains("error"), "should error on infinite loop: {}", result);
+    fn a_configured_iteration_limit_stops_an_endless_loop() {
+        let mut i = crate::interp::Interpreter::new();
+        i.set_limits(crate::interp::limits::Limits { call_depth: None, iterations: Some(1000) });
+        let ran = i.exec("let i = 0\nwhile (true) {\n    i = i + 1\n}").map(|_| ()).map_err(|e| e.to_string());
+        assert_eq!(ran, Err("loop exceeded 1000 iterations".to_string()));
+    }
+
+    #[test]
+    fn without_limits_a_loop_runs_as_long_as_it_is_written_to() {
+        let input = "let i = 0\nwhile (i < 1500) {\n    i = i + 1\n}\n/= i";
+        assert_eq!(eval(input), "1500");
     }
 
     #[test]
@@ -200,9 +207,10 @@ fn fib(n) {
     }
 
     #[test]
-    fn runaway_recursion_hits_depth_guard() {
+    fn a_configured_depth_limit_stops_runaway_recursion() {
         let mut i = Interpreter::new();
+        i.set_limits(crate::interp::limits::Limits { call_depth: Some(1000), iterations: None });
         i.exec("fn loop_rec(n) { return loop_rec(n + 1) }").unwrap();
         let err = i.eval("loop_rec(0)").unwrap_err().to_string();
-        assert!(err.contains("call depth"));
+        assert_eq!(err, "maximum call depth exceeded");
     }

@@ -4,7 +4,7 @@ use iced_graphics::{Shell, Viewport};
 use iced_runtime::user_interface::{self, UserInterface};
 use iced_wgpu::core::renderer::Style;
 use iced_wgpu::core::{
-    clipboard, mouse, window, Color, Event, Font, Pixels, Point, Size, Theme,
+    clipboard, mouse, window, Color, Event, Pixels, Point, Size, Theme,
 };
 use iced_wgpu::Engine;
 use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
@@ -190,7 +190,8 @@ pub fn create(
     );
 
     let engine = Engine::new(&adapter, device.clone(), queue.clone(), format, None, Shell::headless());
-    let renderer = iced_wgpu::Renderer::new(engine, Font::DEFAULT, Pixels(13.0));
+    crate::fonts::install();
+    let renderer = iced_wgpu::Renderer::new(engine, crate::fonts::TEXT_FONT, Pixels(13.0));
     let viewport = Viewport::with_physical_size(Size::new(phys_w.max(1), phys_h.max(1)), scale);
     if profiling() {
         eprintln!("browser create: +engine+renderer {:?}", prof_t.elapsed());

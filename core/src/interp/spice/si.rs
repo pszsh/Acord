@@ -3,12 +3,6 @@ use std::sync::OnceLock;
 
 use crate::interp::value::Value;
 
-pub(crate) fn source_enables_si(src: &str) -> bool {
-    src.lines().any(|l| {
-        matches!(l.trim(), "use SI" | "use si" | "use metric" | "use Metric" | "use METRIC")
-    })
-}
-
 const PREFIXABLE: &[(&str, &str)] = &[
     ("m", "m"),
     ("g", "g"),

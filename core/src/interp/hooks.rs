@@ -4,6 +4,7 @@ use std::rc::Rc;
 use super::ast::{Expr, Op, Stmt};
 use super::parse::Parser;
 use super::token::Token;
+use super::tree::Tree;
 use super::value::{ExternHandle, Value};
 use super::Interpreter;
 
@@ -30,9 +31,11 @@ pub trait InterpreterHook {
     fn try_parse_stmt(&self, _p: &mut Parser) -> Option<Result<Stmt, String>> { None }
     fn try_call(&self, _i: &mut Interpreter, _name: &str, _args: &[Expr], _depth: u32)
         -> Option<Result<Value, String>> { None }
+    fn takes_call(&self, _name: &str) -> bool { true }
     fn after_exec(&self, _i: &Interpreter, _stmt: &Stmt, _result: &Value) {}
 
     fn display_extern(&self, _h: &ExternHandle, _fmt: DisplayFormat) -> Option<Value> { None }
+    fn build_tree(&self, _h: &ExternHandle) -> Option<Tree> { None }
     fn clone_extern(&self, _h: &ExternHandle) -> Option<Value> { None }
     fn extern_field_get(&self, _h: &ExternHandle, _field: &str) -> Option<Value> { None }
     fn extern_field_set(&self, _h: &ExternHandle, _field: &str, _v: Value)
@@ -55,6 +58,10 @@ pub trait InterpreterHook {
         -> Option<Result<Value, String>> { None }
 
     fn provides(&self) -> &[&str] { &[] }
+
+    fn doc(&self, _term: &str) -> Option<String> { None }
+
+    fn acts(&self) -> &[&str] { &[] }
 
     /// line-classification override: None defers, true = Cordial, false = Markdown.
     fn classify_line(&self, _trimmed: &str) -> Option<bool> { None }

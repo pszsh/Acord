@@ -144,7 +144,7 @@ build_macos() {
         -target "$swift_target" \
         -sdk "$sdk" \
         -import-objc-header "$ROOT/viewport/include/acord.h" \
-        -L "$rust_lib" -lacord_viewport \
+        -L "$rust_lib" -lacord_viewport -lcurl -liconv -framework Security \
         -framework Cocoa -framework SwiftUI \
         -framework Metal -framework MetalKit \
         -framework QuartzCore -framework CoreGraphics -framework CoreFoundation \

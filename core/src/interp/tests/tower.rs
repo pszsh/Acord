@@ -2,7 +2,7 @@ use crate::interp::*;
 
     fn tower_interp() -> Interpreter {
         let mut interp = Interpreter::new();
-        interp.set_dashu_enabled(true);
+        interp.switch(crate::interp::enables::BIGNUM, true);
         interp
     }
 
@@ -30,6 +30,13 @@ use crate::interp::*;
             i.eval("big(2) ^ 64").unwrap().display(),
             "18446744073709551616"
         );
+    }
+
+    #[test]
+    fn a_power_past_two_billion_is_still_exact() {
+        let mut i = tower_interp();
+        assert_eq!(i.eval("big(-1) ^ 3000000001").unwrap().display(), "-1");
+        assert_eq!(i.eval("big(-1) ^ 3000000000").unwrap().display(), "1");
     }
 
     #[test]
@@ -106,26 +113,26 @@ use crate::interp::*;
     #[test]
     fn complex_is_a_lazy_pair() {
         let mut i = tower_interp();
-        assert_eq!(i.eval("(1;2) * (3;4)").unwrap().display(), "-5+10i");
-        assert_eq!(i.eval("(2;3) ^ 2").unwrap().display(), "-5+12i");
-        assert_eq!(i.eval("big(2);big(3)").unwrap().display(), "2+3i");
-        assert_eq!(i.eval("(1;2) / (1;0)").unwrap().display(), "1+2i");
+        assert_eq!(i.eval("(1;;2) * (3;;4)").unwrap().display(), "-5+10i");
+        assert_eq!(i.eval("(2;;3) ^ 2").unwrap().display(), "-5+12i");
+        assert_eq!(i.eval("big(2);;big(3)").unwrap().display(), "2+3i");
+        assert_eq!(i.eval("(1;;2) / (1;;0)").unwrap().display(), "1+2i");
     }
 
     #[test]
     fn complex_arrays_are_two_arrays() {
         let mut i = tower_interp();
-        assert_eq!(i.eval("[9,7,6];[5,4,3]").unwrap().display(), "[9+5i, 7+4i, 6+3i]");
+        assert_eq!(i.eval("[9,7,6];;[5,4,3]").unwrap().display(), "[9+5i, 7+4i, 6+3i]");
         assert_eq!(
-            i.eval("([1,2];[3,4]) + ([5,6];[7,8])").unwrap().display(),
+            i.eval("([1,2];;[3,4]) + ([5,6];;[7,8])").unwrap().display(),
             "[6+10i, 8+12i]"
         );
-        assert_eq!(i.eval("sqrt([9,16];[0,0])").unwrap().display(), "[3, 4]");
-        assert_eq!(i.eval("([9,7,6];[5,4,3]).re").unwrap().display(), "[9, 7, 6]");
-        assert_eq!(i.eval("([9,7,6];[5,4,3]).im").unwrap().display(), "[5, 4, 3]");
-        assert_eq!(i.eval("([9,7,6];[5,4,3])[0]").unwrap().display(), "9+5i");
-        assert_eq!(i.eval("(3;4).re").unwrap().display(), "3");
-        assert_eq!(i.eval("(3;4).im").unwrap().display(), "4");
+        assert_eq!(i.eval("sqrt([9,16];;[0,0])").unwrap().display(), "[3, 4]");
+        assert_eq!(i.eval("([9,7,6];;[5,4,3]).re").unwrap().display(), "[9, 7, 6]");
+        assert_eq!(i.eval("([9,7,6];;[5,4,3]).im").unwrap().display(), "[5, 4, 3]");
+        assert_eq!(i.eval("([9,7,6];;[5,4,3])[0]").unwrap().display(), "9+5i");
+        assert_eq!(i.eval("(3;;4).re").unwrap().display(), "3");
+        assert_eq!(i.eval("(3;;4).im").unwrap().display(), "4");
     }
 
     #[test]
@@ -140,9 +147,9 @@ use crate::interp::*;
     #[test]
     fn complex_pair_builds_complex() {
         let mut i = tower_interp();
-        assert_eq!(i.eval("3;4 == complex(3, 4)").unwrap().display(), "true");
-        assert_eq!(i.eval("(0;4) * (0;4) == -16").unwrap().display(), "true");
-        assert_eq!(i.exec("let z = 3;4\nz").unwrap().unwrap().display(), "3+4i");
+        assert_eq!(i.eval("3;;4 == complex(3, 4)").unwrap().display(), "true");
+        assert_eq!(i.eval("(0;;4) * (0;;4) == -16").unwrap().display(), "true");
+        assert_eq!(i.exec("let z = 3;;4\nz").unwrap().unwrap().display(), "3+4i");
     }
 
     #[test]
@@ -218,7 +225,6 @@ use crate::interp::*;
         assert!(i.eval("big(2)").is_err());
         assert!(i.eval("complex(0, 1)").is_err());
         assert!(i.eval("rational(1, 2)").is_err());
-        assert!(i.eval("3;4").is_err());
     }
 
     fn exact_100_factorial() -> String {
@@ -306,7 +312,7 @@ use crate::interp::*;
         let mut exact = Interpreter::new();
         assert_eq!(
             plain.exec(body).unwrap().unwrap().display(),
-            exact.exec(&format!("use dashu\n{body}")).unwrap().unwrap().display()
+            exact.exec(&format!("enable bignum\n{body}")).unwrap().unwrap().display()
         );
     }
 
@@ -389,23 +395,95 @@ use crate::interp::*;
     }
 
     #[test]
-    fn without_the_directive_nothing_moved() {
+    fn without_the_directive_decimals_stay_floats_and_whole_numbers_stay_exact() {
         let mut i = Interpreter::new();
         assert_eq!(i.eval("0.1 + 0.2 == 0.3").unwrap().display(), "false");
         assert_eq!(i.eval("10 / 4").unwrap().display(), "2.5");
-        assert_eq!(i.eval("3 ^ 40").unwrap().display(), "12157665459056928768");
         assert_eq!(i.eval("0.1 is float").unwrap().display(), "true");
-        assert!(i.eval("9007199254740993").is_err());
+        assert_eq!(i.eval("2 ^ 53 + 1").unwrap().display(), "9007199254740993");
+        assert_eq!(i.eval("0 - 2 ^ 53 - 1").unwrap().display(), "-9007199254740993");
+        assert_eq!(i.eval("4294967297 * 4294967297").unwrap().display(), "18446744082299486209");
+        assert_eq!(i.eval("3 ^ 40").unwrap().display(), "12157665459056928801");
+        assert_eq!(i.eval("9007199254740993").unwrap().display(), "9007199254740993");
+    }
+
+    #[test]
+    fn a_big_whole_number_that_does_not_divide_evenly_is_a_fraction_and_reads_back_as_one() {
+        let mut i = Interpreter::new();
+        let v = i.eval("(2 ^ 60 + 1) / 2").unwrap();
+        let source = crate::interp::value_source(&v);
+        assert_eq!(source.as_deref(), Some("1152921504606846977/2"));
+        assert_eq!(i.eval("1152921504606846977/2").unwrap().display(), "1152921504606846977/2");
+    }
+
+    #[test]
+    fn a_small_whole_number_that_does_not_divide_evenly_is_a_decimal() {
+        let mut i = Interpreter::new();
+        let v = i.eval("(2 ^ 50 + 1) / 2").unwrap();
+        assert_eq!(crate::interp::value_source(&v).as_deref(), Some("562949953421312.5"));
+    }
+
+    #[test]
+    fn a_fraction_has_its_numerator_and_denominator_as_n_and_m() {
+        let mut i = Interpreter::new();
+        i.exec("enable bignum\nlet frac = 62582073/8\nlet whole = 12").unwrap();
+        let shown = |i: &mut Interpreter, src: &str| i.eval(src).map(|v| v.display()).map_err(|e| e.message);
+        assert_eq!(shown(&mut i, "frac.n"), Ok("62582073".to_string()));
+        assert_eq!(shown(&mut i, "frac.m"), Ok("8".to_string()));
+        assert_eq!(shown(&mut i, "(frac + 1) % frac.m"), Ok("1/8".to_string()));
+        assert_eq!(shown(&mut i, "whole.n"), Ok("12".to_string()));
+        assert_eq!(shown(&mut i, "whole.m"), Ok("1".to_string()));
+    }
+
+    #[test]
+    fn a_float_and_a_field_a_fraction_does_not_have_are_refused() {
+        let mut i = Interpreter::new();
+        i.exec("let x = 0.5\nlet frac = (2 ^ 60 + 1) / 2").unwrap();
+        let shown = |i: &mut Interpreter, src: &str| i.eval(src).map(|v| v.display()).map_err(|e| e.message);
+        assert_eq!(shown(&mut i, "x.n"), Err("cannot read field 'n' on number".to_string()));
+        assert_eq!(shown(&mut i, "frac.q"), Err("a fraction has no field 'q'".to_string()));
+        assert_eq!(shown(&mut i, "frac.m"), Ok("2".to_string()));
+    }
+
+    #[test]
+    fn a_sum_of_whole_numbers_is_exact_even_where_a_running_total_passes_two_to_the_fifty_third() {
+        let mut i = Interpreter::new();
+        assert_eq!(i.eval("sum([2 ^ 53, 1])").unwrap().display(), "9007199254740993");
+        assert_eq!(i.eval("sum([2 ^ 53, 1, 0 - 2 ^ 53])").unwrap().display(), "1");
+        assert_eq!(i.eval("avg([2 ^ 53, 1, 0 - 2 ^ 53])").unwrap().display(), "0.3333333333");
+    }
+
+    #[test]
+    fn under_enable_f64_a_sum_of_whole_numbers_rounds() {
+        let mut i = Interpreter::new();
+        i.exec("enable f64").unwrap();
+        assert_eq!(i.eval("sum([2 ^ 53, 1])").unwrap().display(), "9007199254740992");
+        assert_eq!(i.eval("sum([2 ^ 53, 1, 0 - 2 ^ 53])").unwrap().display(), "0");
+        assert_eq!(i.eval("avg([2 ^ 53, 1, 0 - 2 ^ 53])").unwrap().display(), "0");
+    }
+
+    #[test]
+    fn under_enable_f64_whole_numbers_past_two_to_the_fifty_third_round() {
+        let mut i = Interpreter::new();
+        i.exec("enable f64").unwrap();
+        assert_eq!(i.eval("2 ^ 53 + 1").unwrap().display(), "9007199254740992");
+        assert_eq!(i.eval("0 - 2 ^ 53 - 1").unwrap().display(), "-9007199254740992");
+        assert_eq!(i.eval("4294967297 * 4294967297").unwrap().display(), "18446744082299486208");
+        assert_eq!(i.eval("3 ^ 40").unwrap().display(), "12157665459056928768");
+        assert_eq!(
+            i.eval("9007199254740993").map(|v| v.display()).map_err(|e| e.message),
+            Err("integer literal exceeds f64 precision — add `enable bignum` for exact bignums".to_string())
+        );
     }
 
     #[test]
     fn use_dashu_directive_enables_tower() {
         let mut i = Interpreter::new();
-        i.exec("use dashu").unwrap();
+        i.exec("enable bignum").unwrap();
         assert_eq!(i.exec("big(2) ^ 10").unwrap().unwrap().display(), "1024");
 
         let mut j = Interpreter::new();
-        j.exec("use complex").unwrap();
+        j.exec("enable complex").unwrap();
         assert_eq!(
             j.exec("complex(0, 1) * complex(0, 1) == -1").unwrap().unwrap().display(),
             "true"

@@ -2,8 +2,8 @@ use iced_wgpu::core::text::{Span as TextSpan, Wrapping};
 use iced_wgpu::core::{Background, Border, Color, Element, Length, Padding, Pixels, Point, Size, Theme};
 use iced_widget::text::Rich;
 use iced_widget::{
-    button, column, container, mouse_area, opaque, responsive, row, scrollable, span, stack, text,
-    text_input, Space,
+    button, column, container, keyed_column, mouse_area, opaque, responsive, row, scrollable, span, stack,
+    text, text_input, Space,
 };
 
 use crate::palette;
@@ -25,7 +25,13 @@ pub fn view(state: &BrowserState) -> Element<'_, BrowserMessage, Theme, iced_wgp
     let body_inner: Element<_, _, _> = if state.items.is_empty() {
         empty_state()
     } else {
-        responsive(|size| scrollable(grid(state, size)).height(Length::Fill).into()).into()
+        responsive(|size| {
+            scrollable(grid(state, size))
+                .on_scroll(|viewport| BrowserMessage::Scrolled(viewport.absolute_offset().y))
+                .height(Length::Fill)
+                .into()
+        })
+        .into()
     };
 
     // body-level mouse_area catches inter-card right-clicks and drag motion/release.
@@ -158,17 +164,48 @@ fn columns_for_width(avail_w: f32, scale: f32) -> usize {
     best
 }
 
-/// lays out items as a fill-the-width grid of fixed-aspect cards.
+#[derive(Debug, PartialEq)]
+pub(crate) struct RowWindow {
+    pub first: usize,
+    pub last: usize,
+    pub above: f32,
+    pub below: f32,
+}
+
+pub(crate) fn row_window(rows: usize, card_h: f32, gap: f32, view_h: f32, scroll_y: f32) -> RowWindow {
+    let pitch = card_h + gap;
+    let content_h = 2.0 * OUTER_PAD + rows as f32 * pitch - gap;
+    let top = scroll_y.min((content_h - view_h).max(0.0)).max(0.0);
+    let row_at = |y: f32| ((((y - OUTER_PAD) / pitch).floor().max(0.0)) as usize).min(rows - 1);
+    let first = row_at(top).saturating_sub(1);
+    let last = (row_at(top + view_h) + 1).min(rows - 1);
+    let space = |n: usize| if n == 0 { 0.0 } else { n as f32 * pitch - gap };
+    RowWindow { first, last, above: space(first), below: space(rows - 1 - last) }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum GridKey {
+    Above,
+    Row(usize),
+    Below,
+}
+
 fn grid(state: &BrowserState, size: Size) -> Element<'_, BrowserMessage, Theme, iced_wgpu::Renderer> {
     let scale = state.scale;
     let cols = columns_for_width(size.width, scale);
+    let gap = GAP * scale;
 
     let inner = (size.width - 2.0 * OUTER_PAD).max(0.0);
-    let card_w = ((inner - (cols as f32 - 1.0) * GAP * scale) / cols as f32).max(MIN_CARD_W * scale);
+    let card_w = ((inner - (cols as f32 - 1.0) * gap) / cols as f32).max(MIN_CARD_W * scale);
     let card_h = card_w * CARD_ASPECT;
 
-    let mut rows: Vec<Element<_, _, _>> = Vec::new();
-    for chunk in state.items.chunks(cols) {
+    let window = row_window(state.items.len().div_ceil(cols), card_h, gap, size.height, state.scroll_y);
+
+    let mut rows: Vec<(GridKey, Element<_, _, _>)> = Vec::new();
+    if window.above > 0.0 {
+        rows.push((GridKey::Above, Space::new().width(Length::Fill).height(Length::Fixed(window.above)).into()));
+    }
+    for (index, chunk) in state.items.chunks(cols).enumerate().take(window.last + 1).skip(window.first) {
         let mut row_items: Vec<Element<_, _, _>> = Vec::new();
         for item in chunk {
             row_items.push(card(item, state, scale, card_w, card_h));
@@ -181,16 +218,15 @@ fn grid(state: &BrowserState, size: Size) -> Element<'_, BrowserMessage, Theme, 
                     .into()
             );
         }
-        rows.push(
-            row(row_items)
-                .spacing(GAP * scale)
-                .into()
-        );
+        rows.push((GridKey::Row(index), row(row_items).spacing(gap).into()));
+    }
+    if window.below > 0.0 {
+        rows.push((GridKey::Below, Space::new().width(Length::Fill).height(Length::Fixed(window.below)).into()));
     }
 
     container(
-        column(rows)
-            .spacing(GAP * scale)
+        keyed_column(rows)
+            .spacing(gap)
             .width(Length::Fill)
     )
     .padding(OUTER_PAD)
@@ -533,4 +569,38 @@ fn menu_separator() -> Element<'static, BrowserMessage, Theme, iced_wgpu::Render
         })
         .width(Length::Fill)
         .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn is<T: PartialEq + std::fmt::Debug>(got: T, wanted: T, what: &str) -> Result<(), String> {
+        if got == wanted { Ok(()) } else { Err(format!("{what}: got {got:?}, wanted {wanted:?}")) }
+    }
+
+    const CARD_H: f32 = 200.0;
+    const VIEW_H: f32 = 650.0;
+
+    #[test]
+    fn the_grid_builds_only_the_rows_on_screen_and_one_either_side() {
+        let wanted = RowWindow { first: 3, last: 8, above: 632.0, below: 17480.0 };
+        is(row_window(90, CARD_H, GAP, VIEW_H, 1000.0), wanted, "the rows built 1000 px down a 90-row grid")
+            .expect("rows 4 to 7 are on screen, so 3 to 8 are built and spacers take the height of the rest");
+
+        let wanted = RowWindow { first: 3, last: 8, above: 632.0, below: 17480.0 };
+        is(row_window(90, CARD_H, GAP, VIEW_H, 1000.0 + CARD_H + GAP), wanted, "the rows built one row further down")
+            .expect_err("one row further down, the built rows move down a row with it");
+    }
+
+    #[test]
+    fn an_offset_left_from_a_longer_folder_still_shows_the_rows() {
+        let wanted = RowWindow { first: 5, last: 9, above: 1064.0, below: 0.0 };
+        is(row_window(10, CARD_H, GAP, VIEW_H, 5000.0), wanted, "the rows built for a ten-row folder at 5000 px")
+            .expect("the offset is clamped to the end of the content, so the last rows on screen there are built");
+
+        let wanted = RowWindow { first: 5, last: 9, above: 1064.0, below: 0.0 };
+        is(row_window(90, CARD_H, GAP, VIEW_H, 5000.0), wanted, "the rows built for a 90-row folder at 5000 px")
+            .expect_err("5000 px is inside a 90-row folder, so the built rows sit there and not at its end");
+    }
 }

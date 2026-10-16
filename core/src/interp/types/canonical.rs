@@ -19,7 +19,7 @@ pub(crate) fn canonical_type(t: &str) -> &str {
     }
 }
 
-pub(crate) fn is_known_type(t: &str) -> bool {
+pub fn is_known_type(t: &str) -> bool {
     matches!(canonical_type(t),
         "int" | "float" | "bool" | "str" | "number"
         | "bigint" | "rational" | "real" | "complex"

@@ -10,7 +10,7 @@ use super::canonical::{canonical_type, is_known_type};
 use super::cast::coerce_to;
 
 impl Interpreter {
-    pub(crate) fn apply_annotation(&self, val: &Value, ann: Option<&str>) -> Result<Value, String> {
+    pub fn apply_annotation(&self, val: &Value, ann: Option<&str>) -> Result<Value, String> {
         match ann {
             None => Ok(val.clone()),
             Some(a) if canonical_type(a) == "reciprocal" => coerce_to(&reciprocal(val)?, "rational"),
@@ -23,7 +23,7 @@ impl Interpreter {
         }
     }
 
-    pub(crate) fn apply_return_annotation(
+    pub fn apply_return_annotation(
         &self,
         ret_ty: &Option<String>,
         val: Value,

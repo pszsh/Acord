@@ -200,9 +200,9 @@ fn use_wildcard_at_depth_imports_all() {
 #[test]
 fn unregistered_module_no_ops() {
     let mut i = Interpreter::new();
-    let result = i.exec("use spice");
+    let result = i.exec("enable spice");
     assert!(result.is_ok());
-    assert!(i.spice_enabled());
+    assert!(i.enabled("spice"));
 }
 
 #[test]

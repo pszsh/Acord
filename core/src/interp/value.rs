@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use serde_json::json;
@@ -76,10 +76,76 @@ pub enum Num {
     Complex(Box<Value>, Box<Value>),
 }
 
+pub type Shared<V> = imbl::GenericHashMap<String, V, std::hash::RandomState, imbl::shared_ptr::RcK>;
+
+#[derive(Clone, Debug, Default)]
+pub struct Vars(Shared<Rc<Value>>);
+
+type Entry<'a> = (&'a String, &'a Rc<Value>);
+
+fn entry<'a>((name, value): Entry<'a>) -> (&'a String, &'a Value) {
+    (name, value)
+}
+
+fn unshared(value: Rc<Value>) -> Value {
+    Rc::try_unwrap(value).unwrap_or_else(|shared| (*shared).clone())
+}
+
+impl Vars {
+    pub fn new() -> Self {
+        Vars(Shared::new())
+    }
+
+    pub fn get(&self, name: &str) -> Option<&Value> {
+        self.0.get(name).map(|value| &**value)
+    }
+
+    pub fn get_mut(&mut self, name: &str) -> Option<&mut Value> {
+        self.0.get_mut(name).map(Rc::make_mut)
+    }
+
+    pub fn contains_key(&self, name: &str) -> bool {
+        self.0.contains_key(name)
+    }
+
+    pub fn insert(&mut self, name: String, value: Value) -> Option<Value> {
+        self.0.insert(name, Rc::new(value)).map(unshared)
+    }
+
+    pub fn remove(&mut self, name: &str) -> Option<Value> {
+        self.0.remove(name).map(unshared)
+    }
+
+    pub fn keys(&self) -> impl Iterator<Item = &String> {
+        self.0.keys()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&String, &Value)> {
+        self.0.iter().map(entry)
+    }
+}
+
+impl Extend<(String, Value)> for Vars {
+    fn extend<I: IntoIterator<Item = (String, Value)>>(&mut self, items: I) {
+        for (name, value) in items {
+            self.insert(name, value);
+        }
+    }
+}
+
+impl<'a> IntoIterator for &'a Vars {
+    type Item = (&'a String, &'a Value);
+    type IntoIter = std::iter::Map<imbl::hashmap::Iter<'a, String, Rc<Value>, imbl::shared_ptr::RcK>, fn(Entry<'a>) -> (&'a String, &'a Value)>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter().map(entry)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum FnRef {
     Named(String),
-    Lambda { def: Rc<LambdaDef>, captured: HashMap<String, Value> },
+    Lambda { def: Rc<LambdaDef>, captured: Vars },
 }
 
 impl FnRef {
@@ -161,7 +227,7 @@ impl Value {
         matches!(self, Value::Error(_))
     }
 
-    pub(crate) fn truthy(&self) -> bool {
+    pub fn truthy(&self) -> bool {
         match self {
             Value::Bool(b) => *b,
             Value::Number(n) => *n != 0.0,
@@ -379,13 +445,41 @@ fn parse_ratio(s: &str) -> Option<RBig> {
 }
 
 #[cfg(test)]
+mod vars_tests {
+    use super::*;
+
+    fn numbers(n: usize) -> Value {
+        Value::Array((0..n).map(|i| Value::Number(i as f64)).collect())
+    }
+
+    #[test]
+    fn a_copy_of_the_variables_shares_them_until_one_is_written() {
+        let mut original = Vars::new();
+        original.insert("xs".to_string(), numbers(3));
+        original.insert("k".to_string(), Value::Number(1.0));
+        let mut copy = original.clone();
+        copy.insert("k".to_string(), Value::Number(2.0));
+        let shared = std::ptr::eq(original.get("xs").unwrap(), copy.get("xs").unwrap());
+        if let Some(Value::Array(items)) = copy.get_mut("xs") {
+            items.push(Value::Number(9.0));
+        }
+        let parted = std::ptr::eq(original.get("xs").unwrap(), copy.get("xs").unwrap());
+        let shown = |vars: &Vars| (vars.get("xs").unwrap().display(), vars.get("k").unwrap().display());
+        assert_eq!(
+            (shared, parted, shown(&original), shown(&copy)),
+            (true, false, ("[0, 1, 2]".to_string(), "1".to_string()), ("[0, 1, 2, 9]".to_string(), "2".to_string())),
+        );
+    }
+}
+
+#[cfg(test)]
 mod tower_surface_tests {
     use super::*;
     use crate::interp::Interpreter;
 
     fn eval_big(src: &str) -> Value {
         let mut i = Interpreter::new();
-        i.set_dashu_enabled(true);
+        i.switch(crate::interp::enables::BIGNUM, true);
         i.eval(src).unwrap()
     }
 
@@ -394,7 +488,7 @@ mod tower_surface_tests {
         assert_eq!(Value::Number(3.5).as_f64(), Some(3.5));
         assert_eq!(eval_big("big(5)").as_f64(), Some(5.0));
         assert_eq!(eval_big("rational(1,2)").as_f64(), Some(0.5));
-        assert_eq!(eval_big("3;4").as_f64(), None);
+        assert_eq!(eval_big("3;;4").as_f64(), None);
         assert_eq!(Value::Str("x".into()).as_f64(), None);
     }
 
@@ -404,8 +498,8 @@ mod tower_surface_tests {
             "big(2)^100",
             "rational(1,3)+rational(1,6)",
             "real(0.1)+real(0.2)",
-            "3;4",
-            "[9,7,6];[5,4,3]",
+            "3;;4",
+            "[9,7,6];;[5,4,3]",
         ] {
             let v = eval_big(src);
             let s = v.tower_encode().expect("encode");

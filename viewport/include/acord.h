@@ -47,6 +47,8 @@
 
 #define USER_IDENT_HOP 3
 
+#define CODE_ADVANCE 0.632
+
 /**
  * wgpu surface, iced renderer, and state for one browser window.
  */
@@ -55,6 +57,8 @@ typedef struct BrowserHandle BrowserHandle;
 typedef struct TextPos TextPos;
 
 typedef struct ViewportHandle ViewportHandle;
+
+
 
 
 
@@ -86,6 +90,15 @@ void viewport_scroll_event(struct ViewportHandle *handle,
 
 void viewport_set_text(struct ViewportHandle *handle, const char *text);
 
+void viewport_open_conflict(struct ViewportHandle *handle,
+                            const char *base,
+                            const char *acord,
+                            const char *disk);
+
+void viewport_settle_conflict(struct ViewportHandle *handle, const char *refused);
+
+bool viewport_has_conflict(struct ViewportHandle *handle);
+
 void viewport_set_lang(struct ViewportHandle *handle, const char *ext);
 
 char *viewport_get_text(struct ViewportHandle *handle);
@@ -107,6 +120,8 @@ void viewport_apply_sidecar_bytes(struct ViewportHandle *handle,
 /**
  * frees byte buffers returned by viewport_take_sidecar_bytes.
  */
+uint8_t *viewport_bundled_font(uintptr_t index, uintptr_t *len_out);
+
 void viewport_free_bytes(uint8_t *ptr, uintptr_t len);
 
 /**
@@ -130,14 +145,15 @@ void viewport_set_settings_view(struct ViewportHandle *handle,
                                 const char *theme_mode,
                                 const char *line_indicator,
                                 bool gutter_rainbow,
-                                const char *auto_save_dir);
+                                const char *auto_save_dir,
+                                const char *unsaved_on_quit);
+
+void viewport_set_review(struct ViewportHandle *handle,
+                         uintptr_t position,
+                         uintptr_t count,
+                         bool saved);
 
 char *viewport_take_shell_action(struct ViewportHandle *handle);
-
-/**
- * exports the note as a Rust crate at out_dir/name/; returns the path or null.
- */
-char *viewport_export_crate(struct ViewportHandle *handle, const char *out_dir, const char *name);
 
 struct BrowserHandle *browser_create(void *nsview,
                                      float width,

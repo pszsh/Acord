@@ -30,7 +30,7 @@ work(100)
 
 fn compile_ms(program: &str) -> f64 {
     let t = Instant::now();
-    let _ = Decomposer::build(parse_program(program).expect("parse")).expect("build");
+    let _ = Decomposer::build(parse_program(program).expect("parse"), acord_core::interp::limits::Limits::default()).expect("build");
     t.elapsed().as_secs_f64() * 1000.0
 }
 

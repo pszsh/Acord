@@ -1,0 +1,19 @@
+[package]
+name = "clif-optimize"
+version = "0.1.0"
+edition = "2024"
+description = "Inlining, stack slot promotion and dead function removal over a unit of CLIF functions"
+repository = "https://git.else-if.org/jess/Acord"
+license-file = "../LICENCE"
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+cranelift-codegen = "0.135.0"
+
+[dev-dependencies]
+cranelift-codegen = { version = "0.135.0", features = ["arm64", "x86"] }
+cranelift-interpreter = "0.135.0"
+cranelift-native = "0.135.0"
+cranelift-reader = "0.135.0"

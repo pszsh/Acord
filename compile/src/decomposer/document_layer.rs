@@ -1,10 +1,10 @@
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use acord_core::interp::{definition_fingerprints, Interpreter};
+use acord_core::interp::limits::Limits;
+use acord_core::interp::Interpreter;
 
 use super::engine::{Decomposer, LoadedShim};
 use super::foreign_hook::{CrateLayer, FOREIGN_HOOK_NAME};
@@ -24,12 +24,12 @@ pub struct DocumentLayer {
 
 struct Compiled {
     jit: Rc<Decomposer>,
-    fingerprints: HashMap<String, u64>,
 }
 
 struct Prepared {
     key: u64,
     hooks: Vec<String>,
+    limits: Limits,
     crate_layer: Option<CrateLayer>,
     compiled: Result<Compiled, String>,
 }
@@ -74,42 +74,43 @@ impl DocumentLayer {
 
     pub fn apply(&self, interp: &mut Interpreter) -> Result<(), String> {
         let hooks = host_hooks(interp);
+        let limits = interp.limits();
         PREPARED.with(|slot| {
             let mut slot = slot.borrow_mut();
-            let stale = slot.as_ref().is_none_or(|p| p.key != self.key || p.hooks != hooks);
+            let stale =
+                slot.as_ref().is_none_or(|p| p.key != self.key || p.hooks != hooks || p.limits != limits);
             if stale {
-                *slot = Some(self.prepare(interp, hooks)?);
+                *slot = Some(self.prepare(interp, hooks, limits)?);
             }
             let prepared = slot.as_ref().expect("prepared above");
             if let Some(layer) = &prepared.crate_layer {
                 layer.apply(interp);
             }
             let compiled = prepared.compiled.as_ref().map_err(|e| e.clone())?;
-            compiled.jit.set_current(compiled.fingerprints.clone());
             interp.set_compiled_dispatch(compiled.jit.clone());
             Ok(())
         })
     }
 
-    fn prepare(&self, interp: &Interpreter, hooks: Vec<String>) -> Result<Prepared, String> {
+    fn prepare(&self, interp: &Interpreter, hooks: Vec<String>, limits: Limits) -> Result<Prepared, String> {
         let stmts = interp
             .parse_program_for_compile(&self.source)
             .map_err(|e| e.to_string())?;
-        let fingerprints = definition_fingerprints(&stmts);
         let (crate_layer, jit) = match &self.shim {
             Some(shim) => {
                 let loaded = LoadedShim::load(&shim.path, &shim.mangled)?;
                 let layer = loaded.layer();
-                let jit = Decomposer::build_with_shim(stmts, &loaded);
+                let jit = Decomposer::build_with_shim(stmts, &loaded, limits);
                 (Some(layer), jit)
             }
-            None => (None, Decomposer::build(stmts)),
+            None => (None, Decomposer::build(stmts, limits)),
         };
         Ok(Prepared {
             key: self.key,
             hooks,
+            limits,
             crate_layer,
-            compiled: jit.map(|jit| Compiled { jit: Rc::new(jit), fingerprints }),
+            compiled: jit.map(|jit| Compiled { jit: Rc::new(jit) }),
         })
     }
 }
@@ -117,10 +118,8 @@ impl DocumentLayer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use acord_core::interp::{
-        parse_program, CompiledDispatch, InterpreterHook, Token, TokenKind, Value,
-    };
-    use std::cell::Cell;
+    use crate::decomposer::engine::counting::count_dispatch;
+    use acord_core::interp::{parse_program, CompiledDispatch, InterpreterHook, Token, TokenKind, Value};
 
     struct DeclHook;
 
@@ -172,31 +171,102 @@ mod tests {
         })
     }
 
-    struct Counted {
-        inner: Rc<Decomposer>,
-        served: Rc<Cell<u32>>,
-    }
-
-    impl CompiledDispatch for Counted {
-        fn call(&self, name: &str, args: &[Value]) -> Option<Value> {
-            let answer = self.inner.call(name, args);
-            if answer.is_some() {
-                self.served.set(self.served.get() + 1);
-            }
-            answer
-        }
-    }
-
-    fn count_dispatch(interp: &mut Interpreter, jit: Rc<Decomposer>) -> Rc<Cell<u32>> {
-        let served = Rc::new(Cell::new(0));
-        interp.set_compiled_dispatch(Rc::new(Counted { inner: jit, served: served.clone() }));
-        served
-    }
-
     #[test]
     fn the_layer_is_send_and_clone() {
         fn require<T: Send + Clone>() {}
         require::<DocumentLayer>();
+    }
+
+    mod a_page_shows_what_the_jit_compiled {
+        use super::*;
+
+        fn shown(src: &str) -> Result<String, String> {
+            let mut interp = Interpreter::new();
+            let code = acord_core::doc::cordial_source_with(src, |line| interp.hook_classify_line(line));
+            DocumentLayer::new(&code, None).apply(&mut interp)?;
+            let doc = acord_core::eval::evaluate_document_with_interp(&mut interp, src);
+            if let Some(err) = doc.errors.last() {
+                return Err(err.error.clone());
+            }
+            doc.results.last().map(|r| r.result.clone()).ok_or_else(|| "nothing was shown".to_string())
+        }
+
+        fn my_fun(returns: &str) -> String {
+            concat!(
+                "pub fn myFun(rounds \\\\ how many iterations to run the loop for \\\\, ",
+                "base \\\\ what number to use as the base multiplier \\\\)RETURNS {\n",
+                "    let value = base \\\\ final value \\\\\n",
+                "    for i in 0..rounds {\n",
+                "        value = value / rounds * base\n",
+                "    }\n",
+                "    value\n",
+                "}\n",
+                "/= myFun",
+            )
+            .replace("RETURNS", returns)
+        }
+
+        #[test]
+        fn a_page_reads_like_a_manual() {
+            assert_eq!(
+                shown(&my_fun("")),
+                Ok(concat!(
+                    "pub fn myFun(rounds, base) -> value\n\nArguments\n",
+                    "  rounds  a64  how many iterations to run the loop for\n",
+                    "  base    a64  what number to use as the base multiplier\n",
+                    "\nReturns\n",
+                    "  value  a64  final value",
+                )
+                .to_string()),
+            );
+        }
+
+        #[test]
+        fn a_function_the_jit_never_compiles_says_any() {
+            assert_eq!(
+                shown(&my_fun(" -> float")),
+                Ok(concat!(
+                    "pub fn myFun(rounds, base) -> float\n\nArguments\n",
+                    "  rounds  any  how many iterations to run the loop for\n",
+                    "  base    any  what number to use as the base multiplier\n",
+                    "\nReturns\n",
+                    "  value  float  final value",
+                )
+                .to_string()),
+            );
+        }
+
+        #[test]
+        fn a_call_with_a_string_adds_the_string_variant() {
+            assert_eq!(
+                shown("fn id(x) {\n    x\n}\n/= id(\"a\")\n/= id"),
+                Ok("fn id(x) -> value\n\nArguments\n  x  a64 or str\n\nReturns\n  x  a64 or str".to_string()),
+            );
+        }
+
+        #[test]
+        fn without_that_call_only_the_number_variant_is_compiled() {
+            assert_eq!(
+                shown("fn id(x) {\n    x\n}\n/= id"),
+                Ok("fn id(x) -> value\n\nArguments\n  x  a64\n\nReturns\n  x  a64".to_string()),
+            );
+        }
+
+        #[test]
+        fn a_documented_local_takes_its_compiled_type() {
+            assert_eq!(
+                shown("fn split(n) {\n    let half = n / 2 \\\\ half of n \\\\\n    half + 1\n}\n/= split"),
+                Ok("fn split(n) -> value\n\nArguments\n  n  a64\n\nReturns\n  a64\n\nLocals\n  half  a64  half of n".to_string()),
+            );
+        }
+
+        #[test]
+        fn a_local_in_a_function_the_jit_never_compiles_says_any() {
+            assert_eq!(
+                shown("fn split(n) -> float {\n    let half = n / 2 \\\\ half of n \\\\\n    half + 1\n}\n/= split"),
+                Ok("fn split(n) -> float\n\nArguments\n  n  any\n\nReturns\n  float\n\nLocals\n  half  any  half of n".to_string()),
+            );
+        }
     }
 
     #[test]
@@ -261,9 +331,9 @@ mod tests {
         layer.apply(&mut interp).expect("layer applies");
 
         let jit = prepared_jit();
-        let native = jit.call("sq", &[Value::Number(9.0)]);
+        let native = jit.call(&mut Interpreter::new(), 0, "sq", &[Value::Number(9.0)]);
         assert!(
-            matches!(native, Some(Value::Number(n)) if (n - 81.0).abs() < 1e-9),
+            matches!(native, Some(Ok(Value::Number(n))) if (n - 81.0).abs() < 1e-9),
             "the document's own jit declined sq(9): {native:?}"
         );
     }
@@ -283,18 +353,16 @@ mod tests {
     }
 
     #[test]
-    fn a_declining_jit_leaves_the_answer_to_the_interpreter() {
+    fn a_definition_changed_after_the_build_is_left_to_the_interpreter() {
         let layer = DocumentLayer::new(DECLARED, None);
         let mut interp = hooked();
         interp.exec(DECLARED).unwrap();
         layer.apply(&mut interp).expect("layer applies");
+        let served = count_dispatch(&mut interp, prepared_jit());
+        interp.exec("fn sq(x) {\n    return x * x + 1\n}").unwrap();
 
-        let jit = prepared_jit();
-        jit.set_current(HashMap::new());
-        let served = count_dispatch(&mut interp, jit);
-
-        assert_eq!(interp.eval("sq(9)").unwrap().display(), "81");
-        assert_eq!(served.get(), 0, "the jit answered a call it had no fingerprint for");
+        assert_eq!(interp.eval("sq(9)").unwrap().display(), "82");
+        assert_eq!(served.get(), 0, "the jit answered for a definition it never compiled");
     }
 
     #[test]

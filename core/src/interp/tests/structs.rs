@@ -129,7 +129,7 @@ use super::helpers::*;
     #[test]
     fn struct_decl_with_spice_units_matches_original_report() {
         let mut i = Interpreter::new();
-        i.exec("use spice").unwrap();
+        i.exec("enable spice").unwrap();
         i.exec("Struct Rail {\n    ac: v,\n    dc: v,\n    z: Ω\n}").unwrap();
         i.exec("let r: Rail = {ac: 5, dc: 12, z: 50}").unwrap();
         assert_eq!(i.eval("r.ac").unwrap().display(), "5v");
@@ -163,7 +163,7 @@ use super::helpers::*;
     #[test]
     fn a_declared_struct_beats_a_unit_label_of_the_same_name() {
         let mut i = Interpreter::new();
-        i.exec("use spice").unwrap();
+        i.exec("enable spice").unwrap();
         i.exec("Struct F { n }").unwrap();
         i.exec("let a: F = {n: 1}").unwrap();
         assert_eq!(i.eval("a").unwrap().display(), "F {n: 1}");

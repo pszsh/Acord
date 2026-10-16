@@ -100,11 +100,8 @@ fn title_from_text(text: &str) -> String {
     "Untitled".into()
 }
 
-pub fn save_to_file(text: &str, path: &Path) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        ensure_dir(parent)?;
-    }
-    fs::write(path, text)
+pub fn write_document(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    fs::write(path, bytes)
 }
 
 pub fn load_from_file(path: &Path) -> io::Result<String> {
@@ -302,6 +299,44 @@ pub fn forget_document(uuid: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn is<T: PartialEq + std::fmt::Debug>(got: T, wanted: T, what: &str) -> Result<(), String> {
+        if got == wanted {
+            return Ok(());
+        }
+        Err(format!("{what}: got {got:?}, wanted {wanted:?}"))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_document_is_written_into_the_file_that_is_there() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let root = temp_root("in-place");
+        let doc = root.join("resume.html");
+        fs::write(&doc, "before").expect("the document exists");
+        fs::set_permissions(&doc, fs::Permissions::from_mode(0o640)).expect("its mode is set");
+        let inode = fs::metadata(&doc).expect("the document's metadata").ino();
+
+        write_document(&doc, b"after").expect("the document is written");
+        let after = fs::metadata(&doc).expect("the document's metadata after the save");
+        is(
+            (after.ino(), after.mode() & 0o777, fs::read_to_string(&doc).ok()),
+            (inode, 0o640, Some("after".to_string())),
+            "the document after a save",
+        )
+        .expect("the save went into the same file, kept its mode, and the file holds the new text");
+
+        fs::set_permissions(&doc, fs::Permissions::from_mode(0o440)).expect("the document is made read-only");
+        is(
+            write_document(&doc, b"refused").map_err(|e| e.to_string()),
+            Err("Permission denied (os error 13)".to_string()),
+            "a document its owner may not write",
+        )
+        .expect("the save is refused with the system's reason instead of replacing the file");
+        is(fs::read_to_string(&doc).ok(), Some("after".to_string()), "the refused document")
+            .expect("the refused document keeps the text it had");
+        let _ = fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn title_extraction() {

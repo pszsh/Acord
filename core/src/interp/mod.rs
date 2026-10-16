@@ -7,10 +7,14 @@ pub(crate) mod ast;
 pub(crate) mod builtins;
 pub(crate) mod cas;
 pub(crate) mod diagnostic;
+pub(crate) mod docs;
+pub mod enables;
+pub mod errors;
 pub(crate) mod eval;
 pub(crate) mod formulas;
 pub(crate) mod hooks;
 pub(crate) mod jit;
+pub mod limits;
 pub(crate) mod methods;
 pub(crate) mod module_paths;
 pub(crate) mod modules;
@@ -20,19 +24,24 @@ pub(crate) mod ring;
 pub(crate) mod spice;
 pub(crate) mod tables;
 pub(crate) mod token;
+pub(crate) mod tree;
 pub(crate) mod types;
 pub(crate) mod unparse;
 pub(crate) mod value;
 pub(crate) mod value_tower;
 
-pub use ast::{CellRefTarget, Expr, LambdaDef, Op, Stmt};
-pub use builtins::seed_rng;
+pub use ast::{CellRefTarget, Doc, Expr, LambdaDef, Op, Stmt};
+pub use builtins::{builtin_claims, seed_rng, sorted_by_keys};
 pub use diagnostic::{Diagnostic, Span};
+pub use eval::{assign_at, index_slot, is_complex_annotation, iteration_items, Frame};
+pub use docs::inner_doc;
+pub use types::{is_known_type, value_is_kind};
+pub use value_tower::{big_integer, integer_of, make_complex, whole_number};
 pub use formulas::{parse_formula, parse_formula_with, FormulaRef, ParsedFormula};
 pub use hooks::{DisplayFormat, InterpreterHook};
 pub use jit::{
-    definition_fingerprints, definition_hash, definition_name, dirty_definitions,
-    is_pure_numeric_body, CompiledDispatch,
+    definition_fingerprints, definition_hash, definition_name, dirty_definitions, fn_identity,
+    is_pure_numeric_body, typed_higher, CompiledDispatch, CompiledTypes, TypedHigher,
 };
 pub use module_paths::ModuleRegistry;
 pub use modules::{extract_use_declarations, read_module_source, ModuleExports, UseDecl};
@@ -40,26 +49,30 @@ pub use parse::{parse_program, Parser};
 pub use powi::pow_f64;
 pub use ring::RingBuf;
 pub use tables::{display_addr, parse_cell_address};
-pub use token::{tokenize, Lexicon, Token, TokenKind};
-pub use value::{display_value_with_type, ExternHandle, Value, TYPE_TAG};
+pub use token::{lex_source, tokenize, InlineDoc, Lexed, Lexicon, Token, TokenKind};
+pub use tree::{Act, Lead, NodeAction, Role, Tree, TreeNode};
+pub use value::{display_value_with_type, ExternHandle, Value, Vars, TYPE_TAG};
 
 pub fn value_source(v: &Value) -> Option<String> {
     unparse::value_source(v).ok()
 }
 
 use hooks::HookList;
-use spice::{source_enables_si, source_enables_spice};
-use value_tower::source_enables_dashu;
 use tables::{coerce_cell_value, rows_to_value};
-
-pub(crate) const MAX_ITERATIONS: usize = 1_000_000;
-pub(crate) const MAX_CALL_DEPTH: u32 = 1_000;
 
 #[derive(Clone, Debug)]
 pub struct FnDef {
     pub(crate) params: Vec<(String, Option<String>)>,
     pub(crate) return_type: Option<String>,
     pub(crate) body: Vec<Stmt>,
+    pub(crate) identity: u64,
+}
+
+impl FnDef {
+    pub(crate) fn new(params: Vec<(String, Option<String>)>, return_type: Option<String>, body: Vec<Stmt>) -> FnDef {
+        let identity = jit::fn_identity(&params, return_type.as_deref(), &body);
+        FnDef { params, return_type, body, identity }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -76,19 +89,17 @@ pub struct TableWrite {
     pub value: String,
 }
 
+pub(crate) type VarTypes = value::Shared<String>;
+
 pub(crate) type CustomBuiltin = Rc<dyn Fn(&mut Interpreter, &[Value]) -> Result<Value, String>>;
 
 pub type StructFields = Vec<(String, Option<String>)>;
 
 pub struct Interpreter {
-    pub(crate) vars: HashMap<String, Value>,
-    pub(crate) var_types: HashMap<String, String>,
+    pub(crate) vars: Vars,
+    pub(crate) var_types: VarTypes,
     pub(crate) fns: HashMap<String, FnDef>,
     pub(crate) solved_fns: HashMap<String, SolvedFnDef>,
-    pub(crate) spice_enabled: bool,
-    pub(crate) ring_enabled: bool,
-    pub(crate) dashu_enabled: bool,
-    pub(crate) si_enabled: bool,
     pub(crate) return_slot: Option<Value>,
     pub(crate) custom_builtins: HashMap<String, CustomBuiltin>,
     pub(crate) tables: HashMap<String, Vec<Vec<String>>>,
@@ -98,12 +109,17 @@ pub struct Interpreter {
     pub(crate) methods: HashMap<(String, String), FnDef>,
     pub(crate) structs: HashMap<String, StructFields>,
     pub(crate) traits: HashMap<String, Vec<String>>,
+    pub(crate) trait_impls: HashMap<String, Vec<String>>,
     pub(crate) hooks: HookList,
     pub(crate) shared: RefCell<HashMap<TypeId, Rc<dyn Any>>>,
     pub(crate) module_paths: Rc<RefCell<ModuleRegistry>>,
     pub(crate) compiled: Option<Rc<dyn jit::CompiledDispatch>>,
-    pub(crate) dispatch_safe: HashMap<String, bool>,
     pub(crate) crate_aliases: HashMap<String, Vec<String>>,
+    pub(crate) docs: HashMap<String, ast::Doc>,
+    pub(crate) public: std::collections::HashSet<String>,
+    pub(crate) module_docs: HashMap<String, crate::docgen::ModuleDoc>,
+    pub(crate) limits: limits::Limits,
+    pub(crate) enables: Vec<bool>,
 }
 
 impl Default for Interpreter {
@@ -115,14 +131,10 @@ impl Default for Interpreter {
 impl Interpreter {
     pub fn new() -> Self {
         Interpreter {
-            vars: HashMap::new(),
-            var_types: HashMap::new(),
+            vars: Vars::new(),
+            var_types: VarTypes::new(),
             fns: HashMap::new(),
             solved_fns: HashMap::new(),
-            spice_enabled: false,
-            ring_enabled: false,
-            dashu_enabled: false,
-            si_enabled: false,
             return_slot: None,
             custom_builtins: HashMap::new(),
             tables: HashMap::new(),
@@ -132,12 +144,78 @@ impl Interpreter {
             methods: HashMap::new(),
             structs: HashMap::new(),
             traits: HashMap::new(),
+            trait_impls: HashMap::new(),
             hooks: HookList::new(),
             shared: RefCell::new(HashMap::new()),
             module_paths: Rc::new(RefCell::new(ModuleRegistry::new())),
             compiled: None,
-            dispatch_safe: HashMap::new(),
             crate_aliases: HashMap::new(),
+            docs: HashMap::new(),
+            public: std::collections::HashSet::new(),
+            module_docs: HashMap::new(),
+            limits: limits::Limits::default(),
+            enables: enables::defaults(),
+        }
+    }
+
+    pub fn set_limits(&mut self, limits: limits::Limits) {
+        self.limits = limits;
+    }
+
+    pub fn enabled(&self, name: &str) -> bool {
+        enables::index_of(name).is_some_and(|at| self.enables[at])
+    }
+
+    pub fn set_enabled(&mut self, name: &str, on: bool) -> Result<(), String> {
+        let at = enables::index_of(name).ok_or_else(|| errors::unknown_enable(name))?;
+        self.switch(at, on);
+        Ok(())
+    }
+
+    pub fn switch(&mut self, at: usize, on: bool) {
+        enables::set(&mut self.enables, at, on);
+    }
+
+    pub(crate) fn on(&self, at: usize) -> bool {
+        self.enables[at]
+    }
+
+    pub fn enable_page(&self, term: &str) -> Option<String> {
+        let (_, name) = enables::directive(term)?;
+        let at = enables::index_of(name)?;
+        Some(enables::page(at, self.enables[at]))
+    }
+
+    pub fn has_custom_builtin(&self, name: &str) -> bool {
+        self.custom_builtins.contains_key(name)
+    }
+
+    pub fn reaches_builtin(&self, name: &str) -> bool {
+        !self.custom_builtins.contains_key(name)
+            && !self.fns.contains_key(name)
+            && !self.solved_fns.contains_key(name)
+            && !self.crate_aliases.contains_key(name)
+            && !self.hooks.hooks.iter().any(|hook| hook.takes_call(name))
+    }
+
+    pub fn definition_identity(&self, name: &str) -> Option<u64> {
+        match name.split_once("::") {
+            Some((type_name, method)) => {
+                self.methods.get(&(type_name.to_string(), method.to_string())).map(|f| f.identity)
+            }
+            None => self.fns.get(name).map(|f| f.identity),
+        }
+    }
+
+    pub fn limits(&self) -> limits::Limits {
+        self.limits
+    }
+
+    pub(crate) fn check_range(&self, start: i64, end: i64) -> Result<(), String> {
+        let elements = end.saturating_sub(start).max(0) as usize;
+        match self.limits.iterations {
+            Some(max) if elements > max => Err(errors::range_too_large(elements)),
+            _ => Ok(()),
         }
     }
 
@@ -145,22 +223,26 @@ impl Interpreter {
     /// syntax through `try_parse_stmt` or `rewrite_tokens` needs this rather than the free
     /// `parse_program`, which knows only the base language.
     pub fn parse_program_with_hooks(&self, source: &str) -> Result<Vec<Stmt>, Diagnostic> {
-        let mut tokens = tokenize(source, self.program_lexicon(source))?;
+        let lexed = lex_source(source, self.program_lexicon(source))?;
+        let inline_docs = lexed.inline_docs;
+        let mut tokens = lexed.tokens;
         let hooks_snapshot = self.hooks.hooks.clone();
         for hook in &hooks_snapshot {
             hook.rewrite_tokens(&mut tokens);
         }
-        parse::Parser::with_hooks(tokens, hooks_snapshot).parse_program()
+        Parser::with_hooks(tokens, hooks_snapshot).with_inline_docs(inline_docs).parse_program()
     }
 
     /// parses for compilation: same lexicon and hooks, but each hook's compile-context rewrite.
     pub fn parse_program_for_compile(&self, source: &str) -> Result<Vec<Stmt>, Diagnostic> {
-        let mut tokens = tokenize(source, self.program_lexicon(source))?;
+        let lexed = lex_source(source, self.program_lexicon(source))?;
+        let inline_docs = lexed.inline_docs;
+        let mut tokens = lexed.tokens;
         let hooks_snapshot = self.hooks.hooks.clone();
         for hook in &hooks_snapshot {
             hook.rewrite_tokens_compiled(&mut tokens);
         }
-        parse::Parser::with_hooks(tokens, hooks_snapshot).parse_program()
+        Parser::with_hooks(tokens, hooks_snapshot).with_inline_docs(inline_docs).parse_program()
     }
 
     fn program_lexicon(&self, source: &str) -> token::Lexicon {
@@ -278,7 +360,20 @@ impl Interpreter {
     }
 
     /// hook-aware Value rendering for inline/table/tree formats.
+    pub fn page_of(&self, v: &Value) -> Option<String> {
+        match v {
+            Value::Fn(f) => match f.as_ref() {
+                value::FnRef::Named(name) => self.doc(name),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     pub fn render_value(&self, v: &Value, fmt: DisplayFormat) -> Value {
+        if let Some(page) = self.page_of(v) {
+            return Value::Str(page);
+        }
         if let Value::Extern(h) = v {
             for hook in &self.hooks.hooks {
                 if let Some(rendered) = hook.display_extern(h, fmt) {
@@ -287,6 +382,21 @@ impl Interpreter {
             }
         }
         v.clone()
+    }
+
+    pub fn render_tree(&self, v: &Value) -> Tree {
+        if let Value::Extern(h) = v {
+            for hook in &self.hooks.hooks {
+                if let Some(mut built) = hook.build_tree(h) {
+                    built.refuse_undeclared(hook.acts());
+                    return built;
+                }
+                if let Some(rendered) = hook.display_extern(h, DisplayFormat::Tree) {
+                    return tree::shape(&rendered);
+                }
+            }
+        }
+        tree::shape(v)
     }
 
     pub fn display_value(&self, v: &Value, fmt: DisplayFormat) -> String {
@@ -420,24 +530,19 @@ impl Interpreter {
         if trimmed.is_empty() {
             return Ok(None);
         }
-        if !self.spice_enabled && source_enables_spice(trimmed) {
-            self.spice_enabled = true;
+        for line in trimmed.lines() {
+            if let Some((on, name)) = enables::directive(line) {
+                let _ = self.set_enabled(name, on);
+            }
         }
-        if !self.ring_enabled && ring::source_enables_ring(trimmed) {
-            self.ring_enabled = true;
-        }
-        if !self.dashu_enabled && source_enables_dashu(trimmed) {
-            self.dashu_enabled = true;
-        }
-        if !self.si_enabled && source_enables_si(trimmed) {
-            self.si_enabled = true;
-        }
-        let mut tokens = tokenize(trimmed, self.lexicon())?;
+        let lexed = lex_source(trimmed, self.lexicon())?;
+        let inline_docs = lexed.inline_docs;
+        let mut tokens = lexed.tokens;
         let hooks_snapshot = self.hooks.hooks.clone();
         for hook in &hooks_snapshot {
             hook.rewrite_tokens(&mut tokens);
         }
-        let mut parser = parse::Parser::with_hooks(tokens, hooks_snapshot);
+        let mut parser = Parser::with_hooks(tokens, hooks_snapshot).with_inline_docs(inline_docs);
         let stmts = parser.parse_program_spanned()?;
         let mut last = Value::Void;
         for (stmt, span) in stmts {
@@ -459,54 +564,24 @@ impl Interpreter {
         if trimmed.is_empty() {
             return Err("empty expression".into());
         }
-        let mut tokens = tokenize(trimmed, self.lexicon())?;
+        let lexed = lex_source(trimmed, self.lexicon())?;
+        let inline_docs = lexed.inline_docs;
+        let mut tokens = lexed.tokens;
         let hooks_snapshot = self.hooks.hooks.clone();
         for hook in &hooks_snapshot {
             hook.rewrite_tokens(&mut tokens);
         }
-        let mut parser = parse::Parser::with_hooks(tokens, hooks_snapshot);
+        let mut parser = Parser::with_hooks(tokens, hooks_snapshot).with_inline_docs(inline_docs);
         let e = parser.parse_expr()?;
         self.eval_expr(&e, 0).map_err(|msg| Diagnostic::spanned(msg, Span::new(0, trimmed.len())))
     }
 
     pub fn lexicon(&self) -> token::Lexicon {
-        token::Lexicon { spice: self.spice_enabled, exact: self.dashu_enabled }
-    }
-
-    pub fn set_spice_enabled(&mut self, on: bool) {
-        self.spice_enabled = on;
-    }
-
-    pub fn spice_enabled(&self) -> bool {
-        self.spice_enabled
-    }
-
-    pub fn set_ring_enabled(&mut self, on: bool) {
-        self.ring_enabled = on;
-    }
-
-    pub fn ring_enabled(&self) -> bool {
-        self.ring_enabled
-    }
-
-    pub fn set_dashu_enabled(&mut self, on: bool) {
-        self.dashu_enabled = on;
-    }
-
-    pub fn dashu_enabled(&self) -> bool {
-        self.dashu_enabled
-    }
-
-    pub fn set_si_enabled(&mut self, on: bool) {
-        self.si_enabled = on;
-    }
-
-    pub fn si_enabled(&self) -> bool {
-        self.si_enabled
+        token::Lexicon { spice: self.on(enables::SPICE), exact: self.on(enables::BIGNUM) }
     }
 
     pub fn units_enabled(&self) -> bool {
-        self.spice_enabled || self.si_enabled
+        self.on(enables::SPICE) || self.on(enables::SI)
     }
 
     pub fn struct_fields(&self, name: &str) -> Option<&StructFields> {
@@ -586,6 +661,7 @@ pub enum EvalFormat {
     Inline,
     Table,
     Tree,
+    Doc,
 }
 
 pub fn interpret_document(lines: &[(usize, &str, bool)]) -> Vec<InterpResult> {
@@ -600,6 +676,7 @@ pub fn interpret_document_with(interp: &mut Interpreter, lines: &[(usize, &str, 
     let mut block_acc: Vec<String> = Vec::new();
     let mut block_start: usize = 0;
     let mut block_lead: usize = 0;
+    let mut last_idx: usize = 0;
 
     for &(idx, content, is_eval) in lines {
         if is_eval {
@@ -636,19 +713,49 @@ pub fn interpret_document_with(interp: &mut Interpreter, lines: &[(usize, &str, 
             let inner_lead = trimmed[marker_len..].len() - trimmed[marker_len..].trim_start().len();
             let frag_col_offset = lead + marker_len + inner_lead;
             match interp.eval(expr) {
-                Ok(val) => results.push(InterpResult { line: idx, value: Some(val), format, span: None }),
-                Err(e) => {
-                    let (line, span) = resolve_error(idx, expr, frag_col_offset, &e);
-                    results.push(InterpResult { line, value: Some(Value::Error(e.to_string())), format, span });
-                }
+                Ok(val) => match (&format, interp.page_of(&val)) {
+                    (EvalFormat::Inline, Some(page)) => results.push(InterpResult {
+                        line: idx,
+                        value: Some(Value::Str(page)),
+                        format: EvalFormat::Doc,
+                        span: None,
+                    }),
+                    _ => results.push(InterpResult { line: idx, value: Some(val), format, span: None }),
+                },
+                Err(e) => match interp.doc_value(expr, &format) {
+                    Some(doc) => {
+                        let format = match format {
+                            EvalFormat::Inline => EvalFormat::Doc,
+                            other => other,
+                        };
+                        results.push(InterpResult { line: idx, value: Some(doc), format, span: None })
+                    }
+                    None => {
+                        let (line, span) = resolve_error(idx, expr, frag_col_offset, &e);
+                        results.push(InterpResult { line, value: Some(Value::Error(e.to_string())), format, span });
+                    }
+                },
             }
         } else {
             let trimmed = content.trim();
             let lead = content.len() - content.trim_start().len();
             let opens = trimmed.matches('{').count() as i32;
             let closes = trimmed.matches('}').count() as i32;
+            let is_doc_line = trimmed.starts_with("///");
+            let docs_waiting = brace_depth == 0 && !block_acc.is_empty();
 
-            if brace_depth > 0 || !block_acc.is_empty() {
+            if docs_waiting && idx != last_idx + 1 {
+                block_acc.clear();
+            }
+            last_idx = idx;
+
+            if brace_depth == 0 && is_doc_line {
+                if block_acc.is_empty() {
+                    block_start = idx;
+                    block_lead = lead;
+                }
+                block_acc.push(trimmed.to_string());
+            } else if brace_depth > 0 || !block_acc.is_empty() {
                 block_acc.push(trimmed.to_string());
                 brace_depth += opens - closes;
                 if brace_depth <= 0 {

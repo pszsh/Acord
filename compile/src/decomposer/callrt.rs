@@ -1,0 +1,145 @@
+use std::cell::RefCell;
+
+use acord_core::interp::{errors, Interpreter, Value};
+
+use super::engine::Decomposer;
+use super::strrt::RtSym;
+
+#[repr(C)]
+pub struct CallState {
+    pub status: i64,
+    pub depth: i64,
+    pub interp: *mut Interpreter,
+    pub jit: *const Decomposer,
+    pub spill: *mut u8,
+    pub pending: i64,
+    pub past_exact: i64,
+}
+
+impl CallState {
+    pub fn new(interp: *mut Interpreter, jit: *const Decomposer, depth: u32, spill: *mut u8) -> CallState {
+        CallState { status: 0, depth: depth as i64, interp, jit, spill, pending: 0, past_exact: 0 }
+    }
+}
+
+thread_local! {
+    static ENTRIES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+pub fn enter() -> bool {
+    ENTRIES.with(|e| {
+        let outermost = e.get() == 0;
+        e.set(e.get() + 1);
+        outermost
+    })
+}
+
+pub fn leave() {
+    ENTRIES.with(|e| e.set(e.get() - 1));
+}
+
+pub const STATUS_OFFSET: i32 = 0;
+pub const DEPTH_OFFSET: i32 = 8;
+pub const SPILL_OFFSET: i32 = 32;
+pub const PENDING_OFFSET: i32 = 40;
+pub const PAST_EXACT_OFFSET: i32 = 48;
+
+pub const DIVISION_BY_ZERO: i64 = 1;
+pub const INDEX_OUT_OF_BOUNDS: i64 = 2;
+pub const EMPTY_AVG: i64 = 3;
+pub const EMPTY_MIN: i64 = 4;
+pub const EMPTY_MAX: i64 = 5;
+pub const CRATE_ERROR: i64 = 6;
+pub const CALL_DEPTH: i64 = 7;
+pub const LOOP_EXCEEDED: i64 = 8;
+pub const RANGE_TOO_LARGE: i64 = 9;
+pub const INTERPRETER_ERROR: i64 = 10;
+pub const CARRIED: i64 = 11;
+pub const PENDING: i64 = 12;
+pub const REDUCE_EMPTY: i64 = 13;
+
+pub enum Carried {
+    Wide(i128),
+    Value(Value),
+}
+
+thread_local! {
+    static CARRY: RefCell<Option<Carried>> = const { RefCell::new(None) };
+}
+
+pub fn carry(ctx: *mut CallState, value: Carried) {
+    let state = unsafe { &mut *ctx };
+    if state.status == 0 {
+        state.status = CARRIED;
+        CARRY.with(|c| *c.borrow_mut() = Some(value));
+    }
+}
+
+pub fn drop_carried() {
+    CARRY.with(|c| c.borrow_mut().take());
+}
+
+pub fn take_carried(ctx: *mut CallState) -> Carried {
+    let state = unsafe { &mut *ctx };
+    state.status = 0;
+    CARRY
+        .with(|c| c.borrow_mut().take())
+        .expect("a carried status always holds its value")
+}
+
+thread_local! {
+    static FAILURE: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+pub fn take_failure() -> String {
+    FAILURE
+        .with(|f| f.borrow_mut().take())
+        .expect("a nonzero status always records its message")
+}
+
+fn message(code: i64, a: f64, b: f64) -> String {
+    match code {
+        DIVISION_BY_ZERO => errors::division_by_zero(),
+        INDEX_OUT_OF_BOUNDS => errors::index_out_of_bounds(a as i64, b as usize),
+        EMPTY_AVG => errors::empty_range("avg"),
+        EMPTY_MIN => errors::empty_range("min"),
+        EMPTY_MAX => errors::empty_range("max"),
+        CALL_DEPTH => errors::call_depth_exceeded(),
+        LOOP_EXCEEDED => errors::loop_exceeded(a as usize),
+        RANGE_TOO_LARGE => errors::range_too_large(a as usize),
+        REDUCE_EMPTY => errors::reduce_of_empty(),
+        other => unreachable!("the lowering emits no failure code {other}"),
+    }
+}
+
+fn record(ctx: *mut CallState, code: i64, text: impl FnOnce() -> String) {
+    let state = unsafe { &mut *ctx };
+    if state.status == 0 {
+        state.status = code;
+        FAILURE.with(|f| *f.borrow_mut() = Some(text()));
+    }
+}
+
+pub fn fail_with(ctx: *mut CallState, message: String) {
+    record(ctx, INTERPRETER_ERROR, || message);
+}
+
+extern "C" fn fail(ctx: *mut CallState, code: i64, a: f64, b: f64) -> i64 {
+    record(ctx, code, || message(code, a, b));
+    0
+}
+
+extern "C" fn fail_text(ctx: *mut CallState, ptr: *const u8, len: usize) -> i64 {
+    record(ctx, CRATE_ERROR, || {
+        let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+        String::from_utf8_lossy(bytes).into_owned()
+    });
+    0
+}
+
+pub fn symbols() -> Vec<RtSym> {
+    vec![
+        RtSym { name: "acord_fail", ptr: fail as *const u8, int_params: 2, float_params: 2, returns_int: true },
+        RtSym { name: "acord_fail_text", ptr: fail_text as *const u8, int_params: 3, float_params: 0, returns_int: true },
+    ]
+}

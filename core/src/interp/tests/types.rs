@@ -43,7 +43,7 @@ use super::helpers::*;
     #[test]
     fn use_spice_turns_an_unrecognised_annotation_into_a_unit() {
         let mut i = Interpreter::new();
-        i.exec("use spice").unwrap();
+        i.exec("enable spice").unwrap();
         i.exec("let x: F = 22").unwrap();
         assert_eq!(i.eval("x").unwrap().display(), "22F");
     }
@@ -51,7 +51,7 @@ use super::helpers::*;
     #[test]
     fn use_si_turns_an_unrecognised_annotation_into_a_unit() {
         let mut i = Interpreter::new();
-        i.exec("use SI").unwrap();
+        i.exec("enable SI").unwrap();
         i.exec("let d: km = 5").unwrap();
         assert_eq!(i.eval("d").unwrap().display(), "5km");
     }
@@ -62,6 +62,15 @@ use super::helpers::*;
         i.exec("fn charge(c: F) { c }").unwrap();
         let err = i.eval("charge(22)").unwrap_err();
         assert!(err.message.contains("unknown type"), "{}", err.message);
+    }
+
+    #[test]
+    fn a_refused_parameter_leaves_the_callers_variables_alone() {
+        let mut i = Interpreter::new();
+        i.exec("let a = 1\nfn f(a, b: int) {\n    return a\n}").unwrap();
+        assert_eq!(i.eval("f(5, 2)").unwrap().display(), "5");
+        assert_eq!(i.eval("f(5, 2.5)").unwrap_err().message, "f(): parameter 'b': cannot coerce number 2.5 to int");
+        assert_eq!(i.eval("a").unwrap().display(), "1");
     }
 
     #[test]
@@ -206,7 +215,7 @@ use super::helpers::*;
     #[test]
     fn fn_param_type_wraps_arg_on_entry() {
         let mut i = Interpreter::new();
-        i.exec("use spice").unwrap();
+        i.exec("enable spice").unwrap();
         i.exec("fn f(c: F) { return c }").unwrap();
         let v = i.eval("f(5)").unwrap();
         assert_eq!(v.display(), "5F");
@@ -215,7 +224,7 @@ use super::helpers::*;
     #[test]
     fn fn_return_type_overrides_algebra() {
         let mut i = Interpreter::new();
-        i.exec("use spice").unwrap();
+        i.exec("enable spice").unwrap();
         i.exec("fn ry(c: F, l: H) -> ohm { return l * c }").unwrap();
         let v = i.eval("ry(2, 3)").unwrap();
         assert_eq!(v.display(), "6ohm");
@@ -224,7 +233,7 @@ use super::helpers::*;
     #[test]
     fn fn_return_type_tags_raw_result() {
         let mut i = Interpreter::new();
-        i.exec("use spice").unwrap();
+        i.exec("enable spice").unwrap();
         i.exec("fn square(x) -> V { x * x }").unwrap();
         let v = i.eval("square(4)").unwrap();
         assert_eq!(v.display(), "16V");

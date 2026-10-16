@@ -2,4 +2,5 @@ mod annotation;
 mod canonical;
 mod cast;
 
-pub(crate) use cast::value_is_kind;
+pub use cast::value_is_kind;
+pub use canonical::is_known_type;

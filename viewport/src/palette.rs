@@ -12,6 +12,7 @@ pub struct Palette {
     pub peach: Color,
     pub yellow: Color,
     pub green: Color,
+    pub dark_green: Color,
     pub teal: Color,
     pub sky: Color,
     pub sapphire: Color,
@@ -41,6 +42,7 @@ pub static MOCHA: Palette = Palette {
     peach:     Color::from_rgb(0.980, 0.702, 0.529),
     yellow:    Color::from_rgb(0.976, 0.886, 0.686),
     green:     Color::from_rgb(0.651, 0.890, 0.631),
+    dark_green: Color::from_rgb(0.000, 0.745, 0.220),
     teal:      Color::from_rgb(0.580, 0.886, 0.835),
     sky:       Color::from_rgb(0.537, 0.863, 0.922),
     sapphire:  Color::from_rgb(0.455, 0.780, 0.925),
@@ -71,6 +73,7 @@ pub static KICAD: Palette = Palette {
     peach:     Color::from_rgb(1.000, 0.667, 0.396),
     yellow:    Color::from_rgb(1.000, 0.886, 0.486),
     green:     Color::from_rgb(0.592, 0.925, 0.671),
+    dark_green: Color::from_rgb(0.000, 0.745, 0.220),
     teal:      Color::from_rgb(0.310, 1.000, 0.882),
     sky:       Color::from_rgb(0.404, 0.812, 0.973),
     sapphire:  Color::from_rgb(0.384, 0.635, 0.949),
@@ -100,6 +103,7 @@ pub static LATTE: Palette = Palette {
     peach:     Color::from_rgb(0.996, 0.392, 0.043),
     yellow:    Color::from_rgb(0.875, 0.557, 0.114),
     green:     Color::from_rgb(0.251, 0.627, 0.169),
+    dark_green: Color::from_rgb(0.000, 0.745, 0.220),
     teal:      Color::from_rgb(0.090, 0.573, 0.600),
     sky:       Color::from_rgb(0.016, 0.647, 0.898),
     sapphire:  Color::from_rgb(0.125, 0.624, 0.710),
@@ -165,6 +169,20 @@ pub fn widget_surface() -> WidgetSurface {
         eval_fill,
         eval_border: p.overlay0,
         eval_accent: p.teal,
+    }
+}
+
+pub fn tree_role(role: acord_core::interp::Role) -> Color {
+    use acord_core::interp::Role;
+    let p = current();
+    match role {
+        Role::Plain => widget_surface().body_text,
+        Role::Name => p.blue,
+        Role::Number => p.peach,
+        Role::Good => p.green,
+        Role::Warning => p.yellow,
+        Role::Bad => p.red,
+        Role::Muted => p.overlay1,
     }
 }
 

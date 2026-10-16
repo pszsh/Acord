@@ -1,6 +1,6 @@
 use std::str::FromStr;
 
-use dashu::base::SquareRootRem;
+use dashu::base::{BitTest, SquareRootRem, UnsignedAbs};
 use dashu::float::round::mode::HalfAway;
 use dashu::float::DBig;
 use dashu::integer::{IBig, UBig};
@@ -12,10 +12,6 @@ use crate::interp::value::type_name;
 use super::value::{Cplx, Num, Value};
 
 pub(crate) const PREC: usize = 128;
-
-pub(crate) fn source_enables_dashu(src: &str) -> bool {
-    src.lines().any(|l| matches!(l.trim(), "use dashu" | "use bignum" | "use complex"))
-}
 
 pub(crate) fn at_prec(d: DBig) -> DBig {
     d.with_precision(PREC).value()
@@ -53,7 +49,7 @@ fn validate_complex_part(v: &Value) -> Result<(), String> {
     }
 }
 
-pub(crate) fn make_complex(re: Value, im: Value) -> Result<Value, String> {
+pub fn make_complex(re: Value, im: Value) -> Result<Value, String> {
     validate_complex_part(&re)?;
     validate_complex_part(&im)?;
     if let (Value::Array(rs), Value::Array(is)) = (&re, &im) && rs.len() != is.len() {
@@ -82,7 +78,7 @@ pub(crate) fn complex_is_zero(re: &Value, im: &Value) -> bool {
 fn scalar_complex_display(re: &Value, im: &Value) -> String {
     match (value_to_dbig(re), value_to_dbig(im)) {
         (Ok(r), Ok(i)) => Cplx::from_parts(r, i).to_string(),
-        _ => format!("{} ; {}", re.display(), im.display()),
+        _ => format!("{} ;; {}", re.display(), im.display()),
     }
 }
 
@@ -96,6 +92,52 @@ pub(crate) fn complex_display(re: &Value, im: &Value) -> String {
         format!("[{}]", parts.join(", "))
     } else {
         scalar_complex_display(re, im)
+    }
+}
+
+pub fn big_integer(n: i128) -> Value {
+    Value::Big(Num::Int(IBig::from(n)))
+}
+
+pub(crate) const EXACT_IN_F64: u128 = 1 << 53;
+
+pub fn whole_number(n: i128) -> Value {
+    match n.unsigned_abs() <= EXACT_IN_F64 {
+        true => Value::Number(n as f64),
+        false => big_integer(n),
+    }
+}
+
+pub(crate) fn whole_big(n: IBig) -> Value {
+    match i128::try_from(&n) {
+        Ok(small) => whole_number(small),
+        Err(_) => Value::Big(Num::Int(n)),
+    }
+}
+
+pub(crate) fn exact_integer(n: f64) -> Option<i128> {
+    (n == n.trunc() && n.abs() <= EXACT_IN_F64 as f64).then_some(n as i128)
+}
+
+pub(crate) fn exact_whole(op: Op, a: f64, b: f64) -> Option<Value> {
+    let (x, y) = (exact_integer(a)?, exact_integer(b)?);
+    match op {
+        Op::Add => Some(whole_number(x + y)),
+        Op::Sub => Some(whole_number(x - y)),
+        Op::Mul => Some(whole_number(x * y)),
+        Op::Pow if y >= 0 => {
+            let Num::Int(n) = integer_pow(Num::Int(IBig::from(x)), IBig::from(y)).ok()? else { return None };
+            Some(whole_big(n))
+        }
+        _ => None,
+    }
+}
+
+pub fn integer_of(v: &Value) -> Option<i128> {
+    match v {
+        Value::Big(Num::Int(i)) => i128::try_from(i).ok(),
+        Value::Number(n) if n.is_finite() && *n == n.trunc() && n.abs() < 2f64.powi(127) => Some(*n as i128),
+        _ => None,
     }
 }
 
@@ -354,7 +396,7 @@ fn num_mul(x: Num, y: Num) -> Num {
 
 fn num_div(x: Num, y: Num) -> Result<Num, String> {
     if y.is_zero() {
-        return Err("division by zero".into());
+        return Err(crate::interp::errors::division_by_zero());
     }
     Ok(normalize(match (x, y) {
         (Num::Int(a), Num::Int(b)) => Num::Ratio(RBig::from(a) / RBig::from(b)),
@@ -423,12 +465,12 @@ const MAX_EXACT_ROOT: usize = 64;
 fn num_pow(base: Num, exp: Num) -> Result<Num, String> {
     if matches!(base, Num::Complex(_, _)) || matches!(exp, Num::Complex(_, _)) {
         let b = num_to_cbig(&base);
-        return Ok(match num_as_i32(&exp) {
-            Some(e) => cbig_to_num(&b.powi(IBig::from(e))),
+        return Ok(match num_as_integer(&exp) {
+            Some(e) => cbig_to_num(&b.powi(e)),
             None => cbig_to_num(&b.powf(&num_to_cbig(&exp))),
         });
     }
-    if let Some(e) = num_as_i32(&exp) {
+    if let Some(e) = num_as_integer(&exp) {
         return integer_pow(base, e);
     }
     if num_is_negative(&base) {
@@ -445,20 +487,17 @@ fn num_pow(base: Num, exp: Num) -> Result<Num, String> {
     Ok(Num::Real(base_real.powf(&num_to_dbig(&exp))))
 }
 
-fn integer_pow(base: Num, e: i32) -> Result<Num, String> {
-    if e == 0 {
-        return Ok(Num::Int(IBig::ONE));
-    }
-    let negative = e < 0;
-    let mut n = e.unsigned_abs();
+fn integer_pow(base: Num, e: IBig) -> Result<Num, String> {
+    let negative = e < IBig::ZERO;
+    let n = e.unsigned_abs();
+    let bits = n.bit_len();
     let mut result = Num::Int(IBig::ONE);
     let mut b = base;
-    while n > 0 {
-        if n & 1 == 1 {
+    for i in 0..bits {
+        if n.bit(i) {
             result = num_mul_promote(result, b.clone());
         }
-        n >>= 1;
-        if n > 0 {
+        if i + 1 < bits {
             b = num_mul_promote(b.clone(), b);
         }
     }
@@ -629,16 +668,10 @@ pub(crate) fn num_cbrt(n: &Num) -> Num {
     }
 }
 
-fn num_as_i32(n: &Num) -> Option<i32> {
+fn num_as_integer(n: &Num) -> Option<IBig> {
     match n {
-        Num::Int(i) => i32::try_from(i).ok(),
-        Num::Ratio(r) => {
-            if r.denominator() == &UBig::ONE {
-                i32::try_from(r.numerator()).ok()
-            } else {
-                None
-            }
-        }
+        Num::Int(i) => Some(i.clone()),
+        Num::Ratio(r) if r.denominator() == &UBig::ONE => Some(r.numerator().clone()),
         _ => None,
     }
 }

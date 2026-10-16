@@ -1,3 +1,6 @@
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+
 use tree_sitter::Language;
 use tree_sitter_highlight::{HighlightConfiguration, HighlightEvent, Highlighter};
 
@@ -34,6 +37,15 @@ pub struct HighlightSpan {
     pub end: usize,
     pub kind: u8,
 }
+
+const SEXP_VALUE_WORDS: &str = r#"
+((symbol) @constant.builtin
+ (#match? @constant.builtin "^(yes|no|true|false|none|default|inherited|free|locked|hidden|solid|outline|dash|dot|dash_dot|dash_dot_dot|edge|full|rect|rectangle|circle|oval|roundrect|trapezoid|custom|curved|smd|through_hole|thru_hole|np_thru_hole|connect|virtual|board_only|allowed|not_allowed|left|right|top|bottom|center|mirror|signal|power|mixed|jumper|user|thermal_reliefs|thru_hole_only|blind|micro)$"))
+
+(list
+  .
+  (symbol) @function)
+"#;
 
 struct LangDef {
     language: Language,
@@ -180,6 +192,12 @@ fn lang_def(lang_id: &str) -> Option<LangDef> {
             injections: "",
             locals: "",
         },
+        "sexp" | "kicad" | "scheme" => LangDef {
+            language: tree_sitter_scheme::LANGUAGE.into(),
+            highlights: &[tree_sitter_scheme::HIGHLIGHTS_QUERY, SEXP_VALUE_WORDS],
+            injections: "",
+            locals: "",
+        },
         "make" | "makefile" => LangDef {
             language: tree_sitter_make::LANGUAGE.into(),
             highlights: &[tree_sitter_make::HIGHLIGHTS_QUERY],
@@ -204,16 +222,23 @@ fn make_config(def: LangDef, name: &str) -> Option<HighlightConfiguration> {
     Some(config)
 }
 
-pub fn highlight_source(source: &str, lang_id: &str) -> Vec<HighlightSpan> {
-    let def = match lang_def(lang_id) {
-        Some(d) => d,
-        None => return Vec::new(),
-    };
+type Compiled = Option<Arc<HighlightConfiguration>>;
 
-    let config = match make_config(def, lang_id) {
-        Some(c) => c,
-        None => return Vec::new(),
-    };
+static COMPILED: LazyLock<Mutex<HashMap<String, Compiled>>> = LazyLock::new(Default::default);
+
+fn config(lang_id: &str) -> Compiled {
+    let def = lang_def(lang_id)?;
+    let mut compiled = COMPILED.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(found) = compiled.get(lang_id) {
+        return found.clone();
+    }
+    let made = make_config(def, lang_id).map(Arc::new);
+    compiled.insert(lang_id.to_string(), made.clone());
+    made
+}
+
+pub fn highlight_source(source: &str, lang_id: &str) -> Vec<HighlightSpan> {
+    let Some(config) = config(lang_id) else { return Vec::new() };
 
     let mut highlighter = Highlighter::new();
     let events = match highlighter.highlight(&config, source.as_bytes(), None, |_| None) {
@@ -276,6 +301,9 @@ mod tests {
         ("sql", "SELECT 1;\n"),
         ("make", "all:\n\techo hi\n"),
         ("makefile", "all:\n\techo hi\n"),
+        ("sexp", "(footprint \"x\" (at 0 0))\n"),
+        ("kicad", "(footprint \"x\" (at 0 0))\n"),
+        ("scheme", "(define x \"hi\")\n"),
     ];
 
     #[test]
@@ -287,6 +315,16 @@ mod tests {
             }
         }
         assert!(dead.is_empty(), "these languages produced no spans: {dead:?}");
+    }
+
+    #[test]
+    fn a_language_compiles_once_and_every_call_shares_it() {
+        let shared = |a: &str, b: &str| match (config(a), config(b)) {
+            (Some(first), Some(second)) => Arc::ptr_eq(&first, &second),
+            _ => false,
+        };
+        assert!(shared("rust", "rust"), "the second rust highlight reuses the configuration the first compiled");
+        assert!(!shared("rust", "c"), "rust and c are compiled apart, so sharing is told apart from it");
     }
 
     #[test]
@@ -335,6 +373,74 @@ mod tests {
     fn a_cpp_only_rule_still_applies_over_the_inherited_c_query() {
         let src = "auto x = 1;\n";
         assert_eq!(kind_at(src, "cpp", "auto"), Some("type"));
+    }
+
+    const KICAD: &str =
+        "(footprint \"clip\"\n\t(version 20260206)\n\t(layer \"F.Cu\")\n\t(hide yes)\n\t(type default)\n)\n";
+
+    #[test]
+    fn a_kicad_expression_colours_the_head_of_every_list_as_the_thing_it_names() {
+        assert_eq!(kind_at(KICAD, "kicad", "footprint"), Some("function"));
+        assert_eq!(kind_at(KICAD, "kicad", "version"), Some("function"));
+
+        let trailing = "(a layer)\n";
+        assert_eq!(
+            kind_at(trailing, "kicad", "layer"),
+            Some("variable"),
+            "the same word away from the head of its list is a value, not the thing the list names"
+        );
+    }
+
+    mod from_a_kicad_expression_colours_the_head_of_every_list_as_the_thing_it_names {
+        use super::*;
+
+        #[test]
+        fn its_strings_numbers_and_value_words_each_get_their_own_colour() {
+            assert_eq!(kind_at(KICAD, "kicad", "\"F.Cu\""), Some("string"));
+            assert_eq!(kind_at(KICAD, "kicad", "20260206"), Some("number"));
+            assert_eq!(kind_at(KICAD, "kicad", "yes"), Some("constant.builtin"));
+
+            assert_eq!(kind_at(KICAD, "kicad", "default"), Some("constant.builtin"));
+
+            let shapes = "(pad \"1\" smd roundrect (layers \"F.Cu\") (clearance 0.2))\n";
+            assert_eq!(kind_at(shapes, "kicad", "smd"), Some("constant.builtin"));
+            assert_eq!(kind_at(shapes, "kicad", "roundrect"), Some("constant.builtin"));
+
+            assert_eq!(
+                kind_at(shapes, "kicad", "\"1\""),
+                Some("string"),
+                "a quoted value is a string whatever it spells, so only bare words are looked up"
+            );
+        }
+
+        #[test]
+        fn a_word_that_is_both_a_list_head_and_a_value_is_coloured_by_where_it_sits() {
+            let head = "(center -5.07 3.94)\n";
+            assert_eq!(
+                kind_at(head, "kicad", "center"),
+                Some("function"),
+                "at the head of its list the word names the list, whatever else it can mean"
+            );
+
+            let value = "(justify center)\n";
+            assert_eq!(
+                kind_at(value, "kicad", "center"),
+                Some("constant.builtin"),
+                "the identical word one place to the right is a value, so position is what decides"
+            );
+        }
+
+        #[test]
+        fn a_negative_decimal_reads_as_one_number_rather_than_an_operator_and_a_number() {
+            let src = "(center -5.07 3.94)\n";
+            assert_eq!(kind_at(src, "kicad", "-5.07"), Some("number"));
+
+            assert_eq!(
+                kind_at(src, "kicad", "-"),
+                None,
+                "the sign belongs to the number, so nothing is coloured as a lone operator"
+            );
+        }
     }
 
     #[test]

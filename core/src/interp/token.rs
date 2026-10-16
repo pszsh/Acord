@@ -13,6 +13,7 @@ pub enum TokenKind {
     Rational(RBig),
     Spice(f64, String),
     Semicolon,
+    Pair,
     Str(String),
     Bool(bool),
     Ident(String),
@@ -59,7 +60,9 @@ pub enum TokenKind {
     Impl,
     Trait,
     Struct,
+    Pub,
     ColonColon,
+    DocComment(String),
     Newline,
     Eof,
 }
@@ -72,10 +75,8 @@ pub struct Lexicon {
 
 impl Lexicon {
     pub fn for_source(src: &str) -> Self {
-        Lexicon {
-            spice: super::spice::source_enables_spice(src),
-            exact: super::value_tower::source_enables_dashu(src),
-        }
+        let on = super::enables::in_source(src);
+        Lexicon { spice: on[super::enables::SPICE], exact: on[super::enables::BIGNUM] }
     }
 }
 
@@ -113,6 +114,14 @@ fn replaced_span(toks: &[Token], range: std::ops::Range<usize>) -> Span {
         .or_else(|| toks[..lo].iter().rev().find_map(positioned))
         .or_else(|| toks[hi..].iter().find_map(positioned))
         .unwrap_or(Span::zero())
+}
+
+fn doc_comment_text(comment: &str) -> Option<String> {
+    let rest = comment.strip_prefix("///")?;
+    if rest.starts_with('/') {
+        return None;
+    }
+    Some(rest.strip_prefix(' ').unwrap_or(rest).trim_end().to_string())
 }
 
 fn try_consume_exponent(chars: &[char], i: &mut usize) -> Option<i32> {
@@ -220,9 +229,26 @@ fn push_implicit_star(tokens: &mut Vec<Token>, chars: &[char], i: usize, byte_of
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct InlineDoc {
+    pub span: Span,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Lexed {
+    pub tokens: Vec<Token>,
+    pub inline_docs: Vec<InlineDoc>,
+}
+
 pub fn tokenize(input: &str, lex: Lexicon) -> Result<Vec<Token>, Diagnostic> {
+    lex_source(input, lex).map(|l| l.tokens)
+}
+
+pub fn lex_source(input: &str, lex: Lexicon) -> Result<Lexed, Diagnostic> {
     let Lexicon { spice, exact } = lex;
     let mut tokens = Vec::new();
+    let mut inline_docs: Vec<InlineDoc> = Vec::new();
     let chars: Vec<char> = input.chars().collect();
     let len = chars.len();
 
@@ -286,6 +312,11 @@ pub fn tokenize(input: &str, lex: Lexicon) -> Result<Vec<Token>, Diagnostic> {
             '/' => {
                 if i + 1 < len && chars[i + 1] == '/' {
                     while i < len && chars[i] != '\n' { i += 1; }
+                    let at_line_start = matches!(tokens.last().map(|t: &Token| &t.kind), None | Some(TokenKind::Newline));
+                    let text: String = chars[start..i].iter().collect();
+                    if at_line_start && let Some(doc) = doc_comment_text(&text) {
+                        tokens.push(Token::new(TokenKind::DocComment(doc), span(start, i)));
+                    }
                 } else {
                     tokens.push(Token::new(TokenKind::Slash, span(start, start + 1)));
                     i += 1;
@@ -300,6 +331,9 @@ pub fn tokenize(input: &str, lex: Lexicon) -> Result<Vec<Token>, Diagnostic> {
             '[' => { tokens.push(Token::new(TokenKind::LBracket, span(start, start + 1))); i += 1; }
             ']' => { tokens.push(Token::new(TokenKind::RBracket, span(start, start + 1))); i += 1; }
             ',' => { tokens.push(Token::new(TokenKind::Comma, span(start, start + 1))); i += 1; }
+            ';' if i + 1 < len && chars[i + 1] == ';' => {
+                tokens.push(Token::new(TokenKind::Pair, span(start, start + 2))); i += 2;
+            }
             ';' => { tokens.push(Token::new(TokenKind::Semicolon, span(start, start + 1))); i += 1; }
             ':' => {
                 if i + 1 < len && chars[i + 1] == ':' {
@@ -322,6 +356,19 @@ pub fn tokenize(input: &str, lex: Lexicon) -> Result<Vec<Token>, Diagnostic> {
                 }
             }
             '~' => { tokens.push(Token::new(TokenKind::Tilde, span(start, start + 1))); i += 1; }
+            '\\' if i + 1 < len && chars[i + 1] == '\\' => {
+                let body = i + 2;
+                let close = (body..len.saturating_sub(1))
+                    .take_while(|&j| chars[j] != '\n')
+                    .find(|&j| chars[j] == '\\' && chars[j + 1] == '\\')
+                    .ok_or_else(|| Diagnostic::spanned(
+                        "unclosed `\\\\` doc: close it with `\\\\` on the same line",
+                        span(start, start + 2),
+                    ))?;
+                let text: String = chars[body..close].iter().collect();
+                inline_docs.push(InlineDoc { span: span(start, close + 2), text: text.trim().to_string() });
+                i = close + 2;
+            }
             '@' => { tokens.push(Token::new(TokenKind::At, span(start, start + 1))); i += 1; }
             '=' => {
                 if i + 1 < len && chars[i + 1] == '=' {
@@ -415,6 +462,7 @@ pub fn tokenize(input: &str, lex: Lexicon) -> Result<Vec<Token>, Diagnostic> {
                     "impl" => TokenKind::Impl,
                     "trait" => TokenKind::Trait,
                     "Struct" => TokenKind::Struct,
+                    "pub" => TokenKind::Pub,
                     _ => TokenKind::Ident(word),
                 };
                 tokens.push(Token::new(kind, sp));
@@ -425,5 +473,5 @@ pub fn tokenize(input: &str, lex: Lexicon) -> Result<Vec<Token>, Diagnostic> {
         }
     }
     tokens.push(Token::new(TokenKind::Eof, Span::new(byte_offsets[len], byte_offsets[len])));
-    Ok(tokens)
+    Ok(Lexed { tokens, inline_docs })
 }

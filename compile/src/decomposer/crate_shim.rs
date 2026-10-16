@@ -1,6 +1,21 @@
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
+use std::path::Path;
+use std::process::Command;
 
 use acord_core::interp::{Expr, Stmt};
+
+pub fn shim_cargo(cargo: impl AsRef<OsStr>, dir: &Path) -> Command {
+    let mut command = Command::new(cargo);
+    command.current_dir(dir).env_remove("CARGO_TARGET_DIR").env_remove("RUSTUP_TOOLCHAIN");
+    command
+}
+
+pub fn shim_rustc() -> Command {
+    let mut command = Command::new("rustc");
+    command.arg("+nightly").env_remove("RUSTUP_TOOLCHAIN");
+    command
+}
 
 pub const ABI_SIZE: u32 = 40;
 pub const ABI_ALIGN_SHIFT: u8 = 3;
@@ -53,24 +68,62 @@ macro_rules! acord_int_abi {
 }
 acord_int_abi!(i8, i16, i32, i64, isize, u8, u16, u32, u64, usize);
 
-impl IntoAbi for Vec<f64> {
+fn acord_seq_abi(items: Vec<Abi>) -> Abi {
+    SEQBUF.with(|b| {
+        let mut b = b.borrow_mut();
+        b.push(items);
+        let v = b.last().unwrap();
+        Abi { tag: 7, num: f64::NAN, ptr: v.as_ptr() as *const u8, len: v.len(), handle: 0 }
+    })
+}
+
+fn acord_seq_parts(a: &Abi) -> &[Abi] {
+    if a.tag != 7 || a.ptr.is_null() || a.len == 0 {
+        return &[];
+    }
+    unsafe { std::slice::from_raw_parts(a.ptr as *const Abi, a.len) }
+}
+
+impl<T: IntoAbi> IntoAbi for Vec<T> {
     #[inline]
     fn into_abi(self) -> Abi {
-        RETBUF.with(|r| {
-            let mut r = r.borrow_mut();
-            r.push(self);
-            let v = r.last().unwrap();
-            Abi { tag: 5, num: f64::NAN, ptr: v.as_ptr() as *const u8, len: v.len(), handle: 0 }
-        })
+        acord_seq_abi(self.into_iter().map(IntoAbi::into_abi).collect())
     }
 }
-impl FromAbi for Vec<f64> {
+impl<T: FromAbi> FromAbi for Vec<T> {
     #[inline]
-    fn from_abi(a: &Abi) -> Vec<f64> {
-        if a.ptr.is_null() || a.len == 0 {
-            return Vec::new();
+    fn from_abi(a: &Abi) -> Vec<T> {
+        acord_seq_parts(a).iter().map(T::from_abi).collect()
+    }
+}
+impl<T: IntoAbi + Clone> IntoAbi for &[T] {
+    #[inline]
+    fn into_abi(self) -> Abi {
+        acord_seq_abi(self.iter().cloned().map(IntoAbi::into_abi).collect())
+    }
+}
+impl<T: IntoAbi> IntoAbi for Option<T> {
+    #[inline]
+    fn into_abi(self) -> Abi {
+        match self {
+            Some(v) => acord_seq_abi(vec![v.into_abi()]),
+            None => acord_seq_abi(Vec::new()),
         }
-        unsafe { std::slice::from_raw_parts(a.ptr as *const f64, a.len).to_vec() }
+    }
+}
+impl<T: FromAbi> FromAbi for Option<T> {
+    #[inline]
+    fn from_abi(a: &Abi) -> Option<T> {
+        acord_seq_parts(a).first().map(T::from_abi)
+    }
+}
+impl<T: IntoAbi, E: std::fmt::Debug> IntoAbi for Result<T, E> {
+    #[inline]
+    fn into_abi(self) -> Abi {
+        match self {
+            Ok(v) => v.into_abi(),
+            Err(e) => acord_err_abi(format!("{:?}", e)),
+        }
     }
 }
 
@@ -82,6 +135,23 @@ fn acord_str_abi(s: String) -> Abi {
         Abi { tag: 3, num: f64::NAN, ptr: s.as_ptr(), len: s.len(), handle: 0 }
     })
 }
+
+fn acord_err_abi(msg: String) -> Abi {
+    let mut a = acord_str_abi(msg);
+    a.tag = 8;
+    a
+}
+
+fn acord_panic_text(payload: Box<dyn std::any::Any + Send>) -> String {
+    match payload.downcast::<String>() {
+        Ok(s) => *s,
+        Err(payload) => match payload.downcast::<&'static str>() {
+            Ok(s) => s.to_string(),
+            Err(_) => "Box<dyn Any>".to_string(),
+        },
+    }
+}
+
 impl IntoAbi for String {
     #[inline]
     fn into_abi(self) -> Abi { acord_str_abi(self) }
@@ -106,7 +176,7 @@ thread_local! {
     static OBJECTS: std::cell::RefCell<Vec<Option<(Box<dyn std::any::Any>, &'static str)>>> =
         const { std::cell::RefCell::new(Vec::new()) };
     static FREELIST: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
-    static RETBUF: std::cell::RefCell<Vec<Vec<f64>>> = const { std::cell::RefCell::new(Vec::new()) };
+    static SEQBUF: std::cell::RefCell<Vec<Vec<Abi>>> = const { std::cell::RefCell::new(Vec::new()) };
     static STRBUF: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -117,8 +187,8 @@ pub extern "C" fn acord__obj_reset() {
 }
 
 #[no_mangle]
-pub extern "C" fn acord__retbuf_reset() {
-    RETBUF.with(|r| r.borrow_mut().clear());
+pub extern "C" fn acord__call_reset() {
+    SEQBUF.with(|r| r.borrow_mut().clear());
 }
 
 #[no_mangle]
@@ -179,34 +249,44 @@ impl<T: std::any::Any + Clone> ViaHandle for &Wrap<T> {
 }
 
 pub trait AbiTag {
-    const TAG: u8;
+    const TAG: u16;
 }
-impl AbiTag for f64 { const TAG: u8 = 1; }
-impl AbiTag for f32 { const TAG: u8 = 1; }
-impl AbiTag for bool { const TAG: u8 = 2; }
-impl AbiTag for () { const TAG: u8 = 6; }
-impl AbiTag for String { const TAG: u8 = 3; }
-impl AbiTag for Vec<f64> { const TAG: u8 = 5; }
+impl AbiTag for f64 { const TAG: u16 = 1; }
+impl AbiTag for f32 { const TAG: u16 = 1; }
+impl AbiTag for bool { const TAG: u16 = 2; }
+impl AbiTag for () { const TAG: u16 = 6; }
+impl AbiTag for String { const TAG: u16 = 3; }
+impl AbiTag for str { const TAG: u16 = 3; }
+impl<T: AbiTag + ?Sized> AbiTag for &T { const TAG: u16 = T::TAG | 0x8000; }
+impl<T: AbiTag> AbiTag for Vec<T> { const TAG: u16 = 7 | ((T::TAG & 0xff) << 8); }
+impl<T: AbiTag> AbiTag for [T] { const TAG: u16 = 7 | ((T::TAG & 0xff) << 8); }
+impl<T: AbiTag> AbiTag for Option<T> { const TAG: u16 = 7 | ((T::TAG & 0xff) << 8); }
+impl<T: AbiTag, E> AbiTag for Result<T, E> { const TAG: u16 = T::TAG | 0x4000; }
 macro_rules! acord_int_tag {
-    ($($t:ty),*) => { $( impl AbiTag for $t { const TAG: u8 = 1; } )* };
+    ($($t:ty),*) => { $( impl AbiTag for $t { const TAG: u16 = 1; } )* };
 }
 acord_int_tag!(i8, i16, i32, i64, isize, u8, u16, u32, u64, usize);
 
-pub struct Probe<T>(pub std::marker::PhantomData<T>);
+pub struct Probe<T: ?Sized>(pub std::marker::PhantomData<T>);
 pub trait ProbeScalar {
-    fn tag(&self) -> u8;
+    fn tag(&self) -> u16;
 }
-impl<T: AbiTag> ProbeScalar for Probe<T> {
+impl<T: AbiTag + ?Sized> ProbeScalar for Probe<T> {
     #[inline]
-    fn tag(&self) -> u8 { T::TAG }
+    fn tag(&self) -> u16 { T::TAG }
 }
 pub trait ProbeHandle {
-    fn tag(&self) -> u8;
+    fn tag(&self) -> u16;
 }
-impl<T> ProbeHandle for &Probe<T> {
+impl<T: ?Sized> ProbeHandle for &Probe<T> {
     #[inline]
-    fn tag(&self) -> u8 { 4 }
+    fn tag(&self) -> u16 { 4 }
 }
+
+pub fn acord_nil<T>() -> T { unreachable!() }
+pub fn acord_probe_of<T>(_: impl FnOnce() -> T) -> Probe<T> { Probe(std::marker::PhantomData) }
+
+pub fn acord_arg_probe<A, R>(_: impl FnOnce(A) -> R) -> Probe<A> { Probe(std::marker::PhantomData) }
 "#;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -224,24 +304,70 @@ pub enum Member {
     Field,
 }
 
+pub const TAG_REF: u16 = 0x8000;
+pub const TAG_FALLIBLE: u16 = 0x4000;
+pub const TAG_SEQ: u16 = 7;
+pub const TAG_ERR: u16 = 8;
+
+pub fn tag_base(tag: u16) -> u16 { tag & 0xff }
+pub fn tag_elem(tag: u16) -> u16 { (tag >> 8) & 0x3f }
+pub fn tag_is_ref(tag: u16) -> bool { tag & TAG_REF != 0 }
+
+pub fn staging_type(tag: u16) -> Option<String> {
+    match tag_base(tag) {
+        1 => Some("f64".to_string()),
+        2 => Some("bool".to_string()),
+        3 => Some("String".to_string()),
+        TAG_SEQ => staging_type(tag_elem(tag)).map(|e| format!("Vec<{e}>")),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct CrateCall {
     pub mangled: String,
     pub rust_path: String,
     pub arity: usize,
     pub arg_kinds: Vec<ArgKind>,
+    pub arg_tags: Vec<u16>,
+    pub ret_tag: u16,
     pub member: Member,
+}
+
+pub fn flat_arity(c: &CrateCall) -> Option<usize> {
+    if c.member != Member::Path || c.ret_tag != 1 {
+        return None;
+    }
+    if c.arg_tags.len() != c.arity {
+        return None;
+    }
+    c.arg_tags.iter().all(|&t| t == 1).then_some(c.arity)
 }
 
 pub fn classify_arg_kinds(calls: &mut [CrateCall], lib: &libloading::Library) {
     for c in calls.iter_mut() {
-        let sym = format!("{}__argkinds", c.mangled);
-        if let Ok(f) = unsafe { lib.get::<unsafe extern "C" fn() -> u32>(sym.as_bytes()) } {
-            let mask = unsafe { f() };
-            c.arg_kinds = (0..c.arity)
-                .map(|i| if mask & (1u32 << i) != 0 { ArgKind::Handle } else { ArgKind::Scalar })
-                .collect();
+        let kind_sym = format!("{}__kind", c.mangled);
+        if let Ok(k) = unsafe { lib.get::<unsafe extern "C" fn() -> u16>(kind_sym.as_bytes()) } {
+            c.ret_tag = unsafe { k() };
         }
+        if c.arity == 0 {
+            continue;
+        }
+        let sym = format!("{}__argtags", c.mangled);
+        let Ok(f) = (unsafe { lib.get::<unsafe extern "C" fn(*mut u16)>(sym.as_bytes()) }) else {
+            continue;
+        };
+        let mut tags = vec![0u16; c.arity];
+        unsafe { f(tags.as_mut_ptr()) };
+        c.arg_kinds = tags
+            .iter()
+            .map(|&t| match (tag_base(t), tag_is_ref(t)) {
+                (4, true) => ArgKind::HandleRef,
+                (4, false) => ArgKind::Handle,
+                _ => ArgKind::Scalar,
+            })
+            .collect();
+        c.arg_tags = tags;
     }
 }
 
@@ -252,20 +378,32 @@ pub fn classify_arg_kinds_from_path(path: &std::path::Path, calls: &mut [CrateCa
 }
 
 pub fn mangle(segments_after_crate: &[String]) -> String {
+    mangle_with(segments_after_crate, &[])
+}
+
+pub fn mangle_with(segments_after_crate: &[String], type_args: &[String]) -> String {
     let mut s = String::from("acord");
     for seg in segments_after_crate {
         s.push_str("__");
         s.push_str(&seg.replace('-', "_"));
     }
+    for ty in type_args {
+        s.push_str("__T_");
+        s.extend(ty.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }));
+    }
     s
 }
 
-fn rust_path(segments_after_crate: &[String]) -> String {
-    segments_after_crate
+fn rust_path_with(segments_after_crate: &[String], type_args: &[String]) -> String {
+    let base = segments_after_crate
         .iter()
         .map(|s| s.replace('-', "_"))
         .collect::<Vec<_>>()
-        .join("::")
+        .join("::");
+    if type_args.is_empty() {
+        return base;
+    }
+    format!("{base}::<{}>", type_args.join(", "))
 }
 
 pub fn crate_aliases(stmts: &[Stmt]) -> HashMap<String, Vec<String>> {
@@ -334,7 +472,7 @@ fn rewrite_stmt(s: &mut Stmt, aliases: &Aliases) {
         Stmt::ImplBlock { methods, .. } => {
             methods.iter_mut().for_each(|s| rewrite_stmt(s, aliases))
         }
-        Stmt::Use(..) | Stmt::SolveDef { .. } | Stmt::TraitDef { .. } | Stmt::StructDef { .. } => {}
+        Stmt::Use(..) | Stmt::Enable(..) | Stmt::SolveDef { .. } | Stmt::TraitDef { .. } | Stmt::StructDef { .. } => {}
     }
 }
 
@@ -349,16 +487,16 @@ fn rewrite_expr(e: &mut Expr, aliases: &Aliases) {
         Expr::StaticCall(base, member, args) => {
             args.iter_mut().for_each(|a| rewrite_expr(a, aliases));
             if let Some(segments) = expand_head(&[base.clone(), member.clone()], aliases) {
-                *e = Expr::Path { segments, args: Some(std::mem::take(args)) };
+                *e = Expr::Path { segments, type_args: Vec::new(), args: Some(std::mem::take(args)) };
             }
         }
         Expr::Call(name, args) => {
             args.iter_mut().for_each(|a| rewrite_expr(a, aliases));
             if let Some(segments) = expand_head(std::slice::from_ref(name), aliases) {
-                *e = Expr::Path { segments, args: Some(std::mem::take(args)) };
+                *e = Expr::Path { segments, type_args: Vec::new(), args: Some(std::mem::take(args)) };
             }
         }
-        Expr::Path { segments, args } => {
+        Expr::Path { segments, args, .. } => {
             if let Some(a) = args {
                 a.iter_mut().for_each(|x| rewrite_expr(x, aliases));
             }
@@ -429,7 +567,7 @@ impl MethodCollect<'_> {
     fn foreign_type(&self, e: &Expr) -> Option<(Vec<String>, String)> {
         match e {
             Expr::Ident(v) => self.vars.get(v).cloned(),
-            Expr::Path { segments, args: Some(_) }
+            Expr::Path { segments, args: Some(_), .. }
                 if segments.first().map(|s| s.as_str()) == Some("crate") && segments.len() >= 3 =>
             {
                 let rest = &segments[1..];
@@ -453,6 +591,8 @@ impl MethodCollect<'_> {
             rust_path: format!("{}::{}", ty_segs.join("::"), member),
             arity: 1 + nargs,
             arg_kinds,
+            arg_tags: vec![0; 1 + nargs],
+            ret_tag: 0,
             member: kind,
         });
     }
@@ -550,7 +690,7 @@ pub fn emit_probe_shim(calls: &[CrateCall]) -> String {
     for c in calls {
         out.push_str(&emit_kind_probe(c));
         out.push('\n');
-        out.push_str(&emit_argkinds_probe(c));
+        out.push_str(&emit_argtags_probe(c));
         out.push('\n');
         out.push_str(&emit_rettypename_probe(c));
         out.push('\n');
@@ -558,14 +698,31 @@ pub fn emit_probe_shim(calls: &[CrateCall]) -> String {
     out
 }
 
+fn probe_call(c: &CrateCall, focus: Option<usize>) -> String {
+    let arg = |i: usize| -> String {
+        match focus {
+            Some(f) if f == i => "__a".to_string(),
+            _ => "acord_nil()".to_string(),
+        }
+    };
+    match c.member {
+        Member::Field => format!(
+            "acord_nil::<{ty}>().{member}",
+            ty = recv_type(&c.rust_path),
+            member = member_name(&c.rust_path),
+        ),
+        _ => {
+            let args: Vec<String> = (0..c.arity).map(arg).collect();
+            format!("{}({})", c.rust_path, args.join(", "))
+        }
+    }
+}
+
 fn emit_rettypename_probe(c: &CrateCall) -> String {
-    let (generics, fn_params) = probe_generics(c.arity);
     format!(
-        "#[no_mangle]\npub extern \"C\" fn {mangled}__rettypename(out: *mut Abi) {{\n    fn probe_ty<{generics}>(_: fn({fn_params}) -> O) -> &'static str {{ std::any::type_name::<O>() }}\n    let ty = probe_ty({path});\n    unsafe {{ std::ptr::write(out, Abi {{ tag: 3, num: f64::NAN, ptr: ty.as_ptr(), len: ty.len(), handle: 0 }}); }}\n}}\n",
+        "#[no_mangle]\npub extern \"C\" fn {mangled}__rettypename(out: *mut Abi) {{\n    fn name_of<T>(_: impl FnOnce() -> T) -> &'static str {{ std::any::type_name::<T>() }}\n    let ty = name_of(|| {call});\n    unsafe {{ std::ptr::write(out, Abi {{ tag: 3, num: f64::NAN, ptr: ty.as_ptr(), len: ty.len(), handle: 0 }}); }}\n}}\n",
         mangled = c.mangled,
-        generics = generics,
-        fn_params = fn_params,
-        path = c.rust_path,
+        call = probe_call(c, None),
     )
 }
 
@@ -602,41 +759,38 @@ pub fn query_rettypenames_from_path(path: &std::path::Path, calls: &[CrateCall])
     }
 }
 
-fn probe_generics(arity: usize) -> (String, String) {
-    let type_params: Vec<String> = (0..arity).map(|i| format!("A{i}")).collect();
-    let fn_params = type_params.join(", ");
-    let generics = if arity > 0 { format!("{fn_params}, O") } else { "O".to_string() };
-    (generics, fn_params)
-}
-
 fn emit_kind_probe(c: &CrateCall) -> String {
-    let (generics, fn_params) = probe_generics(c.arity);
     format!(
-        "#[no_mangle]\npub extern \"C\" fn {mangled}__kind() -> u8 {{\n    fn probe_ty<{generics}>(_: fn({fn_params}) -> O) -> Probe<O> {{\n        Probe(std::marker::PhantomData)\n    }}\n    (&probe_ty({path})).tag()\n}}\n",
+        "#[no_mangle]\npub extern \"C\" fn {mangled}__kind() -> u16 {{\n    (&acord_probe_of(|| {call})).tag()\n}}\n",
         mangled = c.mangled,
-        generics = generics,
-        fn_params = fn_params,
-        path = c.rust_path,
+        call = probe_call(c, None),
     )
 }
 
-fn emit_argkinds_probe(c: &CrateCall) -> String {
+fn emit_argtags_probe(c: &CrateCall) -> String {
     if c.arity == 0 {
-        return format!("#[no_mangle]\npub extern \"C\" fn {}__argkinds() -> u32 {{ 0 }}\n", c.mangled);
+        return format!(
+            "#[no_mangle]\npub extern \"C\" fn {}__argtags(_out: *mut u16) {{}}\n",
+            c.mangled
+        );
     }
-    let (generics, fn_params) = probe_generics(c.arity);
+    if c.member == Member::Field {
+        return format!(
+            "#[no_mangle]\npub extern \"C\" fn {mangled}__argtags(out: *mut u16) {{\n    unsafe {{ *out = {tag}; }}\n}}\n",
+            mangled = c.mangled,
+            tag = 4 | TAG_REF,
+        );
+    }
     let mut body = String::new();
     for i in 0..c.arity {
         body.push_str(&format!(
-            "    fn pa{i}<{generics}>(_: fn({fn_params}) -> O) -> Probe<A{i}> {{ Probe(std::marker::PhantomData) }}\n    if (&pa{i}({path})).tag() == 4 {{ mask |= 1u32 << {i}; }}\n",
+            "    unsafe {{ *out.add({i}) = (&acord_arg_probe(|__a| {call})).tag(); }}\n",
             i = i,
-            generics = generics,
-            fn_params = fn_params,
-            path = c.rust_path,
+            call = probe_call(c, Some(i)),
         ));
     }
     format!(
-        "#[no_mangle]\npub extern \"C\" fn {mangled}__argkinds() -> u32 {{\n    let mut mask = 0u32;\n{body}    mask\n}}\n",
+        "#[no_mangle]\npub extern \"C\" fn {mangled}__argtags(out: *mut u16) {{\n{body}}}\n",
         mangled = c.mangled,
         body = body,
     )
@@ -646,37 +800,83 @@ fn emit_wrapper(c: &CrateCall) -> String {
     let has_ref = c.arg_kinds.iter().any(|k| matches!(k, ArgKind::HandleRef));
     let inner = if has_ref { emit_wrapper_byref(c) } else { emit_wrapper_flat(c) };
     let wrapper = format!(
-        "#[no_mangle]\npub extern \"C\" fn {mangled}(out: *mut Abi, args: *const Abi, n: usize) {{\n    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {{\n{inner}    }}))\n    .unwrap_or_else(|_| Abi::void());\n    unsafe {{ std::ptr::write(out, r); }}\n}}\n",
+        "#[no_mangle]\npub extern \"C\" fn {mangled}(out: *mut Abi, args: *const Abi, n: usize) {{\n    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {{\n{inner}    }}))\n    .unwrap_or_else(|p| acord_err_abi(acord_panic_text(p)));\n    unsafe {{ std::ptr::write(out, r); }}\n}}\n",
         mangled = c.mangled,
         inner = inner,
     );
+    let wrapper = match flat_arity(c) {
+        Some(n) => format!("{wrapper}\n{}", emit_wrapper_flat_abi(c, n)),
+        None => wrapper,
+    };
     match c.member {
         Member::Path => format!("{wrapper}\n{}", emit_kind_probe(c)),
         _ => wrapper,
     }
 }
 
+fn emit_wrapper_flat_abi(c: &CrateCall, arity: usize) -> String {
+    let mut params: Vec<String> = (0..arity).map(|i| format!("a{i}: f64")).collect();
+    params.push("err: *mut Abi".to_string());
+    let args: Vec<String> =
+        (0..arity).map(|i| format!("FromAbi::from_abi(&Abi::num(a{i}))")).collect();
+    format!(
+        "#[no_mangle]\npub extern \"C\" fn {mangled}__flat({params}) -> f64 {{\n    std::panic::catch_unwind(|| IntoAbi::into_abi({path}({args})).num)\n        .unwrap_or_else(|p| {{\n            unsafe {{ std::ptr::write(err, acord_err_abi(acord_panic_text(p))); }}\n            f64::NAN\n        }})\n}}\n",
+        mangled = c.mangled,
+        params = params.join(", "),
+        path = c.rust_path,
+        args = args.join(", "),
+    )
+}
+
+fn arg_tag(c: &CrateCall, i: usize) -> u16 {
+    c.arg_tags.get(i).copied().unwrap_or(0)
+}
+
+fn emit_stage_bindings(c: &CrateCall, skip_receiver: bool) -> (String, Vec<String>) {
+    let mut pre = String::new();
+    let mut passed = Vec::new();
+    for (i, k) in c.arg_kinds.iter().enumerate() {
+        let tag = arg_tag(c, i);
+        match k {
+            ArgKind::Scalar => match staging_type(tag) {
+                Some(ty) => {
+                    pre.push_str(&format!(
+                        "        let __a{i}: {ty} = FromAbi::from_abi(&s[{i}]);\n"
+                    ));
+                    passed.push(if tag_is_ref(tag) {
+                        format!("&__a{i}")
+                    } else {
+                        format!("__a{i}")
+                    });
+                }
+                None => passed.push(format!("FromAbi::from_abi(&s[{i}])")),
+            },
+            ArgKind::Handle => {
+                pre.push_str(&format!("        let __a{i} = acord_obj_take(s[{i}].handle);\n"));
+                passed.push(format!("__a{i}"));
+            }
+            ArgKind::HandleRef if skip_receiver && i == 0 => passed.push(String::new()),
+            ArgKind::HandleRef => passed.push(format!(
+                "__b[s[{i}].handle as usize].as_ref().unwrap().0.downcast_ref().unwrap()"
+            )),
+        }
+    }
+    (pre, passed)
+}
+
 fn emit_wrapper_flat(c: &CrateCall) -> String {
-    let call_args: Vec<String> = c
-        .arg_kinds
-        .iter()
-        .enumerate()
-        .map(|(i, k)| match k {
-            ArgKind::Scalar => format!("FromAbi::from_abi(&s[{i}])"),
-            ArgKind::Handle => format!("acord_obj_take(s[{i}].handle)"),
-            ArgKind::HandleRef => unreachable!("by-ref handled by emit_wrapper_byref"),
-        })
-        .collect();
+    let (pre, passed) = emit_stage_bindings(c, false);
     let bind = if c.arity > 0 {
         "        let s = unsafe { std::slice::from_raw_parts(args, n) };\n".to_string()
     } else {
         "        let _ = (args, n);\n".to_string()
     };
     format!(
-        "{bind}        (&Wrap({path}({args}))).to_abi()\n",
+        "{bind}{pre}        (&Wrap({path}({args}))).to_abi()\n",
         bind = bind,
+        pre = pre,
         path = c.rust_path,
-        args = call_args.join(", "),
+        args = passed.join(", "),
     )
 }
 
@@ -689,25 +889,10 @@ fn member_name(rust_path: &str) -> &str {
 }
 
 fn emit_wrapper_byref(c: &CrateCall) -> String {
-    let mut pre = String::from("        let s = unsafe { std::slice::from_raw_parts(args, n) };\n");
-    for (i, k) in c.arg_kinds.iter().enumerate() {
-        if matches!(k, ArgKind::Handle) {
-            pre.push_str(&format!("        let __hv{i} = acord_obj_take(s[{i}].handle);\n"));
-        }
-    }
-    let call_args: Vec<String> = c
-        .arg_kinds
-        .iter()
-        .enumerate()
-        .skip(1)
-        .map(|(i, k)| match k {
-            ArgKind::Scalar => format!("FromAbi::from_abi(&s[{i}])"),
-            ArgKind::Handle => format!("__hv{i}"),
-            ArgKind::HandleRef => {
-                format!("__b[s[{i}].handle as usize].as_ref().unwrap().0.downcast_ref().unwrap()")
-            }
-        })
-        .collect();
+    let (staged, passed) = emit_stage_bindings(c, true);
+    let pre =
+        format!("        let s = unsafe {{ std::slice::from_raw_parts(args, n) }};\n{staged}");
+    let call_args: Vec<String> = passed.into_iter().skip(1).collect();
     let recv = format!(
         "__b[s[0].handle as usize].as_ref().unwrap().0.downcast_ref::<{ty}>().unwrap().clone()",
         ty = recv_type(&c.rust_path),
@@ -726,16 +911,18 @@ fn emit_wrapper_byref(c: &CrateCall) -> String {
 }
 
 fn crate_call(e: &Expr) -> Option<CrateCall> {
-    let Expr::Path { segments, args: Some(args) } = e else { return None };
+    let Expr::Path { segments, type_args, args: Some(args) } = e else { return None };
     if segments.first().map(|s| s.as_str()) != Some("crate") || segments.len() < 2 {
         return None;
     }
     let rest = &segments[1..];
     Some(CrateCall {
-        mangled: mangle(rest),
-        rust_path: rust_path(rest),
+        mangled: mangle_with(rest, type_args),
+        rust_path: rust_path_with(rest, type_args),
         arity: args.len(),
         arg_kinds: vec![ArgKind::Scalar; args.len()],
+        arg_tags: vec![0; args.len()],
+        ret_tag: 0,
         member: Member::Path,
     })
 }
@@ -803,7 +990,7 @@ mod tests {
         let src = dir.join("h.rs");
         std::fs::write(&src, harness).unwrap();
         let bin = dir.join("h");
-        let build = std::process::Command::new("rustc")
+        let build = crate::decomposer::crate_shim::shim_rustc()
             .args(["--edition", "2021", "-O"])
             .arg(&src)
             .arg("-o")
@@ -834,6 +1021,8 @@ mod tests {
             rust_path: "glam::Vec3::dot".into(),
             arity: 2,
             arg_kinds: vec![ArgKind::Handle, ArgKind::Handle],
+            arg_tags: Vec::new(),
+            ret_tag: 0,
             member: Member::Path,
         };
         let shim = emit_shim(std::slice::from_ref(&call));
@@ -850,6 +1039,8 @@ mod tests {
             rust_path: "libm::sin".into(),
             arity: 1,
             arg_kinds: vec![ArgKind::Scalar],
+            arg_tags: Vec::new(),
+            ret_tag: 0,
             member: Member::Path,
         };
         let shim = emit_shim(std::slice::from_ref(&call));
@@ -970,6 +1161,8 @@ mod tests {
             rust_path: "glam::Vec3::length".into(),
             arity: 1,
             arg_kinds: vec![ArgKind::HandleRef],
+            arg_tags: Vec::new(),
+            ret_tag: 0,
             member: Member::Method,
         };
         let shim = emit_shim(std::slice::from_ref(&length));
@@ -988,6 +1181,8 @@ mod tests {
             rust_path: "glam::Vec3::x".into(),
             arity: 1,
             arg_kinds: vec![ArgKind::HandleRef],
+            arg_tags: Vec::new(),
+            ret_tag: 0,
             member: Member::Field,
         };
         let shim = emit_shim(std::slice::from_ref(&x));
@@ -1003,6 +1198,8 @@ mod tests {
             rust_path: "Rect::area".into(),
             arity: 1,
             arg_kinds: vec![ArgKind::HandleRef],
+            arg_tags: Vec::new(),
+            ret_tag: 0,
             member: Member::Method,
         };
         let w = CrateCall {
@@ -1010,6 +1207,8 @@ mod tests {
             rust_path: "Rect::w".into(),
             arity: 1,
             arg_kinds: vec![ArgKind::HandleRef],
+            arg_tags: Vec::new(),
+            ret_tag: 0,
             member: Member::Field,
         };
         let make = CrateCall {
@@ -1017,6 +1216,8 @@ mod tests {
             rust_path: "Rect::new".into(),
             arity: 2,
             arg_kinds: vec![ArgKind::Scalar, ArgKind::Scalar],
+            arg_tags: Vec::new(),
+            ret_tag: 0,
             member: Member::Path,
         };
         let shim = emit_shim(&[make, area, w]);
@@ -1036,7 +1237,7 @@ mod tests {
         } else {
             "libshimlib.so"
         });
-        let build = std::process::Command::new("rustc")
+        let build = crate::decomposer::crate_shim::shim_rustc()
             .args(["--crate-name", "shimlib", "--crate-type", "cdylib", "--edition", "2021", "-O"])
             .arg(&src)
             .arg("-o")
@@ -1072,6 +1273,8 @@ mod tests {
             rust_path: "Mesh::measure".into(),
             arity: 1,
             arg_kinds: vec![ArgKind::HandleRef],
+            arg_tags: Vec::new(),
+            ret_tag: 0,
             member: Member::Method,
         };
         let shim = emit_shim(std::slice::from_ref(&m));
@@ -1091,6 +1294,8 @@ mod tests {
             rust_path: "Mesh::measure".into(),
             arity: 1,
             arg_kinds: vec![ArgKind::HandleRef],
+            arg_tags: Vec::new(),
+            ret_tag: 0,
             member: Member::Method,
         };
         let shim = emit_shim(std::slice::from_ref(&m));
@@ -1103,7 +1308,7 @@ mod tests {
         let src = dir.join("h.rs");
         std::fs::write(&src, harness).unwrap();
         let bin = dir.join("h");
-        let build = std::process::Command::new("rustc")
+        let build = crate::decomposer::crate_shim::shim_rustc()
             .args(["--edition", "2021", "-O"])
             .arg(&src)
             .arg("-o")
@@ -1128,19 +1333,21 @@ mod tests {
     }
 
     #[test]
-    fn probe_shim_has_kind_and_argkinds_but_no_callable_wrapper() {
+    fn probe_shim_has_kind_and_argtags_but_no_callable_wrapper() {
         let dot = CrateCall {
             mangled: "acord__glam__Vec3__dot".into(),
             rust_path: "glam::Vec3::dot".into(),
             arity: 2,
             arg_kinds: vec![ArgKind::Scalar, ArgKind::Scalar],
+            arg_tags: Vec::new(),
+            ret_tag: 0,
             member: Member::Path,
         };
         let probe = emit_probe_shim(std::slice::from_ref(&dot));
         assert!(probe.contains("acord__glam__Vec3__dot__kind"), "{probe}");
-        assert!(probe.contains("acord__glam__Vec3__dot__argkinds"), "{probe}");
-        assert!(probe.contains("mask |= 1u32 << 0"), "{probe}");
-        assert!(probe.contains("mask |= 1u32 << 1"), "{probe}");
+        assert!(probe.contains("acord__glam__Vec3__dot__argtags"), "{probe}");
+        assert!(probe.contains("*out.add(0) = (&acord_arg_probe(|__a| glam::Vec3::dot(__a, acord_nil()))).tag()"), "{probe}");
+        assert!(probe.contains("*out.add(1) = (&acord_arg_probe(|__a| glam::Vec3::dot(acord_nil(), __a))).tag()"), "{probe}");
         assert!(!probe.contains("(&Wrap("), "probe shim must emit no callable wrappers: {probe}");
     }
 
@@ -1151,6 +1358,8 @@ mod tests {
             rust_path: "sim::scale".into(),
             arity: 2,
             arg_kinds: vec![ArgKind::Handle, ArgKind::Scalar],
+            arg_tags: Vec::new(),
+            ret_tag: 0,
             member: Member::Path,
         };
         let shim = emit_shim(std::slice::from_ref(&call));
@@ -1180,6 +1389,8 @@ mod tests {
             rust_path: "glam::Vec3::splat".into(),
             arity: 1,
             arg_kinds: vec![ArgKind::Scalar],
+            arg_tags: Vec::new(),
+            ret_tag: 0,
             member: Member::Path,
         };
         let dot = CrateCall {
@@ -1187,6 +1398,8 @@ mod tests {
             rust_path: "glam::Vec3::dot".into(),
             arity: 2,
             arg_kinds: vec![ArgKind::Handle, ArgKind::Handle],
+            arg_tags: Vec::new(),
+            ret_tag: 0,
             member: Member::Path,
         };
         let shim_src = emit_shim(&[splat, dot]);
@@ -1201,10 +1414,8 @@ mod tests {
         )
         .unwrap();
         std::fs::write(dir.join("src").join("lib.rs"), &shim_src).unwrap();
-        let build = std::process::Command::new("cargo")
+        let build = crate::decomposer::crate_shim::shim_cargo("cargo", &dir)
             .args(["build", "--quiet"])
-            .current_dir(&dir)
-            .env_remove("CARGO_TARGET_DIR")
             .output();
         let build = match build {
             Ok(o) => o,
@@ -1247,5 +1458,357 @@ mod tests {
         }
         drop(lib);
         std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[cfg(test)]
+mod marshaling {
+    use super::*;
+
+    fn is<T: PartialEq + std::fmt::Debug>(got: T, wanted: T, what: &str) -> Result<(), String> {
+        if got == wanted {
+            return Ok(());
+        }
+        Err(format!("{what}: got {got:?}, wanted {wanted:?}"))
+    }
+
+    fn staged(tag: u16) -> Option<String> {
+        staging_type(tag)
+    }
+
+    mod staging_type {
+        use super::{is, staged};
+
+        #[test]
+        fn a_scalar_tag_names_the_owned_type_a_parameter_is_decoded_into() {
+            is(staged(1), Some("f64".to_string()), "tag 1")
+                .expect("a numeric parameter stages into an f64 binding");
+
+            is(staged(4), None, "tag 4")
+                .expect("a handle has no owned staging type, so it takes the object path instead");
+        }
+
+        mod from_a_scalar_tag_names_the_owned_type_a_parameter_is_decoded_into {
+            use super::super::{is, staged};
+            use crate::decomposer::crate_shim::{TAG_REF, TAG_SEQ};
+
+            #[test]
+            fn a_sequence_tag_names_a_vec_of_its_element_type() {
+                is(staged(TAG_SEQ | (3 << 8)), Some("Vec<String>".to_string()), "seq of str")
+                    .expect("the element tag in the high byte decides what the Vec holds");
+
+                is(staged(TAG_SEQ), None, "seq with no element tag")
+                    .expect("a sequence whose element is unnameable cannot be staged at all");
+            }
+
+            #[test]
+            fn the_reference_bit_changes_how_a_value_is_passed_not_what_it_is() {
+                is(staged(TAG_REF | 3), Some("String".to_string()), "&str parameter")
+                    .expect("a &str parameter still stages into an owned String to borrow from");
+
+                is(staged(TAG_REF | 4), None, "&Foreign parameter")
+                    .expect("a borrowed foreign object has no owned staging type either");
+            }
+
+            #[test]
+            fn nesting_composes_one_level_at_a_time() {
+                is(
+                    staged(TAG_SEQ | (1 << 8)),
+                    Some("Vec<f64>".to_string()),
+                    "seq of num",
+                )
+                .expect("a sequence of numbers stages into Vec<f64>");
+
+                is(staged(TAG_SEQ | (TAG_SEQ << 8)), None, "seq of seq")
+                    .expect("a sequence of sequences loses its inner element and cannot be staged");
+            }
+        }
+    }
+
+    mod emit_shim {
+        use super::is;
+        use crate::decomposer::crate_shim::{emit_shim, ArgKind, CrateCall, Member};
+
+        fn call_line(c: &CrateCall) -> String {
+            emit_shim(std::slice::from_ref(c))
+                .lines()
+                .find(|l| l.contains("(&Wrap("))
+                .unwrap_or_default()
+                .trim()
+                .to_string()
+        }
+
+        fn one_arg(tag: u16, kind: ArgKind) -> CrateCall {
+            CrateCall {
+                mangled: "acord__lib__f".into(),
+                rust_path: "lib::f".into(),
+                arity: 1,
+                arg_kinds: vec![kind],
+                arg_tags: vec![tag],
+                ret_tag: 1,
+                member: Member::Path,
+            }
+        }
+
+        #[test]
+        fn a_parameter_is_staged_into_a_typed_binding_before_the_call() {
+            is(
+                call_line(&one_arg(1, ArgKind::Scalar)),
+                "(&Wrap(lib::f(__a0))).to_abi()".to_string(),
+                "num parameter",
+            )
+            .expect("a staged parameter reaches the call by its binding name");
+
+            is(
+                call_line(&one_arg(4, ArgKind::Handle)),
+                "(&Wrap(lib::f(__a0))).to_abi()".to_string(),
+                "handle parameter",
+            )
+            .expect("a handle parameter also binds first, so the object table is read once");
+        }
+
+        mod from_a_parameter_is_staged_into_a_typed_binding_before_the_call {
+            use super::super::is;
+            use super::{call_line, one_arg};
+            use crate::decomposer::crate_shim::{emit_shim, ArgKind, TAG_REF, TAG_SEQ};
+
+            #[test]
+            fn a_reference_parameter_is_passed_as_a_borrow_of_its_binding() {
+                is(
+                    call_line(&one_arg(TAG_REF | 3, ArgKind::Scalar)),
+                    "(&Wrap(lib::f(&__a0))).to_abi()".to_string(),
+                    "&str parameter",
+                )
+                .expect("the reference bit makes the call borrow the staging binding");
+
+                is(
+                    call_line(&one_arg(3, ArgKind::Scalar)),
+                    "(&Wrap(lib::f(__a0))).to_abi()".to_string(),
+                    "String parameter",
+                )
+                .expect("without the bit the same tag moves the binding instead of borrowing it");
+            }
+
+            #[test]
+            fn an_all_numeric_signature_also_gets_a_wrapper_with_no_abi_in_it() {
+                let flat = emit_shim(std::slice::from_ref(&one_arg(1, ArgKind::Scalar)));
+                is(
+                    flat.contains("pub extern \"C\" fn acord__lib__f__flat(a0: f64, err: *mut Abi) -> f64"),
+                    true,
+                    "numeric signature",
+                )
+                .expect("a call that is numbers in and a number out is callable without the box");
+
+                let boxed = emit_shim(std::slice::from_ref(&one_arg(TAG_SEQ | (1 << 8), ArgKind::Scalar)));
+                is(boxed.contains("__flat"), false, "sequence signature")
+                    .expect("a sequence parameter has no register form, so only the boxed wrapper exists");
+            }
+
+            #[test]
+            fn a_fallible_return_never_takes_the_bare_wrapper() {
+                use crate::decomposer::crate_shim::{flat_arity, TAG_FALLIBLE};
+                let infallible = one_arg(1, ArgKind::Scalar);
+                is(flat_arity(&infallible), Some(1), "f64 return").expect("a plain number out qualifies");
+
+                let mut fallible = one_arg(1, ArgKind::Scalar);
+                fallible.ret_tag = 1 | TAG_FALLIBLE;
+                is(flat_arity(&fallible), None, "Result<f64, E> return")
+                    .expect("a bare f64 has nowhere to put an Err, so the boxed wrapper carries it");
+            }
+
+            #[test]
+            fn the_binding_carries_the_rust_type_the_tag_names() {
+                let shim = emit_shim(std::slice::from_ref(&one_arg(TAG_SEQ | (1 << 8), ArgKind::Scalar)));
+                is(
+                    shim.contains("let __a0: Vec<f64> = FromAbi::from_abi(&s[0]);"),
+                    true,
+                    "sequence binding",
+                )
+                .expect("a sequence parameter is annotated so rustc decodes the right element type");
+
+                let handle = emit_shim(std::slice::from_ref(&one_arg(4, ArgKind::Handle)));
+                is(handle.contains("let __a0: "), false, "handle binding")
+                    .expect("a handle parameter carries no annotation, since only the crate knows its type");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod generic_items {
+    use super::*;
+
+    fn is<T: PartialEq + std::fmt::Debug>(got: T, wanted: T, what: &str) -> Result<(), String> {
+        if got == wanted {
+            return Ok(());
+        }
+        Err(format!("{what}: got {got:?}, wanted {wanted:?}"))
+    }
+
+    const PROVIDER: &str = "\npub mod provider {\n    pub fn echo<T>(x: T) -> T { x }\n    pub fn first<T: Clone>(xs: Vec<T>) -> T { xs[0].clone() }\n}\n";
+
+    fn build_cdylib(tag: &str, body: &str) -> Option<(std::path::PathBuf, libloading::Library)> {
+        let dir = std::env::temp_dir().join(format!("acord-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).ok()?;
+        let src = dir.join("lib.rs");
+        std::fs::write(&src, body).ok()?;
+        let out = dir.join(if cfg!(target_os = "macos") {
+            format!("lib{tag}.dylib")
+        } else if cfg!(target_os = "windows") {
+            format!("{tag}.dll")
+        } else {
+            format!("lib{tag}.so")
+        });
+        let built = crate::decomposer::crate_shim::shim_rustc()
+            .args(["--crate-name", tag, "--crate-type", "cdylib", "--edition", "2021"])
+            .arg(&src)
+            .arg("-o")
+            .arg(&out)
+            .output()
+            .ok()?;
+        assert!(
+            built.status.success(),
+            "{tag} build failed:\n{}",
+            String::from_utf8_lossy(&built.stderr)
+        );
+        let lib = unsafe { libloading::Library::new(&out) }.expect("load");
+        Some((dir, lib))
+    }
+
+    #[test]
+    #[ignore = "compiles a generic provider with rustc; run with --ignored"]
+    fn a_turbofish_instantiation_is_probed_and_called_as_its_own_symbol() {
+        let src = "fn same(x) {\n    return crate::provider::echo::<f64>(x)\n}\nfn label(s) {\n    return crate::provider::echo::<String>(s)\n}\nfn head(xs) {\n    return crate::provider::first::<f64>(xs)\n}";
+        let stmts = acord_core::interp::parse_program(src).expect("parse");
+        let mut calls = collect_crate_calls(&stmts);
+        is(calls.len(), 3, "collected calls")
+            .expect("each distinct instantiation is collected as its own call");
+
+        let mangled: Vec<String> = calls.iter().map(|c| c.mangled.clone()).collect();
+        is(
+            mangled,
+            vec![
+                "acord__provider__echo__T_String".to_string(),
+                "acord__provider__echo__T_f64".to_string(),
+                "acord__provider__first__T_f64".to_string(),
+            ],
+            "mangled symbols",
+        )
+        .expect("the type arguments are part of the symbol, so two instantiations cannot collide");
+
+        let segs = vec!["provider".to_string(), "echo".to_string()];
+        is(
+            mangle_with(&segs, &["f64".to_string()]) == mangle_with(&segs, &["String".to_string()]),
+            false,
+            "distinct instantiations",
+        )
+        .expect("differing type arguments give differing symbols");
+
+        is(
+            mangle_with(&segs, &[]) == mangle_with(&segs, &[]),
+            true,
+            "dropped instantiations",
+        )
+        .expect("dropping the type arguments is exactly what would collapse them into one symbol");
+
+        let probe = format!("{}{}", emit_probe_shim(&calls), PROVIDER);
+        let Some((probe_dir, probe_lib)) = build_cdylib("gprobe", &probe) else {
+            return;
+        };
+
+        let kinds: Vec<u16> = calls
+            .iter()
+            .map(|c| {
+                let sym = format!("{}__kind", c.mangled);
+                let f: libloading::Symbol<unsafe extern "C" fn() -> u16> =
+                    unsafe { probe_lib.get(sym.as_bytes()) }.expect("kind symbol");
+                unsafe { f() }
+            })
+            .collect();
+        is(kinds, vec![3, 1, 1], "return tags")
+            .expect("a generic item reports the return type of the instantiation, not of the definition");
+
+        classify_arg_kinds(&mut calls, &probe_lib);
+        is(
+            calls.iter().map(|c| c.arg_tags.clone()).collect::<Vec<_>>(),
+            vec![vec![3u16], vec![1u16], vec![TAG_SEQ | (1 << 8)]],
+            "argument tags",
+        )
+        .expect("generic parameters are probed through the instantiation too");
+
+        drop(probe_lib);
+        std::fs::remove_dir_all(&probe_dir).ok();
+
+        let real = format!("{}{}", emit_shim(&calls), PROVIDER);
+        let Some((real_dir, real_lib)) = build_cdylib("greal", &real) else {
+            return;
+        };
+
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct Cell {
+            tag: u8,
+            num: f64,
+            ptr: *const u8,
+            len: usize,
+            handle: u64,
+        }
+        let cell = |tag: u8, num: f64| Cell { tag, num, ptr: std::ptr::null(), len: 0, handle: 0 };
+
+        let echo: libloading::Symbol<unsafe extern "C" fn(*mut Cell, *const Cell, usize)> =
+            unsafe { real_lib.get(b"acord__provider__echo__T_f64") }.expect("echo symbol");
+        let mut out = cell(0, 0.0);
+        let args = [cell(1, 7.5)];
+        unsafe { echo(&mut out, args.as_ptr(), 1) };
+        is((out.tag, out.num), (1u8, 7.5), "echo::<f64>(7.5)")
+            .expect("a generic identity called through the shim returns its argument");
+
+        let head: libloading::Symbol<unsafe extern "C" fn(*mut Cell, *const Cell, usize)> =
+            unsafe { real_lib.get(b"acord__provider__first__T_f64") }.expect("first symbol");
+        let items = [cell(1, 11.0), cell(1, 22.0)];
+        let seq = Cell {
+            tag: 7,
+            num: f64::NAN,
+            ptr: items.as_ptr() as *const u8,
+            len: items.len(),
+            handle: 0,
+        };
+        let mut out2 = cell(0, 0.0);
+        let args2 = [seq];
+        unsafe { head(&mut out2, args2.as_ptr(), 1) };
+        is((out2.tag, out2.num), (1u8, 11.0), "first::<f64>([11, 22])")
+            .expect("a generic over a sequence receives the flat form and reads its first element");
+
+        let mut out_empty = cell(0, 0.0);
+        let empty: [Cell; 0] = [];
+        let seq_empty = Cell {
+            tag: 7,
+            num: f64::NAN,
+            ptr: empty.as_ptr() as *const u8,
+            len: 0,
+            handle: 0,
+        };
+        let args_empty = [seq_empty];
+        unsafe { head(&mut out_empty, args_empty.as_ptr(), 1) };
+        is(out_empty.tag, 8u8, "first::<f64>([])")
+            .expect("a panic inside the crate is caught by the wrapper and comes back as an error");
+
+        let other = [cell(1, 33.0), cell(1, 22.0)];
+        let seq_other = Cell {
+            tag: 7,
+            num: f64::NAN,
+            ptr: other.as_ptr() as *const u8,
+            len: other.len(),
+            handle: 0,
+        };
+        let mut out3 = cell(0, 0.0);
+        let args3 = [seq_other];
+        unsafe { head(&mut out3, args3.as_ptr(), 1) };
+        is((out3.tag, out3.num), (1u8, 33.0), "first::<f64>([33, 22])")
+            .expect("the answer follows the sequence it was given, not the length or the tag alone");
+
+        drop(real_lib);
+        std::fs::remove_dir_all(&real_dir).ok();
     }
 }

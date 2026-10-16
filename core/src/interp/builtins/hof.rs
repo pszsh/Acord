@@ -78,9 +78,7 @@ fn call_reduce(interp: &mut Interpreter, args: &[Expr], depth: u32) -> Result<Va
     let f = fn_arg(interp, &args[1], "reduce", "second", depth)?;
     let items = unpack_array(arr_val, "reduce()")?;
     let mut iter = items.into_iter();
-    let mut acc = iter.next().ok_or_else(||
-        "reduce() on empty array; use fold() with a seed".to_string()
-    )?;
+    let mut acc = iter.next().ok_or_else(crate::interp::errors::reduce_of_empty)?;
     for v in iter {
         acc = interp.apply_fn(&f, vec![acc, v], depth)?;
     }

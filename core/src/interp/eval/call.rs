@@ -1,13 +1,12 @@
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use crate::interp::ast::{Expr, LambdaDef};
 use crate::interp::spice::unwrap_spice;
-use crate::interp::value::{FnRef, Value};
-use crate::interp::{FnDef, Interpreter, SolvedFnDef, MAX_CALL_DEPTH};
+use crate::interp::value::{FnRef, Value, Vars};
+use crate::interp::{FnDef, Interpreter, SolvedFnDef};
 
 impl Interpreter {
-    pub(crate) fn apply_fn(&mut self, f: &Value, args: Vec<Value>, depth: u32) -> Result<Value, String> {
+    pub fn apply_fn(&mut self, f: &Value, args: Vec<Value>, depth: u32) -> Result<Value, String> {
         let fref = match f {
             Value::Fn(r) => r.clone(),
             other => {
@@ -23,7 +22,7 @@ impl Interpreter {
         }
     }
 
-    fn call_named_with_values(&mut self, name: &str, args: Vec<Value>, depth: u32) -> Result<Value, String> {
+    pub fn call_named_with_values(&mut self, name: &str, args: Vec<Value>, depth: u32) -> Result<Value, String> {
         let slots: Vec<String> = (0..args.len())
             .map(|i| format!("__fn_arg_{}_{}", depth, i))
             .collect();
@@ -44,15 +43,28 @@ impl Interpreter {
         result
     }
 
+    pub fn bound_parameter(&self, owner: Option<&str>, param: &str, declared: &str, val: Value) -> Result<Value, String> {
+        self.apply_annotation(&val, Some(declared)).map_err(|e| match owner {
+            Some(fn_name) => format!("{}(): parameter '{}': {}", fn_name, param, e),
+            None => format!("parameter '{}': {}", param, e),
+        })
+    }
+
+    pub fn closure_value(&self, def: Rc<LambdaDef>, locals: Vec<(String, Value)>) -> Value {
+        let mut captured = self.vars.clone();
+        captured.extend(locals);
+        Value::Fn(Rc::new(FnRef::Lambda { def, captured }))
+    }
+
     fn call_lambda(
         &mut self,
         def: &Rc<LambdaDef>,
-        captured: &HashMap<String, Value>,
+        captured: &Vars,
         args: Vec<Value>,
         depth: u32,
     ) -> Result<Value, String> {
-        if depth >= MAX_CALL_DEPTH {
-            return Err("maximum call depth exceeded".into());
+        if self.limits.call_depth.is_some_and(|max| depth >= max) {
+            return Err(crate::interp::errors::call_depth_exceeded());
         }
         if args.len() != def.params.len() {
             return Err(format!(
@@ -65,6 +77,13 @@ impl Interpreter {
         }
         let saved_vars = std::mem::replace(&mut self.vars, captured.clone());
         let saved_types = self.var_types.clone();
+        if let Some(dispatch) = self.compiled.clone()
+            && let Some(ran) = dispatch.call_closure(self, depth, def, &args)
+        {
+            self.vars = saved_vars;
+            self.var_types = saved_types;
+            return ran;
+        }
         for (pname, val) in def.params.iter().zip(args) {
             self.var_types.remove(pname);
             self.vars.insert(pname.clone(), val);
@@ -102,35 +121,22 @@ impl Interpreter {
             arg_vals.push(self.eval_expr(arg, depth)?);
         }
 
-        if self.compiled.is_some() {
-            let safe = match self.dispatch_safe.get(name) {
-                Some(&s) => s,
-                None => {
-                    let s = fdef.return_type.is_none()
-                        && fdef.params.iter().all(|(_, t)| t.is_none())
-                        && crate::interp::jit::is_pure_numeric_body(
-                            &fdef.body,
-                            name,
-                            &|n| self.fns.contains_key(n),
-                        );
-                    self.dispatch_safe.insert(name.to_string(), s);
-                    s
-                }
-            };
-            if safe
-                && let Some(dispatch) = &self.compiled
-                && let Some(r) = dispatch.call(name, &arg_vals)
-            {
-                return Ok(r);
-            }
+        if let Some(dispatch) = self.compiled.clone()
+            && let Some(ran) = dispatch.call(self, depth, name, &arg_vals)
+        {
+            return ran;
         }
 
-        let saved_vars = self.vars.clone();
-        let saved_types = self.var_types.clone();
+        let frame = self.save_frame();
         for ((pname, pty), val) in fdef.params.iter().zip(arg_vals) {
             let bound = match pty {
-                Some(t) => self.apply_annotation(&val, Some(t))
-                    .map_err(|e| format!("{}(): parameter '{}': {}", name, pname, e))?,
+                Some(t) => match self.bound_parameter(Some(name), pname, t, val) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.restore_frame(frame);
+                        return Err(e);
+                    }
+                },
                 None => val,
             };
             if let Some(t) = pty {
@@ -146,34 +152,51 @@ impl Interpreter {
             match self.exec_stmt(stmt, depth + 1) {
                 Ok(v) => result = v,
                 Err(e) if e.starts_with('\x00') => {
-                    self.vars = saved_vars;
-                    self.var_types = saved_types;
+                    self.restore_frame(frame);
                     let raw = self.return_slot.take().unwrap_or(Value::Void);
                     return self.apply_return_annotation(&fdef.return_type, raw, name);
                 }
                 Err(e) => {
-                    self.vars = saved_vars;
-                    self.var_types = saved_types;
+                    self.restore_frame(frame);
                     return Err(e);
                 }
             }
         }
 
-        self.vars = saved_vars;
-        self.var_types = saved_types;
+        self.restore_frame(frame);
         self.apply_return_annotation(&fdef.return_type, result, name)
     }
 
-    pub(crate) fn call_fndef(&mut self, fndef: &FnDef, arg_vals: &[Value], depth: u32) -> Result<Value, String> {
-        if depth >= MAX_CALL_DEPTH {
-            return Err("maximum call depth exceeded".into());
+    pub(crate) fn call_method(
+        &mut self,
+        type_name: &str,
+        method: &str,
+        fndef: &FnDef,
+        arg_vals: &[Value],
+        depth: u32,
+    ) -> Result<Value, String> {
+        if let Some(dispatch) = self.compiled.clone()
+            && let Some(ran) = dispatch.call(self, depth, &format!("{type_name}::{method}"), arg_vals)
+        {
+            return ran;
         }
-        let saved_vars = self.vars.clone();
-        let saved_types = self.var_types.clone();
+        self.call_fndef(fndef, arg_vals, depth)
+    }
+
+    fn call_fndef(&mut self, fndef: &FnDef, arg_vals: &[Value], depth: u32) -> Result<Value, String> {
+        if self.limits.call_depth.is_some_and(|max| depth >= max) {
+            return Err(crate::interp::errors::call_depth_exceeded());
+        }
+        let frame = self.save_frame();
         for ((pname, pty), val) in fndef.params.iter().zip(arg_vals.iter()) {
             let bound = match pty {
-                Some(t) => self.apply_annotation(val, Some(t))
-                    .map_err(|e| format!("parameter '{}': {}", pname, e))?,
+                Some(t) => match self.bound_parameter(None, pname, t, val.clone()) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.restore_frame(frame);
+                        return Err(e);
+                    }
+                },
                 None => val.clone(),
             };
             if let Some(t) = pty {
@@ -188,19 +211,16 @@ impl Interpreter {
             match self.exec_stmt(stmt, depth + 1) {
                 Ok(v) => result = v,
                 Err(e) if e.starts_with('\x00') => {
-                    self.vars = saved_vars;
-                    self.var_types = saved_types;
+                    self.restore_frame(frame);
                     return Ok(self.return_slot.take().unwrap_or(Value::Void));
                 }
                 Err(e) => {
-                    self.vars = saved_vars;
-                    self.var_types = saved_types;
+                    self.restore_frame(frame);
                     return Err(e);
                 }
             }
         }
-        self.vars = saved_vars;
-        self.var_types = saved_types;
+        self.restore_frame(frame);
         Ok(result)
     }
 
@@ -284,23 +304,17 @@ impl Interpreter {
             arg_vals.push(self.eval_expr(a, depth)?);
         }
         let (target_val, _) = unwrap_spice(&arg_vals[0]);
-        let target = match target_val {
-            Value::Number(n) => n,
-            other => return Err(format!(
-                "{}() target must be a number, got {}",
-                name, other.display()
-            )),
-        };
+        let target = target_val.as_f64().ok_or_else(|| format!(
+            "{}() target must be a number, got {}",
+            name, target_val.display()
+        ))?;
         let fixed: Vec<f64> = arg_vals.iter().skip(1)
             .map(|v| {
                 let (raw, _) = unwrap_spice(v);
-                match raw {
-                    Value::Number(n) => Ok(n),
-                    other => Err(format!(
-                        "{}() fixed arguments must be numbers, got {}",
-                        name, other.display()
-                    )),
-                }
+                raw.as_f64().ok_or_else(|| format!(
+                    "{}() fixed arguments must be numbers, got {}",
+                    name, raw.display()
+                ))
             })
             .collect::<Result<_, _>>()?;
         let result = self.numerical_solve(&def, target, &fixed, depth)?;
@@ -415,12 +429,9 @@ impl Interpreter {
         }
         let v = self.call_user_fn(&def.source_fn, &call_args, depth)?;
         let (raw, _unit) = unwrap_spice(&v);
-        match raw {
-            Value::Number(n) => Ok(n),
-            other => Err(format!(
-                "solve: '{}' must return a number, got {}",
-                def.source_fn, other.display()
-            )),
-        }
+        raw.as_f64().ok_or_else(|| format!(
+            "solve: '{}' must return a number, got {}",
+            def.source_fn, raw.display()
+        ))
     }
 }

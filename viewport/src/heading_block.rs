@@ -91,7 +91,7 @@ impl<Message: Clone> canvas::Program<Message, Theme, iced_wgpu::Renderer> for He
             color: oklab::lighten_for_size(color, self.font_size),
             size: Pixels(self.font_size),
             line_height: LineHeight::Relative(1.4),
-            font: Font { weight: self.level.weight(), ..Font::DEFAULT },
+            font: Font { weight: self.level.weight(), ..crate::fonts::HEADING_FONT },
             align_x: iced_wgpu::core::text::Alignment::Left,
             align_y: alignment::Vertical::Top,
             shaping: iced_wgpu::core::text::Shaping::Basic,

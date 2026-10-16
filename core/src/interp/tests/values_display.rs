@@ -68,7 +68,7 @@ use super::helpers::*;
     #[test]
     fn spice_literal_is_distinct_from_array_literal() {
         let mut i = Interpreter::new();
-        i.exec("use spice").unwrap();
+        i.exec("enable spice").unwrap();
         let spice = i.eval("1nF").unwrap();
         let arr = i.eval(r#"[1, "nF"]"#).unwrap();
         assert!(matches!(spice, Value::Spice(_, _)));

@@ -37,3 +37,13 @@ use super::helpers::*;
         i.exec("arr[1] = 42").unwrap();
         assert_eq!(i.eval("arr").unwrap().display(), "[1, 42, 3]");
     }
+
+    #[test]
+    fn a_negative_slot_is_written_counting_from_the_end_as_it_is_read() {
+        let mut i = Interpreter::new();
+        i.exec("let arr = [1, 2, 3]").unwrap();
+        i.exec("arr[-1] = 42").unwrap();
+        assert_eq!(i.eval("arr").unwrap().display(), "[1, 2, 42]");
+        assert_eq!(i.exec("arr[-4] = 7").map(|_| ()).map_err(|e| e.to_string()), Err("index -4 out of bounds (len 3)".to_string()));
+        assert_eq!(i.eval("arr").unwrap().display(), "[1, 2, 42]");
+    }

@@ -1,6 +1,6 @@
 # Acord License
 
-Version 1.0 — Effective July 13, 2026
+Version 1.1 Revision 1 — October 6, 2026
 
 Copyright © 2026 Jess Hunter, Else-if.org
 Email: jess@else-if.org
@@ -18,11 +18,12 @@ Hi. My name is Jess, and these are the terms of my license. It's hard for me to 
 terms and grant or restrict nothing; the operative terms begin at Section 1. They
 govern the interpretation of any ambiguity in the terms that follow.*
 
-The principle is simple: **you give back what you take.** Take a slice for yourself
-and you're square — you took one person's worth, and that is what the software is
-out on the table for. Take a tray for your company and you have taken far more than
-yourself, so you will give back more than yourself. The obligation scales with the
-reach. It is not a restriction; it is an accounting.
+The principle is simple: **you want a slice, take one!** You'd like two slices, or
+you want to use my recipe to sell your own cakes? Please, take a seat, let's talk.
+Take a slice for yourself and you're square — you took one person's worth, and that
+is what the software is out on the table for. Take a tray for your company and you
+have taken far more than yourself, so you will give back more than yourself. The
+obligation scales with the reach. It is not a restriction; it is an accounting.
 
 Let me make an analogy. Let my source code be cake. Other licenses are like an unattended cake.
 This cake - my cake - is not fenced. It is *attended.* If you've ever seen a cake be put
@@ -78,18 +79,6 @@ from me:
       comparably endorsed by anyone other than you. Once others contribute to your
       derivative or follow it, it has become a collective or public effort, and
       that itself is the threshold.
-
-**Every license granted under this document is public.** This is a condition of
-the offer, stated here at the outset so that no one is surprised by it later. The
-signed agreement — or a public summary of its material terms, as agreed between the
-parties — will be posted at https://git.else-if.org/jess/Acord within seven (7) days of
-signing. No license is fully confidential. The existence and nature of the
-agreement, including the existence of any confidentiality provision within it, are
-never secret. Specific commercial details may be redacted by mutual agreement, but
-nothing about the agreement may be secret in its entirety. A party unwilling to
-accept public disclosure of the existence and material terms of the agreement
-should not seek a license. By seeking one, you accept this condition, and you
-accept that having read this License is expected of you.
 
 ## 3. The obligation is a conversation
 

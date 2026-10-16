@@ -1,0 +1,19 @@
+fn is_prime(n) {
+    if (n < 2) { return 0 }
+    let d = 2
+    while (d * d <= n) {
+        if (n % d == 0) { return 0 }
+        d = d + 1
+    }
+    return 1
+}
+fn nth_prime(k) {
+    let count = 0
+    let n = 1
+    while (count < k) {
+        n = n + 1
+        if (is_prime(n)) { count = count + 1 }
+    }
+    return n
+}
+/= nth_prime(10001)

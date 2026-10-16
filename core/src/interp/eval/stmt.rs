@@ -1,9 +1,126 @@
 use crate::interp::ast::{Expr, Stmt};
 use crate::interp::value::{type_name, Value};
-use crate::interp::{FnDef, Interpreter, TableWrite, MAX_ITERATIONS};
+use crate::interp::{FnDef, Interpreter, TableWrite};
+
+pub fn iteration_items(iterable: &Value) -> Result<&[Value], String> {
+    match iterable {
+        Value::Array(items) => Ok(items),
+        _ => Err(crate::interp::errors::not_iterable()),
+    }
+}
+
+pub struct Frame {
+    vars: crate::interp::Vars,
+    var_types: crate::interp::VarTypes,
+}
+
+pub fn is_complex_annotation(type_ann: Option<&str>) -> bool {
+    matches!(type_ann, Some("complex") | Some("cplx"))
+}
+
+pub fn index_slot(v: &Value) -> Result<i64, String> {
+    super::expr::integer_index(v).ok_or_else(|| format!("index must be a number, got {}", type_name(v)))
+}
+
+pub fn assign_at(root: &mut Value, indices: &[i64], value: Value) -> Result<(), String> {
+    let mut target = root;
+    for (step, &i) in indices.iter().enumerate() {
+        let last = step == indices.len() - 1;
+        match target {
+            Value::Array(vec) => {
+                let at = super::expr::element_at(i, vec.len())
+                    .ok_or_else(|| crate::interp::errors::index_out_of_bounds(i, vec.len()))?;
+                if last {
+                    vec[at] = value;
+                    return Ok(());
+                }
+                target = &mut vec[at];
+            }
+            other => return Err(format!("cannot index into {}", type_name(other))),
+        }
+    }
+    Err("empty index chain".into())
+}
 
 impl Interpreter {
-    pub(crate) fn exec_stmt(&mut self, stmt: &Stmt, depth: u32) -> Result<Value, String> {
+    pub fn bound_value(&self, name: &str, type_ann: Option<&str>, val: Value) -> Result<Value, String> {
+        self.apply_annotation(&val, type_ann)
+            .map_err(|e| format!("cannot bind {} to '{}': {}", val.display(), name, e))
+    }
+
+    pub fn reassigned_value(&self, name: &str, declared: &str, val: Value) -> Result<Value, String> {
+        self.apply_annotation(&val, Some(declared)).map_err(|_| {
+            format!("cannot assign {} to '{}' (declared {}); value left unchanged", val.display(), name, declared)
+        })
+    }
+
+    pub fn save_frame(&self) -> Frame {
+        Frame { vars: self.vars.clone(), var_types: self.var_types.clone() }
+    }
+
+    pub fn restore_frame(&mut self, frame: Frame) {
+        self.vars = frame.vars;
+        self.var_types = frame.var_types;
+    }
+
+    pub fn write_cell(&mut self, block: Option<&str>, table: &str, cell: (u32, u32), v: Value) -> Result<(), String> {
+        let text = v.display();
+        let key = self.resolve_table_key_lenient(block, Some(table))
+            .ok_or_else(|| format!("cannot assign: no table '{}'", table))?;
+        if let Some(rows) = self.tables.get_mut(&key) {
+            let r = cell.1 as usize;
+            let c = cell.0 as usize;
+            while rows.len() <= r { rows.push(Vec::new()); }
+            while rows[r].len() <= c { rows[r].push(String::new()); }
+            rows[r][c] = text.clone();
+        }
+        self.table_writes.push(TableWrite {
+            table_key: key,
+            cell,
+            value: text,
+        });
+        Ok(())
+    }
+
+    pub fn set_field(&mut self, target: Value, field: &str, value: Value) -> Result<(), String> {
+        match target {
+            Value::Struct(s) => {
+                s.borrow_mut().insert(field.to_string(), value);
+                Ok(())
+            }
+            Value::Extern(h) => {
+                let hooks_snapshot = self.hooks.hooks.clone();
+                for hook in &hooks_snapshot {
+                    if let Some(result) = hook.extern_field_set(&h, field, value.clone()) {
+                        return result;
+                    }
+                }
+                Err(format!("no field '{}' on extern '{}'", field, h.kind))
+            }
+            other => Err(format!(
+                "cannot assign field '{}' on {}",
+                field, type_name(&other)
+            )),
+        }
+    }
+
+    pub fn assignable_variable(&self, name: &str) -> Result<Value, String> {
+        self.vars.get(name).cloned().ok_or_else(|| crate::interp::errors::variable_not_defined(name))
+    }
+
+    pub fn imaginary_unit(&self) -> Option<Result<Value, String>> {
+        self.on(crate::interp::enables::BIGNUM)
+            .then(|| crate::interp::value_tower::make_complex(Value::Number(0.0), Value::Number(1.0)))
+    }
+
+    pub fn assigned_value(&self, name: &str, val: Value) -> Result<Value, String> {
+        match self.var_types.get(name) {
+            Some(declared) => self.reassigned_value(name, declared, val),
+            None => Ok(val),
+        }
+    }
+
+    pub fn exec_stmt(&mut self, stmt: &Stmt, depth: u32) -> Result<Value, String> {
         match stmt {
             Stmt::Let(name, _type_ann, Expr::SolveMacro { var, source_fn }) => {
                 let def = self.build_solved_fn_def(source_fn, var, None)?;
@@ -32,14 +149,12 @@ impl Interpreter {
                 Ok(Value::Void)
             }
             Stmt::Let(name, type_ann, expr) => {
-                let val = if self.dashu_enabled
-                    && matches!(type_ann.as_deref(), Some("complex") | Some("cplx"))
-                {
-                    let unit = crate::interp::value_tower::make_complex(
-                        Value::Number(0.0),
-                        Value::Number(1.0),
-                    )?;
-                    let saved = self.vars.insert("i".to_string(), unit);
+                let unit = match is_complex_annotation(type_ann.as_deref()) {
+                    true => self.imaginary_unit(),
+                    false => None,
+                };
+                let val = if let Some(unit) = unit {
+                    let saved = self.vars.insert("i".to_string(), unit?);
                     let result = self.eval_expr(expr, depth);
                     match saved {
                         Some(v) => { self.vars.insert("i".to_string(), v); }
@@ -49,17 +164,7 @@ impl Interpreter {
                 } else {
                     self.eval_expr(expr, depth)?
                 };
-                let val = match self.apply_annotation(&val, type_ann.as_deref()) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        return Err(format!(
-                            "cannot bind {} to '{}': {}",
-                            val.display(),
-                            name,
-                            e
-                        ));
-                    }
-                };
+                let val = self.bound_value(name, type_ann.as_deref(), val)?;
                 if let Some(t) = type_ann {
                     self.var_types.insert(name.clone(), t.clone());
                 } else {
@@ -70,23 +175,8 @@ impl Interpreter {
             }
             Stmt::Assign(name, expr) => {
                 let val = self.eval_expr(expr, depth)?;
-                if let Some(t) = self.var_types.get(name).cloned() {
-                    match self.apply_annotation(&val, Some(&t)) {
-                        Ok(v) => {
-                            self.vars.insert(name.clone(), v);
-                        }
-                        Err(_) => {
-                            return Err(format!(
-                                "cannot assign {} to '{}' (declared {}); value left unchanged",
-                                val.display(),
-                                name,
-                                t
-                            ));
-                        }
-                    }
-                } else {
-                    self.vars.insert(name.clone(), val);
-                }
+                let val = self.assigned_value(name, val)?;
+                self.vars.insert(name.clone(), val);
                 Ok(Value::Void)
             }
             Stmt::PathAssign(lhs, expr) => {
@@ -100,8 +190,8 @@ impl Interpreter {
                     let cv = self.eval_expr(cond, depth)?;
                     if !cv.truthy() { break; }
                     iterations += 1;
-                    if iterations > MAX_ITERATIONS {
-                        return Err(format!("loop exceeded {} iterations", MAX_ITERATIONS));
+                    if let Some(max) = self.limits.iterations && iterations > max {
+                        return Err(crate::interp::errors::loop_exceeded(max));
                     }
                     let mut last = Value::Void;
                     for s in body {
@@ -124,19 +214,16 @@ impl Interpreter {
             }
             Stmt::ForLoop(var, iter_expr, body) => {
                 let iterable = self.eval_expr(iter_expr, depth)?;
-                let items = match iterable {
-                    Value::Array(a) => a,
-                    _ => return Err("for loop requires an array or range".into()),
-                };
+                let items = iteration_items(&iterable)?;
                 let prev = self.vars.remove(var);
                 let prev_type = self.var_types.remove(var);
                 let mut iterations = 0;
                 let mut last = Value::Void;
                 let mut loop_err: Option<String> = None;
-                for item in &items {
+                for item in items {
                     iterations += 1;
-                    if iterations > MAX_ITERATIONS {
-                        loop_err = Some(format!("loop exceeded {} iterations", MAX_ITERATIONS));
+                    if let Some(max) = self.limits.iterations && iterations > max {
+                        loop_err = Some(crate::interp::errors::loop_exceeded(max));
                         break;
                     }
                     self.vars.insert(var.clone(), item.clone());
@@ -154,14 +241,11 @@ impl Interpreter {
                 if let Some(e) = loop_err { return Err(e); }
                 Ok(last)
             }
-            Stmt::FnDef { name, params, return_type, body } => {
+            Stmt::FnDef { name, params, return_type, body, doc, public } => {
                 self.solved_fns.remove(name);
-                self.fns.insert(name.clone(), FnDef {
-                    params: params.clone(),
-                    return_type: return_type.clone(),
-                    body: body.clone(),
-                });
-                self.dispatch_safe.clear();
+                self.fns.insert(name.clone(), FnDef::new(params.clone(), return_type.clone(), body.clone()));
+                self.record_doc(name.clone(), doc);
+                self.record_visibility(name.clone(), *public);
                 Ok(Value::Void)
             }
             Stmt::Return(expr) => {
@@ -169,9 +253,16 @@ impl Interpreter {
                 self.return_slot = Some(val);
                 Err("\x00return".to_string())
             }
+            Stmt::Enable(name, on) => {
+                self.set_enabled(name, *on)?;
+                Ok(Value::Void)
+            }
             Stmt::Use(segments, wildcard, alias) => {
                 if segments.is_empty() {
                     return Ok(Value::Void);
+                }
+                if crate::interp::enables::index_of(&segments[0]).is_some() {
+                    return Err(crate::interp::errors::enabled_not_used(&segments[0]));
                 }
                 if segments[0] == "crate" {
                     if segments.len() >= 2 && !*wildcard {
@@ -220,44 +311,30 @@ impl Interpreter {
             }
             Stmt::CellAssign { block, table, cell, value } => {
                 let v = self.eval_expr(value, depth)?;
-                let text = v.display();
-                let key = self.resolve_table_key_lenient(block.as_deref(), Some(table))
-                    .ok_or_else(|| format!("cannot assign: no table '{}'", table))?;
-                if let Some(rows) = self.tables.get_mut(&key) {
-                    let r = cell.1 as usize;
-                    let c = cell.0 as usize;
-                    while rows.len() <= r { rows.push(Vec::new()); }
-                    while rows[r].len() <= c { rows[r].push(String::new()); }
-                    rows[r][c] = text.clone();
-                }
-                self.table_writes.push(TableWrite {
-                    table_key: key,
-                    cell: *cell,
-                    value: text,
-                });
+                self.write_cell(block.as_deref(), table, *cell, v)?;
                 Ok(Value::Void)
             }
             Stmt::ExprStmt(expr) => {
                 self.eval_expr(expr, depth)
             }
-            Stmt::TraitDef { name, methods } => {
+            Stmt::TraitDef { name, methods, doc, public } => {
                 self.traits.insert(name.clone(), methods.clone());
+                self.record_doc(name.clone(), doc);
+                self.record_visibility(name.clone(), *public);
                 Ok(Value::Void)
             }
             Stmt::ImplBlock { type_name: tname, trait_name, methods } => {
+                let trait_doc = trait_name.as_ref().and_then(|t| self.docs.get(t)).cloned();
                 for m in methods {
-                    if let Stmt::FnDef { name, params, return_type, body } = m {
-                        let fndef = FnDef {
-                            params: params.clone(),
-                            return_type: return_type.clone(),
-                            body: body.clone(),
-                        };
+                    if let Stmt::FnDef { name, params, return_type, body, doc, public } = m {
+                        let fndef = FnDef::new(params.clone(), return_type.clone(), body.clone());
                         self.methods.insert((tname.clone(), name.clone()), fndef);
+                        self.record_doc(format!("{}::{}", tname, name), &doc.inheriting(trait_doc.as_ref(), name));
+                        self.record_visibility(format!("{}::{}", tname, name), *public);
                     }
                 }
-                if let Some(trait_name) = trait_name
-                    && let Some(required) = self.traits.get(trait_name)
-                {
+                let Some(trait_name) = trait_name else { return Ok(Value::Void) };
+                if let Some(required) = self.traits.get(trait_name) {
                     for req in required {
                         if !self.methods.contains_key(&(tname.clone(), req.clone())) {
                             return Err(format!(
@@ -267,10 +344,13 @@ impl Interpreter {
                         }
                     }
                 }
+                self.record_impl(trait_name, tname);
                 Ok(Value::Void)
             }
-            Stmt::StructDef { name, fields } => {
+            Stmt::StructDef { name, fields, doc, public } => {
                 self.structs.insert(name.clone(), fields.clone());
+                self.record_doc(name.clone(), doc);
+                self.record_visibility(name.clone(), *public);
                 Ok(Value::Void)
             }
         }
@@ -284,35 +364,10 @@ impl Interpreter {
             }
             Expr::Field(inner, field) => {
                 let target = self.eval_expr(inner, depth)?;
-                match target {
-                    Value::Struct(s) => {
-                        s.borrow_mut().insert(field.clone(), value);
-                        Ok(())
-                    }
-                    Value::Extern(h) => {
-                        let hooks_snapshot = self.hooks.hooks.clone();
-                        for hook in &hooks_snapshot {
-                            if let Some(result) = hook.extern_field_set(&h, field, value.clone()) {
-                                return result;
-                            }
-                        }
-                        Err(format!("no field '{}' on extern '{}'", field, h.kind))
-                    }
-                    other => Err(format!(
-                        "cannot assign field '{}' on {}",
-                        field, type_name(&other)
-                    )),
-                }
+                self.set_field(target, field, value)
             }
             Expr::Index(inner, idx_expr) => {
-                let idx_val = self.eval_expr(idx_expr, depth)?;
-                let idx = match idx_val {
-                    Value::Number(n) => n as usize,
-                    other => return Err(format!(
-                        "index must be a number, got {}",
-                        type_name(&other)
-                    )),
-                };
+                let idx = index_slot(&self.eval_expr(idx_expr, depth)?)?;
                 self.assign_index_slot(inner, idx, value, depth)
             }
             _ => Err("invalid assignment target".into()),
@@ -320,19 +375,11 @@ impl Interpreter {
     }
 
     /// indexed lvalue chain assignment.
-    fn assign_index_slot(&mut self, inner: &Expr, idx: usize, value: Value, depth: u32) -> Result<(), String> {
-        let mut indices: Vec<usize> = vec![idx];
+    fn assign_index_slot(&mut self, inner: &Expr, idx: i64, value: Value, depth: u32) -> Result<(), String> {
+        let mut indices: Vec<i64> = vec![idx];
         let mut cur = inner;
         while let Expr::Index(parent, parent_idx) = cur {
-            let v = self.eval_expr(parent_idx, depth)?;
-            let i = match v {
-                Value::Number(n) => n as usize,
-                other => return Err(format!(
-                    "index must be a number, got {}",
-                    type_name(&other)
-                )),
-            };
-            indices.push(i);
+            indices.push(index_slot(&self.eval_expr(parent_idx, depth)?)?);
             cur = parent;
         }
         let root_name = match cur {
@@ -341,24 +388,7 @@ impl Interpreter {
         };
         indices.reverse();
         let root = self.vars.get_mut(&root_name)
-            .ok_or_else(|| format!("variable '{}' not defined", root_name))?;
-        let mut target: &mut Value = root;
-        for (step, i) in indices.iter().enumerate() {
-            let last = step == indices.len() - 1;
-            match target {
-                Value::Array(vec) => {
-                    if *i >= vec.len() {
-                        return Err(format!("index {} out of bounds (len {})", i, vec.len()));
-                    }
-                    if last {
-                        vec[*i] = value;
-                        return Ok(());
-                    }
-                    target = &mut vec[*i];
-                }
-                other => return Err(format!("cannot index into {}", type_name(other))),
-            }
-        }
-        Err("empty index chain".into())
+            .ok_or_else(|| crate::interp::errors::variable_not_defined(&root_name))?;
+        assign_at(root, &indices, value)
     }
 }

@@ -1,0 +1,133 @@
+fn ipred_filter_c(dst, at, stride, edges, tl, width, height, filt_idx, filter_intra_taps) {
+    let filter = (filt_idx % 512) * 64
+    let y = 0
+    while (y < height) {
+        let x = 0
+        while (x < width) {
+            let p0 = 0
+            let p1 = 0
+            let p2 = 0
+            let p3 = 0
+            let p4 = 0
+            if (y == 0) {
+                p1 = edges[tl + 1 + x]
+                p2 = edges[tl + 2 + x]
+                p3 = edges[tl + 3 + x]
+                p4 = edges[tl + 4 + x]
+                p0 = edges[tl + x]
+            } else {
+                let row = at + (y - 1) * stride
+                p1 = dst[row + x]
+                p2 = dst[row + x + 1]
+                p3 = dst[row + x + 2]
+                p4 = dst[row + x + 3]
+                if (x > 0) { p0 = dst[row + x - 1] }
+            }
+            let p5 = 0
+            let p6 = 0
+            if (x == 0) {
+                p0 = edges[tl - y]
+                p5 = edges[tl - y - 1]
+                p6 = edges[tl - y - 2]
+            } else {
+                p5 = dst[at + y * stride + x - 1]
+                p6 = dst[at + (y + 1) * stride + x - 1]
+            }
+            let yy = 0
+            while (yy < 2) {
+                let xx = 0
+                while (xx < 4) {
+                    let f = filter + yy * 4 + xx
+                    let acc = filter_intra_taps[f] * p0 + filter_intra_taps[f + 8] * p1 + filter_intra_taps[f + 16] * p2 + filter_intra_taps[f + 24] * p3 + filter_intra_taps[f + 32] * p4 + filter_intra_taps[f + 40] * p5 + filter_intra_taps[f + 48] * p6
+                    let v = floor((acc + 8) / 16)
+                    if (v < 0) { v = 0 }
+                    if (v > 255) { v = 255 }
+                    dst[at + (y + yy) * stride + x + xx] = v
+                    xx = xx + 1
+                }
+                yy = yy + 1
+            }
+            x = x + 4
+        }
+        y = y + 2
+    }
+    return dst
+}
+
+fn ipred_filter(calls) {
+    let filter_intra_taps = [
+        -6, -5, -3, -3, -4, -3, -3, -3,
+        10, 2, 1, 1, 6, 2, 2, 1,
+        0, 10, 1, 1, 0, 6, 2, 2,
+        0, 0, 10, 2, 0, 0, 6, 2,
+        0, 0, 0, 10, 0, 0, 0, 6,
+        12, 9, 7, 5, 2, 2, 2, 3,
+        0, 0, 0, 0, 12, 9, 7, 5,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        -10, -6, -4, -2, -10, -6, -4, -2,
+        16, 0, 0, 0, 16, 0, 0, 0,
+        0, 16, 0, 0, 0, 16, 0, 0,
+        0, 0, 16, 0, 0, 0, 16, 0,
+        0, 0, 0, 16, 0, 0, 0, 16,
+        10, 6, 4, 2, 0, 0, 0, 0,
+        0, 0, 0, 0, 10, 6, 4, 2,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        -8, -8, -8, -8, -4, -4, -4, -4,
+        8, 0, 0, 0, 4, 0, 0, 0,
+        0, 8, 0, 0, 0, 4, 0, 0,
+        0, 0, 8, 0, 0, 0, 4, 0,
+        0, 0, 0, 8, 0, 0, 0, 4,
+        16, 16, 16, 16, 0, 0, 0, 0,
+        0, 0, 0, 0, 16, 16, 16, 16,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        -2, -1, -1, 0, -1, -1, -1, -1,
+        8, 3, 2, 1, 4, 3, 2, 2,
+        0, 8, 3, 2, 0, 4, 3, 2,
+        0, 0, 8, 3, 0, 0, 4, 3,
+        0, 0, 0, 8, 0, 0, 0, 4,
+        10, 6, 4, 2, 3, 4, 4, 3,
+        0, 0, 0, 0, 10, 6, 4, 3,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        -12, -10, -9, -8, -10, -9, -8, -7,
+        14, 0, 0, 0, 12, 1, 0, 0,
+        0, 14, 0, 0, 0, 12, 0, 0,
+        0, 0, 14, 0, 0, 0, 12, 1,
+        0, 0, 0, 14, 0, 0, 0, 12,
+        14, 12, 11, 10, 0, 0, 1, 1,
+        0, 0, 0, 0, 14, 12, 11, 9,
+        0, 0, 0, 0, 0, 0, 0, 0
+    ]
+    let sets = 64
+    let drawn = 42
+    let edges = map(range(0, sets * 257), |k| 0)
+    let indices = []
+    let s = 0
+    while (s < sets) {
+        let i = -16
+        while (i <= 16) {
+            drawn = (drawn * 3877 + 29573) % 139968
+            edges[s * 257 + 128 + i] = drawn % 256
+            i = i + 1
+        }
+        drawn = (drawn * 3877 + 29573) % 139968
+        let index = drawn % 5
+        drawn = (drawn * 3877 + 29573) % 139968
+        indices = push(indices, index + drawn - drawn % 512)
+        s = s + 1
+    }
+    let dst = map(range(0, sets * 64), |k| 0)
+    let c = 0
+    while (c < calls) {
+        let set = c % sets
+        dst = ipred_filter_c(dst, set * 64, 8, edges, set * 257 + 128, 8, 8, indices[set], filter_intra_taps)
+        c = c + 1
+    }
+    let folded = 0
+    let k = 0
+    while (k < sets * 64) {
+        folded = (folded * 31 + dst[k]) % 2147483648
+        k = k + 1
+    }
+    return folded
+}
+/= ipred_filter(64)

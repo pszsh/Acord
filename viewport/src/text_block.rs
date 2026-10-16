@@ -67,7 +67,7 @@ impl<Message: Clone + 'static> Block<Message> for TextBlock {
 
         let editor = text_widget::TextEditor::new(&self.content)
             .on_action(move |action| on_action(block_idx, action))
-            .font(syntax::EDITOR_FONT)
+            .font(ctx.font)
             .size(ctx.font_size)
             .height(Length::Fill)
             .padding(Padding {
@@ -76,7 +76,7 @@ impl<Message: Clone + 'static> Block<Message> for TextBlock {
                 bottom: 8.0,
                 left: 8.0,
             })
-            .wrapping(Wrapping::Word)
+            .wrapping(Wrapping::WordOrGlyph)
             .style(|_theme: &Theme, _status: text_widget::Status| {
                 let p = palette::current();
                 Style {

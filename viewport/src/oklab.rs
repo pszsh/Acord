@@ -43,7 +43,7 @@ fn oklab_to_linear_rgb([l_, a, b]: [f32; 3]) -> [f32; 3] {
     ]
 }
 
-fn to_oklab(c: Color) -> [f32; 3] {
+pub(crate) fn to_oklab(c: Color) -> [f32; 3] {
     linear_rgb_to_oklab([srgb_to_linear(c.r), srgb_to_linear(c.g), srgb_to_linear(c.b)])
 }
 
@@ -140,7 +140,7 @@ mod tests {
         let p = &palette::KICAD;
         vec![
             p.rosewater, p.flamingo, p.pink, p.mauve, p.red, p.maroon, p.peach,
-            p.yellow, p.green, p.teal, p.sky, p.sapphire, p.blue, p.lavender,
+            p.yellow, p.green, p.dark_green, p.teal, p.sky, p.sapphire, p.blue, p.lavender,
             p.text, p.subtext1, p.subtext0, p.overlay2, p.overlay1, p.overlay0,
             p.surface2, p.surface1, p.surface0, p.base, p.mantle, p.crust,
         ]

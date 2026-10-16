@@ -25,8 +25,11 @@ pub struct BrowserItem {
 }
 
 /// sorts folders above files, both in date-modified descending order.
-pub fn scan_directory(dir: &Path) -> Vec<BrowserItem> {
+pub fn scan_directory(dir: &Path, known: &[BrowserItem]) -> Vec<BrowserItem> {
     let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+    let unchanged = |path: &Path, modified: SystemTime| {
+        known.iter().find(|item| item.kind == BrowserItemKind::File && item.path == path && item.modified == modified)
+    };
 
     let mut folders: Vec<BrowserItem> = Vec::new();
     let mut files: Vec<BrowserItem> = Vec::new();
@@ -55,6 +58,11 @@ pub fn scan_directory(dir: &Path) -> Vec<BrowserItem> {
                 .map(str::to_ascii_lowercase)
                 .unwrap_or_default();
             if !SUPPORTED_EXTS.iter().any(|e| *e == ext) { continue; }
+
+            if let Some(item) = unchanged(&path, modified) {
+                files.push(item.clone());
+                continue;
+            }
 
             let display = path
                 .file_stem()
@@ -135,7 +143,7 @@ struct CachedItem {
     path: PathBuf,
     name: String,
     is_file: bool,
-    modified: u64,
+    modified_ns: u64,
     preview: String,
     lines: Vec<CachedLine>,
 }
@@ -144,6 +152,8 @@ struct CachedItem {
 struct BrowserCache {
     dirs: std::collections::HashMap<PathBuf, Vec<CachedItem>>,
 }
+
+static CACHE_FILE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn cache_file() -> PathBuf {
     acord_core::persist::cache_dir().join("browser.json")
@@ -154,10 +164,10 @@ fn to_cached(item: &BrowserItem) -> CachedItem {
         path: item.path.clone(),
         name: item.name.clone(),
         is_file: item.kind == BrowserItemKind::File,
-        modified: item
+        modified_ns: item
             .modified
             .duration_since(SystemTime::UNIX_EPOCH)
-            .map(|d| d.as_secs())
+            .map(|d| d.as_nanos() as u64)
             .unwrap_or(0),
         preview: item.preview.clone(),
         lines: item
@@ -187,13 +197,14 @@ fn from_cached(c: &CachedItem) -> BrowserItem {
         path: c.path.clone(),
         name: c.name.clone(),
         kind,
-        modified: SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(c.modified),
+        modified: SystemTime::UNIX_EPOCH + std::time::Duration::from_nanos(c.modified_ns),
         preview: c.preview.clone(),
         preview_lines,
     }
 }
 
 pub fn load_cache_entry(dir: &Path) -> Vec<BrowserItem> {
+    let _held = CACHE_FILE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let Ok(data) = std::fs::read_to_string(cache_file()) else { return Vec::new() };
     let Ok(cache) = serde_json::from_str::<BrowserCache>(&data) else { return Vec::new() };
     match cache.dirs.get(dir) {
@@ -203,6 +214,7 @@ pub fn load_cache_entry(dir: &Path) -> Vec<BrowserItem> {
 }
 
 pub fn save_cache_entry(dir: &Path, items: &[BrowserItem]) {
+    let _held = CACHE_FILE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut cache: BrowserCache = std::fs::read_to_string(cache_file())
         .ok()
         .and_then(|d| serde_json::from_str(&d).ok())
@@ -419,5 +431,54 @@ mod tests {
         let text = "body line\n\n<!-- acord-archive\nABCDEF\n-->\n";
         assert_eq!(strip_sidecar_archive(text), "body line\n\n");
         assert_eq!(strip_sidecar_archive("plain"), "plain");
+    }
+
+    fn is<T: PartialEq + std::fmt::Debug>(got: T, wanted: T, what: &str) -> Result<(), String> {
+        if got == wanted { Ok(()) } else { Err(format!("{what}: got {got:?}, wanted {wanted:?}")) }
+    }
+
+    fn rewritten_preview(name: &str, modified_after: impl Fn(SystemTime) -> SystemTime) -> String {
+        let dir = std::env::temp_dir().join("acord-browser-tests").join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("the scratch folder is created");
+        let note = dir.join("note.md");
+        std::fs::write(&note, "first").expect("the note is written");
+        let known = scan_directory(&dir, &[]);
+        let modified = std::fs::metadata(&note).and_then(|m| m.modified()).expect("the note has a modified time");
+        std::fs::write(&note, "second").expect("the note is rewritten");
+        filetime::set_file_mtime(&note, filetime::FileTime::from_system_time(modified_after(modified)))
+            .expect("the note's modified time is set");
+        let rescanned = scan_directory(&dir, &known);
+        let _ = std::fs::remove_dir_all(&dir);
+        rescanned.first().map(|item| item.preview.clone()).unwrap_or_default()
+    }
+
+    #[test]
+    fn a_note_whose_modified_time_is_unchanged_keeps_its_preview_without_being_read() {
+        is(rewritten_preview("kept", |modified| modified), "first".to_string(), "the preview after a rewrite that kept the time")
+            .expect("the note's modified time is the one already known, so the known preview stands");
+
+        is(rewritten_preview("moved", |modified| modified + std::time::Duration::from_secs(1)), "first".to_string(), "the preview after a rewrite that moved the time")
+            .expect_err("a note modified since it was last read is read again and shows what it says now");
+    }
+
+    #[test]
+    fn a_cached_modified_time_keeps_its_fraction_of_a_second() {
+        let modified = SystemTime::UNIX_EPOCH + std::time::Duration::from_millis(1_700_000_000_500);
+        let item = BrowserItem {
+            path: PathBuf::from("/notes/a.md"),
+            name: "a".to_string(),
+            kind: BrowserItemKind::File,
+            modified,
+            preview: String::new(),
+            preview_lines: Vec::new(),
+        };
+        let restored = from_cached(&to_cached(&item)).modified;
+        is(restored, modified, "a modified time half a second past a whole second, through the cache")
+            .expect("the cache keeps the time to the nanosecond, so a note saved in the same second is still read again");
+
+        let whole_second = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        is(restored, whole_second, "the same time against its whole second")
+            .expect_err("the half second is kept, so the restored time is not the whole second");
     }
 }

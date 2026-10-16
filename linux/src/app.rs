@@ -23,6 +23,8 @@ use acord_viewport::sidecar;
 use acord_viewport::browser::{self, BrowserHandle};
 use acord_viewport::handle as viewport_handle;
 use acord_viewport::editor::ShellAction;
+use acord_viewport::editor::Choice;
+use acord_viewport::disk::DiskWatch;
 
 use crate::config::Config;
 use crate::shortcuts::{match_shortcut, MenuAction};
@@ -38,6 +40,8 @@ pub struct App {
     doc_id: String,
     last_autosave_attempt: Instant,
     last_autosaved_hash: Option<u64>,
+    disk: DiskWatch,
+    close_after_resolving: bool,
 
     browser_window: Option<Window>,
     browser_handle: Option<BrowserHandle>,
@@ -58,6 +62,8 @@ impl App {
             doc_id: acord_viewport::persist::new_document_id(),
             last_autosave_attempt: Instant::now(),
             last_autosaved_hash: None,
+            disk: DiskWatch::default(),
+            close_after_resolving: false,
             browser_window: None,
             browser_handle: None,
             browser_cursor: PhysicalPosition::new(0.0, 0.0),
@@ -85,6 +91,7 @@ impl App {
             line_indicator: self.config.line_indicator().to_string(),
             gutter_rainbow: self.config.gutter_rainbow(),
             auto_save_dir: self.config.notes_dir().to_string_lossy().into_owned(),
+            unsaved_on_quit: None,
         };
         unsafe { (*self.handle).state.settings_view = view; }
     }
@@ -92,7 +99,7 @@ impl App {
     fn dispatch_menu(&mut self, action: MenuAction, event_loop: &ActiveEventLoop) {
         if self.handle.is_null() { return; }
         match action {
-            MenuAction::Quit => event_loop.exit(),
+            MenuAction::Quit => self.close(event_loop),
             MenuAction::Bold => { unsafe { viewport_send_command(self.handle, 1) }; }
             MenuAction::Italic => { unsafe { viewport_send_command(self.handle, 2) }; }
             MenuAction::InsertTable => { unsafe { viewport_send_command(self.handle, 3) }; }
@@ -117,9 +124,90 @@ impl App {
                     let _ = std::process::Command::new(editor).arg(&cfg).spawn();
                 }
             }
-            MenuAction::ExportCrate => { /* TODO: wire crate export */ }
             MenuAction::Print => self.print_to_pdf(),
             MenuAction::ToggleBrowser => self.toggle_browser(event_loop),
+        }
+    }
+
+    fn open_text(&self) -> Option<String> {
+        let text_ptr = unsafe { viewport_get_text(self.handle) };
+        if text_ptr.is_null() { return None; }
+        let text = unsafe { std::ffi::CStr::from_ptr(text_ptr) }.to_string_lossy().into_owned();
+        unsafe { viewport_free_string(text_ptr) };
+        Some(text)
+    }
+
+    fn opens_conflict(&mut self, path: &std::path::Path, open: &str) -> bool {
+        let Some(conflict) = self.disk.conflict(path, self.is_acord_note(path), open) else { return false };
+        unsafe { (*self.handle).state.open_conflict(&conflict.base, open, &conflict.disk) };
+        if let Some(w) = &self.window {
+            w.focus_window();
+        }
+        true
+    }
+
+    fn holds_close(&mut self) -> bool {
+        if self.handle.is_null() { return false; }
+        if unsafe { (*self.handle).state.has_conflict() } {
+            self.close_after_resolving = true;
+            if let Some(w) = &self.window {
+                w.focus_window();
+            }
+            return true;
+        }
+        let Some(path) = self.current_file.clone() else { return false };
+        let Some(open) = self.open_text() else { return false };
+        if self.opens_conflict(&path, &open) {
+            self.close_after_resolving = true;
+            return true;
+        }
+        self.write_to(&path);
+        false
+    }
+
+    fn close(&mut self, event_loop: &ActiveEventLoop) {
+        if self.holds_close() { return; }
+        if !self.handle.is_null() {
+            unsafe { viewport_destroy(self.handle) };
+            self.handle = std::ptr::null_mut();
+        }
+        event_loop.exit();
+    }
+
+    fn resolve(&mut self, choice: Choice, conflicted: bool, event_loop: &ActiveEventLoop) {
+        let Some(path) = self.current_file.clone() else { return };
+        let refused = match choice {
+            Choice::Merge | Choice::KeepDisk => {
+                self.disk.record(&path, self.is_acord_note(&path));
+                if choice == Choice::Merge && !conflicted {
+                    self.write_to(&path);
+                }
+                None
+            }
+            Choice::KeepAcord => {
+                self.write_to(&path);
+                None
+            }
+            Choice::KeepBoth => match acord_viewport::disk::keep_both(&path) {
+                Ok(acord) => {
+                    self.write_to(&acord);
+                    if let Some(w) = &self.window {
+                        let name = acord.file_name().and_then(|n| n.to_str()).unwrap_or("Acord");
+                        w.set_title(&format!("{name} - Acord"));
+                    }
+                    self.current_file = Some(acord);
+                    None
+                }
+                Err(why) => Some(why),
+            },
+        };
+        let settled = refused.is_none();
+        unsafe { (*self.handle).state.settle_conflict(refused) };
+        if choice == Choice::Merge && conflicted {
+            self.close_after_resolving = false;
+        }
+        if settled && std::mem::take(&mut self.close_after_resolving) {
+            self.close(event_loop);
         }
     }
 
@@ -183,9 +271,8 @@ impl App {
             ShellAction::Open => self.open_file(),
             ShellAction::Save => self.save_file(),
             ShellAction::SaveAs => self.save_file_as(),
-            ShellAction::Quit => event_loop.exit(),
+            ShellAction::Quit => self.close(event_loop),
             ShellAction::Settings => {}
-            ShellAction::ExportCrate => self.dispatch_menu(MenuAction::ExportCrate, event_loop),
             ShellAction::Print => self.print_to_pdf(),
             ShellAction::ToggleBrowser => self.toggle_browser(event_loop),
             ShellAction::SetThemeMode(v) => {
@@ -200,6 +287,8 @@ impl App {
                 self.config.set("gutterRainbow", if b { "true" } else { "false" });
                 self.sync_settings();
             }
+            ShellAction::Resolved { choice, conflicted } => self.resolve(choice, conflicted, event_loop),
+            ShellAction::SetUnsavedOnQuit(_) | ShellAction::Review(_) => {}
             ShellAction::PickAutoSaveDir => {
                 let dialog = rfd::FileDialog::new()
                     .set_directory(self.config.notes_dir());
@@ -242,6 +331,7 @@ impl App {
             w.focus_window();
         }
         self.current_file = Some(path.to_path_buf());
+        self.disk.record(path, self.is_acord_note(path));
         self.doc_id = acord_viewport::persist::new_document_id();
         self.last_autosaved_hash = None;
     }
@@ -413,6 +503,10 @@ impl App {
 
     fn save_file(&mut self) {
         if let Some(path) = self.current_file.clone() {
+            let Some(open) = self.open_text() else { return };
+            if self.opens_conflict(&path, &open) {
+                return;
+            }
             self.write_to(&path);
             return;
         }
@@ -451,7 +545,8 @@ impl App {
             (Some(arc), true) => sidecar::embed_in_md(text.as_bytes(), arc),
             _ => text.as_bytes().to_vec(),
         };
-        if std::fs::write(path, &file_bytes).is_ok() {
+        if acord_viewport::persist::write_document(path, &file_bytes).is_ok() {
+            self.disk.record(path, in_library);
             self.last_autosaved_hash = Some(text_hash(&text));
             let _ = acord_viewport::persist::record_save(&self.doc_id, &text);
         }
@@ -512,6 +607,7 @@ impl App {
             w.set_title("Acord");
         }
         self.current_file = None;
+        self.disk.forget();
         self.doc_id = acord_viewport::persist::new_document_id();
         self.last_autosaved_hash = None;
     }
@@ -531,6 +627,10 @@ impl App {
 
         if acord_viewport::persist::record_autosave(&self.doc_id, &text).is_ok() {
             self.last_autosaved_hash = Some(hash);
+        }
+        let open_already = unsafe { (*self.handle).state.has_conflict() };
+        if let (false, Some(path)) = (open_already, self.current_file.clone()) {
+            self.opens_conflict(&path, &text);
         }
     }
 
@@ -593,13 +693,7 @@ impl ApplicationHandler for App {
         if self.handle.is_null() { return; }
 
         match event {
-            WindowEvent::CloseRequested => {
-                if !self.handle.is_null() {
-                    unsafe { viewport_destroy(self.handle) };
-                    self.handle = std::ptr::null_mut();
-                }
-                event_loop.exit();
-            }
+            WindowEvent::CloseRequested => self.close(event_loop),
 
             WindowEvent::Resized(size) => {
                 let w = size.width as f32 / self.scale;

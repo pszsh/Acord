@@ -15,6 +15,7 @@ impl Parser {
         }
         if self.peek() == &TokenKind::DotDot {
             self.advance();
+            self.skip_newlines();
             let right = self.parse_or()?;
             return Ok(Expr::Range(Box::new(left), Box::new(right)));
         }
@@ -43,6 +44,7 @@ impl Parser {
         let mut left = self.parse_and()?;
         while self.peek() == &TokenKind::Or {
             self.advance();
+            self.skip_newlines();
             let right = self.parse_and()?;
             left = Expr::BinOp(Op::Or, Box::new(left), Box::new(right));
         }
@@ -53,6 +55,7 @@ impl Parser {
         let mut left = self.parse_comparison()?;
         while self.peek() == &TokenKind::And {
             self.advance();
+            self.skip_newlines();
             let right = self.parse_comparison()?;
             left = Expr::BinOp(Op::And, Box::new(left), Box::new(right));
         }
@@ -60,13 +63,22 @@ impl Parser {
     }
 
     fn parse_pair(&mut self) -> Result<Expr, Diagnostic> {
-        let left = self.parse_additive()?;
-        if self.peek() == &TokenKind::Semicolon {
+        let first = self.parse_additive()?;
+        let mut operands = vec![first];
+        while self.peek() == &TokenKind::Pair {
             self.advance();
-            let right = self.parse_additive()?;
-            return Ok(Expr::ComplexPair(Box::new(left), Box::new(right)));
+            self.skip_newlines();
+            operands.push(self.parse_additive()?);
         }
-        Ok(left)
+        Ok(match operands.len() {
+            1 => operands.pop().expect("one operand"),
+            2 => {
+                let im = operands.pop().expect("two operands");
+                let re = operands.pop().expect("two operands");
+                Expr::ComplexPair(Box::new(re), Box::new(im))
+            }
+            _ => Expr::Array(operands),
+        })
     }
 
     fn parse_comparison(&mut self) -> Result<Expr, Diagnostic> {
@@ -74,6 +86,7 @@ impl Parser {
         loop {
             if self.peek() == &TokenKind::Is {
                 self.advance();
+                self.skip_newlines();
                 let type_name = match self.advance() {
                     TokenKind::Ident(t) => t,
                     t => {
@@ -93,6 +106,7 @@ impl Parser {
                 _ => break,
             };
             self.advance();
+            self.skip_newlines();
             let right = self.parse_pair()?;
             left = Expr::BinOp(op, Box::new(left), Box::new(right));
         }
@@ -108,6 +122,7 @@ impl Parser {
                 _ => break,
             };
             self.advance();
+            self.skip_newlines();
             let right = self.parse_multiplicative()?;
             left = Expr::BinOp(op, Box::new(left), Box::new(right));
         }
@@ -124,6 +139,7 @@ impl Parser {
                 _ => break,
             };
             self.advance();
+            self.skip_newlines();
             let right = self.parse_power()?;
             left = Expr::BinOp(op, Box::new(left), Box::new(right));
         }
@@ -134,6 +150,7 @@ impl Parser {
         let base = self.parse_unary()?;
         if self.peek() == &TokenKind::Caret {
             self.advance();
+            self.skip_newlines();
             let exp = self.parse_power()?;
             Ok(Expr::BinOp(Op::Pow, Box::new(base), Box::new(exp)))
         } else {
@@ -147,16 +164,19 @@ impl Parser {
             TokenKind::Or => self.parse_lambda(),
             TokenKind::Bang => {
                 self.advance();
+                self.skip_newlines();
                 let expr = self.parse_unary()?;
                 Ok(Expr::UnaryOp(Op::Not, Box::new(expr)))
             }
             TokenKind::Minus => {
                 self.advance();
+                self.skip_newlines();
                 let expr = self.parse_unary()?;
                 Ok(Expr::UnaryOp(Op::Neg, Box::new(expr)))
             }
             TokenKind::Tilde => {
                 self.advance();
+                self.skip_newlines();
                 let expr = self.parse_unary()?;
                 Ok(Expr::UnaryOp(Op::Strip, Box::new(expr)))
             }
@@ -187,7 +207,45 @@ impl Parser {
         } else {
             vec![Stmt::Return(self.parse_expr()?)]
         };
-        Ok(Expr::Lambda(Rc::new(LambdaDef { params, body })))
+        Ok(Expr::Lambda(Rc::new(LambdaDef::new(params, body))))
+    }
+
+    fn parse_type_args(&mut self) -> Result<Vec<String>, Diagnostic> {
+        self.advance();
+        let mut out = Vec::new();
+        let mut current = String::new();
+        let mut depth = 1usize;
+        loop {
+            match self.advance() {
+                TokenKind::Lt => {
+                    depth += 1;
+                    current.push('<');
+                }
+                TokenKind::Gt => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                    current.push('>');
+                }
+                TokenKind::Comma if depth == 1 => {
+                    out.push(std::mem::take(&mut current));
+                }
+                TokenKind::Comma => current.push_str(", "),
+                TokenKind::ColonColon => current.push_str("::"),
+                TokenKind::Ident(name) => current.push_str(&name),
+                TokenKind::LBracket => current.push('['),
+                TokenKind::RBracket => current.push(']'),
+                _ => return self.err_prev("expected a type name inside '::<...>'"),
+            }
+        }
+        if !current.is_empty() {
+            out.push(current);
+        }
+        if out.is_empty() {
+            return self.err_prev("'::<>' needs at least one type");
+        }
+        Ok(out)
     }
 
     fn parse_call(&mut self) -> Result<Expr, Diagnostic> {
@@ -195,11 +253,16 @@ impl Parser {
         if let Expr::Ident(ref name) = expr {
             if self.peek() == &TokenKind::ColonColon {
                 let mut segments = vec![name.clone()];
+                let mut type_args = Vec::new();
                 while self.peek() == &TokenKind::ColonColon {
                     self.advance();
+                    if self.peek() == &TokenKind::Lt {
+                        type_args = self.parse_type_args()?;
+                        break;
+                    }
                     match self.advance() {
                         TokenKind::Ident(seg) => segments.push(seg),
-                        _ => return self.err_prev("expected name after '::'"),
+                        _ => return self.err_prev("expected name or '<' after '::'"),
                     }
                 }
                 let args = if self.peek() == &TokenKind::LParen {
@@ -207,7 +270,14 @@ impl Parser {
                 } else {
                     None
                 };
-                expr = if segments.len() == 2 {
+                if !type_args.is_empty()
+                    && segments.first().map(|s| s.as_str()) != Some("crate")
+                {
+                    return self.err_prev(
+                        "a type argument names a foreign signature, which only a 'crate::' path has",
+                    );
+                }
+                expr = if segments.len() == 2 && type_args.is_empty() {
                     let segment = segments.pop().unwrap();
                     let base = segments.pop().unwrap();
                     match args {
@@ -215,28 +285,24 @@ impl Parser {
                         None => Expr::Qualified(base, segment),
                     }
                 } else {
-                    Expr::Path { segments, args }
+                    Expr::Path { segments, type_args, args }
                 };
             } else if self.peek() == &TokenKind::LParen {
-                self.advance();
-                let mut args = Vec::new();
-                if self.peek() != &TokenKind::RParen {
-                    args.push(self.parse_expr()?);
-                    while self.peek() == &TokenKind::Comma {
-                        self.advance();
-                        args.push(self.parse_expr()?);
-                    }
-                }
-                self.expect(&TokenKind::RParen)?;
+                let args = self.parse_arg_list()?;
                 expr = Expr::Call(name.clone(), args);
             }
         }
         loop {
+            if self.peek() == &TokenKind::Newline && self.kind_past_newlines() == &TokenKind::Dot {
+                self.skip_newlines();
+            }
             match self.peek() {
                 TokenKind::LBracket => {
                     self.advance();
+                    self.enter_group();
                     let index = self.parse_expr()?;
                     self.expect(&TokenKind::RBracket)?;
+                    self.leave_group();
                     expr = Expr::Index(Box::new(expr), Box::new(index));
                 }
                 TokenKind::Dot => {
@@ -260,6 +326,7 @@ impl Parser {
 
     pub(super) fn parse_arg_list(&mut self) -> Result<Vec<Expr>, Diagnostic> {
         self.expect(&TokenKind::LParen)?;
+        self.enter_group();
         let mut args = Vec::new();
         if self.peek() != &TokenKind::RParen {
             args.push(self.parse_expr()?);
@@ -269,6 +336,7 @@ impl Parser {
             }
         }
         self.expect(&TokenKind::RParen)?;
+        self.leave_group();
         Ok(args)
     }
 
@@ -303,12 +371,15 @@ impl Parser {
             }
             TokenKind::LParen => {
                 self.advance();
+                self.enter_group();
                 let expr = self.parse_expr()?;
                 self.expect(&TokenKind::RParen)?;
+                self.leave_group();
                 Ok(expr)
             }
             TokenKind::LBracket => {
                 self.advance();
+                self.enter_group();
                 let mut items = Vec::new();
                 if self.peek() != &TokenKind::RBracket {
                     items.push(self.parse_expr()?);
@@ -318,10 +389,12 @@ impl Parser {
                     }
                 }
                 self.expect(&TokenKind::RBracket)?;
+                self.leave_group();
                 Ok(Expr::Array(items))
             }
             TokenKind::LBrace => {
                 self.advance();
+                self.enter_group();
                 let mut fields: Vec<(String, Expr)> = Vec::new();
                 while self.peek() != &TokenKind::RBrace {
                     let key = match self.advance() {
@@ -336,6 +409,7 @@ impl Parser {
                     else { break; }
                 }
                 self.expect(&TokenKind::RBrace)?;
+                self.leave_group();
                 Ok(Expr::Struct(fields))
             }
             t => self.err_here(format!("unexpected token: {:?}", t)),

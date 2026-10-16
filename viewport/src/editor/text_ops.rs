@@ -1,3 +1,4 @@
+use std::ops::Range;
 use std::sync::Arc;
 
 use crate::blocks;
@@ -19,6 +20,7 @@ impl super::EditorState {
 
     /// replaces all text without pushing an undo snapshot
     pub(super) fn replace_text_no_undo(&mut self, text: &str) {
+        self.resolve_lang(text);
         if self.render_mode == RenderMode::Editor {
             let lang = self.lang_str();
             self.clear_blocks();
@@ -45,111 +47,51 @@ impl super::EditorState {
 
     pub(super) fn toggle_wrap(&mut self, open: &str, close: &str) {
         let text = self.content().text();
-        let cursor = self.content().cursor();
-        let pos = byte_offset_for_cursor(&text, &cursor.position);
-        let (start, end) = match self.selection_byte_range(&text, pos) {
-            Some(range) => range,
-            None => {
-                let s = format!("{open}{close}");
-                self.content_mut().perform(text_widget::Action::Edit(
-                    text_widget::Edit::Paste(Arc::new(s)),
-                ));
-                for _ in 0..close.chars().count() {
-                    self.content_mut().perform(text_widget::Action::Move(Motion::Left));
-                }
-                self.reparse();
-                return;
+        let Some(selected) = self.selection_byte_range(&text) else {
+            let s = format!("{open}{close}");
+            self.content_mut().perform(text_widget::Action::Edit(
+                text_widget::Edit::Paste(Arc::new(s)),
+            ));
+            for _ in 0..close.chars().count() {
+                self.content_mut().perform(text_widget::Action::Move(Motion::Left));
             }
+            self.reparse();
+            return;
         };
 
-        let selected = &text[start..end];
-        let before = &text[..start];
-        let after = &text[end..];
-
-        let star_marker = open.chars().all(|c| c == '*') && close == open;
-        if star_marker {
-            let mlen = open.len();
-            if selected.starts_with(open) && selected.ends_with(close) && selected.len() >= mlen * 2 {
-                let inner = &selected[mlen..selected.len() - mlen];
-                self.content_mut().perform(text_widget::Action::Edit(
-                    text_widget::Edit::Paste(Arc::new(inner.to_string())),
-                ));
-                self.reparse();
-                return;
-            }
-            let outer = count_trailing_char(before, '*').min(count_leading_char(after, '*'));
-            let should_unwrap = match mlen {
-                2 => outer >= 2 && outer.is_multiple_of(2), // bold
-                1 => outer >= 1 && !outer.is_multiple_of(2),
-                _ => outer >= mlen,
-            };
-            if should_unwrap {
-                self.replace_range(start - mlen, end + mlen, selected);
-                return;
-            }
-        } else {
-            let olen = open.len();
-            let clen = close.len();
-            if selected.starts_with(open) && selected.ends_with(close) && selected.len() >= olen + clen {
-                let inner = &selected[olen..selected.len() - clen];
-                self.content_mut().perform(text_widget::Action::Edit(
-                    text_widget::Edit::Paste(Arc::new(inner.to_string())),
-                ));
-                self.reparse();
-                return;
-            }
-            if before.ends_with(open) && after.starts_with(close) {
-                self.replace_range(start - olen, end + clen, selected);
-                return;
-            }
-        }
-
-        let wrapped = format!("{open}{selected}{close}");
+        let edit = wrap_edit(&text, selected, open, close);
+        self.select_bytes(&text, edit.replaced);
         self.content_mut().perform(text_widget::Action::Edit(
-            text_widget::Edit::Paste(Arc::new(wrapped)),
+            text_widget::Edit::Paste(Arc::new(edit.replacement)),
         ));
+        let edited = self.content().text();
+        self.select_bytes(&edited, edit.word);
         self.reparse();
     }
 
-    /// replaces a byte range in the current content with the given string
-    pub(super) fn replace_range(&mut self, start: usize, end: usize, replacement: &str) {
-        let text = self.content().text();
-        if start > end || end > text.len() { return; }
-        let mut new_text = String::with_capacity(text.len() - (end - start) + replacement.len());
-        new_text.push_str(&text[..start]);
-        new_text.push_str(replacement);
-        new_text.push_str(&text[end..]);
-        let cursor_byte = start + replacement.len();
-        self.content_mut().perform(text_widget::Action::Move(Motion::DocumentStart));
-        self.content_mut().perform(text_widget::Action::Select(Motion::DocumentEnd));
-        self.content_mut().perform(text_widget::Action::Edit(
-            text_widget::Edit::Paste(Arc::new(new_text.clone())),
-        ));
-        let target = line_col_for_byte(&new_text, cursor_byte);
-        self.content_mut().perform(text_widget::Action::Move(Motion::DocumentStart));
-        for _ in 0..target.0 {
-            self.content_mut().perform(text_widget::Action::Move(Motion::Down));
-        }
-        self.content_mut().perform(text_widget::Action::Move(Motion::Home));
-        for _ in 0..target.1 {
-            self.content_mut().perform(text_widget::Action::Move(Motion::Right));
-        }
-        self.reparse();
+    fn select_bytes(&mut self, text: &str, range: Range<usize>) {
+        self.safe_move_to(text_widget::Cursor {
+            position: position_for_byte(text, range.end),
+            selection: Some(position_for_byte(text, range.start)),
+        });
     }
 
     /// returns the byte range of the current selection, or None
-    pub(super) fn selection_byte_range(&self, text: &str, _cursor_pos: usize) -> Option<(usize, usize)> {
-        let sel = self.content().selection()?;
+    pub(super) fn selection_byte_range(&self, text: &str) -> Option<Range<usize>> {
+        let selected = self.content().selection()?;
         let cursor = self.content().cursor();
-        let cursor_byte = byte_offset_for_cursor(text, &cursor.position);
-        let len = sel.len();
-        if cursor_byte >= len && &text[cursor_byte - len..cursor_byte] == sel.as_str() {
-            return Some((cursor_byte - len, cursor_byte));
+        let caret = byte_offset_for_cursor(text, &cursor.position);
+        let anchor = cursor
+            .selection
+            .map_or(caret, |position| byte_offset_for_cursor(text, &position));
+        let between = anchor.min(caret)..anchor.max(caret);
+        if text.get(between.clone()) == Some(selected.as_str()) {
+            return Some(between);
         }
-        if cursor_byte + len <= text.len() && &text[cursor_byte..cursor_byte + len] == sel.as_str() {
-            return Some((cursor_byte, cursor_byte + len));
-        }
-        text.find(sel.as_str()).map(|s| (s, s + len))
+        let len = selected.len();
+        (caret.saturating_sub(len)..=caret)
+            .find(|&start| text.get(start..start + len) == Some(selected.as_str()))
+            .map(|start| start..start + len)
     }
 
     /// inserts paired delimiters and places the caret between them
@@ -268,17 +210,70 @@ pub(super) fn count_leading_char(s: &str, c: char) -> usize {
 
 /// converts a line/column position to a byte offset
 pub(super) fn byte_offset_for_cursor(text: &str, pos: &text_widget::Position) -> usize {
-    let mut byte = 0usize;
+    let mut line_start = 0usize;
     for (line_idx, line) in text.split_inclusive('\n').enumerate() {
         if line_idx == pos.line {
-            for (col_idx, (ci, _)) in line.char_indices().enumerate() {
-                if col_idx == pos.column { return byte + ci; }
-            }
-            return byte + line.trim_end_matches('\n').len();
+            return line_start + pos.column.min(line.trim_end_matches('\n').len());
         }
-        byte += line.len();
+        line_start += line.len();
     }
     text.len()
+}
+
+fn position_for_byte(text: &str, byte: usize) -> text_widget::Position {
+    let before = &text[..byte];
+    let line_start = before.rfind('\n').map_or(0, |newline| newline + 1);
+    text_widget::Position {
+        line: before.matches('\n').count(),
+        column: byte - line_start,
+    }
+}
+
+struct WrapEdit {
+    replaced: Range<usize>,
+    replacement: String,
+    word: Range<usize>,
+}
+
+fn wrap_edit(text: &str, selected: Range<usize>, open: &str, close: &str) -> WrapEdit {
+    let word = &text[selected.clone()];
+    let before = &text[..selected.start];
+    let after = &text[selected.end..];
+    if word.len() >= open.len() + close.len() && word.starts_with(open) && word.ends_with(close) {
+        let inner = &word[open.len()..word.len() - close.len()];
+        return WrapEdit {
+            replaced: selected.clone(),
+            replacement: inner.to_string(),
+            word: selected.start..selected.start + inner.len(),
+        };
+    }
+    if already_wrapped(before, after, open, close) {
+        let from = selected.start - open.len();
+        return WrapEdit {
+            replaced: from..selected.end + close.len(),
+            replacement: word.to_string(),
+            word: from..from + word.len(),
+        };
+    }
+    let from = selected.start + open.len();
+    WrapEdit {
+        replacement: format!("{open}{word}{close}"),
+        word: from..from + word.len(),
+        replaced: selected,
+    }
+}
+
+fn already_wrapped(before: &str, after: &str, open: &str, close: &str) -> bool {
+    let star_marker = open.chars().all(|c| c == '*') && close == open;
+    if !star_marker {
+        return before.ends_with(open) && after.starts_with(close);
+    }
+    let run = count_trailing_char(before, '*').min(count_leading_char(after, '*'));
+    match open.len() {
+        2 => run >= 2,
+        1 => !run.is_multiple_of(2),
+        n => run >= n,
+    }
 }
 
 /// converts a byte offset to a line/column position
@@ -327,4 +322,95 @@ pub(super) fn next_closing_delim_after(text: &str, pos: usize) -> Option<usize> 
         }
     }
     None
+}
+
+#[cfg(test)]
+mod formatting {
+    use super::*;
+    use crate::editor::{EditorState, Message};
+
+    fn with_selected(source: &str, from_char: usize, chars: usize) -> EditorState {
+        let mut ed = EditorState::new();
+        ed.load_doc(source);
+        ed.content_mut().perform(text_widget::Action::Move(Motion::DocumentStart));
+        for _ in 0..from_char {
+            ed.content_mut().perform(text_widget::Action::Move(Motion::Right));
+        }
+        for _ in 0..chars {
+            ed.content_mut().perform(text_widget::Action::Select(Motion::Right));
+        }
+        ed
+    }
+
+    fn pressing(mut ed: EditorState, presses: Vec<Message>) -> String {
+        for press in presses {
+            ed.update(press);
+        }
+        let text = ed.content().text();
+        let cursor = ed.content().cursor();
+        let at = |p: text_widget::Position| {
+            text.split('\n').take(p.line).map(|line| line.len() + 1).sum::<usize>() + p.column
+        };
+        let caret = at(cursor.position);
+        let anchor = cursor.selection.map_or(caret, at);
+        let (from, to) = (anchor.min(caret), anchor.max(caret));
+        format!("{}[{}]{}", &text[..from], &text[from..to], &text[to..])
+    }
+
+    fn is(got: String, wanted: &str, what: &str) -> Result<(), String> {
+        if got == wanted {
+            return Ok(());
+        }
+        Err(format!("{what}: got {got:?}, wanted {wanted:?}"))
+    }
+
+    #[test]
+    fn a_formatted_word_stays_selected_inside_its_markers() {
+        is(
+            pressing(with_selected("run café run fast", 9, 3), vec![Message::ToggleBold]),
+            "run café **[run]** fast",
+            "Cmd+B on the second run, after a multibyte é",
+        )
+        .expect("the selected word is the one wrapped, and it is selected again");
+
+        is(
+            pressing(with_selected("run café run fast", 0, 3), vec![Message::ToggleBold]),
+            "**[run]** café run fast",
+            "Cmd+B on the first run",
+        )
+        .expect("selecting the other run wraps that one instead");
+    }
+
+    #[test]
+    fn formatting_commands_toggle_in_succession() {
+        is(
+            pressing(
+                with_selected("spore run", 6, 3),
+                vec![Message::ToggleBold, Message::ToggleItalic, Message::ToggleBold],
+            ),
+            "spore *[run]*",
+            "Cmd+B, Cmd+I, then Cmd+B on run",
+        )
+        .expect("bold comes off a bold italic word and leaves it italic and selected");
+
+        is(
+            pressing(
+                with_selected("spore run", 6, 3),
+                vec![Message::ToggleBold, Message::ToggleItalic, Message::ToggleItalic],
+            ),
+            "spore **[run]**",
+            "Cmd+B, Cmd+I, then Cmd+I on run",
+        )
+        .expect("italic comes off instead and leaves it bold and selected");
+
+        is(
+            pressing(
+                with_selected("spore run", 6, 3),
+                vec![Message::ToggleBold, Message::ToggleUnderline, Message::ToggleUnderline],
+            ),
+            "spore **[run]**",
+            "Cmd+B, Cmd+U, then Cmd+U on run",
+        )
+        .expect("underline comes off and leaves it bold and selected");
+    }
 }

@@ -310,15 +310,22 @@ class IcedViewportView: NSView {
         return viewport_snapping(h)
     }
 
-    func setSettingsView(themeMode: String, lineIndicator: String, gutterRainbow: Bool, autoSaveDir: String) {
+    func setSettingsView(themeMode: String, lineIndicator: String, gutterRainbow: Bool, autoSaveDir: String, unsavedOnQuit: String) {
         guard let h = viewportHandle else { return }
         themeMode.withCString { t in
             lineIndicator.withCString { l in
                 autoSaveDir.withCString { d in
-                    viewport_set_settings_view(h, t, l, gutterRainbow, d)
+                    unsavedOnQuit.withCString { q in
+                        viewport_set_settings_view(h, t, l, gutterRainbow, d, q)
+                    }
                 }
             }
         }
+    }
+
+    func setReview(position: Int, count: Int, saved: Bool) {
+        guard let h = viewportHandle else { return }
+        viewport_set_review(h, UInt(position), UInt(count), saved)
     }
 
     func takeShellAction() -> String? {
@@ -327,5 +334,35 @@ class IcedViewportView: NSView {
         let s = String(cString: cstr)
         viewport_free_string(cstr)
         return s
+    }
+
+    // MARK: - Disk conflict
+
+    func openConflict(_ conflict: AppState.Conflict) {
+        if isTornDown { return }
+        guard let h = viewportHandle else { return }
+        conflict.base.withCString { b in
+            conflict.acord.withCString { a in
+                conflict.disk.withCString { d in
+                    viewport_open_conflict(h, b, a, d)
+                }
+            }
+        }
+    }
+
+    func settleConflict(refused: String?) {
+        if isTornDown { return }
+        guard let h = viewportHandle else { return }
+        guard let refused = refused else {
+            viewport_settle_conflict(h, nil)
+            return
+        }
+        refused.withCString { viewport_settle_conflict(h, $0) }
+    }
+
+    var hasConflict: Bool {
+        if isTornDown { return false }
+        guard let h = viewportHandle else { return false }
+        return viewport_has_conflict(h)
     }
 }

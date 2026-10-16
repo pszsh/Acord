@@ -26,7 +26,36 @@ class TitleBarAccessoryController: NSTitlebarAccessoryViewController {
 class TitleBarView: NSView {
     private let label = NSTextField(labelWithString: "")
     private let editor = NSTextField()
+    private let heldButton = NSButton(title: "", target: nil, action: nil)
+    private let heldMenu = NSPopUpButton(frame: .zero, pullsDown: true)
+    private var heldReopeners: [() -> Void] = []
     private(set) var isEditing = false
+
+    func setHeld(_ held: [(name: String, reopen: () -> Void)]) {
+        heldReopeners = held.map { $0.reopen }
+        heldButton.isHidden = held.count != 1
+        heldMenu.isHidden = held.count < 2
+        if held.count == 1 {
+            heldButton.title = held[0].name
+        }
+        if held.count > 1 {
+            heldMenu.removeAllItems()
+            heldMenu.addItem(withTitle: "\(held.count) unsaved")
+            for item in held {
+                heldMenu.addItem(withTitle: item.name)
+            }
+        }
+    }
+
+    @objc private func reopenOnlyHeld(_ sender: NSButton) {
+        heldReopeners.first?()
+    }
+
+    @objc private func reopenChosenHeld(_ sender: NSPopUpButton) {
+        let index = sender.indexOfSelectedItem - 1
+        guard heldReopeners.indices.contains(index) else { return }
+        heldReopeners[index]()
+    }
 
     var title: String = "" {
         didSet {
@@ -59,7 +88,7 @@ class TitleBarView: NSView {
     }
 
     private func setup() {
-        label.font = .systemFont(ofSize: 13, weight: .semibold)
+        label.font = Theme.titleFont(ofSize: 13)
         label.textColor = Theme.current.overlay0
         label.backgroundColor = .clear
         label.isBezeled = false
@@ -73,7 +102,7 @@ class TitleBarView: NSView {
         label.setContentHuggingPriority(.defaultLow, for: .horizontal)
         label.stringValue = "Untitled"
 
-        editor.font = .systemFont(ofSize: 13, weight: .semibold)
+        editor.font = Theme.titleFont(ofSize: 13)
         editor.textColor = Theme.current.text
         editor.backgroundColor = Theme.current.surface0
         editor.isBezeled = false
@@ -88,8 +117,22 @@ class TitleBarView: NSView {
         editor.isHidden = true
         editor.delegate = self
 
+        for control in [heldButton, heldMenu] as [NSControl] {
+            control.font = Theme.textFont(ofSize: 12)
+            control.isHidden = true
+            control.translatesAutoresizingMaskIntoConstraints = false
+        }
+        heldButton.bezelStyle = .inline
+        heldButton.target = self
+        heldButton.action = #selector(reopenOnlyHeld(_:))
+        heldMenu.bezelStyle = .inline
+        heldMenu.target = self
+        heldMenu.action = #selector(reopenChosenHeld(_:))
+
         addSubview(label)
         addSubview(editor)
+        addSubview(heldButton)
+        addSubview(heldMenu)
 
         NSLayoutConstraint.activate([
             label.centerXAnchor.constraint(equalTo: centerXAnchor),
@@ -99,6 +142,11 @@ class TitleBarView: NSView {
             editor.centerXAnchor.constraint(equalTo: centerXAnchor),
             editor.centerYAnchor.constraint(equalTo: centerYAnchor),
             editor.widthAnchor.constraint(lessThanOrEqualTo: widthAnchor, multiplier: 0.5),
+
+            heldButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+            heldButton.centerYAnchor.constraint(equalTo: centerYAnchor),
+            heldMenu.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+            heldMenu.centerYAnchor.constraint(equalTo: centerYAnchor),
         ])
 
         let dblClick = NSClickGestureRecognizer(target: self, action: #selector(handleDoubleClick(_:)))

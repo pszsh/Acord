@@ -3,7 +3,9 @@ use crate::interp::spice::{
     combine_unit_additive, combine_unit_div, combine_unit_mul, combine_unit_pow,
     retag_spice, temperature_to_kelvin, unwrap_spice,
 };
+use crate::interp::enables;
 use crate::interp::value::{format_number, type_name, Value};
+use crate::interp::value_tower::{exact_whole, EXACT_IN_F64};
 use crate::interp::Interpreter;
 
 impl Interpreter {
@@ -23,7 +25,10 @@ impl Interpreter {
 
         let l_raw = self.eval_expr(lhs, depth)?;
         let r_raw = self.eval_expr(rhs, depth)?;
+        self.binop_values(op, l_raw, r_raw, depth)
+    }
 
+    pub fn binop_values(&mut self, op: &Op, l_raw: Value, r_raw: Value, depth: u32) -> Result<Value, String> {
         if let Some(res) = self.try_binop_overload(*op, &l_raw, &r_raw, depth) {
             return res;
         }
@@ -79,14 +84,14 @@ impl Interpreter {
         }
 
         let result = match (op, &l, &r) {
-            (Op::Add, Value::Number(a), Value::Number(b)) => Ok(Value::Number(a + b)),
-            (Op::Sub, Value::Number(a), Value::Number(b)) => Ok(Value::Number(a - b)),
-            (Op::Mul, Value::Number(a), Value::Number(b)) => Ok(Value::Number(a * b)),
-            (Op::Div, Value::Number(_), Value::Number(b)) if *b == 0.0 => Err("division by zero".into()),
+            (Op::Add, Value::Number(a), Value::Number(b)) => Ok(self.number_result(*op, *a, *b, a + b)),
+            (Op::Sub, Value::Number(a), Value::Number(b)) => Ok(self.number_result(*op, *a, *b, a - b)),
+            (Op::Mul, Value::Number(a), Value::Number(b)) => Ok(self.number_result(*op, *a, *b, a * b)),
+            (Op::Div, Value::Number(_), Value::Number(b)) if *b == 0.0 => Err(crate::interp::errors::division_by_zero()),
             (Op::Div, Value::Number(a), Value::Number(b)) => Ok(Value::Number(a / b)),
             (Op::Mod, Value::Number(a), Value::Number(b)) => Ok(Value::Number(a % b)),
             (Op::Pow, Value::Number(a), Value::Number(b)) => {
-                Ok(Value::Number(crate::interp::powi::pow_f64(*a, *b)))
+                Ok(self.number_result(*op, *a, *b, crate::interp::powi::pow_f64(*a, *b)))
             }
 
             (Op::Add, Value::Str(a), Value::Str(b)) => Ok(Value::Str(format!("{}{}", a, b))),
@@ -132,6 +137,11 @@ impl Interpreter {
         Ok(retag_spice(result?, unit_after))
     }
 
+    fn number_result(&self, op: Op, a: f64, b: f64, rounded: f64) -> Value {
+        let past_exact = rounded.abs() >= EXACT_IN_F64 as f64 && !self.on(enables::F64);
+        past_exact.then(|| exact_whole(op, a, b)).flatten().unwrap_or(Value::Number(rounded))
+    }
+
     /// dispatches a binary operator to a typed operand's impl method or an extern hook.
     fn try_binop_overload(&mut self, op: Op, left: &Value, right: &Value, depth: u32)
         -> Option<Result<Value, String>>
@@ -142,9 +152,9 @@ impl Interpreter {
                 _ => None,
             });
             if let (Some(tag), Some(method)) = (tag, op.overload_method())
-                && let Some(fndef) = self.methods.get(&(tag, method.to_string())).cloned()
+                && let Some(fndef) = self.methods.get(&(tag.clone(), method.to_string())).cloned()
             {
-                return Some(self.call_fndef(&fndef, &[left.clone(), right.clone()], depth));
+                return Some(self.call_method(&tag, method, &fndef, &[left.clone(), right.clone()], depth));
             }
         }
         if matches!(left, Value::Extern(_)) || matches!(right, Value::Extern(_)) {
@@ -168,9 +178,9 @@ impl Interpreter {
                 _ => None,
             });
             if let (Some(tag), Some(method)) = (tag, op.overload_method())
-                && let Some(fndef) = self.methods.get(&(tag, method.to_string())).cloned()
+                && let Some(fndef) = self.methods.get(&(tag.clone(), method.to_string())).cloned()
             {
-                return Some(self.call_fndef(&fndef, std::slice::from_ref(operand), depth));
+                return Some(self.call_method(&tag, method, &fndef, std::slice::from_ref(operand), depth));
             }
         }
         if matches!(operand, Value::Extern(_)) {

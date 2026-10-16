@@ -130,17 +130,37 @@ struct Theme {
         }
     }
 
-    static var editorFont: NSFont {
-        NSFont.monospacedSystemFont(ofSize: max(8, 13 + ConfigManager.shared.zoomLevel), weight: .regular)
+    static func registerBundledFonts() {
+        var index: UInt = 0
+        var len: UInt = 0
+        while let ptr = viewport_bundled_font(index, &len) {
+            let data = Data(bytes: ptr, count: Int(len))
+            viewport_free_bytes(ptr, len)
+            guard let provider = CGDataProvider(data: data as CFData), let font = CGFont(provider),
+                  CTFontManagerRegisterGraphicsFont(font, nil) else {
+                fatalError("bundled font \(index) did not register")
+            }
+            index += 1
+        }
     }
-    static var gutterFont: NSFont {
-        NSFont.monospacedSystemFont(ofSize: max(8, 11 + ConfigManager.shared.zoomLevel), weight: .regular)
+
+    static func textFont(ofSize size: CGFloat) -> NSFont {
+        guard let font = NSFont(descriptor: NSFontDescriptor(fontAttributes: [.family: "Atkinson Hyperlegible Next"]), size: size) else {
+            fatalError("Atkinson Hyperlegible Next is not registered")
+        }
+        return font
     }
-    static var sidebarFont: NSFont {
-        NSFont.systemFont(ofSize: max(8, 13 + ConfigManager.shared.zoomLevel), weight: .regular)
-    }
-    static var sidebarDateFont: NSFont {
-        NSFont.systemFont(ofSize: max(8, 11 + ConfigManager.shared.zoomLevel), weight: .regular)
+
+    static func titleFont(ofSize size: CGFloat) -> NSFont {
+        let weight = NSNumber(value: 0x7767_6874)
+        let descriptor = NSFontDescriptor(fontAttributes: [
+            .family: "Readex Pro",
+            .variation: [weight: NSNumber(value: 600)],
+        ])
+        guard let font = NSFont(descriptor: descriptor, size: size) else {
+            fatalError("Readex Pro is not registered")
+        }
+        return font
     }
 
     struct SyntaxColors {

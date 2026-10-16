@@ -27,8 +27,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     private var pendingOpenURLs: [URL] = []
     private var didFinishLaunching = false
     private var windowCloseObservers: [NSObjectProtocol] = []
+    private var held: [EditorWindow] = []
+    private var review: [EditorWindow] = []
+    private var reviewIndex = 0
+    private var reviewSaved: Set<ObjectIdentifier> = []
+    private var reviewFrame: NSRect = .zero
+    private var discardingUnsaved = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        Theme.registerBundledFonts()
         _ = ConfigManager.shared
         applyThemeAppearance()
         setupMenuBar()
@@ -65,9 +72,32 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
     /// releases every viewport's GPU resources before AppKit deallocates the window graph.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        let discarding = discardingUnsaved
+        discardingUnsaved = false
+        if let conflicted = editorWindows.first(where: { $0.viewport.hasConflict }) {
+            show(conflicted)
+            return .terminateCancel
+        }
+        let unsaved = editorWindows.filter { $0.hasUnsavedFile() }
+        let policy = discarding ? "discard" : ConfigManager.shared.unsavedOnQuit
+        if !unsaved.isEmpty {
+            switch policy {
+            case "save":
+                guard save(unsaved) else { return .terminateCancel }
+            case "discard":
+                break
+            default:
+                ask(unsaved)
+                return .terminateCancel
+            }
+        }
+        for editor in editorWindows where !(policy == "discard" && unsaved.contains { $0 === editor }) {
+            guard editor.appState.saveOnClose() else {
+                show(editor)
+                return .terminateCancel
+            }
+        }
         for editor in editorWindows {
-            editor.syncTextFromViewport()
-            editor.appState.saveNote()
             editor.teardown()
         }
         editorWindows.removeAll()
@@ -94,10 +124,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             self.handleEditorWindowClose(editor)
         }
         windowCloseObservers.append(observer)
+        editor.onHold = { [weak self] editor in self?.hold(editor) }
+        editor.onReview = { [weak self] editor, step in self?.reviewStep(editor, step) }
+        editor.onEdited = { [weak self] editor in self?.edited(editor) }
 
         if let url = url {
             editor.loadFromURL(url)
         }
+        refreshHeld()
     }
 
     /// opens a URL in a new editor window.
@@ -107,7 +141,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
     /// opens a URL in the frontmost editor window, spawning one when none exist.
     func openInActiveEditor(_ url: URL) {
-        guard let target = frontmostEditor() else {
+        guard let target = frontmostEditor(), !target.hasUnsavedFile() else {
             spawnEditorWindow(loadingURL: url, isMain: false)
             return
         }
@@ -116,10 +150,189 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     }
 
     private func handleEditorWindowClose(_ editor: EditorWindow) {
-        editor.syncTextFromViewport()
-        editor.appState.saveNote()
         editor.teardown()
         editorWindows.removeAll { $0 === editor }
+        held.removeAll { $0 === editor }
+        review.removeAll { $0 === editor }
+        refreshHeld()
+    }
+
+    private func hold(_ editor: EditorWindow) {
+        editor.hide()
+        if !held.contains(where: { $0 === editor }) {
+            held.append(editor)
+        }
+        if review.contains(where: { $0 === editor }) {
+            review.removeAll { $0 === editor }
+            reviewIndex = min(reviewIndex, max(review.count - 1, 0))
+            showReview()
+        }
+        refreshHeld()
+        if !NSApp.windows.contains(where: { $0.isVisible }) {
+            DispatchQueue.main.async { NSApp.terminate(nil) }
+        }
+    }
+
+    private func show(_ editor: EditorWindow) {
+        held.removeAll { $0 === editor }
+        editor.show()
+        refreshHeld()
+    }
+
+    private func refreshHeld() {
+        let items: [(name: String, reopen: () -> Void)] = held.map { editor in
+            (name: editor.appState.fileName, reopen: { [weak self, weak editor] in
+                guard let self, let editor else { return }
+                self.show(editor)
+            })
+        }
+        for editor in editorWindows where !editor.isHeld {
+            editor.titleBarView?.setHeld(items)
+        }
+    }
+
+    private func save(_ editors: [EditorWindow]) -> Bool {
+        for editor in editors {
+            editor.syncTextFromViewport()
+            guard editor.appState.saveNote() else {
+                show(editor)
+                return false
+            }
+        }
+        return true
+    }
+
+    private func ask(_ unsaved: [EditorWindow]) {
+        let shown = unsaved.first(where: { $0.window.isKeyWindow }) ?? unsaved.first(where: { !$0.isHeld }) ?? unsaved[0]
+        show(shown)
+        let others = unsaved.count - 1
+        let alert = NSAlert()
+        alert.messageText = "\(shown.appState.fileName) has unsaved changes."
+        let titles: [String]
+        switch others {
+        case 0:
+            titles = ["Save and quit", "Quit without saving", "Cancel"]
+        default:
+            alert.informativeText = others == 1
+                ? "1 other file has unsaved changes."
+                : "\(others) other files have unsaved changes."
+            titles = ["Save all and quit", "Save (\(others))", "Review mode", "Quit without saving", "Cancel"]
+        }
+        for title in titles {
+            alert.addButton(withTitle: title)
+        }
+        alert.beginSheetModal(for: shown.window) { [weak self] response in
+            self?.answer(response, shown: shown, unsaved: unsaved)
+        }
+    }
+
+    private func answer(_ response: NSApplication.ModalResponse, shown: EditorWindow, unsaved: [EditorWindow]) {
+        let choice = response.rawValue - NSApplication.ModalResponse.alertFirstButtonReturn.rawValue
+        let others = unsaved.filter { $0 !== shown }
+        switch (others.isEmpty, choice) {
+        case (true, 0):
+            if save([shown]) { NSApp.terminate(nil) }
+        case (true, 1), (false, 3):
+            discardingUnsaved = true
+            NSApp.terminate(nil)
+        case (false, 0):
+            if save(unsaved) { NSApp.terminate(nil) }
+        case (false, 1):
+            guard save([shown]) else { return }
+            let remaining = others.filter { $0.hasUnsavedFile() }
+            guard let next = remaining.first else {
+                NSApp.terminate(nil)
+                return
+            }
+            show(next)
+            shown.window.close()
+            ask(remaining)
+        case (false, 2):
+            startReview(unsaved, from: shown)
+        default:
+            break
+        }
+    }
+
+    private func startReview(_ unsaved: [EditorWindow], from shown: EditorWindow) {
+        review = unsaved
+        reviewIndex = unsaved.firstIndex { $0 === shown } ?? 0
+        reviewSaved = []
+        reviewFrame = shown.window.frame
+        held.removeAll { editor in unsaved.contains { $0 === editor } }
+        showReview()
+        refreshHeld()
+    }
+
+    private func showReview() {
+        guard review.indices.contains(reviewIndex) else { return }
+        let current = review[reviewIndex]
+        current.window.setFrame(reviewFrame, display: true)
+        current.show()
+        for (index, editor) in review.enumerated() {
+            editor.viewport.setReview(position: index, count: review.count, saved: reviewSaved.contains(ObjectIdentifier(editor)))
+            if index != reviewIndex {
+                editor.hide()
+            }
+        }
+    }
+
+    private func reviewStep(_ editor: EditorWindow, _ step: String) {
+        guard review.contains(where: { $0 === editor }) else { return }
+        switch step {
+        case "previous":
+            reviewIndex = max(reviewIndex - 1, 0)
+            showReview()
+        case "next":
+            reviewIndex = min(reviewIndex + 1, review.count - 1)
+            showReview()
+        case "save":
+            editor.syncTextFromViewport()
+            guard editor.appState.saveNote() else { return }
+            reviewSaved.insert(ObjectIdentifier(editor))
+            showReview()
+        case "close":
+            guard !editor.hasUnsavedFile() else {
+                reviewSaved.remove(ObjectIdentifier(editor))
+                showReview()
+                return
+            }
+            leaveReview(editor)
+        case "discard":
+            confirmDiscard(editor)
+        default:
+            break
+        }
+    }
+
+    private func confirmDiscard(_ editor: EditorWindow) {
+        let alert = NSAlert()
+        alert.messageText = "Discard the changes to \(editor.appState.fileName)?"
+        alert.addButton(withTitle: "Okay")
+        alert.addButton(withTitle: "Cancel")
+        alert.beginSheetModal(for: editor.window) { [weak self] response in
+            guard response == .alertFirstButtonReturn else { return }
+            self?.leaveReview(editor)
+        }
+    }
+
+    private func leaveReview(_ editor: EditorWindow) {
+        review.removeAll { $0 === editor }
+        reviewSaved.remove(ObjectIdentifier(editor))
+        guard !review.isEmpty else {
+            editor.window.close()
+            NSApp.terminate(nil)
+            return
+        }
+        reviewIndex = min(reviewIndex, review.count - 1)
+        showReview()
+        editor.window.close()
+    }
+
+    private func edited(_ editor: EditorWindow) {
+        guard reviewSaved.contains(ObjectIdentifier(editor)), editor.hasUnsavedFile() else { return }
+        reviewSaved.remove(ObjectIdentifier(editor))
+        showReview()
     }
 
     /// returns the topmost editor window in z-order, falling back to the first in the list.
@@ -129,7 +342,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
                 return editor
             }
         }
-        return editorWindows.first
+        return editorWindows.first { !$0.isHeld }
     }
 
     // MARK: - Menu bar
@@ -190,11 +403,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         menu.addItem(saveAsItem)
 
         menu.addItem(.separator())
-
-        let exportCrateItem = NSMenuItem(title: "Export as Rust Library...", action: #selector(exportCrate), keyEquivalent: "E")
-        exportCrateItem.keyEquivalentModifierMask = [.command, .shift]
-        exportCrateItem.target = self
-        menu.addItem(exportCrateItem)
 
         let printItem = NSMenuItem(title: "Print...", action: #selector(printNote), keyEquivalent: "p")
         printItem.target = self
@@ -426,10 +634,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
     @objc private func printNote() {
         frontmostEditor()?.printNote()
-    }
-
-    @objc private func exportCrate() {
-        frontmostEditor()?.exportCrate()
     }
 
     @objc private func formatDocument() {

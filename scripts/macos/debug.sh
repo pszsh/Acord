@@ -33,7 +33,7 @@ if [ ! -f "$RUST_LIB/libacord_viewport.a" ]; then
     exit 1
 fi
 
-RUST_FLAGS=(-import-objc-header "$ROOT/viewport/include/acord.h" -L "$RUST_LIB" -lacord_viewport)
+RUST_FLAGS=(-import-objc-header "$ROOT/viewport/include/acord.h" -L "$RUST_LIB" -lacord_viewport -lcurl -liconv -framework Security)
 
 mkdir -p "$MACOS" "$RESOURCES"
 cp "$ROOT/macos/Info.plist" "$CONTENTS/Info.plist"

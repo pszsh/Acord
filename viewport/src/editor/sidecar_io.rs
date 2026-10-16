@@ -94,6 +94,7 @@ impl super::EditorState {
         self.eval_results.clear();
         self.computed_tables.clear();
         self.computed_trees.clear();
+        self.tree_folds.clear();
         if let Some(sc) = loaded.sidecar {
             self.apply_sidecar(&sc);
         }

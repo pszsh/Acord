@@ -66,26 +66,43 @@ impl ForeignHook {
         Some(String::from_utf8_lossy(bytes).into_owned())
     }
 
-    fn decode(&self, out: &HookAbi) -> Option<Value> {
-        match out.tag {
-            1 => out.num.is_finite().then(|| Value::Number(out.num)),
-            2 => Some(Value::Bool(out.num != 0.0)),
-            3 => {
-                if out.ptr.is_null() {
-                    return None;
-                }
-                let bytes = unsafe { std::slice::from_raw_parts(out.ptr, out.len) };
-                Some(Value::Str(String::from_utf8_lossy(bytes).into_owned()))
-            }
-            4 => {
-                let kind = self.typename(out.handle).unwrap_or_else(|| "crate".to_string());
-                Some(Value::Extern(ExternHandle { kind, id: out.handle }))
-            }
-            _ => None,
+    fn text(out: &HookAbi) -> String {
+        match out.ptr.is_null() {
+            true => String::new(),
+            false => String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(out.ptr, out.len) }).into_owned(),
         }
     }
 
-    fn invoke(&self, symbol: &str, recv: Option<u64>, args: &[Value]) -> Option<Value> {
+    fn decode(&self, out: &HookAbi) -> Option<Result<Value, String>> {
+        Some(Ok(match out.tag {
+            1 => Value::Number(out.num),
+            2 => Value::Bool(out.num != 0.0),
+            3 => Value::Str(Self::text(out)),
+            4 => {
+                let kind = self.typename(out.handle).unwrap_or_else(|| "crate".to_string());
+                Value::Extern(ExternHandle { kind, id: out.handle })
+            }
+            6 => Value::Void,
+            7 => {
+                let parts: &[HookAbi] = match out.ptr.is_null() {
+                    true => &[],
+                    false => unsafe { std::slice::from_raw_parts(out.ptr as *const HookAbi, out.len) },
+                };
+                let mut items = Vec::with_capacity(parts.len());
+                for part in parts {
+                    match self.decode(part)? {
+                        Ok(item) => items.push(item),
+                        Err(e) => return Some(Err(e)),
+                    }
+                }
+                Value::Array(items)
+            }
+            8 => return Some(Err(Self::text(out))),
+            _ => return None,
+        }))
+    }
+
+    fn invoke(&self, symbol: &str, recv: Option<u64>, args: &[Value]) -> Option<Result<Value, String>> {
         let f = unsafe {
             self.lib
                 .get::<unsafe extern "C" fn(*mut HookAbi, *const HookAbi, usize)>(symbol.as_bytes())
@@ -95,43 +112,29 @@ impl ForeignHook {
         if let Some(id) = recv {
             abis.push(HookAbi { tag: 4, num: f64::NAN, ptr: std::ptr::null(), len: 0, handle: id });
         }
-        let mut buffers: Vec<Vec<f64>> = Vec::new();
+        let mut sequences: Vec<Vec<HookAbi>> = Vec::new();
         for a in args {
-            abis.push(Self::marshal_arg(a, &mut buffers)?);
+            abis.push(Self::marshal_arg(a, &mut sequences)?);
         }
         let mut out = HookAbi::empty();
         unsafe { f(&mut out, abis.as_ptr(), abis.len()) };
         let decoded = self.decode(&out);
-        drop(buffers);
+        drop(sequences);
         decoded
     }
 
-    fn marshal_arg(v: &Value, buffers: &mut Vec<Vec<f64>>) -> Option<HookAbi> {
+    fn marshal_arg(v: &Value, sequences: &mut Vec<Vec<HookAbi>>) -> Option<HookAbi> {
         match v {
-            Value::Str(s) => Some(HookAbi {
-                tag: 3,
-                num: f64::NAN,
-                ptr: s.as_ptr(),
-                len: s.len(),
-                handle: 0,
-            }),
+            Value::Str(s) => Some(HookAbi { tag: 3, num: f64::NAN, ptr: s.as_ptr(), len: s.len(), handle: 0 }),
             Value::Array(items) => {
-                let nums: Option<Vec<f64>> = items
-                    .iter()
-                    .map(|i| match i {
-                        Value::Number(n) => Some(*n),
-                        _ => None,
-                    })
-                    .collect();
-                buffers.push(nums?);
-                let buf = buffers.last()?;
-                Some(HookAbi {
-                    tag: 5,
-                    num: f64::NAN,
-                    ptr: buf.as_ptr() as *const u8,
-                    len: buf.len(),
-                    handle: 0,
-                })
+                let mut cells = Vec::with_capacity(items.len());
+                for item in items {
+                    cells.push(Self::marshal_arg(item, sequences)?);
+                }
+                let ptr = cells.as_ptr() as *const u8;
+                let len = cells.len();
+                sequences.push(cells);
+                Some(HookAbi { tag: 7, num: f64::NAN, ptr, len, handle: 0 })
             }
             other => Self::marshal(other),
         }
@@ -159,6 +162,10 @@ impl InterpreterHook for ForeignHook {
         FOREIGN_HOOK_NAME
     }
 
+    fn takes_call(&self, _name: &str) -> bool {
+        false
+    }
+
     fn extern_method_call(
         &self,
         _i: &mut Interpreter,
@@ -167,11 +174,14 @@ impl InterpreterHook for ForeignHook {
         args: &[Value],
         _depth: u32,
     ) -> Option<Result<Value, String>> {
-        self.invoke(&Self::symbol(&h.kind, method), Some(h.id), args).map(Ok)
+        self.invoke(&Self::symbol(&h.kind, method), Some(h.id), args)
     }
 
     fn extern_field_get(&self, h: &ExternHandle, field: &str) -> Option<Value> {
-        self.invoke(&Self::symbol(&h.kind, field), Some(h.id), &[])
+        match self.invoke(&Self::symbol(&h.kind, field), Some(h.id), &[])? {
+            Ok(v) => Some(v),
+            Err(e) => Some(Value::Error(e)),
+        }
     }
 
     fn call_path(
@@ -182,7 +192,7 @@ impl InterpreterHook for ForeignHook {
         _depth: u32,
     ) -> Option<Result<Value, String>> {
         let tail = Self::crate_tail(segments)?;
-        self.invoke(&Self::path_symbol(tail), None, args).map(Ok)
+        self.invoke(&Self::path_symbol(tail), None, args)
     }
 }
 
@@ -245,6 +255,8 @@ mod tests {
             rust_path: "double".into(),
             arity: 1,
             arg_kinds: vec![ArgKind::Scalar],
+            arg_tags: Vec::new(),
+            ret_tag: 0,
             member: Member::Path,
         };
         let shout = CrateCall {
@@ -252,6 +264,8 @@ mod tests {
             rust_path: "shout".into(),
             arity: 1,
             arg_kinds: vec![ArgKind::Scalar],
+            arg_tags: Vec::new(),
+            ret_tag: 0,
             member: Member::Path,
         };
         let shim = emit_shim(&[double, shout]);
@@ -271,7 +285,7 @@ mod tests {
         } else {
             "libshimlib.so"
         });
-        let build = std::process::Command::new("rustc")
+        let build = crate::decomposer::crate_shim::shim_rustc()
             .args(["--crate-name", "shimlib", "--crate-type", "cdylib", "--edition", "2021", "-O"])
             .arg(&src)
             .arg("-o")
@@ -309,6 +323,68 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "rustc-compiles a cdylib and checks failures and sequences reach Cordial through the hook; run with --ignored"]
+    fn failures_and_sequences_cross_the_hook() {
+        let path_call = |name: &str| CrateCall {
+            mangled: format!("acord__shimlib__{name}"),
+            rust_path: name.to_string(),
+            arity: 1,
+            arg_kinds: vec![ArgKind::Scalar],
+            arg_tags: Vec::new(),
+            ret_tag: 0,
+            member: Member::Path,
+        };
+        let shim = emit_shim(&[path_call("checked"), path_call("strict"), path_call("total"), path_call("halves")]);
+        let lib_src = format!(
+            "{shim}\npub fn checked(x: f64) -> Result<f64, String> {{\n    if x < 0.0 {{ Err(format!(\"negative {{x}}\")) }} else {{ Ok(x / 2.0) }}\n}}\npub fn strict(x: f64) -> f64 {{\n    if x < 0.0 {{ panic!(\"no root of {{x}}\") }}\n    x.sqrt()\n}}\npub fn total(xs: Vec<f64>) -> f64 {{ xs.iter().sum() }}\npub fn halves(x: f64) -> Vec<f64> {{ vec![x / 2.0, x / 2.0] }}\n"
+        );
+
+        let dir = std::env::temp_dir().join(format!("acord-hookfault-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("lib.rs");
+        std::fs::write(&src, lib_src).unwrap();
+        let out_lib = dir.join(if cfg!(target_os = "macos") {
+            "libshimlib.dylib"
+        } else if cfg!(target_os = "windows") {
+            "shimlib.dll"
+        } else {
+            "libshimlib.so"
+        });
+        let build = crate::decomposer::crate_shim::shim_rustc()
+            .args(["--crate-name", "shimlib", "--crate-type", "cdylib", "--edition", "2021", "-O"])
+            .arg(&src)
+            .arg("-o")
+            .arg(&out_lib)
+            .output()
+            .expect("rustc runs");
+        assert!(build.status.success(), "cdylib build failed:\n{}", String::from_utf8_lossy(&build.stderr));
+
+        let lib = Arc::new(unsafe { libloading::Library::new(&out_lib) }.expect("load"));
+        let mut i = Interpreter::new();
+        i.register_hook(Rc::new(ForeignHook::new(lib.clone()))).unwrap();
+        let shown = |i: &mut Interpreter, src: &str| i.eval(src).map(|v| v.display()).map_err(|d| d.to_string());
+
+        assert_eq!(shown(&mut i, "crate::shimlib::checked(5)"), Ok("2.5".to_string()), "Ok is the value");
+        assert_eq!(
+            shown(&mut i, "crate::shimlib::checked(-5)"),
+            Err("\"negative -5\"".to_string()),
+            "Err is a Cordial error carrying the crate's message"
+        );
+        assert_eq!(shown(&mut i, "crate::shimlib::strict(9)"), Ok("3".to_string()), "a returning call answers");
+        assert_eq!(
+            shown(&mut i, "crate::shimlib::strict(-9)"),
+            Err("no root of -9".to_string()),
+            "a panic is a Cordial error carrying the panic's message"
+        );
+        assert_eq!(shown(&mut i, "crate::shimlib::total([1, 2, 3])"), Ok("6".to_string()), "an array argument arrives whole");
+        assert_eq!(shown(&mut i, "crate::shimlib::halves(3)"), Ok("[1.5, 1.5]".to_string()), "a Vec result comes back as an array");
+
+        drop(lib);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     #[ignore = "rustc-compiles a cdylib with a method wrapper and routes v.measure() through the hook; run with --ignored"]
     fn method_call_routes_through_the_hook() {
         #[repr(C)]
@@ -325,6 +401,8 @@ mod tests {
             rust_path: "Thing::new".into(),
             arity: 1,
             arg_kinds: vec![ArgKind::Scalar],
+            arg_tags: Vec::new(),
+            ret_tag: 0,
             member: Member::Path,
         };
         let measure = CrateCall {
@@ -332,6 +410,8 @@ mod tests {
             rust_path: "Thing::measure".into(),
             arity: 1,
             arg_kinds: vec![ArgKind::HandleRef],
+            arg_tags: Vec::new(),
+            ret_tag: 0,
             member: Member::Method,
         };
         let shim = emit_shim(&[make, measure]);
@@ -351,7 +431,7 @@ mod tests {
         } else {
             "libshimlib.so"
         });
-        let build = std::process::Command::new("rustc")
+        let build = crate::decomposer::crate_shim::shim_rustc()
             .args(["--crate-name", "shimlib", "--crate-type", "cdylib", "--edition", "2021", "-O"])
             .arg(&src)
             .arg("-o")
@@ -406,6 +486,8 @@ mod tests {
             rust_path: "double".into(),
             arity: 1,
             arg_kinds: vec![ArgKind::Scalar],
+            arg_tags: Vec::new(),
+            ret_tag: 0,
             member: Member::Path,
         };
         let shim = emit_shim(&[double]);
@@ -423,7 +505,7 @@ mod tests {
         } else {
             "libshimlib.so"
         });
-        let build = std::process::Command::new("rustc")
+        let build = crate::decomposer::crate_shim::shim_rustc()
             .args(["--crate-name", "shimlib", "--crate-type", "cdylib", "--edition", "2021", "-O"])
             .arg(&src)
             .arg("-o")

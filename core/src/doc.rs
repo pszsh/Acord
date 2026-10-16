@@ -6,6 +6,7 @@ pub enum LineKind {
     Cordial,
     Eval,
     Comment,
+    Doc,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -20,6 +21,8 @@ pub fn classify_line(index: usize, raw: &str) -> ClassifiedLine {
 
     let kind = if trimmed.starts_with("/=") {
         LineKind::Eval
+    } else if trimmed.starts_with("///") && !trimmed.starts_with("////") {
+        LineKind::Doc
     } else if trimmed.starts_with("//") {
         LineKind::Comment
     } else if is_cordial(trimmed) {
@@ -61,6 +64,11 @@ fn is_cordial(line: &str) -> bool {
 
     if line.starts_with("while ") || line.starts_with("while(") { return true; }
     if line.starts_with("fn ") { return true; }
+    if let Some(rest) = line.strip_prefix("pub ")
+        && (rest.starts_with("fn ") || rest.starts_with("Struct ") || rest.starts_with("trait "))
+    {
+        return true;
+    }
     if line.starts_with("impl ") { return true; }
     if line.starts_with("trait ") { return true; }
     if line.starts_with("Struct ") { return true; }
@@ -73,6 +81,11 @@ fn is_cordial(line: &str) -> bool {
     {
         return true;
     }
+    if let Some((_, name)) = crate::interp::enables::directive(line)
+        && crate::interp::enables::index_of(name).is_some()
+    {
+        return true;
+    }
     if line == "}" || line.starts_with("} ") { return true; }
 
     if let Some(eq_pos) = line.find('=') && eq_pos > 0 {
@@ -80,7 +93,7 @@ fn is_cordial(line: &str) -> bool {
         let after_eq = line.as_bytes().get(eq_pos + 1);
         if after_eq != Some(&b'=') && !before.ends_with('!') && !before.ends_with('<') && !before.ends_with('>') {
             let candidate = before.trim();
-            if is_assignment_target(candidate) {
+            if is_assignment_target(candidate) || is_path_target(candidate) {
                 return true;
             }
         }
@@ -107,6 +120,49 @@ fn is_assignment_target(s: &str) -> bool {
         return true;
     }
     false
+}
+
+fn is_path_target(s: &str) -> bool {
+    let head = s.find(['.', '[']).unwrap_or(s.len());
+    if head == s.len() || !is_ident(&s[..head]) {
+        return false;
+    }
+    let mut rest = &s[head..];
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix('.') {
+            let end = after.find(['.', '[']).unwrap_or(after.len());
+            if !is_ident(&after[..end]) {
+                return false;
+            }
+            rest = &after[end..];
+        } else if rest.starts_with('[') {
+            let Some(close) = closing_bracket(rest) else { return false };
+            if rest[1..close].trim().is_empty() {
+                return false;
+            }
+            rest = &rest[close + 1..];
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+fn closing_bracket(s: &str) -> Option<usize> {
+    let mut depth = 0;
+    for (i, c) in s.char_indices() {
+        match c {
+            '[' => depth += 1,
+            ']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 fn is_ident(s: &str) -> bool {
@@ -239,6 +295,20 @@ mod tests {
     fn variable_assignment() {
         let c = classify_line(0, "x = 5");
         assert_eq!(c.kind, LineKind::Cordial);
+    }
+
+    #[test]
+    fn a_field_or_element_assignment_is_cordial() {
+        for line in ["p.x = 10", "arr[1] = 20", "node.pose.pos.x = 5", "grid[i][j] = 0", "xs[ys[0]] = 1"] {
+            assert_eq!((line, classify_line(0, line).kind), (line, LineKind::Cordial));
+        }
+    }
+
+    #[test]
+    fn a_path_that_is_not_an_assignment_target_stays_markdown() {
+        for line in ["p.x == 10", "the p.x value = 10", "arr[] = 1", "arr[1 = 2", "1.5 = half", "p. = 3"] {
+            assert_eq!((line, classify_line(0, line).kind), (line, LineKind::Markdown));
+        }
     }
 
     #[test]
@@ -389,6 +459,14 @@ mod tests {
     fn use_with_item() {
         let c = classify_line(0, "use budget::ramp");
         assert_eq!(c.kind, LineKind::Cordial);
+    }
+
+    #[test]
+    fn an_enable_naming_a_feature_is_cordial_and_one_naming_anything_else_is_prose() {
+        assert_eq!(classify_line(0, "enable spice").kind, LineKind::Cordial);
+        assert_eq!(classify_line(0, "disable i64").kind, LineKind::Cordial);
+        assert_eq!(classify_line(0, "enable lights").kind, LineKind::Markdown);
+        assert_eq!(classify_line(0, "enable the lights").kind, LineKind::Markdown);
     }
 
     #[test]

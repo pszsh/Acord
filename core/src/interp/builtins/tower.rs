@@ -17,9 +17,9 @@ pub(crate) fn try_call(
     if !matches!(name, "big" | "rational" | "real" | "complex") {
         return None;
     }
-    if !interp.dashu_enabled {
+    if !interp.on(crate::interp::enables::BIGNUM) {
         return Some(Err(format!(
-            "{}() needs the number tower — add `use dashu` (or `use bignum` / `use complex`) first",
+            "{}() needs the number tower — add `enable bignum` (or `enable complex`) first",
             name
         )));
     }

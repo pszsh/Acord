@@ -1,8 +1,13 @@
 [workspace]
-members = ["core", "viewport", "windows", "linux", "xtask", "compile", "awoff2", "svgprose"]
+members = ["core", "viewport", "windows", "linux", "xtask", "compile", "awoff2", "svgprose", "sapling", "sapling-cli", "sapling-view", "spore-cli", "clif-optimize", "clif-module", "benchmarks"]
 # linux and xtask excluded from default; linux built explicitly on linux hosts.
-default-members = ["core", "viewport", "windows", "awoff2", "svgprose"]
+default-members = ["core", "viewport", "windows", "awoff2", "svgprose", "spore-cli"]
 resolver = "2"
+exclude = ["vendor"]
+
+[patch.crates-io]
+cosmic-text = { path = "vendor/cosmic-text" }
+cranelift-codegen = { path = "vendor/cranelift-codegen" }
 
 [profile.release]
 panic = "abort"

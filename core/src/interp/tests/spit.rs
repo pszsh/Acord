@@ -71,6 +71,14 @@ use super::helpers::*;
     }
 
     #[test]
+    fn the_cord_qualified_spit_reads_a_definition_by_name() {
+        let mut i = Interpreter::new();
+        i.exec("fn f(x) { return x + 1 }").unwrap();
+        assert_eq!(i.eval("cord::spit(f)").unwrap().display(), "fn f(x) {\n    return x + 1\n}");
+        assert_eq!(i.eval("cord::spit(5)").unwrap().display(), "5");
+    }
+
+    #[test]
     fn spit_solved_fn_shows_rearranged_source() {
         let mut i = Interpreter::new();
         i.exec("fn ohms_pow(I, V) { return I * V }").unwrap();
@@ -90,10 +98,10 @@ use super::helpers::*;
     #[test]
     fn spit_spice_value_prepends_guard() {
         let mut i = Interpreter::new();
-        i.exec("use spice").unwrap();
+        i.exec("enable spice").unwrap();
         i.exec("let c = 1nF").unwrap();
         let s = i.eval("spit(c)").unwrap().display();
-        assert!(s.starts_with("use spice\n"), "got: {}", s);
+        assert!(s.starts_with("enable spice\n"), "got: {}", s);
         assert!(s.trim_end().ends_with("F"), "got: {}", s);
     }
 

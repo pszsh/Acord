@@ -5,7 +5,6 @@ use iced_wgpu::core::{Background, Border, Element, Length, Padding, Shadow, Them
 use iced_widget::{button, container, row, text};
 
 use crate::palette;
-use crate::syntax;
 use crate::widgets::style;
 
 /// one row in a dropdown: clickable item or horizontal separator.
@@ -76,7 +75,7 @@ where
             button(
                 text(cat.label.clone())
                     .size(label_size)
-                    .font(syntax::EDITOR_FONT),
+                    .font(crate::fonts::TEXT_FONT),
             )
             .width(Length::Fixed(category_button_width(&cat.label, f)))
             .padding(Padding { top: pad_y, right: pad_x, bottom: pad_y, left: pad_x })
@@ -126,8 +125,8 @@ where
     for r in rows {
         match r {
             Row::Item { label, shortcut, on_press } => {
-                let label_w = text(label).size(label_size).font(syntax::EDITOR_FONT).width(Length::Fill);
-                let hint_w = text(shortcut).size(hint_size).font(syntax::EDITOR_FONT).color(p.overlay0);
+                let label_w = text(label).size(label_size).font(crate::fonts::TEXT_FONT).width(Length::Fill);
+                let hint_w = text(shortcut).size(hint_size).font(crate::fonts::TEXT_FONT).color(p.overlay0);
                 items.push(
                     button(row![label_w, hint_w].spacing(f))
                         .width(Length::Fill)

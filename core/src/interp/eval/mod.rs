@@ -3,13 +3,15 @@ mod call;
 mod expr;
 mod stmt;
 
+pub use stmt::{assign_at, index_slot, is_complex_annotation, iteration_items, Frame};
+
 use std::rc::Rc;
 
 use crate::interp::ast::Expr;
 use crate::interp::builtins;
 use crate::interp::hooks::InterpreterHook;
 use crate::interp::value::Value;
-use crate::interp::{Interpreter, MAX_CALL_DEPTH};
+use crate::interp::Interpreter;
 
 impl Interpreter {
     pub(crate) fn eval_call(&mut self, name: &str, args: &[Expr], depth: u32) -> Result<Value, String> {
@@ -41,7 +43,7 @@ impl Interpreter {
         self.call_path_values(segments, arg_vals, depth)
     }
 
-    pub(crate) fn call_path_values(
+    pub fn call_path_values(
         &mut self,
         segments: &[String],
         args: Vec<Value>,
@@ -63,8 +65,8 @@ impl Interpreter {
     }
 
     fn eval_call_inner(&mut self, name: &str, args: &[Expr], depth: u32) -> Result<Value, String> {
-        if depth >= MAX_CALL_DEPTH {
-            return Err("maximum call depth exceeded".into());
+        if self.limits.call_depth.is_some_and(|max| depth >= max) {
+            return Err(crate::interp::errors::call_depth_exceeded());
         }
 
         if let Some(handler) = self.custom_builtins.get(name).cloned() {
@@ -88,7 +90,7 @@ impl Interpreter {
         }
 
         let hooks_snapshot: Vec<Rc<dyn InterpreterHook>> = self.hooks.hooks.clone();
-        for hook in &hooks_snapshot {
+        for hook in hooks_snapshot.iter().filter(|hook| hook.takes_call(name)) {
             if let Some(result) = hook.try_call(self, name, args, depth) {
                 return result;
             }

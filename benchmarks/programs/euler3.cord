@@ -1,0 +1,15 @@
+fn largest_prime_factor(n) {
+    let x = n
+    let f = 2
+    let best = 1
+    while (f * f <= x) {
+        while (x % f == 0) {
+            best = f
+            x = x / f
+        }
+        f = f + 1
+    }
+    if (x > 1) { best = x }
+    return best
+}
+/= largest_prime_factor(600851475143)

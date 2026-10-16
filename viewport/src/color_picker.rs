@@ -5,7 +5,6 @@ use iced_widget::image::Handle;
 use iced_widget::{column, container, image, row, stack, text, Space};
 
 use crate::palette;
-use crate::syntax;
 
 #[derive(Debug, Clone, Copy)]
 pub enum ColorMsg {
@@ -240,7 +239,7 @@ pub fn panel<'a>(h: f32, s: f32, v: f32, a: f32, font_size: f32) -> Element<'a, 
         });
     let label = text(format_hex(r, g, b, a))
         .size(font_size)
-        .font(syntax::EDITOR_FONT)
+        .font(crate::fonts::TEXT_FONT)
         .color(p.text);
     let header = row![swatch, label].spacing(8.0).align_y(Alignment::Center);
 

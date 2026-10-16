@@ -8,6 +8,18 @@
 #include <stdint.h>
 #include <stdlib.h>
 
+#define I64 0
+
+#define F64 1
+
+#define SPICE 2
+
+#define SI 3
+
+#define BIGNUM 4
+
+#define RING 5
+
 typedef struct AcordDoc AcordDoc;
 
  struct AcordDoc *acord_doc_new(void);
@@ -22,7 +34,7 @@ typedef struct AcordDoc AcordDoc;
 
  char *acord_eval_line(const char *text);
 
- bool acord_doc_save(const struct AcordDoc *doc, const char *path);
+ char *acord_write_document(const char *path, const uint8_t *bytes, uintptr_t len);
 
  struct AcordDoc *acord_doc_load(const char *path);
 
@@ -47,5 +59,14 @@ typedef struct AcordDoc AcordDoc;
  char *acord_highlight(const char *source, const char *lang);
 
  void acord_free_string(char *s);
+
+
+bool acord_needs_merge(double baseline_modified,
+                       const char *baseline_text,
+                       double disk_modified,
+                       const char *disk_text,
+                       const char *open_text);
+
+ char *acord_conflict_sibling(const char *path, bool keeps_acord);
 
 #endif  /* SWIFTLY_H */

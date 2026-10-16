@@ -13,12 +13,14 @@ iced_wgpu = "0.14"
 iced_graphics = "0.14"
 iced_runtime = "0.14"
 iced_widget = { version = "0.14", features = ["wgpu", "markdown", "canvas", "image"] }
+iced_nodegraph = "0.5"
 image = "0.25"
 dirs = "6"
 wgpu = "27"
 raw-window-handle = "0.6"
 pollster = "1.0"
 cosmic-text = "0.15"
+unicode-script = "0.5"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "1.1"
@@ -37,12 +39,22 @@ awoff2 = { path = "../awoff2" }
 svgprose = { path = "../svgprose" }
 
 [features]
-default = ["native-shell"]
+default = ["native-shell", "spore"]
 native-shell = ["arboard", "trash"]
+spore = ["dep:spore-cli"]
 
 [target.'cfg(not(target_os = "ios"))'.dependencies]
 arboard = { version = "3", optional = true }
 trash = { version = "5", optional = true }
+spore-cli = { path = "../spore-cli", optional = true }
 
 [build-dependencies]
 cbindgen = "0.29"
+
+[dev-dependencies]
+acord-benchmarks = { path = "../benchmarks" }
+
+[[bench]]
+name = "modes"
+harness = false
+test = false

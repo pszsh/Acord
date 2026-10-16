@@ -53,6 +53,11 @@ class ConfigManager {
         set { config["lineIndicatorMode"] = newValue; save() }
     }
 
+    var unsavedOnQuit: String {
+        get { config["unsavedOnQuit"] ?? "ask" }
+        set { config["unsavedOnQuit"] = newValue; save() }
+    }
+
     var gutterRainbow: Bool {
         get { (config["gutterRainbow"] ?? "true") != "false" }
         set { config["gutterRainbow"] = newValue ? "true" : "false"; save() }

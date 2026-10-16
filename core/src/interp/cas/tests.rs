@@ -19,7 +19,7 @@ fn solved_str(src: &str, var: &str, result: &str) -> String {
 
 fn eval_num(src: &str, bindings: &[(&str, f64)]) -> f64 {
     let mut i = Interpreter::new();
-    i.set_dashu_enabled(true);
+    i.switch(crate::interp::enables::BIGNUM, true);
     for (k, v) in bindings {
         i.set_var(k, Value::Number(*v));
     }
@@ -48,7 +48,7 @@ fn produces_root(forward: &str, others: &[(&str, f64)], var_val: f64) -> bool {
     let r = eval_num(forward, &fwd);
 
     let mut i = Interpreter::new();
-    i.set_dashu_enabled(true);
+    i.switch(crate::interp::enables::BIGNUM, true);
     for (k, v) in others {
         i.set_var(k, Value::Number(*v));
     }
@@ -242,7 +242,7 @@ fn cubic_casus_irreducibilis_num() {
     let inv_src = unparse::expr(&inv).unwrap();
     let r = 0.2;
     let mut i = Interpreter::new();
-    i.set_dashu_enabled(true);
+    i.switch(crate::interp::enables::BIGNUM, true);
     i.set_var("__r", Value::Number(r));
     let root = crate::interp::value::scalar_of(&i.eval(&inv_src).unwrap());
     let check = root * root * root - root;

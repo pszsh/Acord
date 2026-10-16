@@ -5,7 +5,6 @@ use iced_wgpu::core::{Background, Border, Color, Element, Length, Padding, Shado
 use iced_widget::{button, container, row, text};
 
 use crate::palette;
-use crate::syntax;
 
 /// centers a panel card over a translucent dim backdrop.
 pub fn overlay<'a, Message>(
@@ -73,7 +72,7 @@ where
         let v = *value;
         buttons.push(
             button(
-                text(display).size(label_size).font(syntax::EDITOR_FONT),
+                text(display).size(label_size).font(crate::fonts::TEXT_FONT),
             )
             .padding(Padding { top: f * 0.18, right: f * 0.55, bottom: f * 0.18, left: f * 0.55 })
             .style(move |_t: &Theme, _s| button::Style {
@@ -90,7 +89,7 @@ where
 
     let label_w = text(label.to_string())
         .size(label_size)
-        .font(syntax::EDITOR_FONT)
+        .font(crate::fonts::TEXT_FONT)
         .color(p.text)
         .width(Length::Fill);
 

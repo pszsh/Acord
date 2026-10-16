@@ -39,7 +39,14 @@ fn best_ms_native(runs: usize, mut f: impl FnMut() -> f64) -> f64 {
 }
 
 fn build_shim(dir: &PathBuf, calls: &[crate_shim::CrateCall]) -> Option<PathBuf> {
-    let shim = crate_shim::emit_shim(calls);
+    build_lib(dir, "bench", &crate_shim::emit_shim(calls))
+}
+
+fn build_probe(dir: &PathBuf, calls: &[crate_shim::CrateCall]) -> Option<PathBuf> {
+    build_lib(dir, "probe", &crate_shim::emit_probe_shim(calls))
+}
+
+fn build_lib(dir: &PathBuf, name: &str, shim: &str) -> Option<PathBuf> {
     let lib_src = format!(
         "{shim}\npub mod bench {{\n\
          \x20   pub fn op(a: f64, b: f64) -> f64 {{ a * 0.5 + b }}\n\
@@ -52,14 +59,14 @@ fn build_shim(dir: &PathBuf, calls: &[crate_shim::CrateCall]) -> Option<PathBuf>
     let src = dir.join("lib.rs");
     std::fs::write(&src, lib_src).ok()?;
     let out = dir.join(if cfg!(target_os = "macos") {
-        "libbench.dylib"
+        format!("lib{name}.dylib")
     } else if cfg!(target_os = "windows") {
-        "bench.dll"
+        format!("{name}.dll")
     } else {
-        "libbench.so"
+        format!("lib{name}.so")
     });
-    let build = std::process::Command::new("rustc")
-        .args(["--crate-name", "bench", "--crate-type", "cdylib", "--edition", "2021", "-O"])
+    let build = acord_compile::crate_shim::shim_rustc()
+        .args(["--crate-name", name, "--crate-type", "cdylib", "--edition", "2021", "-O"])
         .arg(&src)
         .arg("-o")
         .arg(&out)
@@ -87,7 +94,16 @@ fn drain(k) {\n    return crate::bench::take_n(k)\n}\n\
 fn arrsum(v) {\n    return crate::bench::sum(v)\n}";
 
     let stmts = parse_program(src).expect("parse");
-    let calls = crate_shim::collect_crate_calls(&stmts);
+    let mut calls = crate_shim::collect_crate_calls(&stmts);
+
+    let probe_dir = std::env::temp_dir().join("acord-shim-bench-probe");
+    let Some(probe_path) = build_probe(&probe_dir, &calls) else {
+        eprintln!("could not co-compile the probe shim (no rustc?); skipping");
+        return;
+    };
+    crate_shim::classify_arg_kinds_from_path(&probe_path, &mut calls);
+    let _ = std::fs::remove_dir_all(&probe_dir);
+
     let dir = std::env::temp_dir().join("acord-shim-bench");
     let Some(path) = build_shim(&dir, &calls) else {
         eprintln!("could not co-compile the shim (no rustc?); skipping");
@@ -99,10 +115,16 @@ fn arrsum(v) {\n    return crate::bench::sum(v)\n}";
         let sym: libloading::Symbol<unsafe extern "C" fn()> =
             unsafe { lib.get(cc.mangled.as_bytes()) }.unwrap();
         symbols.push((cc.mangled.clone(), *sym as *const u8));
+        let flat = format!("{}__flat", cc.mangled);
+        if let Ok(fsym) = unsafe { lib.get::<unsafe extern "C" fn()>(flat.as_bytes()) } {
+            symbols.push((flat, *fsym as *const u8));
+        }
     }
+    let flat_count = symbols.len() - calls.len();
+    println!("  [flat wrappers emitted] {flat_count} of {}", calls.len());
     let ffi: libloading::Symbol<unsafe extern "C" fn(f64, f64) -> f64> =
         unsafe { lib.get(b"bench_op_ffi") }.unwrap();
-    let jit = Decomposer::build_with_crate(parse_program(src).expect("parse"), &symbols, Some(lib.clone())).expect("build jit");
+    let jit = Decomposer::build_with_crate(parse_program(src).expect("parse"), &symbols, Some(lib.clone()), acord_core::interp::limits::Limits::default()).expect("build jit");
 
     for name in ["viashim", "inline", "drain", "arrsum"] {
         let arg = if name == "arrsum" {
@@ -110,7 +132,7 @@ fn arrsum(v) {\n    return crate::bench::sum(v)\n}";
         } else {
             Value::Number(5.0)
         };
-        match jit.call(name, &[arg]) {
+        match jit.call(&mut acord_core::interp::Interpreter::new(), 0, name, &[arg]) {
             Some(v) => println!("  [dispatch check] {name}(..) = {v:?}"),
             None => println!("  [dispatch check] {name} DECLINED to the interpreter"),
         }
@@ -119,8 +141,8 @@ fn arrsum(v) {\n    return crate::bench::sum(v)\n}";
     println!("\nCrate-shim crossing speed (best of 5)\n");
 
     const N: f64 = 20_000_000.0;
-    let (viashim, r1) = best_ms(5, || jit.call("viashim", &[Value::Number(N)]).unwrap());
-    let (inline, r2) = best_ms(5, || jit.call("inline", &[Value::Number(N)]).unwrap());
+    let (viashim, r1) = best_ms(5, || jit.call(&mut acord_core::interp::Interpreter::new(), 0, "viashim", &[Value::Number(N)]).unwrap().expect("the compiled call succeeds"));
+    let (inline, r2) = best_ms(5, || jit.call(&mut acord_core::interp::Interpreter::new(), 0, "inline", &[Value::Number(N)]).unwrap().expect("the compiled call succeeds"));
     assert_eq!(num(r1.clone()), num(r2.clone()), "shim and inline must agree");
     let native_inline = best_ms_native(5, || {
         let mut s = std::hint::black_box(0.0f64);
@@ -154,7 +176,7 @@ fn arrsum(v) {\n    return crate::bench::sum(v)\n}";
     );
 
     const K: f64 = 1_000_000.0;
-    let (drain_ms, dv) = best_ms(5, || jit.call("drain", &[Value::Number(K)]).unwrap());
+    let (drain_ms, dv) = best_ms(5, || jit.call(&mut acord_core::interp::Interpreter::new(), 0, "drain", &[Value::Number(K)]).unwrap().expect("the compiled call succeeds"));
     let drained = match &dv {
         Value::Array(a) => a.len(),
         other => panic!("drain returned {other:?}"),
@@ -164,7 +186,7 @@ fn arrsum(v) {\n    return crate::bench::sum(v)\n}";
     println!("  => {:.2} ns / element\n", drain_ms / K * 1e6);
 
     let big: Vec<Value> = (0..K as usize).map(|i| Value::Number(i as f64)).collect();
-    let (arg_ms, sv) = best_ms(5, || jit.call("arrsum", &[Value::Array(big.clone())]).unwrap());
+    let (arg_ms, sv) = best_ms(5, || jit.call(&mut acord_core::interp::Interpreter::new(), 0, "arrsum", &[Value::Array(big.clone())]).unwrap().expect("the compiled call succeeds"));
     println!("-- bulk Vec<f64> arg ({} elems crossing in) --", K as u64);
     println!("  jit arrsum (Value::Array + ptr/len + native sum)  {arg_ms:9.2} ms  -> {}", num(sv));
     println!("  => {:.2} ns / element (incl. the Value::Array clone)\n", arg_ms / K * 1e6);

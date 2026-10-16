@@ -1,12 +1,10 @@
 use std::ffi::c_void;
 use std::ptr::NonNull;
 
-use iced_graphics::{Shell, Viewport};
 use iced_runtime::user_interface::{self, UserInterface};
 use iced_wgpu::core::renderer::Style;
 use iced_wgpu::core::time::Instant;
-use iced_wgpu::core::{clipboard, keyboard, mouse, window, Color, Event, Font, Pixels, Point, Size, Theme};
-use iced_wgpu::Engine;
+use iced_wgpu::core::{clipboard, keyboard, mouse, window, Color, Event, Point, Size, Theme};
 use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 #[cfg(target_os = "macos")]
 use raw_window_handle::{AppKitDisplayHandle, AppKitWindowHandle};
@@ -16,6 +14,7 @@ use raw_window_handle::{UiKitDisplayHandle, UiKitWindowHandle};
 use raw_window_handle::{Win32WindowHandle, WindowsDisplayHandle};
 
 use crate::editor::{EditorState, Message, RenderMode};
+use crate::gpu::Gpu;
 use crate::palette;
 use crate::table_block::TableMessage;
 use crate::ViewportHandle;
@@ -101,141 +100,40 @@ pub fn create_native(
     height: f32,
     scale: f32,
 ) -> Option<ViewportHandle> {
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
-    let backends = wgpu::Backends::METAL;
-    #[cfg(target_os = "windows")]
-    let backends = wgpu::Backends::DX12;
-    #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "windows")))]
-    let backends = wgpu::Backends::VULKAN | wgpu::Backends::GL;
-
-    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-        backends,
-        ..Default::default()
-    });
-
-    let target = wgpu::SurfaceTargetUnsafe::RawHandle {
-        raw_display_handle: raw_display,
-        raw_window_handle: raw_window,
-    };
-
-    let surface = unsafe { instance.create_surface_unsafe(target).ok()? };
-
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::HighPerformance,
-        compatible_surface: Some(&surface),
-        force_fallback_adapter: false,
-    }))
-    .ok()?;
-
-    let (device, queue) =
-        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()?;
-
-    let phys_w = (width * scale) as u32;
-    let phys_h = (height * scale) as u32;
-
-    let caps = surface.get_capabilities(&adapter);
-    let format = caps.formats.first().copied()?;
-    let alpha_mode = caps.alpha_modes.first().copied().unwrap_or(wgpu::CompositeAlphaMode::Auto);
-    crate::ios_dlog!(
-        "surface formats={:?} chose={:?} alpha_modes={:?} chose={:?} adapter={}",
-        caps.formats, format, caps.alpha_modes, alpha_mode,
-        adapter.get_info().name,
-    );
-
-    surface.configure(
-        &device,
-        &wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            format,
-            width: phys_w.max(1),
-            height: phys_h.max(1),
-            present_mode: wgpu::PresentMode::AutoVsync,
-            alpha_mode,
-            view_formats: vec![],
-            desired_maximum_frame_latency: 2,
-        },
-    );
-
-    let engine = Engine::new(
-        &adapter,
-        device.clone(),
-        queue.clone(),
-        format,
-        None,
-        Shell::headless(),
-    );
-
-    // Font::DEFAULT = cosmic-text "Noto Sans Mono", absent on iOS; EDITOR_FONT overrides per-span
-    crate::ios_dlog!("renderer init font=Font::DEFAULT (= cosmic 'Noto Sans Mono', iOS likely missing) editor_font={:?}", crate::syntax::EDITOR_FONT);
-    let renderer = iced_wgpu::Renderer::new(engine, Font::DEFAULT, Pixels(16.0));
-
-    let viewport =
-        Viewport::with_physical_size(Size::new(phys_w.max(1), phys_h.max(1)), scale);
-
+    let gpu = Gpu::create_native(raw_display, raw_window, width, height, scale)?;
     let focus_point = Point::new(width / 2.0, height / 2.0);
-    let initial_events = vec![
-        Event::Mouse(mouse::Event::CursorMoved { position: focus_point }),
-        Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
-        Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
-    ];
-
     Some(ViewportHandle {
-        surface,
-        device,
-        queue,
-        format,
-        width: phys_w,
-        height: phys_h,
-        scale,
-        renderer,
-        viewport,
+        gpu,
         cache: user_interface::Cache::new(),
         state: EditorState::new(),
-        events: initial_events,
+        events: focusing_press(focus_point),
         cursor: mouse::Cursor::Available(focus_point),
         needs_redraw: true,
     })
 }
 
-pub fn render(handle: &mut ViewportHandle) {
-    // skip frame entirely when idle and no eval debounce pending
-    let pending_events = !handle.events.is_empty();
-    if !handle.needs_redraw && !handle.state.has_pending_eval() && !pending_events {
-        return;
-    }
+pub(crate) fn focusing_press(at: Point) -> Vec<Event> {
+    vec![
+        Event::Mouse(mouse::Event::CursorMoved { position: at }),
+        Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+        Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+    ]
+}
 
-    let frame = match handle.surface.get_current_texture() {
-        Ok(f) => f,
-        Err(_) => return,
-    };
-    let view = frame.texture.create_view(&Default::default());
+pub(crate) struct Routed {
+    pub(crate) messages: Vec<Message>,
+    pub(crate) consumed: Vec<usize>,
+    pub(crate) latest_mods: Option<keyboard::Modifiers>,
+    pub(crate) cmd_a: Option<bool>,
+}
 
-    let logical_size = handle.viewport.logical_size();
-
-    handle
-        .events
-        .push(Event::Window(window::Event::RedrawRequested(Instant::now())));
-
-    let cache = std::mem::take(&mut handle.cache);
-    let mut ui = UserInterface::build(
-        handle.state.view(),
-        Size::new(logical_size.width, logical_size.height),
-        cache,
-        &mut handle.renderer,
-    );
-
-    #[cfg(all(not(target_os = "ios"), feature = "native-shell"))]
-    let mut clipboard = AcordClipboard {
-        board: std::cell::RefCell::new(arboard::Clipboard::new().unwrap()),
-    };
-    #[cfg(any(target_os = "ios", not(feature = "native-shell")))]
-    let mut clipboard = AcordClipboard;
+pub(crate) fn route_keys(state: &EditorState, events: &[Event]) -> Routed {
     let mut messages: Vec<Message> = Vec::new();
     let mut consumed: Vec<usize> = Vec::new();
     let mut latest_mods: Option<keyboard::Modifiers> = None;
     let mut new_cmd_a_armed: Option<bool> = None;
 
-    for (ev_idx, event) in handle.events.iter().enumerate() {
+    for (ev_idx, event) in events.iter().enumerate() {
         let is_user_input = matches!(
             event,
             Event::Keyboard(keyboard::Event::KeyPressed { .. })
@@ -245,7 +143,7 @@ pub fn render(handle: &mut ViewportHandle) {
             new_cmd_a_armed = Some(false);
         }
 
-        if handle.state.render_mode == RenderMode::View {
+        if state.render_mode == RenderMode::View {
             let is_typing_char = match event {
                 Event::Keyboard(keyboard::Event::KeyPressed {
                     key: keyboard::Key::Character(c), modifiers, ..
@@ -288,14 +186,14 @@ pub fn render(handle: &mut ViewportHandle) {
                         consumed.push(ev_idx);
                     }
                     "a" => {
-                        if handle.state.cmd_a_armed {
+                        if state.cmd_a_armed {
                             messages.push(Message::SelectAllBlocks);
                             new_cmd_a_armed = Some(false);
                             consumed.push(ev_idx);
                         } else {
-                            if handle.state.table_is_focused_block()
-                                && !handle.state.focused_table_is_select_all()
-                                && handle.state.editing.is_none()
+                            if state.table_is_focused_block()
+                                && !state.focused_table_is_select_all()
+                                && state.editing.is_none()
                             {
                                 messages.push(Message::FocusedTableOp(
                                     TableMessage::SelectAll,
@@ -343,8 +241,20 @@ pub fn render(handle: &mut ViewportHandle) {
                         consumed.push(ev_idx);
                     }
                     "c" => {
-                        if handle.state.should_intercept_table_copy() {
+                        if state.should_intercept_table_copy() {
                             messages.push(Message::CopyFocusedTableSelection);
+                            consumed.push(ev_idx);
+                        }
+                    }
+                    "x" => {
+                        if state.has_selected_cell_not_editing() {
+                            messages.push(Message::CutFocusedTableSelection);
+                            consumed.push(ev_idx);
+                        }
+                    }
+                    "v" => {
+                        if state.has_selected_cell_not_editing() {
+                            messages.push(Message::PasteIntoFocusedTable);
                             consumed.push(ev_idx);
                         }
                     }
@@ -408,7 +318,7 @@ pub fn render(handle: &mut ViewportHandle) {
                 key: keyboard::Key::Character(c),
                 modifiers,
                 ..
-            }) if handle.state.render_mode == RenderMode::View
+            }) if state.render_mode == RenderMode::View
                 && !modifiers.logo() && !modifiers.control() && !modifiers.alt() => {
                 match c.as_str() {
                     "i" => {
@@ -447,7 +357,7 @@ pub fn render(handle: &mut ViewportHandle) {
                 modifiers,
                 ..
             }) if !modifiers.logo() && !modifiers.alt() && !modifiers.control()
-                && handle.state.table_is_focused_block() =>
+                && state.table_is_focused_block() =>
             {
                 use keyboard::key::Named;
                 match named {
@@ -465,7 +375,7 @@ pub fn render(handle: &mut ViewportHandle) {
                     }
                     Named::ArrowUp => {
                         if let Some((block_idx, row, _)) =
-                            handle.state.active_table_focused_row()
+                            state.active_table_focused_row()
                         {
                             if row == 0 {
                                 messages.push(Message::EscapeTableUp(block_idx));
@@ -477,7 +387,7 @@ pub fn render(handle: &mut ViewportHandle) {
                     }
                     Named::ArrowDown => {
                         if let Some((block_idx, row, total)) =
-                            handle.state.active_table_focused_row()
+                            state.active_table_focused_row()
                         {
                             if row + 1 >= total {
                                 messages.push(Message::EscapeTableDown(block_idx));
@@ -496,13 +406,13 @@ pub fn render(handle: &mut ViewportHandle) {
                         consumed.push(ev_idx);
                     }
                     Named::Backspace | Named::Delete
-                        if handle.state.focused_table_is_select_all() =>
+                        if state.focused_table_is_select_all() =>
                     {
                         messages.push(Message::FocusedTableOp(TableMessage::ClearAll));
                         consumed.push(ev_idx);
                     }
                     Named::Backspace | Named::Delete
-                        if handle.state.has_selected_cell_not_editing() =>
+                        if state.has_selected_cell_not_editing() =>
                     {
                         messages.push(Message::ClearSelectedCell);
                         consumed.push(ev_idx);
@@ -515,7 +425,7 @@ pub fn render(handle: &mut ViewportHandle) {
                 modifiers,
                 ..
             }) if modifiers.logo() && !modifiers.alt() && !modifiers.control()
-                && handle.state.all_blocks_selected =>
+                && state.all_blocks_selected =>
             {
                 messages.push(Message::DeleteAllBlocks);
                 consumed.push(ev_idx);
@@ -525,7 +435,7 @@ pub fn render(handle: &mut ViewportHandle) {
                 modifiers,
                 ..
             }) if modifiers.logo() && !modifiers.alt() && !modifiers.control()
-                && handle.state.focused_table_is_select_all() =>
+                && state.focused_table_is_select_all() =>
             {
                 messages.push(Message::DeleteCurrentTable);
                 consumed.push(ev_idx);
@@ -536,7 +446,7 @@ pub fn render(handle: &mut ViewportHandle) {
                 ..
             }) if (matches!(named, keyboard::key::Named::Backspace | keyboard::key::Named::Delete))
                 && !modifiers.logo() && !modifiers.alt() && !modifiers.control()
-                && handle.state.all_blocks_selected =>
+                && state.all_blocks_selected =>
             {
                 messages.push(Message::ClearAllBlocks);
                 consumed.push(ev_idx);
@@ -546,21 +456,21 @@ pub fn render(handle: &mut ViewportHandle) {
                 modifiers,
                 ..
             }) if !modifiers.control() => {
-                if handle.state.context_menu.is_some() {
+                if state.context_menu.is_some() {
                     messages.push(Message::HideContextMenu);
                     consumed.push(ev_idx);
-                } else if handle.state.find.visible {
+                } else if state.find.visible {
                     messages.push(Message::HideFind);
                     consumed.push(ev_idx);
-                } else if handle.state.active_free.is_some() || handle.state.all_blocks_selected {
+                } else if state.active_free.is_some() || state.all_blocks_selected {
                     // Esc drops a selection before falling through to the window-mode switch
                     messages.push(Message::DeselectFree);
                     consumed.push(ev_idx);
-                } else if handle.state.editing.is_some() {
+                } else if state.editing.is_some() {
                     messages.push(Message::ExitCellEdit);
                     consumed.push(ev_idx);
                 } else {
-                    match handle.state.render_mode {
+                    match state.render_mode {
                         RenderMode::Live => {
                             messages.push(Message::SetRenderMode(RenderMode::Editor));
                             consumed.push(ev_idx);
@@ -581,7 +491,7 @@ pub fn render(handle: &mut ViewportHandle) {
                 modifiers,
                 ..
             }) if !modifiers.logo() && !modifiers.alt() && !modifiers.control()
-                && handle.state.has_selected_cell_not_editing() =>
+                && state.has_selected_cell_not_editing() =>
             {
                 if let Some(first) = c.chars().next() && !first.is_control() {
                     messages.push(Message::EnterCellEditWithChar(first));
@@ -593,7 +503,7 @@ pub fn render(handle: &mut ViewportHandle) {
             }
             // clears the active free selection on any left press
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
-                if handle.state.active_free.is_some() =>
+                if state.active_free.is_some() =>
             {
                 messages.push(Message::DeselectFree);
             }
@@ -606,7 +516,102 @@ pub fn render(handle: &mut ViewportHandle) {
         }
     }
 
-    // remove consumed events before passing the remainder to iced
+    Routed { messages, consumed, latest_mods, cmd_a: new_cmd_a_armed }
+}
+
+#[cfg(all(not(target_os = "ios"), feature = "native-shell"))]
+pub(crate) fn clipboard() -> impl clipboard::Clipboard {
+    AcordClipboard { board: std::cell::RefCell::new(arboard::Clipboard::new().unwrap()) }
+}
+
+#[cfg(any(target_os = "ios", not(feature = "native-shell")))]
+pub(crate) fn clipboard() -> impl clipboard::Clipboard {
+    AcordClipboard
+}
+
+#[cfg(all(not(target_os = "ios"), feature = "native-shell"))]
+pub(crate) fn clipboard_text() -> Option<String> {
+    arboard::Clipboard::new().ok()?.get_text().ok()
+}
+
+#[cfg(any(target_os = "ios", not(feature = "native-shell")))]
+pub(crate) fn clipboard_text() -> Option<String> {
+    None
+}
+
+pub(crate) fn focused_widget<M>(
+    ui: &mut UserInterface<'_, M, Theme, iced_wgpu::Renderer>,
+    renderer: &iced_wgpu::Renderer,
+) -> Option<iced_wgpu::core::widget::Id> {
+    use iced_wgpu::core::widget::operation::{Focusable, Operation};
+    use iced_wgpu::core::widget::Id as CoreId;
+    use iced_wgpu::core::Rectangle;
+
+    struct FindFocusedId {
+        focused: Option<CoreId>,
+    }
+
+    impl Operation<()> for FindFocusedId {
+        fn focusable(&mut self, id: Option<&CoreId>, _bounds: Rectangle, state: &mut dyn Focusable) {
+            if state.is_focused() && id.is_some() && self.focused.is_none() {
+                self.focused = id.cloned();
+            }
+        }
+
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<()>)) {
+            operate(self);
+        }
+
+        fn container(&mut self, _id: Option<&CoreId>, _bounds: Rectangle) {}
+    }
+
+    let mut op = FindFocusedId { focused: None };
+    ui.operate(renderer, &mut op);
+    op.focused
+}
+
+pub(crate) fn flush_clipboard(state: &mut EditorState) {
+    #[cfg(all(not(target_os = "ios"), feature = "native-shell"))]
+    if let Some(text) = state.pending_clipboard.take()
+        && let Ok(mut board) = arboard::Clipboard::new()
+    {
+        let _ = board.set_text(text);
+    }
+    #[cfg(any(target_os = "ios", not(feature = "native-shell")))]
+    let _ = state.pending_clipboard.take();
+}
+
+pub fn render(handle: &mut ViewportHandle) {
+    let pending_events = !handle.events.is_empty();
+    if !handle.needs_redraw && !handle.state.has_pending_eval() && !pending_events {
+        return;
+    }
+    let Routed { mut messages, consumed, latest_mods, cmd_a: new_cmd_a_armed } =
+        route_keys(&handle.state, &handle.events);
+    let state = &mut handle.state;
+
+    let frame = match handle.gpu.surface.get_current_texture() {
+        Ok(f) => f,
+        Err(_) => return,
+    };
+    let view = frame.texture.create_view(&Default::default());
+
+    let logical_size = handle.gpu.viewport.logical_size();
+
+    handle
+        .events
+        .push(Event::Window(window::Event::RedrawRequested(Instant::now())));
+
+    let cache = std::mem::take(&mut handle.cache);
+    let mut ui = UserInterface::build(
+        state.view(),
+        Size::new(logical_size.width, logical_size.height),
+        cache,
+        &mut handle.gpu.renderer,
+    );
+
+    let mut clipboard = clipboard();
+
     if !consumed.is_empty() {
         let consumed_set: std::collections::HashSet<usize> = consumed.into_iter().collect();
         let mut filtered: Vec<Event> = Vec::with_capacity(handle.events.len());
@@ -621,83 +626,43 @@ pub fn render(handle: &mut ViewportHandle) {
     let _ = ui.update(
         &handle.events,
         handle.cursor,
-        &mut handle.renderer,
+        &mut handle.gpu.renderer,
         &mut clipboard,
         &mut messages,
     );
     handle.events.clear();
 
-    let focused_id = {
-        use iced_wgpu::core::widget::operation::{Focusable, Operation};
-        use iced_wgpu::core::widget::Id as CoreId;
-        use iced_wgpu::core::Rectangle;
-
-        struct FindFocusedId {
-            focused: Option<CoreId>,
-        }
-
-        impl Operation<()> for FindFocusedId {
-            fn focusable(
-                &mut self,
-                id: Option<&CoreId>,
-                _bounds: Rectangle,
-                state: &mut dyn Focusable,
-            ) {
-                if state.is_focused() && id.is_some() && self.focused.is_none() {
-                    self.focused = id.cloned();
-                }
-            }
-
-            fn traverse(
-                &mut self,
-                operate: &mut dyn FnMut(&mut dyn Operation<()>),
-            ) {
-                operate(self);
-            }
-
-            fn container(&mut self, _id: Option<&CoreId>, _bounds: Rectangle) {}
-        }
-
-        let mut op = FindFocusedId { focused: None };
-        ui.operate(&handle.renderer, &mut op);
-        op.focused
-    };
+    let focused_id = focused_widget(&mut ui, &handle.gpu.renderer);
 
     let cache = ui.into_cache();
 
     if let Some(mods) = latest_mods {
-        handle.state.mods = mods;
+        state.mods = mods;
     }
     if let Some(armed) = new_cmd_a_armed {
-        handle.state.cmd_a_armed = armed;
+        state.cmd_a_armed = armed;
     }
     if let Some(pt) = handle.cursor.position() {
-        handle.state.cursor_pos = pt;
-        if handle.state.tick_promote_drag() {
+        state.cursor_pos = pt;
+        if state.tick_promote_drag() {
             handle.needs_redraw = true;
         }
-        if handle.state.tick_resize_drag() {
+        if state.tick_resize_drag() {
             handle.needs_redraw = true;
         }
     }
-    handle.state.sync_focused_cell(focused_id.as_ref());
+    state.sync_focused_cell(focused_id.as_ref());
 
     for msg in messages.drain(..) {
-        handle.state.update(msg);
+        state.update(msg);
     }
 
-    #[cfg(all(not(target_os = "ios"), feature = "native-shell"))]
-    if let Some(text) = handle.state.pending_clipboard.take()
-        && let Ok(mut board) = arboard::Clipboard::new()
-    {
-        let _ = board.set_text(text);
-    }
-    #[cfg(any(target_os = "ios", not(feature = "native-shell")))]
-    let _ = handle.state.pending_clipboard.take();
+    flush_clipboard(state);
 
-    handle.state.tick();
-    let pending_focus = handle.state.take_pending_focus();
-    let pending_scroll = handle.state.take_pending_scroll();
+    state.tick();
+    let pending_focus = state.take_pending_focus();
+    let pending_scroll = state.take_pending_scroll();
+    let frames = state.take_pending_frames();
 
     let theme = Theme::Dark;
     let style = Style {
@@ -722,16 +687,16 @@ pub fn render(handle: &mut ViewportHandle) {
     }
 
     let mut ui = UserInterface::build(
-        handle.state.view(),
+        state.view(),
         Size::new(logical_size.width, logical_size.height),
         cache,
-        &mut handle.renderer,
+        &mut handle.gpu.renderer,
     );
 
     if let Some(focus_id) = pending_focus {
         use iced_wgpu::core::widget::operation::focusable;
         let mut op = focusable::focus(focus_id);
-        ui.operate(&handle.renderer, &mut op);
+        ui.operate(&handle.gpu.renderer, &mut op);
     }
 
     // forward accumulated wheel-scroll delta to the document scrollable
@@ -739,48 +704,27 @@ pub fn render(handle: &mut ViewportHandle) {
         use iced_wgpu::core::widget::operation::scrollable::{scroll_by, AbsoluteOffset};
         use iced_wgpu::core::widget::Id as CoreId;
         let mut op = scroll_by::<()>(
-            CoreId::new(crate::editor::DOC_SCROLLABLE_ID),
+            CoreId::from(state.ids.scroll.clone()),
             AbsoluteOffset { x: 0.0, y: delta_y },
         );
-        ui.operate(&handle.renderer, &mut op);
+        ui.operate(&handle.gpu.renderer, &mut op);
     }
 
-    ui.draw(&mut handle.renderer, &theme, &style, handle.cursor);
+    for id in &frames {
+        ui.operate(&handle.gpu.renderer, &mut crate::tree_block::frame_operation(id));
+    }
+
+    ui.draw(&mut handle.gpu.renderer, &theme, &style, handle.cursor);
     handle.cache = ui.into_cache();
 
-    handle
-        .renderer
-        .present(Some(palette::current().base), handle.format, &view, &handle.viewport);
+    let gpu = &mut handle.gpu;
+    gpu.renderer.present(Some(palette::current().base), gpu.format, &view, &gpu.viewport);
 
     frame.present();
 
-    handle.needs_redraw = false;
+    handle.needs_redraw = !frames.is_empty();
 }
 
 pub fn resize(handle: &mut ViewportHandle, width: f32, height: f32, scale: f32) {
-    let phys_w = (width * scale) as u32;
-    let phys_h = (height * scale) as u32;
-    if phys_w == 0 || phys_h == 0 {
-        return;
-    }
-
-    handle.width = phys_w;
-    handle.height = phys_h;
-    handle.scale = scale;
-
-    handle.viewport = Viewport::with_physical_size(Size::new(phys_w, phys_h), scale);
-
-    handle.surface.configure(
-        &handle.device,
-        &wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            format: handle.format,
-            width: phys_w,
-            height: phys_h,
-            present_mode: wgpu::PresentMode::AutoVsync,
-            alpha_mode: wgpu::CompositeAlphaMode::Auto,
-            view_formats: vec![],
-            desired_maximum_frame_latency: 2,
-        },
-    );
+    handle.gpu.resize(width, height, scale);
 }

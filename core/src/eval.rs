@@ -33,10 +33,11 @@ fn render_result(interp: &interp::Interpreter, v: &interp::Value, format: &inter
         interp::EvalFormat::Table => {
             value_to_table_json(&interp.render_value(v, interp::DisplayFormat::Table))
         }
-        interp::EvalFormat::Tree => {
-            value_to_tree_json(&interp.render_value(v, interp::DisplayFormat::Tree))
+        interp::EvalFormat::Tree => serde_json::to_string(&interp.render_tree(v))
+            .expect("a tree is strings, lists and flags, which always serialise"),
+        interp::EvalFormat::Inline | interp::EvalFormat::Doc => {
+            interp.display_value(v, interp::DisplayFormat::Inline)
         }
-        interp::EvalFormat::Inline => interp.display_value(v, interp::DisplayFormat::Inline),
     }
 }
 
@@ -122,29 +123,6 @@ fn value_to_table_json(val: &interp::Value) -> String {
         },
     };
     serde_json::to_string(&table).unwrap_or_else(|_| val.display())
-}
-
-fn value_to_tree_json(val: &interp::Value) -> String {
-    fn to_json(v: &interp::Value) -> serde_json::Value {
-        match v {
-            interp::Value::Array(items) => {
-                serde_json::Value::Array(items.iter().map(to_json).collect())
-            }
-            interp::Value::Number(n) => {
-                serde_json::Value::Number(
-                    serde_json::Number::from_f64(*n)
-                        .unwrap_or_else(|| serde_json::Number::from(0))
-                )
-            }
-            interp::Value::Bool(b) => serde_json::Value::Bool(*b),
-            interp::Value::Str(s) => serde_json::Value::String(s.clone()),
-            interp::Value::Struct(map) => serde_json::Value::Object(
-                map.borrow().iter().map(|(k, v)| (k.clone(), to_json(v))).collect(),
-            ),
-            other => serde_json::Value::String(other.display()),
-        }
-    }
-    serde_json::to_string(&to_json(val)).unwrap_or_else(|_| val.display())
 }
 
 pub fn evaluate_line(text: &str) -> Result<String, String> {
@@ -295,7 +273,7 @@ pub fn evaluate_document_with_interp(interp: &mut interp::Interpreter, text: &st
     let mut lines: Vec<(usize, &str, bool)> = Vec::new();
     for cl in &classified {
         match cl.kind {
-            LineKind::Cordial => lines.push((cl.index, &cl.content, false)),
+            LineKind::Cordial | LineKind::Doc => lines.push((cl.index, &cl.content, false)),
             LineKind::Eval => lines.push((cl.index, &cl.content, true)),
             LineKind::Comment | LineKind::Markdown => {}
         }
@@ -307,6 +285,7 @@ pub fn evaluate_document_with_interp(interp: &mut interp::Interpreter, text: &st
             interp::EvalFormat::Inline => "inline",
             interp::EvalFormat::Table => "table",
             interp::EvalFormat::Tree => "tree",
+            interp::EvalFormat::Doc => "doc",
         };
         match ir.value {
             Some(interp::Value::Error(e)) => {
@@ -389,7 +368,7 @@ mod tests {
     fn a_host_object_becomes_nodes_under_the_tree_marker() {
         let doc = deck_document("/=\\ deck()");
         assert_eq!(doc.results[0].format, "tree");
-        assert_eq!(doc.results[0].result, r#"["pin","net"]"#);
+        assert_eq!(doc.results[0].result, r#"{"nodes":[{"label":"\"pin\""},{"label":"\"net\""}]}"#);
     }
 
     #[test]
@@ -509,7 +488,7 @@ mod tests {
 
     #[test]
     fn eval_unit_annotation_works_under_use_spice() {
-        let doc = "use spice\nlet c: F = 22\n/= c";
+        let doc = "enable spice\nlet c: F = 22\n/= c";
         let result = evaluate_document(doc);
         assert!(result.errors.is_empty(), "{:?}", result.errors);
         assert_eq!(result.results[0].result, "22F");
@@ -604,10 +583,21 @@ mod tests {
         let doc = "let r = {low: {ok: false, m: 0}, required: \"wide\", wide: {ok: true, m: 2}}\n/=\\ r";
         let result = evaluate_document(doc);
         assert!(result.errors.is_empty(), "{:?}", result.errors);
-        let parsed: serde_json::Value = serde_json::from_str(&result.results[0].result).unwrap();
-        assert_eq!(parsed["low"]["ok"], serde_json::json!(false));
-        assert_eq!(parsed["wide"]["m"], serde_json::json!(2.0));
-        assert_eq!(parsed["required"], serde_json::json!("wide"));
+        let parsed: interp::Tree = serde_json::from_str(&result.results[0].result).unwrap();
+        let field = |key: &str, label: &str, role: interp::Role| {
+            interp::TreeNode::new(label).role(role).keyed(key)
+        };
+        let object = |children| interp::TreeNode::new("{object}").role(interp::Role::Muted).with_children(children);
+        assert_eq!(
+            parsed.nodes,
+            vec![object(vec![
+                object(vec![field("m", "0", interp::Role::Number), field("ok", "false", interp::Role::Plain)])
+                    .keyed("low"),
+                field("required", "\"wide\"", interp::Role::Plain),
+                object(vec![field("m", "2", interp::Role::Number), field("ok", "true", interp::Role::Plain)])
+                    .keyed("wide"),
+            ])]
+        );
     }
 
     #[test]
@@ -653,8 +643,8 @@ mod tests {
         let doc = "Struct Point { x, y }\nlet p: Point = {x: 1, y: 2}\n/=\\ p";
         let result = evaluate_document(doc);
         assert!(result.errors.is_empty(), "{:?}", result.errors);
-        let parsed: serde_json::Value = serde_json::from_str(&result.results[0].result).unwrap();
-        assert_eq!(parsed[crate::interp::TYPE_TAG], serde_json::json!("Point"));
+        let parsed: interp::Tree = serde_json::from_str(&result.results[0].result).unwrap();
+        assert_eq!(parsed.nodes[0].label, "Point");
     }
 
     #[test]
@@ -682,8 +672,8 @@ mod tests {
         let result = evaluate_document(doc);
         assert_eq!(result.results.len(), 1);
         assert_eq!(result.results[0].format, "tree");
-        let parsed: serde_json::Value = serde_json::from_str(&result.results[0].result).unwrap();
-        assert!(parsed.is_array());
+        let parsed: interp::Tree = serde_json::from_str(&result.results[0].result).unwrap();
+        assert_eq!(parsed.nodes.len(), 3);
     }
 
     #[test]
@@ -798,23 +788,23 @@ mod number_tower_directives {
 
     #[test]
     fn use_complex_enables_the_pair_operator() {
-        assert_eq!(first_value("use complex\n/= 1;6"), "1+6i");
+        assert_eq!(first_value("enable complex\n/= 1;;6"), "1+6i");
     }
 
     #[test]
     fn use_dashu_and_use_bignum_enable_the_same_tower() {
-        assert_eq!(first_value("use dashu\n/= 1;6"), "1+6i");
-        assert_eq!(first_value("use bignum\n/= 2^70"), "1180591620717411303424");
+        assert_eq!(first_value("enable bignum\n/= 1;;6"), "1+6i");
+        assert_eq!(first_value("enable bignum\n/= 2^70"), "1180591620717411303424");
     }
 
     #[test]
     fn a_complex_annotation_binds_i_for_its_own_expression() {
-        assert_eq!(first_value("use complex\nlet z: complex = 1+6i\n/= z"), "1+6i");
+        assert_eq!(first_value("enable complex\nlet z: complex = 1+6i\n/= z"), "1+6i");
     }
 
     #[test]
     fn i_stays_an_ordinary_name_outside_a_complex_annotation() {
-        let result = evaluate_document("use complex\n/= 1+6i");
+        let result = evaluate_document("enable complex\n/= 1+6i");
         assert!(
             result.errors[0].error.contains("undefined variable 'i'"),
             "{}", result.errors[0].error
@@ -823,20 +813,22 @@ mod number_tower_directives {
 
     #[test]
     fn the_directive_survives_other_directives_and_blank_lines() {
-        assert_eq!(first_value("use spice\nuse complex\n\n/= 1;6"), "1+6i");
+        assert_eq!(first_value("enable spice\nenable complex\n\n/= 1;;6"), "1+6i");
     }
 
     #[test]
     fn a_negative_square_root_lifts_into_the_complex_plane() {
-        assert_eq!(first_value("use complex\n/= sqrt(-4)"), "2i");
+        assert_eq!(first_value("enable complex\n/= sqrt(-4)"), "2i");
     }
 
     #[test]
-    fn the_pair_operator_needs_the_directive() {
-        let result = evaluate_document("/= 1;6");
-        assert!(
-            result.errors[0].error.contains("use dashu"),
-            "{}", result.errors[0].error
+    fn the_pair_operator_needs_no_directive() {
+        assert_eq!(first_value("/= 1;;6"), "1+6i");
+
+        let constructor = evaluate_document("/= complex(1, 6)");
+        assert_eq!(
+            constructor.errors[0].error,
+            "complex() needs the number tower — add `enable bignum` (or `enable complex`) first"
         );
     }
 }
@@ -861,18 +853,18 @@ mod extracted_source_round_trips {
 
     #[test]
     fn a_complex_extracts_as_the_pair_form() {
-        assert_eq!(source_of("use complex\n/= 1;6"), "1;6");
-        assert_eq!(round_trip("use complex\n/= 1;6", "use complex\n"), "1+6i");
+        assert_eq!(source_of("enable complex\n/= 1;;6"), "1;;6");
+        assert_eq!(round_trip("enable complex\n/= 1;;6", "enable complex\n"), "1+6i");
     }
 
     #[test]
     fn a_lifted_complex_extracts_as_the_pair_form() {
-        assert_eq!(round_trip("use complex\n/= sqrt(-16)", "use complex\n"), "4i");
+        assert_eq!(round_trip("enable complex\n/= sqrt(-16)", "enable complex\n"), "4i");
     }
 
     #[test]
     fn a_unit_value_extracts_with_its_unit() {
-        assert_eq!(round_trip("use spice\n/= 22nF", "use spice\n"), "22nF");
+        assert_eq!(round_trip("enable spice\n/= 22nF", "enable spice\n"), "22nF");
     }
 
     #[test]
@@ -884,7 +876,7 @@ mod extracted_source_round_trips {
 
     #[test]
     fn an_exact_rational_extracts_exactly() {
-        assert_eq!(round_trip("use bignum\n/= rational(1, 3)", "use bignum\n"), "1/3");
+        assert_eq!(round_trip("enable bignum\n/= rational(1, 3)", "enable bignum\n"), "1/3");
     }
 }
 
@@ -902,35 +894,38 @@ mod exact_literals_under_spice {
 
     #[test]
     fn a_big_literal_stays_exact_with_spice_enabled() {
-        assert_eq!(value(&format!("use spice\nuse bignum\n/= {HUGE}")), HUGE);
+        assert_eq!(value(&format!("enable spice\nenable bignum\n/= {HUGE}")), HUGE);
     }
 
     #[test]
     fn a_big_literal_stays_exact_under_a_bignum_annotation() {
         assert_eq!(
-            value(&format!("use spice\nuse bignum\nlet b: bignum = {HUGE}\n/= b")),
+            value(&format!("enable spice\nenable bignum\nlet b: bignum = {HUGE}\n/= b")),
             HUGE
         );
     }
 
     #[test]
     fn use_complex_carries_the_same_exactness() {
-        assert_eq!(value(&format!("use spice\nuse complex\n/= {HUGE}")), HUGE);
+        assert_eq!(value(&format!("enable spice\nenable complex\n/= {HUGE}")), HUGE);
     }
 
     #[test]
     fn spice_suffixes_still_win_over_exact_lexing() {
-        assert_eq!(value("use spice\nuse bignum\n/= 22nF"), "22nF");
-        assert_eq!(value("use spice\nuse bignum\n/= 1F + 2F"), "3F");
+        assert_eq!(value("enable spice\nenable bignum\n/= 22nF"), "22nF");
+        assert_eq!(value("enable spice\nenable bignum\n/= 1F + 2F"), "3F");
     }
 
     #[test]
-    fn exactness_still_needs_the_directive() {
-        let result = evaluate_document(&format!("use spice\n/= {HUGE}"));
-        assert!(
-            result.errors[0].error.contains("use dashu"),
-            "{}", result.errors[0].error
-        );
+    fn a_big_literal_is_exact_without_the_directive() {
+        assert_eq!(value(&format!("enable spice\n/= {HUGE}")), HUGE);
+    }
+
+    #[test]
+    fn a_big_literal_is_refused_under_enable_f64() {
+        let result = evaluate_document(&format!("enable spice\nenable f64\n/= {HUGE}"));
+        let errors: Vec<&str> = result.errors.iter().map(|e| e.error.as_str()).collect();
+        assert_eq!(errors, ["integer literal exceeds f64 precision — add `enable bignum` for exact bignums"]);
     }
 }
 
@@ -948,44 +943,44 @@ mod units_carry_exact_magnitudes {
 
     #[test]
     fn a_unit_annotation_accepts_a_bignum() {
-        assert_eq!(value("use spice\nuse bignum\nlet x: F = big(5)\n/= x"), "5F");
+        assert_eq!(value("enable spice\nenable bignum\nlet x: F = big(5)\n/= x"), "5F");
     }
 
     #[test]
     fn a_unit_annotation_accepts_a_huge_literal_exactly() {
         assert_eq!(
-            value(&format!("use spice\nuse bignum\nlet x: F = {HUGE}\n/= x")),
+            value(&format!("enable spice\nenable bignum\nlet x: F = {HUGE}\n/= x")),
             format!("{HUGE}F")
         );
     }
 
     #[test]
     fn a_unit_annotation_accepts_a_rational() {
-        assert_eq!(value("use spice\nuse bignum\nlet x: Hz = rational(1,3)\n/= x"), "1/3 Hz");
+        assert_eq!(value("enable spice\nenable bignum\nlet x: Hz = rational(1,3)\n/= x"), "1/3 Hz");
     }
 
     #[test]
     fn exact_arithmetic_keeps_its_unit() {
-        assert_eq!(value("use spice\nuse bignum\n/= big(5) * 1F"), "5F");
-        assert_eq!(value("use spice\nuse bignum\nlet a: F = big(2)\nlet b: F = big(3)\n/= a + b"), "5F");
+        assert_eq!(value("enable spice\nenable bignum\n/= big(5) * 1F"), "5F");
+        assert_eq!(value("enable spice\nenable bignum\nlet a: F = big(2)\nlet b: F = big(3)\n/= a + b"), "5F");
     }
 
     #[test]
     fn an_exact_quantity_stays_exact_through_arithmetic() {
-        let doc = format!("use spice\nuse bignum\nlet x: F = {HUGE}\n/= x + big(1)");
+        let doc = format!("enable spice\nenable bignum\nlet x: F = {HUGE}\n/= x + big(1)");
         let expected = "5357238752847682476248765824764276247682748672586246F";
         assert_eq!(value(&doc), expected);
     }
 
     #[test]
     fn float_magnitudes_still_render_with_si_prefixes() {
-        assert_eq!(value("use spice\n/= 100nF"), "100nF");
-        assert_eq!(value("use spice\n/= 2500nF"), "2.5µF");
+        assert_eq!(value("enable spice\n/= 100nF"), "100nF");
+        assert_eq!(value("enable spice\n/= 2500nF"), "2.5µF");
     }
 
     #[test]
     fn an_exact_quantity_round_trips_through_its_source_form() {
-        let doc = "use spice\nuse bignum\nlet x: F = big(5)\n/= x";
+        let doc = "enable spice\nenable bignum\nlet x: F = big(5)\n/= x";
         let source = evaluate_document(doc).results[0].source.clone().expect("source form");
         assert_eq!(source, "5F");
     }
@@ -1003,31 +998,31 @@ mod unit_spacing {
 
     #[test]
     fn an_exact_integer_glues_to_a_plain_unit() {
-        assert_eq!(value("use spice\nuse bignum\nlet x: m = big(7)\n/= x"), "7m");
+        assert_eq!(value("enable spice\nenable bignum\nlet x: m = big(7)\n/= x"), "7m");
     }
 
     #[test]
     fn a_ratio_keeps_the_unit_readable() {
-        assert_eq!(value("use spice\nuse bignum\nlet r: Hz = rational(1,3)\n/= r"), "1/3 Hz");
+        assert_eq!(value("enable spice\nenable bignum\nlet r: Hz = rational(1,3)\n/= r"), "1/3 Hz");
     }
 
     #[test]
     fn complex_impedance_reads_as_a_quantity() {
-        assert_eq!(value("use spice\nuse complex\nlet z: ohm = 3;4\n/= z"), "3+4i ohm");
-        assert_eq!(value("use spice\nuse complex\nlet z: ohm = 3;4\n/= z + z"), "6+8i ohm");
+        assert_eq!(value("enable spice\nenable complex\nlet z: ohm = 3;;4\n/= z"), "3+4i ohm");
+        assert_eq!(value("enable spice\nenable complex\nlet z: ohm = 3;;4\n/= z + z"), "6+8i ohm");
     }
 
     #[test]
     fn a_compound_unit_still_separates() {
-        let doc = "use spice\nuse bignum\nlet a: F = big(2)\nlet b: H = big(3)\n/= a * b";
+        let doc = "enable spice\nenable bignum\nlet a: F = big(2)\nlet b: H = big(3)\n/= a * b";
         assert_eq!(value(doc), "6 F·H");
     }
 
     #[test]
     fn only_an_exact_integer_has_a_unit_literal_form() {
-        let ints = evaluate_document("use spice\nuse bignum\nlet x: F = big(5)\n/= x");
+        let ints = evaluate_document("enable spice\nenable bignum\nlet x: F = big(5)\n/= x");
         assert_eq!(ints.results[0].source.as_deref(), Some("5F"));
-        let ratio = evaluate_document("use spice\nuse bignum\nlet r: Hz = rational(1,3)\n/= r");
+        let ratio = evaluate_document("enable spice\nenable bignum\nlet r: Hz = rational(1,3)\n/= r");
         assert_eq!(ratio.results[0].source, None);
     }
 }
@@ -1037,7 +1032,7 @@ mod complex_quantities {
     use super::*;
 
     fn value(doc: &str) -> String {
-        let full = format!("use spice\nuse complex\n{doc}");
+        let full = format!("enable spice\nenable complex\n{doc}");
         let result = evaluate_document(&full);
         assert!(result.errors.is_empty(), "{:?}", result.errors);
         result.results[0].result.clone()
@@ -1045,39 +1040,39 @@ mod complex_quantities {
 
     #[test]
     fn multiplying_impedances_squares_the_unit() {
-        assert_eq!(value("let z: ohm = 3;4\n/= z * z"), "-7+24i ohm²");
+        assert_eq!(value("let z: ohm = 3;;4\n/= z * z"), "-7+24i ohm²");
     }
 
     #[test]
     fn dividing_like_quantities_cancels_the_unit() {
-        assert_eq!(value("let z: ohm = 3;4\n/= z / z"), "1");
+        assert_eq!(value("let z: ohm = 3;;4\n/= z / z"), "1");
     }
 
     #[test]
     fn scaling_keeps_the_unit() {
-        assert_eq!(value("let z: ohm = 3;4\n/= z * 2"), "6+8i ohm");
+        assert_eq!(value("let z: ohm = 3;;4\n/= z * 2"), "6+8i ohm");
     }
 
     #[test]
     fn ohms_law_composes_the_units() {
-        let doc = "let i: A = 2;0\nlet z: ohm = 3;4\n/= i * z";
+        let doc = "let i: A = 2;;0\nlet z: ohm = 3;;4\n/= i * z";
         assert_eq!(value(doc), "6+8i A·ohm");
     }
 
     #[test]
     fn subtracting_to_zero_keeps_the_unit() {
-        assert_eq!(value("let z: ohm = 3;4\n/= z - z"), "0 ohm");
+        assert_eq!(value("let z: ohm = 3;;4\n/= z - z"), "0 ohm");
     }
 
     #[test]
     fn the_parts_of_a_quantity_carry_its_unit() {
-        assert_eq!(value("let z: ohm = 3;4\n/= z.re"), "3ohm");
-        assert_eq!(value("let z: ohm = 3;4\n/= z.im"), "4ohm");
+        assert_eq!(value("let z: ohm = 3;;4\n/= z.re"), "3ohm");
+        assert_eq!(value("let z: ohm = 3;;4\n/= z.im"), "4ohm");
     }
 
     #[test]
     fn an_unqualified_complex_still_splits() {
-        assert_eq!(value("/= (3;4).re"), "3");
-        assert_eq!(value("/= (3;4).im"), "4");
+        assert_eq!(value("/= (3;;4).re"), "3");
+        assert_eq!(value("/= (3;;4).im"), "4");
     }
 }

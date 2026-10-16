@@ -23,6 +23,7 @@ pub struct BrowserState {
     pub current_modifiers: Modifiers,
     pub cursor_pos: Point,
     pub pending_copy: Vec<String>,
+    pub scroll_y: f32,
     pending_scan: Option<Receiver<(PathBuf, Vec<BrowserItem>)>>,
 }
 
@@ -93,6 +94,7 @@ pub enum BrowserMessage {
     DragCancel,
     CardHoverEnter { path: PathBuf, is_folder: bool },
     CardHoverExit(PathBuf),
+    Scrolled(f32),
 }
 
 impl BrowserState {
@@ -114,6 +116,7 @@ impl BrowserState {
             current_modifiers: Modifiers::empty(),
             cursor_pos: Point::ORIGIN,
             pending_copy: Vec::new(),
+            scroll_y: 0.0,
             pending_scan: None,
         };
         state.begin_scan();
@@ -122,7 +125,7 @@ impl BrowserState {
 
     pub fn refresh(&mut self) {
         self.pending_scan = None;
-        self.items = model::scan_directory(&self.current);
+        self.items = model::scan_directory(&self.current, &self.items);
         self.prune_selection();
         model::save_cache_entry(&self.current, &self.items);
     }
@@ -133,9 +136,11 @@ impl BrowserState {
 
     fn begin_scan(&mut self) {
         let dir = self.current.clone();
+        let known = self.items.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let items = model::scan_directory(&dir);
+            let items = model::scan_directory(&dir, &known);
+            model::save_cache_entry(&dir, &items);
             let _ = tx.send((dir, items));
         });
         self.pending_scan = Some(rx);
@@ -152,7 +157,6 @@ impl BrowserState {
                 if dir == self.current {
                     self.items = items;
                     self.prune_selection();
-                    model::save_cache_entry(&self.current, &self.items);
                     true
                 } else {
                     false
@@ -377,6 +381,9 @@ impl BrowserState {
                 {
                     drag.hover = None;
                 }
+            }
+            BrowserMessage::Scrolled(y) => {
+                self.scroll_y = y;
             }
         }
     }

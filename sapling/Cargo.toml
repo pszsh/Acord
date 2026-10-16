@@ -1,0 +1,13 @@
+[package]
+name = "sapling"
+version = "0.1.0"
+edition = "2024"
+description = "Marks tests for the sapling test runner; expands to nothing unless sapling is the one building them."
+
+[lib]
+proc-macro = true
+
+[dependencies]
+syn = { version = "2", features = ["full"] }
+quote = "1"
+proc-macro2 = "1"

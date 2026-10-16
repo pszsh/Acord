@@ -1,0 +1,888 @@
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+use std::time::Instant;
+
+use acord_core::interp::{big_integer, integer_of, whole_number, Expr, Interpreter, Op, Stmt, Value};
+use cranelift_codegen::ir::types;
+use cranelift_jit::JITModule;
+use cranelift_module::{FuncId, Linkage, Module};
+
+use super::{declare_entry, define_dynamic, is_buffer, Candidate, Decomposer};
+use crate::decomposer::accumulate;
+use crate::decomposer::batch::Batch;
+use crate::decomposer::callrt::{self, carry, take_carried, take_failure, CallState, Carried, CARRIED, PENDING};
+use crate::decomposer::cut::{self, entry_site, mark_exact, Owner, Site, Target};
+use crate::decomposer::dynlower::{Annotations, DynPlan};
+use crate::decomposer::arrt::{from_bits, release};
+use crate::decomposer::dynrt::{boxed, unboxed};
+use crate::decomposer::lower::{
+    buffered_signature, cl_type, define_entry, lent_params, lower_function, signature_with, FnPlan, Lent, LowerCtx, Width,
+};
+use crate::decomposer::resolve::{variant_name, Kind, Resolved};
+use crate::decomposer::strrt::RtSym;
+
+const TRIAL_NS: u128 = 100_000;
+const TRIAL_RUNS: u32 = 16;
+const LONG_CALL_NS: u128 = 10_000;
+
+#[derive(Default)]
+pub(super) struct Whole {
+    pub entries: HashMap<String, WholeEntry>,
+    pub owners: HashMap<String, Rc<Owner>>,
+    pub fn_ids: HashMap<String, FuncId>,
+    pub fn_params: HashMap<String, Vec<Kind>>,
+    pub fn_ret: HashMap<String, Kind>,
+}
+
+pub(super) struct WholeEntry {
+    pub entry: *const u8,
+    pub params: Vec<Kind>,
+    pub ret: Kind,
+}
+
+pub(super) struct WholeTarget {
+    key: String,
+    entry: *const u8,
+    params: Vec<Kind>,
+    ret: Kind,
+    owner: Rc<Owner>,
+}
+
+pub(super) struct Trial {
+    whole_ns: u128,
+    float_ns: u128,
+    whole_best: u128,
+    float_best: u128,
+    runs: u32,
+    whole: Option<bool>,
+}
+
+impl Default for Trial {
+    fn default() -> Self {
+        Trial { whole_ns: 0, float_ns: 0, whole_best: u128::MAX, float_best: u128::MAX, runs: 0, whole: None }
+    }
+}
+
+impl Trial {
+    fn record(&mut self, whole_ns: u128, float_ns: u128, agree: bool) {
+        self.whole_ns += whole_ns;
+        self.float_ns += float_ns;
+        self.whole_best = self.whole_best.min(whole_ns);
+        self.float_best = self.float_best.min(float_ns);
+        self.runs += 1;
+        if !agree {
+            self.whole = Some(true);
+            return;
+        }
+        let long = self.whole_best.min(self.float_best) >= LONG_CALL_NS;
+        let (whole, float) = match long {
+            true => (self.whole_best, self.float_best),
+            false => (self.whole_ns, self.float_ns),
+        };
+        let enough = match long {
+            true => self.runs >= 3,
+            false => self.runs >= 2 && whole.min(float) >= TRIAL_NS,
+        };
+        let clear = whole * 10 < float * 9 || float * 10 < whole * 9;
+        if enough && clear || self.runs >= TRIAL_RUNS {
+            self.whole = Some(whole <= float);
+        }
+    }
+}
+
+pub(super) struct Planned {
+    pub whole: Whole,
+    pub entries: Vec<(String, FuncId)>,
+}
+
+enum WholeArgs {
+    Narrow(Vec<u64>, Vec<i64>),
+    Wide(Vec<u128>, Vec<i64>),
+}
+
+impl WholeArgs {
+    fn discard(self) {
+        let (WholeArgs::Narrow(_, arrays) | WholeArgs::Wide(_, arrays)) = self;
+        for handle in arrays {
+            release(handle);
+        }
+    }
+}
+
+enum Word {
+    Whole(i128),
+    Bits(u64),
+    Array(i64),
+}
+
+pub(super) struct FloatRun {
+    pub ran: Result<Value, String>,
+    pub past_exact: bool,
+}
+
+fn calls_crate(body: &[Stmt]) -> bool {
+    fn expr(e: &Expr) -> bool {
+        match e {
+            Expr::Path { segments, .. } => segments.first().map(String::as_str) == Some("crate"),
+            Expr::BinOp(_, a, b) | Expr::Index(a, b) | Expr::Range(a, b) => expr(a) || expr(b),
+            Expr::UnaryOp(_, a) | Expr::Field(a, _) => expr(a),
+            Expr::Call(_, args) | Expr::Array(args) => args.iter().any(expr),
+            Expr::Struct(fields) => fields.iter().any(|(_, v)| expr(v)),
+            _ => false,
+        }
+    }
+    body.iter().any(|s| match s {
+        Stmt::Let(_, _, e) | Stmt::Assign(_, e) | Stmt::Return(e) | Stmt::ExprStmt(e) => expr(e),
+        Stmt::While(c, b) | Stmt::ForLoop(_, c, b) => expr(c) || calls_crate(b),
+        Stmt::IfElse(c, t, e) => expr(c) || calls_crate(t) || e.as_deref().is_some_and(calls_crate),
+        _ => false,
+    })
+}
+
+fn reaching_crates(candidates: &[Candidate]) -> HashSet<String> {
+    let mut reach: HashSet<String> = candidates.iter().filter(|c| calls_crate(&c.body)).map(|c| c.name.clone()).collect();
+    loop {
+        let more: Vec<String> = candidates
+            .iter()
+            .filter(|c| !reach.contains(&c.name) && c.callees.iter().any(|callee| reach.contains(callee)))
+            .map(|c| c.name.clone())
+            .collect();
+        if more.is_empty() {
+            return reach;
+        }
+        reach.extend(more);
+    }
+}
+
+fn read<T: Copy>(base: *const u8, slot: usize) -> T {
+    unsafe { (base.add(slot * 16) as *const T).read_unaligned() }
+}
+
+fn write<T>(base: *mut u8, v: T) {
+    unsafe { (base as *mut T).write_unaligned(v) }
+}
+
+pub(super) struct Built<'a> {
+    pub module: &'a mut JITModule,
+    pub disasm: Option<&'a std::cell::RefCell<Vec<(String, String)>>>,
+    pub candidates: &'a [Candidate],
+    pub clean: &'a HashSet<String>,
+    pub kinds: &'a HashMap<String, HashMap<String, Kind>>,
+    pub fn_ret: &'a HashMap<String, Kind>,
+    pub fn_ids: &'a HashMap<String, FuncId>,
+    pub batch: &'a mut Batch,
+}
+
+impl Decomposer {
+    pub(super) fn plan_whole(&self, built: Built) -> Result<Planned, String> {
+        let Built { module, disasm, candidates, clean, kinds, fn_ret, fn_ids, batch } = built;
+        let crates = reaching_crates(candidates);
+        let mut planned: Vec<Rc<Owner>> = Vec::new();
+        for c in candidates {
+            if !clean.contains(&c.name) || crates.contains(&c.name) {
+                continue;
+            }
+            let (Some(resolved), Some(&ret)) = (kinds.get(&c.name), fn_ret.get(&c.name)) else { continue };
+            let whole_params = self.integral.whole_params(&c.of);
+            let mut var_kinds = resolved.clone();
+            for (name, kind) in var_kinds.iter_mut() {
+                let param = c.params.iter().position(|p| p == name).map(|i| whole_params.get(i).copied().unwrap_or(false));
+                let whole = param.unwrap_or_else(|| self.integral.local_is_whole(&c.of, name));
+                *kind = match (*kind, whole) {
+                    (Kind::Num, true) => Kind::Int,
+                    (Kind::NumArray, true) => Kind::IntArray,
+                    (other, _) => other,
+                };
+            }
+            let ret = match (ret, self.integral.returns_whole(&c.of)) {
+                (Kind::Num, true) => Kind::Int,
+                (Kind::NumArray, true) => Kind::IntArray,
+                (other, _) => other,
+            };
+            let whole = |k: &Kind| matches!(k, Kind::Int | Kind::IntArray);
+            if !whole(&ret) && !var_kinds.values().any(whole) {
+                continue;
+            }
+            let body = mark_exact(&c.body, &self.integral.exact_divisions(&c.of));
+            let owner = Owner {
+                name: c.name.clone(),
+                of: c.of.clone(),
+                params: c.params.clone(),
+                body: Rc::new(body),
+                kinds: var_kinds,
+                ret,
+            };
+            planned.push(Rc::new(owner));
+        }
+
+        let mut whole_ids: HashMap<String, FuncId> = HashMap::new();
+        for owner in &planned {
+            let sig = signature_with(module, &param_kinds(owner), owner.ret, self.limits.call_depth.is_some());
+            let id = module
+                .declare_function(&format!("{}$int", owner.name), Linkage::Export, &sig)
+                .map_err(|e| e.to_string())?;
+            whole_ids.insert(owner.name.clone(), id);
+        }
+        let all: HashMap<String, Rc<Owner>> = planned.iter().map(|o| (o.name.clone(), o.clone())).collect();
+        let mut maps = self.whole_maps(clean, candidates, fn_ret, fn_ids, &whole_ids, &all);
+
+        let mut lowered: HashSet<String> = HashSet::new();
+        {
+            let ctx = LowerCtx { disasm, spill_room: None, ..self.ctx_with(&maps) };
+            for owner in &planned {
+                let accumulating = accumulating(owner);
+                let (lowering, accumulates) = match &accumulating {
+                    Some((op, lowering)) => (lowering, Some(*op)),
+                    None => (owner, None),
+                };
+                let plan = FnPlan {
+                    name: &owner.name,
+                    of: &owner.of,
+                    var_kinds: &lowering.kinds,
+                    ret_kind: owner.ret,
+                    params: &owner.params,
+                    body: &lowering.body,
+                    width: Width::Narrow,
+                    buffered: false,
+                    counts_depth: true,
+                    owner: Some(lowering),
+                    accumulates,
+                };
+                if lower_function(module, &ctx, &plan, whole_ids[&owner.name], batch).is_ok() {
+                    lowered.insert(owner.name.clone());
+                }
+            }
+        }
+        let ok = settled(candidates, &all, lowered);
+
+        let mut entries = Vec::new();
+        for owner in planned.iter().filter(|o| ok.contains(&o.name)) {
+            let entry = declare_entry(module, &format!("{}$int", owner.name))?;
+            let params: Vec<types::Type> = param_kinds(owner).into_iter().map(cl_type).collect();
+            let depth = self.limits.call_depth.is_some();
+            let lent = Lent { params: &self.lent[&owner.name], release: self.rt["acord_arr_release"] };
+            define_entry(module, whole_ids[&owner.name], entry, &params, cl_type(owner.ret), depth, Some(lent), batch)?;
+            entries.push((owner.name.clone(), entry));
+        }
+        let kept: HashMap<String, FuncId> = whole_ids.into_iter().filter(|(n, _)| ok.contains(n)).collect();
+        let owners: HashMap<String, Rc<Owner>> = all.into_iter().filter(|(n, _)| ok.contains(n)).collect();
+        let rebuilt = self.whole_maps(clean, candidates, fn_ret, fn_ids, &kept, &owners);
+        maps.fn_ids = rebuilt.fn_ids;
+        maps.fn_params = rebuilt.fn_params;
+        maps.fn_ret = rebuilt.fn_ret;
+        maps.owners = owners;
+        Ok(Planned { whole: maps, entries })
+    }
+
+    fn whole_maps(
+        &self,
+        clean: &HashSet<String>,
+        candidates: &[Candidate],
+        fn_ret: &HashMap<String, Kind>,
+        fn_ids: &HashMap<String, FuncId>,
+        whole_ids: &HashMap<String, FuncId>,
+        owners: &HashMap<String, Rc<Owner>>,
+    ) -> Whole {
+        let mut maps = Whole { fn_ret: fn_ret.clone(), owners: owners.clone(), ..Whole::default() };
+        for c in candidates.iter().filter(|c| clean.contains(&c.name)) {
+            let Some(&float_id) = fn_ids.get(&c.name) else { continue };
+            match (whole_ids.get(&c.name), owners.get(&c.name)) {
+                (Some(&id), Some(owner)) => {
+                    maps.fn_ids.insert(c.name.clone(), id);
+                    maps.fn_params.insert(c.name.clone(), param_kinds(owner));
+                    maps.fn_ret.insert(c.name.clone(), owner.ret);
+                }
+                _ => {
+                    maps.fn_ids.insert(c.name.clone(), float_id);
+                    maps.fn_params.insert(c.name.clone(), c.kinds.clone());
+                }
+            }
+        }
+        maps
+    }
+
+    pub(super) fn plan_variant_whole(
+        &self,
+        module: &mut JITModule,
+        name: &str,
+        kinds: &[Kind],
+        resolved: &Resolved,
+        batch: &mut Batch,
+    ) -> Option<(FuncId, Rc<Owner>)> {
+        let cand = self.candidates.get(name)?;
+        if self.reaches_crate(name) {
+            return None;
+        }
+        let whole_params = self.integral.whole_params(name);
+        let mut var_kinds = resolved.var_kinds.clone();
+        for (var, kind) in var_kinds.iter_mut() {
+            let param = cand.params.iter().position(|p| p == var).map(|i| whole_params.get(i).copied().unwrap_or(false));
+            let whole = param.unwrap_or_else(|| self.integral.local_is_whole(name, var));
+            *kind = match (*kind, whole) {
+                (Kind::Num, true) => Kind::Int,
+                (Kind::NumArray, true) => Kind::IntArray,
+                (other, _) => other,
+            };
+        }
+        let ret = match (resolved.ret_kind, self.integral.returns_whole(name)) {
+            (Kind::Num, true) => Kind::Int,
+            (Kind::NumArray, true) => Kind::IntArray,
+            (other, _) => other,
+        };
+        let whole = |k: &Kind| matches!(k, Kind::Int | Kind::IntArray);
+        if !whole(&ret) && !var_kinds.values().any(whole) {
+            return None;
+        }
+        let body = mark_exact(&cand.body, &self.integral.exact_divisions(name));
+        let owner = Rc::new(Owner {
+            name: variant_name(name, kinds),
+            of: name.to_string(),
+            params: cand.params.clone(),
+            body: Rc::new(body),
+            kinds: var_kinds,
+            ret,
+        });
+        let depth = self.limits.call_depth.is_some();
+        let symbol = {
+            let mut c = self.name_counter.borrow_mut();
+            *c += 1;
+            format!("{name}$int{}", *c)
+        };
+        let params = param_kinds(&owner);
+        let sig = signature_with(module, &params, owner.ret, depth);
+        let id = module.declare_function(&symbol, Linkage::Export, &sig).ok()?;
+        let plan = FnPlan {
+            name: &owner.name,
+            of: &owner.of,
+            var_kinds: &owner.kinds,
+            ret_kind: owner.ret,
+            params: &owner.params,
+            body: &owner.body,
+            width: Width::Narrow,
+            buffered: false,
+            counts_depth: true,
+            owner: Some(&owner),
+            accumulates: None,
+        };
+        lower_function(module, &self.ctx_with(&self.whole), &plan, id, batch).ok()?;
+        let entry = declare_entry(module, &symbol).ok()?;
+        let types: Vec<types::Type> = params.iter().map(|&k| cl_type(k)).collect();
+        let lends = lent_params(&owner.params, &params, &owner.body);
+        let lent = Lent { params: &lends, release: self.rt["acord_arr_release"] };
+        define_entry(module, id, entry, &types, cl_type(owner.ret), depth, Some(lent), batch).ok()?;
+        Some((entry, owner))
+    }
+
+    fn reaches_crate(&self, name: &str) -> bool {
+        let names: HashSet<String> = self.candidates.keys().cloned().collect();
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut todo = vec![name.to_string()];
+        while let Some(next) = todo.pop() {
+            if !seen.insert(next.clone()) {
+                continue;
+            }
+            let Some(cand) = self.candidates.get(&next) else { continue };
+            if calls_crate(&cand.body) {
+                return true;
+            }
+            let mut callees = HashSet::new();
+            for stmt in &cand.body {
+                super::collect_calls_stmt(stmt, &names, &mut callees);
+            }
+            todo.extend(callees);
+        }
+        false
+    }
+
+    fn ctx_with<'a>(&'a self, maps: &'a Whole) -> LowerCtx<'a> {
+        LowerCtx {
+            libm: &self.libm,
+            rt: &self.rt,
+            fn_ids: &maps.fn_ids,
+            crate_ids: &self.crate_ids,
+            crate_flat_ids: &self.crate_flat_ids,
+            fn_ret: &maps.fn_ret,
+            typed: &self.typed,
+            lent: &self.lent,
+            layouts: &self.layouts,
+            integral: &self.integral,
+            disasm: None,
+            limits: self.limits,
+            fn_params: Some(&maps.fn_params),
+            owners: Some(&maps.owners),
+            sites: Some(&self.sites),
+            spill_room: Some(self.spill.borrow().len()),
+        }
+    }
+
+    pub(super) fn call_typed(&self, interp: &mut Interpreter, depth: u32, name: &str, args: &[Value]) -> Option<Result<Value, String>> {
+        if !self.candidates.get(name)?.typed {
+            return None;
+        }
+        let target = match interp.enabled("i64") {
+            true => self.whole_target(name, args),
+            false => None,
+        };
+        let Some((target, whole)) = target.and_then(|t| self.whole_args(&t, args).map(|w| (t, w))) else {
+            return self.call_float(interp, depth, name, args).map(|float| float.ran);
+        };
+        let chosen = self.trials.borrow().get(&target.key).and_then(|t| t.whole);
+        match chosen {
+            Some(true) => Some(self.run_whole(interp, depth, &target, whole)),
+            Some(false) => match self.call_float(interp, depth, name, args) {
+                Some(float) if !float.past_exact => {
+                    whole.discard();
+                    Some(float.ran)
+                }
+                Some(_) => {
+                    self.keep_whole(&target.key);
+                    Some(self.run_whole(interp, depth, &target, whole))
+                }
+                None => Some(self.run_whole(interp, depth, &target, whole)),
+            },
+            None => Some(self.trial(interp, depth, name, args, &target, whole)),
+        }
+    }
+
+    fn whole_target(&self, name: &str, args: &[Value]) -> Option<WholeTarget> {
+        let kinds: Vec<Kind> = args.iter().map(|v| self.value_kind(v)).collect::<Option<_>>()?;
+        let key = variant_name(name, &kinds);
+        if let (Some(entry), Some(owner)) = (self.whole.entries.get(&key), self.whole.owners.get(&key)) {
+            let (entry, params, ret, owner) = (entry.entry, entry.params.clone(), entry.ret, owner.clone());
+            return Some(WholeTarget { key, entry, params, ret, owner });
+        }
+        self.variant(name, &kinds)?;
+        let made = self.made_whole.borrow();
+        let (entry, owner) = made.get(&key)?;
+        let (entry, params, ret, owner) = (entry.entry, entry.params.clone(), entry.ret, owner.clone());
+        Some(WholeTarget { key, entry, params, ret, owner })
+    }
+
+    fn keep_whole(&self, key: &str) {
+        self.trials.borrow_mut().entry(key.to_string()).or_default().whole = Some(true);
+    }
+
+    fn trial(&self, interp: &mut Interpreter, depth: u32, name: &str, args: &[Value], target: &WholeTarget, whole: WholeArgs) -> Result<Value, String> {
+        let whole_first = self.trials.borrow().get(&target.key).is_none_or(|t| t.runs % 2 == 0);
+        let (exact, whole_ns, float, float_ns);
+        if whole_first {
+            let started = Instant::now();
+            exact = self.run_whole(interp, depth, target, whole);
+            whole_ns = started.elapsed().as_nanos();
+            let started = Instant::now();
+            float = self.call_float(interp, depth, name, args);
+            float_ns = started.elapsed().as_nanos();
+        } else {
+            let started = Instant::now();
+            float = self.call_float(interp, depth, name, args);
+            float_ns = started.elapsed().as_nanos();
+            let started = Instant::now();
+            exact = self.run_whole(interp, depth, target, whole);
+            whole_ns = started.elapsed().as_nanos();
+        }
+        if let Some(float) = float {
+            let agree = !float.past_exact
+                && match (&exact, &float.ran) {
+                    (Ok(a), Ok(b)) => a.display() == b.display(),
+                    (Err(a), Err(b)) => a == b,
+                    _ => false,
+                };
+            self.trials.borrow_mut().entry(target.key.clone()).or_default().record(whole_ns, float_ns, agree);
+        }
+        exact
+    }
+
+    fn whole_args(&self, target: &WholeTarget, args: &[Value]) -> Option<WholeArgs> {
+        if args.len() != target.params.len() {
+            return None;
+        }
+        let mut words: Vec<Word> = Vec::with_capacity(args.len());
+        for (v, &kind) in args.iter().zip(&target.params) {
+            match self.whole_word(v, kind) {
+                Some(word) => words.push(word),
+                None => {
+                    for word in words {
+                        if let Word::Array(handle) = word {
+                            release(handle);
+                        }
+                    }
+                    return None;
+                }
+            }
+        }
+        let arrays: Vec<i64> = words.iter().filter_map(|w| if let Word::Array(h) = w { Some(*h) } else { None }).collect();
+        let narrow = words.iter().all(|w| !matches!(w, Word::Whole(i) if i64::try_from(*i).is_err()));
+        Some(match narrow {
+            true => WholeArgs::Narrow(
+                words
+                    .iter()
+                    .map(|w| match *w {
+                        Word::Whole(i) => i as i64 as u64,
+                        Word::Bits(b) => b,
+                        Word::Array(h) => h as u64,
+                    })
+                    .collect(),
+                arrays,
+            ),
+            false => WholeArgs::Wide(
+                words
+                    .iter()
+                    .map(|w| match *w {
+                        Word::Whole(i) => i as u128,
+                        Word::Bits(b) => b as u128,
+                        Word::Array(h) => h as u64 as u128,
+                    })
+                    .collect(),
+                arrays,
+            ),
+        })
+    }
+
+    fn whole_word(&self, v: &Value, kind: Kind) -> Option<Word> {
+        let whole = |v: &Value| match v {
+            Value::Number(n) if *n == 0.0 && n.is_sign_negative() => None,
+            Value::Number(_) => integer_of(v),
+            _ => None,
+        };
+        match (kind, v) {
+            (Kind::Int, _) => whole(v).map(Word::Whole),
+            (Kind::IntArray, Value::Array(items)) => {
+                let bits = items
+                    .iter()
+                    .map(|item| whole(item).and_then(|i| i64::try_from(i).ok()).map(|i| i as u64))
+                    .collect::<Option<Vec<u64>>>()?;
+                Some(Word::Array(from_bits(&bits)))
+            }
+            (Kind::Num, Value::Number(n)) => Some(Word::Bits(n.to_bits())),
+            (Kind::Bool, Value::Bool(b)) => Some(Word::Bits(if *b { 1.0f64 } else { 0.0 }.to_bits())),
+            _ if is_buffer(kind) && self.value_kind(v) == Some(kind) => self.marshal_value(v).map(|bits| Word::Array(bits as i64)),
+            _ => None,
+        }
+    }
+
+    fn run_whole(&self, interp: &mut Interpreter, depth: u32, target: &WholeTarget, args: WholeArgs) -> Result<Value, String> {
+        self.enter();
+        let mut state = CallState::new(interp as *mut Interpreter, self as *const Decomposer, depth, self.spill_ptr());
+        let (raw, width) = match args {
+            WholeArgs::Narrow(words, _) => {
+                let run = unsafe {
+                    std::mem::transmute::<*const u8, extern "C" fn(*mut CallState, *const u64) -> i64>(target.entry)
+                };
+                let bits = run(&mut state, words.as_ptr()) as u64 as u128;
+                match state.status {
+                    PENDING => {
+                        let mut out = [0u128; 1];
+                        settle(&mut state, out.as_mut_ptr() as *mut u8);
+                        (out[0], Width::Narrow)
+                    }
+                    _ => (bits, Width::Narrow),
+                }
+            }
+            WholeArgs::Wide(mut slots, _) => {
+                let site = entry_site(&self.sites, &target.owner);
+                let mut out = [0u128; 1];
+                self.resume(&mut state, site, slots.as_mut_ptr() as *mut u8, out.as_mut_ptr() as *mut u8);
+                (out[0], Width::Wide)
+            }
+        };
+        let ran = match state.status {
+            0 => Ok(self.whole_value(target.ret, raw, width)),
+            CARRIED => Ok(match take_carried(&mut state) {
+                Carried::Wide(v) => whole_number(v),
+                Carried::Value(v) => v,
+            }),
+            _ => Err(take_failure()),
+        };
+        callrt::leave();
+        ran
+    }
+
+    #[cfg(test)]
+    pub(super) fn whole_runs(&self, name: &str) -> u32 {
+        self.trials.borrow().get(name).map_or(0, |t| t.runs)
+    }
+
+    #[cfg(test)]
+    pub(super) fn keep_float(&self, name: &str) {
+        self.trials.borrow_mut().entry(name.to_string()).or_default().whole = Some(false);
+    }
+
+    #[cfg(test)]
+    pub(super) fn kept_whole(&self, name: &str) -> Option<bool> {
+        self.trials.borrow().get(name).and_then(|t| t.whole)
+    }
+
+    fn whole_value(&self, ret: Kind, raw: u128, width: Width) -> Value {
+        match (ret, width) {
+            (Kind::Int, Width::Wide) => whole_number(raw as i128),
+            (Kind::Int, _) => whole_number(raw as u64 as i64 as i128),
+            (other, _) => self.rebuild_result(other, raw as u64 as i64),
+        }
+    }
+
+    pub(super) fn spill_ptr(&self) -> *mut u8 {
+        self.spill.borrow_mut().as_mut_ptr() as *mut u8
+    }
+
+    pub(super) fn resume(&self, ctx: *mut CallState, id: usize, locals: *mut u8, out: *mut u8) {
+        let site = self.sites.borrow()[id].clone();
+        if site.call.is_none() {
+            callrt::drop_carried();
+        }
+        let carried = site.call.map(|_| take_carried(ctx));
+        let target = match carried {
+            Some(Carried::Value(_)) => Target::Big,
+            _ => site.target,
+        };
+        if target == Target::Wide
+            && let Some(f) = self.continuation(id, &site, Target::Wide)
+        {
+            return self.run_wide(ctx, &site, f, locals, carried, out);
+        }
+        match self.continuation(id, &site, Target::Big) {
+            Some(f) => self.run_big(ctx, &site, f, locals, carried, out),
+            None => callrt::fail_with(ctx, format!("the rest of '{}' could not be compiled", site.owner.name)),
+        }
+    }
+
+    fn run_wide(&self, ctx: *mut CallState, site: &Site, f: *const u8, locals: *mut u8, carried: Option<Carried>, out: *mut u8) {
+        let n = site.locals.len() + usize::from(carried.is_some());
+        let mut buf: Vec<u128> = vec![0; n.max(1)];
+        for (i, (_, kind)) in site.locals.iter().enumerate() {
+            buf[i] = match (kind, site.width) {
+                (Kind::Int, Width::Narrow) => read::<i64>(locals, i) as i128 as u128,
+                _ => read::<u128>(locals, i),
+            };
+        }
+        if let Some(Carried::Wide(v)) = carried {
+            buf[n - 1] = v as u128;
+        }
+        let run = unsafe { std::mem::transmute::<*const u8, extern "C" fn(*mut CallState, *mut u8) -> i64>(f) };
+        run(ctx, buf.as_mut_ptr() as *mut u8);
+        if unsafe { (*ctx).status } != 0 {
+            return;
+        }
+        match (site.owner.ret, site.width) {
+            (Kind::Int, Width::Narrow) => {
+                let v = buf[0] as i128;
+                match i64::try_from(v) {
+                    Ok(small) => write(out, small),
+                    Err(_) => carry(ctx, Carried::Wide(v)),
+                }
+            }
+            _ => write(out, buf[0]),
+        }
+    }
+
+    fn run_big(&self, ctx: *mut CallState, site: &Site, f: *const u8, locals: *mut u8, carried: Option<Carried>, out: *mut u8) {
+        let mut handles: Vec<i64> =
+            site.locals.iter().enumerate().map(|(i, (_, kind))| boxed(self.local_value(locals, i, *kind, site.width))).collect();
+        if let Some(c) = carried {
+            handles.push(boxed(match c {
+                Carried::Wide(v) => big_integer(v),
+                Carried::Value(v) => v,
+            }));
+        }
+        let run = unsafe { std::mem::transmute::<*const u8, extern "C" fn(*mut CallState, *const i64) -> i64>(f) };
+        let h = run(ctx, handles.as_ptr());
+        if unsafe { (*ctx).status } != 0 {
+            return;
+        }
+        self.deliver(ctx, site, unboxed(h), out);
+    }
+
+    fn local_value(&self, locals: *const u8, i: usize, kind: Kind, width: Width) -> Value {
+        match kind {
+            Kind::Int => big_integer(match width {
+                Width::Wide => read::<i128>(locals, i),
+                Width::Float | Width::Narrow => read::<i64>(locals, i) as i128,
+            }),
+            Kind::Num => Value::Number(read::<f64>(locals, i)),
+            other => self.rebuild_result(other, read::<i64>(locals, i)),
+        }
+    }
+
+    fn deliver(&self, ctx: *mut CallState, site: &Site, v: Value, out: *mut u8) {
+        let fits = match site.owner.ret {
+            Kind::Int => match (integer_of(&v), site.width) {
+                (Some(n), Width::Wide) => {
+                    write(out, n);
+                    true
+                }
+                (Some(n), _) => match i64::try_from(n) {
+                    Ok(small) => {
+                        write(out, small);
+                        true
+                    }
+                    Err(_) => false,
+                },
+                (None, _) => false,
+            },
+            Kind::Num => match v {
+                Value::Number(n) => {
+                    write(out, n);
+                    true
+                }
+                _ => false,
+            },
+            Kind::Bool => match v {
+                Value::Bool(b) => {
+                    write(out, if b { 1.0f64 } else { 0.0 });
+                    true
+                }
+                _ => false,
+            },
+            Kind::Unit => matches!(v, Value::Void),
+            other => match self.value_kind(&v) == Some(other) {
+                true => self.marshal_value(&v).map(|slot| write(out, slot)).is_some(),
+                false => false,
+            },
+        };
+        if !fits {
+            carry(ctx, Carried::Value(v));
+        }
+    }
+
+    fn continuation(&self, id: usize, site: &Site, target: Target) -> Option<*const u8> {
+        if let Some(found) = self.conts.borrow().get(&(id, target)) {
+            return *found;
+        }
+        let built = match target {
+            Target::Wide => self.build_wide(id, site),
+            Target::Big => self.build_big(id, site),
+        };
+        self.conts.borrow_mut().insert((id, target), built);
+        built
+    }
+
+    fn build_wide(&self, id: usize, site: &Site) -> Option<*const u8> {
+        let cut = cut::cut(site, Target::Wide);
+        let mut kinds = site.owner.kinds.clone();
+        kinds.extend(site.locals.iter().cloned());
+        if let Some((_, k)) = site.call {
+            kinds.insert(cut::CARRIED.to_string(), k);
+        }
+        let owner = Rc::new(Owner {
+            name: site.owner.name.clone(),
+            of: site.owner.of.clone(),
+            params: cut.params,
+            body: Rc::new(cut.body),
+            kinds,
+            ret: site.owner.ret,
+        });
+        let mut module = self.module.borrow_mut();
+        let sig = buffered_signature(&module);
+        let func = module.declare_function(&format!("{}$wide{id}", owner.name), Linkage::Export, &sig).ok()?;
+        let plan = FnPlan {
+            name: &owner.name,
+            of: &owner.of,
+            var_kinds: &owner.kinds,
+            ret_kind: owner.ret,
+            params: &owner.params,
+            body: &owner.body,
+            width: Width::Wide,
+            buffered: true,
+            counts_depth: site.width == Width::Wide,
+            owner: Some(&owner),
+            accumulates: None,
+        };
+        let mut batch = Batch::default();
+        let lowered = lower_function(&mut module, &self.ctx_with(&self.whole), &plan, func, &mut batch).is_ok();
+        batch.define(&mut module, &mut self.optimizer.borrow_mut(), None).ok()?;
+        module.finalize_definitions().ok()?;
+        lowered.then(|| module.get_finalized_function(func))
+    }
+
+    fn build_big(&self, id: usize, site: &Site) -> Option<*const u8> {
+        let cut = cut::cut(site, Target::Big);
+        let annotations = Annotations { params: vec![None; cut.params.len()], returns: None };
+        let name = format!("{}$big{id}", site.owner.name);
+        let plan = DynPlan { name: &name, owner: None, params: &cut.params, annotations: &annotations, body: &cut.body, bound: &[], specs: None };
+        let mut module = self.module.borrow_mut();
+        let mut batch = Batch::default();
+        let defined = {
+            let mut pool = self.pool.borrow_mut();
+            define_dynamic(&mut module, &self.rt, self.limits, &plan, &mut pool, &mut batch)
+        };
+        let (_, entry) = defined.ok()?;
+        batch.define(&mut module, &mut self.optimizer.borrow_mut(), None).ok()?;
+        module.finalize_definitions().ok()?;
+        Some(module.get_finalized_function(entry))
+    }
+}
+
+pub(super) fn finish(planned: Planned, module: &JITModule) -> Whole {
+    let mut whole = planned.whole;
+    for (name, entry) in planned.entries {
+        let owner = &whole.owners[&name];
+        let found = WholeEntry { entry: module.get_finalized_function(entry), params: param_kinds(owner), ret: owner.ret };
+        whole.entries.insert(name, found);
+    }
+    whole
+}
+
+fn accumulating(owner: &Owner) -> Option<(Op, Rc<Owner>)> {
+    let holds_an_array = owner.params.iter().any(|p| owner.kinds.get(p).is_some_and(|&k| super::is_buffer(k)));
+    if owner.name != owner.of || holds_an_array {
+        return None;
+    }
+    let function = accumulate::Function { name: &owner.of, params: &owner.params, kinds: &owner.kinds };
+    let op = function.accumulator(&owner.body, owner.ret)?;
+    let mut kinds = owner.kinds.clone();
+    kinds.insert(accumulate::ACC.to_string(), Kind::Int);
+    let lowering = Owner {
+        name: owner.name.clone(),
+        of: owner.of.clone(),
+        params: owner.params.clone(),
+        body: Rc::new(accumulate::accumulated(&owner.body, op)),
+        kinds,
+        ret: owner.ret,
+    };
+    Some((op, Rc::new(lowering)))
+}
+
+pub(super) fn param_kinds(owner: &Owner) -> Vec<Kind> {
+    owner.params.iter().map(|p| owner.kinds.get(p).copied().unwrap_or(Kind::Num)).collect()
+}
+
+fn settled(candidates: &[Candidate], planned: &HashMap<String, Rc<Owner>>, mut ok: HashSet<String>) -> HashSet<String> {
+    loop {
+        let drop: Vec<String> = ok
+            .iter()
+            .filter(|name| {
+                candidates
+                    .iter()
+                    .find(|c| &c.name == *name)
+                    .is_some_and(|c| c.callees.iter().any(|callee| planned.contains_key(callee) && !ok.contains(callee)))
+            })
+            .cloned()
+            .collect();
+        if drop.is_empty() {
+            return ok;
+        }
+        for name in drop {
+            ok.remove(&name);
+        }
+    }
+}
+
+extern "C" fn resume(ctx: *mut CallState, site: i64, locals: *mut u8, out: *mut u8) -> i64 {
+    let jit = unsafe { &*(*ctx).jit };
+    jit.resume(ctx, site as usize, locals, out);
+    0
+}
+
+extern "C" fn settle(ctx: *mut CallState, out: *mut u8) -> i64 {
+    let state = unsafe { &mut *ctx };
+    state.status = 0;
+    let jit = unsafe { &*state.jit };
+    jit.resume(ctx, state.pending as usize, state.spill, out);
+    0
+}
+
+pub(crate) fn resume_symbols() -> Vec<RtSym> {
+    vec![
+        RtSym { name: "acord_resume", ptr: resume as *const u8, int_params: 4, float_params: 0, returns_int: true },
+        RtSym { name: "acord_settle", ptr: settle as *const u8, int_params: 2, float_params: 0, returns_int: true },
+    ]
+}

@@ -7,6 +7,7 @@ use iced_wgpu::core::font::{Weight, Style as FontStyle};
 use acord_core::highlight::{highlight_source, HighlightSpan};
 use acord_core::doc::{classify_document, LineKind};
 use crate::editor::{RESULT_PREFIX, ERROR_PREFIX};
+use crate::fonts::{CODE_FONT, HEADING_FONT, TEXT_FONT};
 use crate::palette;
 
 pub const EVAL_RESULT_KIND: u8 = 24;
@@ -62,14 +63,6 @@ const MD_TASK_OPEN: u8 = 42;
 const MD_TASK_DONE: u8 = 43;
 const MD_BOLD_ITALIC: u8 = 44;
 const MD_TASK_TEXT_DONE: u8 = 45;
-
-/// named monospace family, forcing fontdb to resolve real Bold/Italic faces per platform.
-#[cfg(any(target_os = "macos", target_os = "ios"))]
-pub const EDITOR_FONT: Font = Font::with_name("Menlo");
-#[cfg(target_os = "windows")]
-pub const EDITOR_FONT: Font = Font::with_name("Consolas");
-#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "windows")))]
-pub const EDITOR_FONT: Font = Font::with_name("DejaVu Sans Mono");
 
 #[derive(Clone, PartialEq)]
 pub struct SyntaxSettings {
@@ -524,8 +517,11 @@ fn extract_paren_idents(s: &str, map: &mut HashMap<String, u8>, slot: &mut u32) 
 
 /// highlights a single eval-output line with the given rules into (range, kind) spans.
 pub fn highlight_eval_spans(line: &str, rules: &SyntaxRules) -> Vec<(Range<usize>, u8)> {
-    let idents: HashMap<String, u8> = HashMap::new();
-    highlight_cordial(line, &idents, rules)
+    highlight_code_spans(line, &HashMap::new(), rules)
+}
+
+pub fn highlight_code_spans(line: &str, user_idents: &HashMap<String, u8>, rules: &SyntaxRules) -> Vec<(Range<usize>, u8)> {
+    highlight_cordial(line, user_idents, rules)
         .into_iter()
         .map(|(r, SyntaxHighlight { kind })| (r, kind))
         .collect()
@@ -568,6 +564,15 @@ fn highlight_cordial(line: &str, user_idents: &HashMap<String, u8>, rules: &Synt
         if c == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
             spans.push((i..len, SyntaxHighlight { kind: COR_COMMENT }));
             break;
+        }
+
+        // inline doc
+        if c == b'\\' && i + 1 < len && bytes[i + 1] == b'\\' {
+            let start = i;
+            let close = line[i + 2..].find("\\\\").map(|at| i + 2 + at + 2).unwrap_or(len);
+            spans.push((start..close, SyntaxHighlight { kind: COR_COMMENT }));
+            i = close;
+            continue;
         }
 
         // string literal
@@ -725,8 +730,8 @@ fn is_operator_byte(b: u8) -> bool {
 
 fn is_cordial_keyword(w: &str) -> bool {
     matches!(w, "let" | "fn" | "if" | "else" | "while" | "for" | "in"
-        | "return" | "use" | "is" | "true" | "false" | "and" | "or" | "not"
-        | "solve" | "where" | "from" | "impl" | "trait")
+        | "return" | "use" | "enable" | "disable" | "is" | "true" | "false" | "and" | "or" | "not"
+        | "solve" | "where" | "from" | "impl" | "trait" | "pub")
 }
 
 fn is_cordial_builtin(w: &str) -> bool {
@@ -1132,7 +1137,7 @@ impl highlighter::Highlighter for SyntaxHighlighter {
 
         if !is_pure_code
             && ln < self.line_kinds.len()
-            && matches!(self.line_kinds[ln], LineKind::Cordial | LineKind::Eval | LineKind::Comment)
+            && matches!(self.line_kinds[ln], LineKind::Cordial | LineKind::Eval | LineKind::Comment | LineKind::Doc)
         {
             if self.in_fenced_code { self.in_fenced_code = false; }
             return highlight_cordial(line, &self.user_idents, &self.rules).into_iter();
@@ -1195,7 +1200,7 @@ pub fn highlight_color(kind: u8) -> Color {
     if (USER_IDENT_BASE..USER_IDENT_BASE + USER_IDENT_PALETTE_SIZE).contains(&kind) {
         return match kind - USER_IDENT_BASE {
             0 => p.red,
-            1 => p.green,
+            1 => p.dark_green,
             2 => p.peach,
             3 => p.blue,
             4 => p.mauve,
@@ -1275,19 +1280,19 @@ pub fn highlight_color(kind: u8) -> Color {
 
 pub fn highlight_font(kind: u8) -> Option<Font> {
     match kind {
-        MD_HEADING_MARKER => Some(Font { weight: Weight::Bold, ..EDITOR_FONT }),
-        MD_H1 => Some(Font { weight: Weight::Black, ..EDITOR_FONT }),
-        MD_H2 => Some(Font { weight: Weight::Bold, ..EDITOR_FONT }),
-        MD_H3 => Some(Font { weight: Weight::Semibold, ..EDITOR_FONT }),
-        MD_BOLD => Some(Font { weight: Weight::Bold, ..EDITOR_FONT }),
-        MD_ITALIC => Some(Font { style: FontStyle::Italic, ..EDITOR_FONT }),
-        MD_BOLD_ITALIC => Some(Font { weight: Weight::Bold, style: FontStyle::Italic, ..EDITOR_FONT }),
-        MD_INLINE_CODE => Some(EDITOR_FONT),
-        MD_FORMAT_MARKER => Some(EDITOR_FONT),
-        MD_BLOCKQUOTE => Some(Font { style: FontStyle::Italic, ..EDITOR_FONT }),
-        MD_FENCE_MARKER => Some(EDITOR_FONT),
-        MD_CODE_BLOCK => Some(EDITOR_FONT),
-        MD_TASK_DONE => Some(Font { weight: Weight::Bold, ..EDITOR_FONT }),
+        MD_HEADING_MARKER => Some(Font { weight: Weight::Bold, ..HEADING_FONT }),
+        MD_H1 => Some(Font { weight: Weight::Black, ..HEADING_FONT }),
+        MD_H2 => Some(Font { weight: Weight::Bold, ..HEADING_FONT }),
+        MD_H3 => Some(Font { weight: Weight::Semibold, ..HEADING_FONT }),
+        MD_BOLD => Some(Font { weight: Weight::Bold, ..TEXT_FONT }),
+        MD_ITALIC => Some(Font { style: FontStyle::Italic, ..TEXT_FONT }),
+        MD_BOLD_ITALIC => Some(Font { weight: Weight::Bold, style: FontStyle::Italic, ..TEXT_FONT }),
+        MD_INLINE_CODE => Some(CODE_FONT),
+        MD_FORMAT_MARKER => Some(TEXT_FONT),
+        MD_BLOCKQUOTE => Some(Font { style: FontStyle::Italic, ..TEXT_FONT }),
+        MD_FENCE_MARKER => Some(CODE_FONT),
+        MD_CODE_BLOCK => Some(CODE_FONT),
+        MD_TASK_DONE => Some(Font { weight: Weight::Bold, ..TEXT_FONT }),
         _ => None,
     }
 }
@@ -1323,6 +1328,8 @@ fn canonical_code_lang(label: &str) -> Option<String> {
         "zig" => Some("zig"),
         "sql" => Some("sql"),
         "make" | "makefile" => Some("make"),
+        "sexp" | "s-expression" | "sexpr" | "scheme" | "scm" => Some("sexp"),
+        "kicad" | "kicad_mod" | "kicad_pcb" | "kicad_sch" | "kicad_sym" => Some("kicad"),
         "md" | "markdown" => Some("markdown"),
         _ => None,
     };
@@ -1362,6 +1369,45 @@ pub fn compute_line_decors(source: &str) -> Vec<LineDecor> {
         }
     }
     decors
+}
+
+#[cfg(test)]
+mod rainbow_tests {
+    use super::*;
+
+    const MARGIN: f32 = 0.05;
+
+    fn is<T: PartialEq + std::fmt::Debug>(got: T, wanted: T, what: &str) -> Result<(), String> {
+        if got == wanted { Ok(()) } else { Err(format!("{what}: got {got:?}, wanted {wanted:?}")) }
+    }
+
+    fn distance(a: Color, b: Color) -> f32 {
+        let (a, b) = (crate::oklab::to_oklab(a), crate::oklab::to_oklab(b));
+        ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+    }
+
+    fn rainbow() -> Vec<Color> {
+        (0..USER_IDENT_PALETTE_SIZE).map(|slot| highlight_color(USER_IDENT_BASE + slot)).collect()
+    }
+
+    fn slots_reading_as_strings(slots: &[Color]) -> Vec<usize> {
+        let string = highlight_color(COR_STRING);
+        slots.iter().enumerate().filter(|(_, slot)| distance(**slot, string) < MARGIN).map(|(at, _)| at).collect()
+    }
+
+    #[test]
+    fn no_rainbow_colour_reads_as_a_string() {
+        for theme in ["kicad", "latte"] {
+            crate::palette::set_theme(theme);
+            is(slots_reading_as_strings(&rainbow()), vec![], &format!("{theme}'s rainbow slots within {MARGIN} of its string colour"))
+                .expect("every rainbow colour stands apart from strings, so a variable concatenated onto one still reads as a variable");
+
+            let mut with_string_green = rainbow();
+            with_string_green[1] = crate::palette::current().green;
+            is(slots_reading_as_strings(&with_string_green), vec![], &format!("{theme}'s rainbow with the string's own green in slot 1"))
+                .expect_err("the string's own green in the rainbow reads as part of the string");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1483,5 +1529,65 @@ mod task_tests {
         assert!(done.iter().any(|(_, h)| h.kind == MD_TASK_DONE), "{done:?}");
         let open = highlighter().highlight_markdown("-[] open");
         assert!(open.iter().any(|(_, h)| h.kind == MD_TASK_OPEN), "{open:?}");
+    }
+}
+
+#[cfg(test)]
+mod fence_tests {
+    use super::*;
+
+    #[test]
+    fn an_s_expression_fence_finds_the_grammar_by_every_name_it_goes_by() {
+        for label in ["sexp", "s-expression", "sexpr", "scheme", "scm", "SEXP"] {
+            assert_eq!(canonical_code_lang(label).as_deref(), Some("sexp"), "{label:?}");
+        }
+        for label in ["kicad", "kicad_mod", "kicad_pcb", "KiCad"] {
+            assert_eq!(canonical_code_lang(label).as_deref(), Some("kicad"), "{label:?}");
+        }
+
+        assert_eq!(
+            canonical_code_lang("sexpression"),
+            None,
+            "a label that is not one of the names it goes by stays unknown"
+        );
+    }
+}
+
+#[cfg(test)]
+mod inline_doc_tests {
+    use super::*;
+
+    fn kinds_of(line: &str) -> Vec<(String, u8)> {
+        highlight_eval_spans(line, &SyntaxRules::cordial())
+            .into_iter()
+            .map(|(range, kind)| (line[range].to_string(), kind))
+            .collect()
+    }
+
+    #[test]
+    fn an_inline_doc_is_one_doc_span_whatever_words_it_holds() {
+        assert_eq!(
+            kinds_of("fn f(n \\\\ count for it \\\\) {"),
+            vec![
+                ("fn".to_string(), COR_KEYWORD),
+                ("(".to_string(), COR_BRACKET),
+                ("\\\\ count for it \\\\".to_string(), COR_COMMENT),
+                (")".to_string(), COR_BRACKET),
+                ("{".to_string(), COR_BRACKET),
+            ],
+        );
+    }
+
+    #[test]
+    fn the_same_words_outside_a_doc_are_code() {
+        assert_eq!(
+            kinds_of("for it in xs"),
+            vec![("for".to_string(), COR_KEYWORD), ("in".to_string(), COR_KEYWORD)],
+        );
+    }
+
+    #[test]
+    fn pub_is_a_keyword() {
+        assert_eq!(kinds_of("pub fn"), vec![("pub".to_string(), COR_KEYWORD), ("fn".to_string(), COR_KEYWORD)]);
     }
 }

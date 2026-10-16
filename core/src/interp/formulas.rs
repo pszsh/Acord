@@ -171,6 +171,7 @@ fn collect_stmt_formula_refs(stmt: &Stmt, current_table: &str, out: &mut Vec<For
         Stmt::CellAssign { value, .. } => collect_formula_refs(value, current_table, out),
         Stmt::ImplBlock { methods, .. } => walk_block(methods, out),
         Stmt::Use(_, _, _)
+        | Stmt::Enable(..)
         | Stmt::SolveDef { .. }
         | Stmt::TraitDef { .. }
         | Stmt::StructDef { .. } => {}

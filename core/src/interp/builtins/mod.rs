@@ -11,6 +11,7 @@ pub(crate) mod spit;
 pub(crate) mod tower;
 
 pub use random::seed_rng;
+pub use sort::sorted_by_keys;
 
 use crate::interp::ast::Expr;
 use crate::interp::ring::builtins as ring_builtins;
@@ -29,6 +30,10 @@ pub const NAMES: &[&str] = &[
 
 pub fn is_builtin(name: &str) -> bool {
     NAMES.contains(&name.to_ascii_lowercase().as_str())
+}
+
+pub fn builtin_claims(name: &str) -> bool {
+    is_builtin(name) || matches!(name.to_ascii_lowercase().as_str(), "spit" | "ring" | "peek" | "history")
 }
 
 pub(crate) fn dispatch(
@@ -77,5 +82,19 @@ mod tests {
         assert!(is_builtin("sin"));
         assert!(is_builtin("SIN"));
         assert!(!is_builtin("definitely_not_a_builtin"));
+    }
+
+    fn dispatched(name: &str) -> bool {
+        (0..=3).any(|n| {
+            let args: Vec<Expr> = (0..n).map(|_| Expr::Num(1.0)).collect();
+            dispatch(&mut Interpreter::new(), name, &args, 0).is_some()
+        })
+    }
+
+    #[test]
+    fn the_builtins_claim_the_names_dispatch_answers_outside_the_list() {
+        let names = ["spit", "ring", "peek", "history", "g"];
+        let found: Vec<(bool, bool)> = names.iter().map(|name| (dispatched(name), builtin_claims(name))).collect();
+        assert_eq!(found, vec![(true, true), (true, true), (true, true), (true, true), (false, false)]);
     }
 }

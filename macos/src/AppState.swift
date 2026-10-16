@@ -132,6 +132,8 @@ class AppState: ObservableObject {
     private var autoSaveDirty = false
     private var autoSaveCoolingDown = false
     private let autoSaveQueue = DispatchQueue(label: "com.acord.autosave")
+    private let diskQueue = DispatchQueue(label: "com.acord.diskcheck")
+    private var checkingDisk = false
     /// fires synchronously after a load/new-note swap, delivering text before the autosave timer polls.
     var onLoadedTextChanged: ((String) -> Void)?
     /// drains the document's archive zip from the viewport.
@@ -140,6 +142,22 @@ class AppState: ObservableObject {
     var applyArchiveBytesToViewport: ((Data) -> Void)?
     /// per-note autosave file path, locked on the first write to prevent keystroke-driven renames.
     private var autoSavePaths: [UUID: URL] = [:]
+
+    struct DiskCopy: Equatable {
+        let modified: Date
+        let text: String
+    }
+
+    struct Conflict {
+        let base: String
+        let acord: String
+        let disk: String
+    }
+
+    private var baseline: DiskCopy?
+    private var cleanText: String?
+    var onConflict: ((Conflict) -> Void)?
+    var onRefused: ((String) -> Void)?
 
     init() {
         let id = bridge.newDocument()
@@ -266,11 +284,6 @@ class AppState: ObservableObject {
         currentFileFormat = .markdown
     }
 
-    /// atomically writes text to a pre-resolved URL from a background queue.
-    private static func writeAutoSaveFile(at url: URL, text: String) {
-        try? text.write(to: url, atomically: true, encoding: .utf8)
-    }
-
     /// byte sequence separating the markdown body from the appended raw zip.
     static let binarySentinel: Data = {
         var d = Data()
@@ -307,9 +320,13 @@ class AppState: ObservableObject {
 
     /// checks whether url resolves to an .md inside the configured notes library.
     func isAcordNote(_ url: URL) -> Bool {
+        AppState.isAcordNote(url, library: ConfigManager.shared.autoSaveDirectory)
+    }
+
+    private static func isAcordNote(_ url: URL, library: String) -> Bool {
         let format = FileFormat.from(filename: url.lastPathComponent)
         guard format.isMarkdown else { return false }
-        let dir = URL(fileURLWithPath: ConfigManager.shared.autoSaveDirectory)
+        let dir = URL(fileURLWithPath: library)
             .standardizedFileURL.resolvingSymlinksInPath()
         let standardized = url.standardizedFileURL.resolvingSymlinksInPath()
         return standardized.path.hasPrefix(dir.path + "/")
@@ -373,7 +390,7 @@ class AppState: ObservableObject {
     // MARK: - Note operations
 
     func newNote() {
-        saveCurrentIfNeeded()
+        guard saveCurrentIfNeeded() else { return }
         cleanupBlankNote(currentNoteID)
         let id = bridge.newDocument()
         currentNoteID = id
@@ -384,6 +401,7 @@ class AppState: ObservableObject {
         modified = false
         currentFileURL = nil
         currentFileFormat = .markdown
+        baseline = nil
         refreshNoteList()
         onLoadedTextChanged?(documentText)
     }
@@ -410,7 +428,7 @@ class AppState: ObservableObject {
     }
 
     func openNote(_ id: UUID) {
-        saveCurrentIfNeeded()
+        guard saveCurrentIfNeeded() else { return }
         cleanupBlankNote(currentNoteID)
         if bridge.cacheLoad(id) {
             currentNoteID = id
@@ -426,24 +444,160 @@ class AppState: ObservableObject {
         openNote(id)
     }
 
-    func saveNote() {
+    @discardableResult
+    func saveNote() -> Bool {
         bridge.setText(currentNoteID, text: documentText)
         if let url = currentFileURL {
-            let textToSave = textForExternalSave(format: currentFileFormat)
-            writeNoteFile(text: textToSave, to: url)
+            if let conflict = conflict(openText: documentText) {
+                onConflict?(conflict)
+                return false
+            }
+            if let refusal = writeCurrent(to: url) {
+                onRefused?(refusal)
+                return false
+            }
+            cleanText = documentText
         }
         let _ = bridge.cacheSave(currentNoteID)
         modified = false
         refreshNoteList()
+        return true
+    }
+
+    private func writeCurrent(to url: URL) -> String? {
+        writeNoteFile(text: textForExternalSave(format: currentFileFormat), to: url)
+    }
+
+    private func diskCopy(of url: URL) -> DiskCopy? {
+        AppState.readDisk(url, inLibrary: isAcordNote(url))
+    }
+
+    private static func readDisk(_ url: URL, inLibrary: Bool) -> DiskCopy? {
+        guard let bytes = try? Data(contentsOf: url),
+              let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let modified = attrs[.modificationDate] as? Date else { return nil }
+        let textBytes = inLibrary ? AppState.splitFileBytes(bytes).0 : bytes
+        let text = String(data: textBytes, encoding: .utf8) ?? ""
+        let format = FileFormat.from(filename: url.lastPathComponent)
+        return DiskCopy(modified: modified, text: format.isCSV ? AppState.csvToMarkdownTable(text) : text)
+    }
+
+    private func comparable(_ text: String) -> String {
+        if currentFileFormat.isMarkdown || currentFileFormat.isCSV { return text }
+        return AppState.stripArchiveForExternalSave(text)
+    }
+
+    func conflict(openText: String) -> Conflict? {
+        guard let url = currentFileURL, let base = baseline, let disk = diskCopy(of: url) else { return nil }
+        return AppState.conflict(base: base, disk: disk, open: comparable(openText))
+    }
+
+    private static func conflict(base: DiskCopy, disk: DiskCopy, open: String) -> Conflict? {
+        let needs = base.text.withCString { b in
+            disk.text.withCString { d in
+                open.withCString { o in
+                    acord_needs_merge(base.modified.timeIntervalSince1970, b, disk.modified.timeIntervalSince1970, d, o)
+                }
+            }
+        }
+        return needs ? Conflict(base: base.text, acord: open, disk: disk.text) : nil
+    }
+
+    func checkDisk(openText: String, found: @escaping (Conflict) -> Void) {
+        guard !checkingDisk, let url = currentFileURL, let base = baseline else { return }
+        checkingDisk = true
+        let library = ConfigManager.shared.autoSaveDirectory
+        let open = comparable(openText)
+        diskQueue.async { [weak self] in
+            let disk = AppState.readDisk(url, inLibrary: AppState.isAcordNote(url, library: library))
+            let conflict = disk.flatMap { AppState.conflict(base: base, disk: $0, open: open) }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.checkingDisk = false
+                guard let conflict, self.currentFileURL == url, self.baseline == base else { return }
+                found(conflict)
+            }
+        }
+    }
+
+    var hasUnsavedFile: Bool {
+        guard let url = currentFileURL, !isAcordNote(url) else { return false }
+        return documentText != cleanText
+    }
+
+    var fileName: String {
+        currentFileURL?.lastPathComponent ?? "Untitled"
+    }
+
+    func markClean(_ text: String) {
+        cleanText = text
+    }
+
+    func saveOnClose() -> Bool {
+        if let url = currentFileURL, !isAcordNote(url), !hasUnsavedFile { return true }
+        return saveNote()
+    }
+
+    func acknowledgeDisk() {
+        guard let url = currentFileURL else { return }
+        baseline = diskCopy(of: url)
+    }
+
+    func keepAcordCopy() -> String? {
+        guard let url = currentFileURL else { return nil }
+        if let refusal = writeCurrent(to: url) { return refusal }
+        cleanText = documentText
+        let _ = bridge.cacheSave(currentNoteID)
+        modified = false
+        refreshNoteList()
+        return nil
+    }
+
+    func keepDiskCopy() {
+        acknowledgeDisk()
+        cleanText = documentText
+        let _ = bridge.cacheSave(currentNoteID)
+        modified = false
+    }
+
+    func keepBothCopies() -> String? {
+        guard let url = currentFileURL else { return nil }
+        let acordURL = AppState.sibling(of: url, keepsAcord: true)
+        let diskURL = AppState.sibling(of: url, keepsAcord: false)
+        for taken in [acordURL, diskURL] where FileManager.default.fileExists(atPath: taken.path) {
+            return "\(taken.lastPathComponent) already exists"
+        }
+        do {
+            try FileManager.default.moveItem(at: url, to: diskURL)
+        } catch {
+            return error.localizedDescription
+        }
+        currentFileURL = acordURL
+        if currentFileFormat.isMarkdown {
+            autoSavePaths[currentNoteID] = isAcordNote(acordURL) ? acordURL : externalAutosaveShadowURL(for: acordURL)
+        }
+        return keepAcordCopy()
+    }
+
+    private static func sibling(of url: URL, keepsAcord: Bool) -> URL {
+        guard let cstr = url.path.withCString({ acord_conflict_sibling($0, keepsAcord) }) else { return url }
+        let path = String(cString: cstr)
+        acord_free_string(cstr)
+        return URL(fileURLWithPath: path)
     }
 
     func saveNoteToFile(_ url: URL) {
         let format = FileFormat.from(filename: url.lastPathComponent)
         let textToSave = textForExternalSave(format: format)
-        writeNoteFile(text: textToSave, to: url)
+        if let refusal = writeNoteFile(text: textToSave, to: url) {
+            onRefused?(refusal)
+            return
+        }
+        cleanText = documentText
         _ = bridge.recordSave(currentNoteID, text: textToSave)
         currentFileURL = url
         currentFileFormat = format
+        baseline = diskCopy(of: url)
         // pins the autosave target, routing external destinations to a local shadow.
         if format.isMarkdown {
             autoSavePaths[currentNoteID] = isAcordNote(url)
@@ -454,7 +608,7 @@ class AppState: ObservableObject {
     }
 
     /// writes note content to url, embedding the archive inline or stashing it externally.
-    private func writeNoteFile(text: String, to url: URL) {
+    private func writeNoteFile(text: String, to url: URL) -> String? {
         let archive = takeArchiveBytesFromViewport?()
         let inLibrary = isAcordNote(url)
         let textData = Data(text.utf8)
@@ -464,10 +618,14 @@ class AppState: ObservableObject {
         } else {
             payload = textData
         }
-        try? payload.write(to: url, options: .atomic)
+        if let refusal = bridge.writeDocument(payload, to: url) { return refusal }
         if !inLibrary {
             writeExternalSidecar(for: url, archive: archive)
         }
+        if url == currentFileURL {
+            baseline = diskCopy(of: url)
+        }
+        return nil
     }
 
     /// projects documentText into the target format, converting CSV or stripping the archive comment.
@@ -497,8 +655,9 @@ class AppState: ObservableObject {
         currentNoteID = id
         currentFileURL = url
         currentFileFormat = format
+        baseline = diskCopy(of: url)
         if format.isCSV {
-            documentText = csvToMarkdownTable(text)
+            documentText = AppState.csvToMarkdownTable(text)
         } else {
             documentText = text
         }
@@ -514,7 +673,7 @@ class AppState: ObservableObject {
 
     // MARK: - CSV conversion
 
-    private func csvToMarkdownTable(_ csv: String) -> String {
+    private static func csvToMarkdownTable(_ csv: String) -> String {
         let rows = parseCSVRows(csv)
         guard let header = rows.first, !header.isEmpty else { return csv }
 
@@ -544,7 +703,7 @@ class AppState: ObservableObject {
         return csvRows.joined(separator: "\n") + "\n"
     }
 
-    private func parseCSVRows(_ csv: String) -> [[String]] {
+    private static func parseCSVRows(_ csv: String) -> [[String]] {
         var rows: [[String]] = []
         var current: [String] = []
         var field = ""
@@ -675,10 +834,9 @@ class AppState: ObservableObject {
         noteList = notes
     }
 
-    private func saveCurrentIfNeeded() {
-        if modified {
-            saveNote()
-        }
+    private func saveCurrentIfNeeded() -> Bool {
+        guard modified else { return true }
+        return saveNote()
     }
 
     private func cleanupBlankNote(_ id: UUID) {

@@ -72,22 +72,41 @@ fn is_table_start(lines: &[&str], idx: usize) -> bool {
     })
 }
 
-fn consume_table(lines: &[&str], start: usize) -> (Vec<Vec<String>>, usize) {
-    let parse_row = |line: &str| -> Vec<String> {
-        let trimmed = line.trim();
-        let inner = trimmed.strip_prefix('|').unwrap_or(trimmed);
-        let inner = inner.strip_suffix('|').unwrap_or(inner);
-        inner.split('|').map(|c| c.trim().to_string()).collect()
-    };
+/// keeps an escaped pipe as a literal pipe
+fn split_table_row(line: &str) -> Vec<String> {
+    let trimmed = line.trim();
+    let mut cells: Vec<String> = Vec::new();
+    let mut cell = String::new();
+    let mut chars = trimmed.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' if chars.peek() == Some(&'|') => {
+                cell.push('|');
+                chars.next();
+            }
+            '|' => cells.push(std::mem::take(&mut cell)),
+            _ => cell.push(ch),
+        }
+    }
+    cells.push(cell);
+    if trimmed.starts_with('|') {
+        cells.remove(0);
+    }
+    if trimmed.ends_with('|') && !trimmed.ends_with("\\|") {
+        cells.pop();
+    }
+    cells.iter().map(|c| c.trim().to_string()).collect()
+}
 
-    let mut rows = vec![parse_row(lines[start])];
+fn consume_table(lines: &[&str], start: usize) -> (Vec<Vec<String>>, usize) {
+    let mut rows = vec![split_table_row(lines[start])];
     let mut end = start + 2; // skip header + separator
     while end < lines.len() {
         let trimmed = lines[end].trim();
         if trimmed.is_empty() || !trimmed.contains('|') {
             break;
         }
-        rows.push(parse_row(lines[end]));
+        rows.push(split_table_row(lines[end]));
         end += 1;
     }
     (rows, end)
@@ -339,14 +358,11 @@ fn span_kind_tag(kind: SpanKind) -> &'static str {
     }
 }
 
-/// serializes blocks back to document text, skipping eval-result tables and trees.
+/// serializes blocks back to document text, skipping eval-result tables.
 pub fn serialize_blocks(blocks: &[BoxedBlock]) -> String {
     let mut parts = Vec::new();
     for block in blocks {
         let tag = block.kind_tag();
-        if tag == "tree" {
-            continue;
-        }
         if tag == "table" && block.is_eval_result() {
             continue;
         }

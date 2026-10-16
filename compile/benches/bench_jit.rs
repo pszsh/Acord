@@ -1,346 +1,53 @@
+use acord_benchmarks::{summary, PROGRAMS};
 use acord_compile::Decomposer;
 use acord_core::interp::{parse_program, pow_f64, Interpreter};
 use std::rc::Rc;
 use std::time::Instant;
 
-const FIB: &str = r#"
+fn program(cord: &str) -> String {
+    let (body, last) = cord.trim_end().rsplit_once('\n').expect("a program ends in its eval line");
+    let call = last.strip_prefix("/= ").expect("the last line of a program is its eval line");
+    format!("{body}\n{call}\n")
+}
+
+const FIB_WALK: &str = r#"
 fn fib(n) {
-    if (n < 2) { return n }
-    return fib(n - 1) + fib(n - 2)
-}
-fib(30)
-"#;
-
-const PRIMES: &str = r#"
-fn is_prime(n) {
-    if (n < 2) { return 0 }
-    let d = 2
-    while (d * d <= n) {
-        if (n % d == 0) { return 0 }
-        d = d + 1
-    }
-    return 1
-}
-fn count_primes(limit) {
-    let count = 0
+    let a = 0
+    let b = 1
     let i = 0
-    while (i < limit) {
-        count = count + is_prime(i)
+    while (i < n) {
+        let t = a + b
+        a = b
+        b = t
         i = i + 1
     }
-    return count
+    return a
 }
-count_primes(50000)
+fib($N)
 "#;
 
-const EULER3: &str = r#"
-fn largest_prime_factor(n) {
-    let x = n
-    let f = 2
-    let best = 1
-    while (f * f <= x) {
-        while (x % f == 0) {
-            best = f
-            x = x / f
-        }
-        f = f + 1
-    }
-    if (x > 1) { best = x }
-    return best
-}
-largest_prime_factor(600851475143)
-"#;
-
-const PALINDROME_ARITH: &str = r#"
-fn reverse_num(n) {
-    let r = 0
-    let x = n
-    while (x > 0) {
-        r = r * 10 + (x % 10)
-        x = floor(x / 10)
-    }
-    return r
-}
-fn largest_palindrome() {
-    let best = 0
-    let i = 100
-    while (i < 1000) {
-        let j = i
-        while (j < 1000) {
-            let p = i * j
-            if (p > best) {
-                if (p == reverse_num(p)) { best = p }
-            }
-            j = j + 1
-        }
-        i = i + 1
-    }
-    return best
-}
-largest_palindrome()
-"#;
-
-const EULER4: &str = r#"
-fn to_hex(n) {
-    let digits = "0123456789abcdef"
-    let x = n
-    let out = ""
-    while (x > 0) {
-        let d = x % 16
-        out = digits[d] + out
-        x = floor(x / 16)
-    }
-    return out
-}
-fn reverse_str(s) {
-    let out = ""
-    let i = len(s) - 1
-    while (i >= 0) {
-        out = out + s[i]
-        i = i - 1
-    }
-    return out
-}
-fn largest_hex_palindrome() {
-    let best = 0
-    let i = 100
-    while (i < 1000) {
-        let j = i
-        while (j < 1000) {
-            let p = i * j
-            if (p > best) {
-                let s = to_hex(p)
-                if (s == reverse_str(s)) { best = p }
-            }
-            j = j + 1
-        }
-        i = i + 1
-    }
-    return best
-}
-largest_hex_palindrome()
-"#;
-
-const EULER7: &str = r#"
-fn is_prime(n) {
-    if (n < 2) { return 0 }
-    let d = 2
-    while (d * d <= n) {
-        if (n % d == 0) { return 0 }
-        d = d + 1
-    }
-    return 1
-}
-fn nth_prime(k) {
-    let count = 0
-    let n = 1
-    while (count < k) {
-        n = n + 1
-        if (is_prime(n)) { count = count + 1 }
-    }
-    return n
-}
-nth_prime(10001)
-"#;
-
-const EULER14: &str = r#"
-fn collatz_len(n) {
-    let x = n
-    let c = 1
-    while (x > 1) {
-        if (x % 2 == 0) { x = x / 2 }
-        else { x = 3 * x + 1 }
-        c = c + 1
-    }
-    return c
-}
-fn longest_collatz(limit) {
-    let best = 0
-    let best_n = 0
-    let i = 1
-    while (i < limit) {
-        let c = collatz_len(i)
-        if (c > best) {
-            best = c
-            best_n = i
-        }
-        i = i + 1
-    }
-    return best_n
-}
-longest_collatz(100000)
-"#;
-
-fn largest_prime_factor_native(n: i64) -> i64 {
-    let mut x = n;
-    let mut f = 2i64;
-    let mut best = 1i64;
-    while f * f <= x {
-        while x % f == 0 {
-            best = f;
-            x /= f;
-        }
-        f += 1;
-    }
-    if x > 1 {
-        best = x;
-    }
-    best
-}
-
-fn reverse_num_native(n: i64) -> i64 {
-    let mut r = 0i64;
-    let mut x = n;
-    while x > 0 {
-        r = r * 10 + (x % 10);
-        x /= 10;
-    }
-    r
-}
-
-fn largest_palindrome_native() -> i64 {
-    let mut best = 0i64;
-    let mut i = 100i64;
-    while i < 1000 {
-        let mut j = i;
-        while j < 1000 {
-            let p = i * j;
-            if p > best && p == reverse_num_native(p) {
-                best = p;
-            }
-            j += 1;
-        }
-        i += 1;
-    }
-    best
-}
-
-fn largest_palindrome_str_native() -> i64 {
-    let mut best = 0i64;
-    for i in 100i64..1000 {
-        for j in i..1000 {
-            let p = i * j;
-            if p > best {
-                let s = format!("{p:x}");
-                let r: String = s.chars().rev().collect();
-                if s == r {
-                    best = p;
-                }
-            }
-        }
-    }
-    best
-}
-
-fn nth_prime_native(k: i64) -> i64 {
-    let mut count = 0i64;
-    let mut n = 1i64;
-    while count < k {
-        n += 1;
-        if is_prime_native(n) == 1 {
-            count += 1;
-        }
-    }
-    n
-}
-
-fn collatz_len_native(n: i64) -> i64 {
-    let mut x = n;
-    let mut c = 1i64;
-    while x > 1 {
-        if x % 2 == 0 {
-            x /= 2;
+const FIB_BITS: &str = r#"
+fn fib(n) {
+    let a = 0
+    let b = 1
+    let bit = 1
+    while (bit * 2 <= n) { bit = bit * 2 }
+    while (bit >= 1) {
+        let c = a * (2 * b - a)
+        let d = a * a + b * b
+        if (floor(n / bit) % 2 == 0) {
+            a = c
+            b = d
         } else {
-            x = 3 * x + 1;
+            a = d
+            b = c + d
         }
-        c += 1;
+        bit = floor(bit / 2)
     }
-    c
+    return a
 }
-
-fn longest_collatz_native(limit: i64) -> i64 {
-    let mut best = 0i64;
-    let mut best_n = 0i64;
-    let mut i = 1i64;
-    while i < limit {
-        let c = collatz_len_native(i);
-        if c > best {
-            best = c;
-            best_n = i;
-        }
-        i += 1;
-    }
-    best_n
-}
-
-fn reverse_num_f64(n: f64) -> f64 {
-    let mut r = 0.0f64;
-    let mut x = n;
-    while x > 0.0 {
-        r = r * 10.0 + (x % 10.0);
-        x = (x / 10.0).floor();
-    }
-    r
-}
-
-fn largest_palindrome_f64() -> f64 {
-    let mut best = 0.0f64;
-    let mut i = 100.0f64;
-    while i < 1000.0 {
-        let mut j = i;
-        while j < 1000.0 {
-            let p = i * j;
-            if p > best && p == reverse_num_f64(p) {
-                best = p;
-            }
-            j += 1.0;
-        }
-        i += 1.0;
-    }
-    best
-}
-
-fn collatz_len_f64(n: f64) -> f64 {
-    let mut x = n;
-    let mut c = 1.0f64;
-    while x > 1.0 {
-        if x % 2.0 == 0.0 {
-            x /= 2.0;
-        } else {
-            x = 3.0 * x + 1.0;
-        }
-        c += 1.0;
-    }
-    c
-}
-
-fn longest_collatz_f64(limit: f64) -> f64 {
-    let mut best = 0.0f64;
-    let mut best_n = 0.0f64;
-    let mut i = 1.0f64;
-    while i < limit {
-        let c = collatz_len_f64(i);
-        if c > best {
-            best = c;
-            best_n = i;
-        }
-        i += 1.0;
-    }
-    best_n
-}
-
-fn bench_native_f64(name: &str, f: impl Fn() -> f64, runs: u32) {
-    use std::hint::black_box;
-    let mut times: Vec<f64> = Vec::with_capacity(runs as usize);
-    let mut result = 0.0;
-    for _ in 0..runs {
-        let t = Instant::now();
-        result = black_box(f());
-        times.push(t.elapsed().as_secs_f64() * 1000.0);
-    }
-    let best = times.iter().cloned().fold(f64::INFINITY, f64::min);
-    row3(name, times[0], times[1], best, &format!("{result}"));
-}
+fib($N)
+"#;
 
 /// the question a JIT has to answer: run the same program over and over with everything switched
 /// on, exactly as the editor does, and see which run stops being interpreted. The compile happens
@@ -361,7 +68,7 @@ fn converge(name: &str, src: &str, runs: usize) -> f64 {
             jit = build_jit(src);
         }
         result = match r {
-            Ok(Some(v)) => v.display(),
+            Ok(Some(v)) => summary(v.display().as_bytes()),
             Ok(None) => "(void)".into(),
             Err(e) => format!("ERR: {e}"),
         };
@@ -425,7 +132,7 @@ fn bench_pow(runs: u32) {
 }
 
 fn build_jit(program: &str) -> Option<Rc<Decomposer>> {
-    Decomposer::build(parse_program(program).expect("parse")).ok().map(Rc::new)
+    Decomposer::build(parse_program(program).expect("parse"), acord_core::interp::limits::Limits::default()).ok().map(Rc::new)
 }
 
 fn section(title: &str, runs: usize) {
@@ -443,7 +150,7 @@ fn row3(name: &str, first: f64, second: f64, best: f64, tail: &str) {
 #[allow(dead_code)]
 fn bench_cold(name: &str, src: &str) {
     let t = Instant::now();
-    let d = Decomposer::build(parse_program(src).expect("parse")).ok().map(Rc::new);
+    let d = Decomposer::build(parse_program(src).expect("parse"), acord_core::interp::limits::Limits::default()).ok().map(Rc::new);
     let build_ms = t.elapsed().as_secs_f64() * 1000.0;
     let mut interp = Interpreter::new();
     if let Some(j) = &d {
@@ -456,102 +163,49 @@ fn bench_cold(name: &str, src: &str) {
 }
 
 fn bench_compile(name: &str, src: &str, runs: u32) {
-    let t = Instant::now();
-    let _ = Decomposer::build(parse_program(src).expect("parse"));
-    let first = t.elapsed().as_secs_f64() * 1000.0;
+    let _ = Decomposer::build(parse_program(src).expect("parse"), acord_core::interp::limits::Limits::default());
     let mut best = f64::INFINITY;
     for _ in 0..runs {
         let t = Instant::now();
-        let _ = Decomposer::build(parse_program(src).expect("parse"));
+        let _ = Decomposer::build(parse_program(src).expect("parse"), acord_core::interp::limits::Limits::default());
         best = best.min(t.elapsed().as_secs_f64() * 1000.0);
     }
-    row3(name, first, best, best, "(in-process, no cargo)");
+    println!("{:>57} {best:>7.2} ms", format!("{name} build time"));
 }
 
-fn fib_native(n: i64) -> i64 {
-    if n < 2 {
-        return n;
-    }
-    fib_native(n - 1) + fib_native(n - 2)
+fn build_rule() {
+    println!("\n{}", "-".repeat(68));
 }
 
-fn is_prime_native(n: i64) -> i64 {
-    if n < 2 {
-        return 0;
-    }
-    let mut d = 2i64;
-    while d * d <= n {
-        if n % d == 0 {
-            return 0;
-        }
-        d += 1;
-    }
-    1
-}
-
-fn count_primes_native() -> i64 {
-    let mut count = 0i64;
-    let mut i = 0i64;
-    while i < 50000 {
-        count += is_prime_native(i);
-        i += 1;
-    }
-    count
-}
-
-fn bench_native(name: &str, f: impl Fn() -> i64, runs: u32) {
-    use std::hint::black_box;
-    let mut times: Vec<f64> = Vec::with_capacity(runs as usize);
-    let mut result = 0;
-    for _ in 0..runs {
-        let t = Instant::now();
-        result = black_box(f());
-        times.push(t.elapsed().as_secs_f64() * 1000.0);
-    }
-    let best = times.iter().cloned().fold(f64::INFINITY, f64::min);
-    row3(name, times[0], times[1], best, &format!("{result}"));
+fn both(name: &str, cord: &str, runs: usize) {
+    let src = program(cord);
+    converge(&format!("{name}, enable i64"), &src, runs);
+    converge(&format!("{name}, enable f64"), &format!("enable f64\n{src}"), runs);
 }
 
 fn main() {
     let runs = 200;
     println!("How many runs until Cordial stops being interpreted.");
 
-    section("fib(30)", runs);   // wiki: Memoised-Pure-Functions
-    converge("cordial", FIB, runs);
-    bench_native("  i64 rust", || fib_native(std::hint::black_box(30)), 3);
+    for p in &PROGRAMS {
+        section(&p.heading(), runs);
+        both("cordial", &p.at_size(), runs);
+    }
 
-    section("count_primes(<50k)", runs);
-    converge("cordial", PRIMES, runs);
-    bench_native("  i64 rust", count_primes_native, 3);
-
-    section("euler 3: largest prime factor of 600851475143", runs);
-    converge("cordial", EULER3, runs);
-    bench_native("  i64 rust", || largest_prime_factor_native(std::hint::black_box(600851475143)), 3);
-
-    section("palindrome by digit arithmetic -- NOT euler 4's method", runs);
-    converge("cordial", PALINDROME_ARITH, runs);
-    bench_native("  i64 rust", largest_palindrome_native, 3);
-    bench_native_f64("  f64 rust", largest_palindrome_f64, 3);
-
-    section("euler 4: largest HEX palindrome of two 3-digit numbers, by text", 10);
-    converge("cordial", EULER4, 10);
-    bench_native("  i64 rust", largest_palindrome_str_native, 10);
-
-    section("euler 7: the 10001st prime", runs);
-    converge("cordial", EULER7, runs);
-    bench_native("  i64 rust", || nth_prime_native(std::hint::black_box(10001)), 3);
-
-    section("in-process compile time (no cargo)", runs);
-    bench_compile("  cordial compile, fib", FIB, 50);
-    bench_compile("  cordial compile, collatz", EULER14, 50);
+    for n in ["30", "300", "1400"] {
+        section(&format!("fib({n}): stepping n times against walking the bits of n"), runs);
+        converge("cordial, one step at a time", &FIB_WALK.replace("$N", n), runs);
+        converge("cordial, by the bits of n", &FIB_BITS.replace("$N", n), runs);
+    }
 
     section("x^n over 4 exponents, correctness against exact integer truth", runs);
     bench_pow(runs as u32);
 
-    section("euler 14: longest collatz chain under 100000", runs);
-    converge("cordial", EULER14, runs);
-    bench_native("  i64 rust", || longest_collatz_native(std::hint::black_box(100000)), 3);
-    bench_native_f64("  f64 rust", || longest_collatz_f64(std::hint::black_box(100000.0)), 3);
-    println!("\n  a row in hundredths of a ms is memoised, not computed -- wiki: Memoised-Pure-Functions");
+    build_rule();
+    for p in &PROGRAMS {
+        bench_compile(p.name, &program(&p.at_size()), 50);
+    }
+
+    println!("\n  Rust, CPython, PyPy and Node on these programs, and every way Acord runs them: the modes bench in acord-viewport");
     println!("  x^n is compensated exponentiation by squaring    -- wiki: Compensated-Powers");
 }

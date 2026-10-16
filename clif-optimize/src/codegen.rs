@@ -1,0 +1,253 @@
+use cranelift_codegen::control::ControlPlane;
+use cranelift_codegen::settings::{self, Configurable};
+use cranelift_codegen::Context;
+
+const ARM: &str = "aarch64-apple-darwin";
+const X64: &str = "x86_64-unknown-linux-gnu";
+
+const HELD_ACROSS_A_CALL: &str = "
+function u0:0(f64, i64) -> f64 apple_aarch64 {
+    sig0 = (i64) -> i64 apple_aarch64
+    fn0 = u0:1 sig0
+
+block0(v0: f64, v1: i64):
+    v2 = fadd v0, v0
+    v3 = call fn0(v1)
+    v4 = fcvt_from_sint.f64 v3
+    v5 = fadd v2, v4
+    return v5
+}
+";
+
+const BESIDE_A_WIDE_VALUE: &str = "
+function u0:0(f64, i64) -> f64 apple_aarch64 {
+    sig0 = (i64) -> i64 apple_aarch64
+    fn0 = u0:1 sig0
+
+block0(v0: f64, v1: i64):
+    v2 = fadd v0, v0
+    v6 = sextend.i128 v1
+    v7 = iadd v6, v6
+    v8 = ireduce.i64 v7
+    v3 = call fn0(v8)
+    v4 = fcvt_from_sint.f64 v3
+    v5 = fadd v2, v4
+    return v5
+}
+";
+
+const OVERFLOW_JUST_BEFORE_ITS_BRANCH: &str = "
+function u0:0(i64, i64) -> i64 {
+block0(v0: i64, v1: i64):
+    v2, v3 = sadd_overflow v0, v1
+    brif v3, block1, block2
+
+block1 cold:
+    v4 = iconst.i64 0
+    return v4
+
+block2:
+    return v2
+}
+";
+
+const SUM_USED_BEFORE_THE_BRANCH: &str = "
+function u0:0(i64, i64) -> i64 {
+block0(v0: i64, v1: i64):
+    v2, v3 = sadd_overflow v0, v1
+    v5 = imul v2, v2
+    brif v3, block1, block2
+
+block1 cold:
+    v4 = iconst.i64 0
+    return v4
+
+block2:
+    return v5
+}
+";
+
+const FLAG_USED_TWICE: &str = "
+function u0:0(i64, i64) -> i64 {
+block0(v0: i64, v1: i64):
+    v2, v3 = sadd_overflow v0, v1
+    brif v3, block1, block2
+
+block1 cold:
+    v4 = iconst.i64 0
+    return v4
+
+block2:
+    v5 = uextend.i64 v3
+    v6 = iadd v2, v5
+    return v6
+}
+";
+
+const SUM_TESTED_BY_THE_BRANCH: &str = "
+function u0:0(i64, i64) -> i64 {
+block0(v0: i64, v1: i64):
+    v2, v3 = sadd_overflow v0, v1
+    brif v2, block1, block2
+
+block1 cold:
+    v4 = iconst.i64 0
+    return v4
+
+block2:
+    v5 = uextend.i64 v3
+    return v5
+}
+";
+
+const DIFFERENCE_JUST_BEFORE_ITS_BRANCH: &str = "
+function u0:0(i64, i64) -> i64 {
+block0(v0: i64, v1: i64):
+    v2, v3 = ssub_overflow v0, v1
+    brif v3, block1, block2
+
+block1 cold:
+    v4 = iconst.i64 0
+    return v4
+
+block2:
+    return v2
+}
+";
+
+fn machine_code(target: &str, text: &str) -> String {
+    let func = cranelift_reader::parse_functions(text).expect("the test's CLIF parses").remove(0);
+    let mut flags = settings::builder();
+    flags.set("opt_level", "none").expect("opt_level is a Cranelift setting");
+    let isa = cranelift_codegen::isa::lookup_by_name(target)
+        .expect("the target's backend is built")
+        .finish(settings::Flags::new(flags))
+        .expect("the target's ISA builds");
+    let mut ctx = Context::for_function(func);
+    ctx.set_disasm(true);
+    ctx.compile(&*isa, &mut ControlPlane::default()).expect("the function compiles");
+    ctx.compiled_code().and_then(|code| code.vcode.clone()).expect("the compile kept its disassembly")
+}
+
+fn callee_saved_floats(code: &str) -> Vec<String> {
+    let mut found: Vec<String> = (8..16)
+        .flat_map(|n| ["d", "q", "v"].map(|width| format!("{width}{n}")))
+        .filter(|reg| code.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| word == reg))
+        .collect();
+    found.sort();
+    found
+}
+
+fn chosen_against(added: i64, arm: &str) -> String {
+    format!(
+        "
+function u0:0(i64, i64) -> i64 {{
+block0(v0: i64, v1: i64):
+    v2 = iconst.i64 {added}
+    v3, v4 = sadd_overflow v1, v2
+    brif v4, block1, block2
+
+block1 cold:
+    v5 = iconst.i64 0
+    return v5
+
+block2:
+    v10 = iconst.i64 1
+    v6 = band v0, v10
+{arm}
+}}
+"
+    )
+}
+
+const SUM_ARM: &str = "    v7 = select v6, v0, v3
+    return v7";
+const FLAG_ARM: &str = "    v8 = iconst.i8 3
+    v7 = select v6, v8, v4
+    v9 = uextend.i64 v7
+    return v9";
+
+fn selects(code: &str) -> Vec<String> {
+    code.lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .filter(|mnemonic| ["csel", "csinc"].contains(mnemonic))
+        .map(str::to_string)
+        .collect()
+}
+
+fn checked_against(op: &str, constant: i64) -> String {
+    format!(
+        "
+function u0:0(i64) -> i64 {{
+block0(v0: i64):
+    v1 = iconst.i64 {constant}
+    v2, v3 = {op} v0, v1
+    brif v3, block1, block2
+
+block1 cold:
+    v4 = iconst.i64 0
+    return v4
+
+block2:
+    return v2
+}}
+"
+    )
+}
+
+const FLAG_WORDS: [&str; 8] = ["adds", "subs", "cset", "b.vs", "addq", "subq", "seto", "jo"];
+
+fn overflow_path(code: &str) -> Vec<String> {
+    code.lines()
+        .skip_while(|line| line.trim() != "block0:")
+        .skip(1)
+        .take_while(|line| !line.starts_with("block"))
+        .filter_map(|line| {
+            let mut words = line.split(|c: char| c.is_whitespace() || c == ',').filter(|word| !word.is_empty());
+            let mnemonic = words.next()?;
+            FLAG_WORDS.contains(&mnemonic).then(|| match words.find(|word| word.starts_with(['#', '$'])) {
+                Some(immediate) => format!("{mnemonic} {immediate}"),
+                None => mnemonic.to_string(),
+            })
+        })
+        .collect()
+}
+
+#[test]
+fn a_float_held_across_a_call_keeps_a_callee_saved_register_unless_a_wider_value_is_beside_it() {
+    assert_eq!(callee_saved_floats(&machine_code(ARM, HELD_ACROSS_A_CALL)), vec!["d8".to_string()]);
+    assert_eq!(callee_saved_floats(&machine_code(ARM, BESIDE_A_WIDE_VALUE)), Vec::<String>::new());
+}
+
+#[test]
+fn an_overflow_check_branches_on_the_flag_when_its_operation_sits_just_before_the_branch_and_nothing_else_reads_the_flag() {
+    assert_eq!(overflow_path(&machine_code(ARM, OVERFLOW_JUST_BEFORE_ITS_BRANCH)), ["adds", "b.vs"]);
+    assert_eq!(overflow_path(&machine_code(ARM, DIFFERENCE_JUST_BEFORE_ITS_BRANCH)), ["subs", "b.vs"]);
+    assert_eq!(overflow_path(&machine_code(ARM, SUM_USED_BEFORE_THE_BRANCH)), ["adds", "cset"]);
+    assert_eq!(overflow_path(&machine_code(ARM, FLAG_USED_TWICE)), ["adds", "cset"]);
+    assert_eq!(overflow_path(&machine_code(ARM, SUM_TESTED_BY_THE_BRANCH)), ["adds", "cset"]);
+    assert_eq!(overflow_path(&machine_code(X64, OVERFLOW_JUST_BEFORE_ITS_BRANCH)), ["addq", "jo"]);
+    assert_eq!(overflow_path(&machine_code(X64, DIFFERENCE_JUST_BEFORE_ITS_BRANCH)), ["subq", "jo"]);
+    assert_eq!(overflow_path(&machine_code(X64, SUM_USED_BEFORE_THE_BRANCH)), ["addq", "seto"]);
+    assert_eq!(overflow_path(&machine_code(X64, FLAG_USED_TWICE)), ["addq", "seto"]);
+    assert_eq!(overflow_path(&machine_code(X64, SUM_TESTED_BY_THE_BRANCH)), ["addq", "seto"]);
+}
+
+#[test]
+fn a_checked_add_or_subtract_of_a_constant_that_fits_the_instruction_takes_it_as_an_immediate() {
+    let path = |target, op, constant| overflow_path(&machine_code(target, &checked_against(op, constant)));
+    assert_eq!(path(ARM, "sadd_overflow", 5), ["adds #5", "b.vs"]);
+    assert_eq!(path(ARM, "sadd_overflow", -5), ["subs #5", "b.vs"]);
+    assert_eq!(path(ARM, "ssub_overflow", 5), ["subs #5", "b.vs"]);
+    assert_eq!(path(ARM, "ssub_overflow", -5), ["adds #5", "b.vs"]);
+    assert_eq!(path(ARM, "sadd_overflow", 1 << 40), ["adds", "b.vs"]);
+    assert_eq!(path(X64, "sadd_overflow", 5), ["addq $0x5", "jo"]);
+    assert_eq!(path(X64, "sadd_overflow", 1 << 40), ["addq", "jo"]);
+}
+
+#[test]
+fn a_choice_whose_arm_is_a_checked_add_of_one_is_a_conditional_increment() {
+    assert_eq!(selects(&machine_code(ARM, &chosen_against(1, SUM_ARM))), ["csinc"]);
+    assert_eq!(selects(&machine_code(ARM, &chosen_against(2, SUM_ARM))), ["csel"]);
+    assert_eq!(selects(&machine_code(ARM, &chosen_against(1, FLAG_ARM))), ["csel"]);
+}

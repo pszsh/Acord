@@ -2,26 +2,37 @@ use std::collections::HashSet;
 
 pub mod auto_pair;
 mod blocks_ops;
+mod conflict;
 mod content;
 mod eval;
 mod find;
 mod free_layer;
 mod mode;
+mod review;
 mod sidecar_io;
 mod state;
 mod text_ops;
 mod types;
 mod undo;
 mod update;
+pub use eval::Spore;
 pub use state::EditorState;
 #[cfg(all(not(target_os = "ios"), feature = "native-shell"))]
 pub use sidecar_io::write_clipboard_image_to_cache;
+pub use conflict::Choice;
+pub use review::{Review, ReviewStep};
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub(super) const TITLE_BAR_H: f32 = 0.0;
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+pub(super) const TITLE_BAR_H: f32 = 38.0;
+pub(super) const TEXT_BOTTOM_PAD: f32 = 8.0;
 pub use types::{
     Anchor, ColorPickerState, ComputedImage, ComputedTable, ComputedTree, ContextMenuState, CtxTarget, FindState,
-    FreeNodeId, FreePlacement, ImageCacheEntry, InlinePressState, InlineResult,
+    FreeNodeId, FreePlacement, ImageCacheEntry, InlinePressState, InlineResult, Notice, ResultKind,
     LayoutMode, LineIndicator, MenuCategory, Message, PromoteDragState, RenderMode,
     ResizeDragState, SettingsView, ShellAction, Slice, SliceLayout, TableIndex,
-    DOC_SCROLLABLE_ID, ERROR_PREFIX, FIND_INPUT_ID, REPLACE_INPUT_ID, RESULT_PREFIX,
+    ERROR_PREFIX, RESULT_PREFIX,
 };
 use types::{
     LayerItem,
@@ -54,7 +65,7 @@ use crate::palette;
 use crate::syntax::{self, SyntaxHighlighter, SyntaxSettings, compute_line_decors};
 use crate::table_block::{self, TableBlock, TableMessage};
 use crate::text_block::TextBlock;
-use crate::tree_block::TreeBlock;
+use crate::tree_block::TreeMessage;
 
 fn clamp_overlay(pos: f32, size: f32, viewport: f32) -> f32 {
     if viewport <= size {
@@ -102,7 +113,9 @@ impl EditorState {
             let color_picker = self.color_picker.as_ref()
                 .map(|cp| self.color_picker_overlay(cp))
                 .unwrap_or_else(empty_layer);
-            iced_widget::stack![editor, free_overlay, context_menu, color_picker]
+            let review = self.review_layer().unwrap_or_else(empty_layer);
+            let conflict = self.conflict_layer().unwrap_or_else(empty_layer);
+            iced_widget::stack![editor, free_overlay, review, context_menu, color_picker, conflict]
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .into()
@@ -118,10 +131,17 @@ impl EditorState {
         let col = cursor.position.column + 1;
 
         let render_mode = self.render_mode;
+        let status_text = match (&self.refused_act, self.eval_results.iter().any(|r| r.is_error())) {
+            (Some(refused), _) => format!("{mode_label}  Ln {line}, Col {col}   {refused}"),
+            (None, true) => format!(
+                "{mode_label}  Ln {line}, Col {col}   Hint: double click on an error to see full explanation"
+            ),
+            (None, false) => format!("{mode_label}  Ln {line}, Col {col}"),
+        };
         let status_bar = iced_widget::container(
             iced_widget::row([
-                iced_widget::text(format!("{mode_label}  Ln {line}, Col {col}"))
-                    .font(Font::MONOSPACE)
+                iced_widget::text(status_text)
+                    .font(crate::fonts::TEXT_FONT)
                     .size(11.0)
                     .color(oklab::lighten_for_size(Color::WHITE, 11.0))
                     .into(),
@@ -185,10 +205,7 @@ impl EditorState {
         let single_text_block = self.block_count() == 1
             && self.block_at(0).map(|b| b.as_any().is::<TextBlock>()).unwrap_or(false);
 
-        #[cfg(any(target_os = "linux", target_os = "windows"))]
-        let title_bar_h = 0.0_f32;
-        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-        let title_bar_h = 38.0_f32;
+        let title_bar_h = TITLE_BAR_H;
 
         let mut block_elements: Vec<Element<'_, Message, Theme, iced_wgpu::Renderer>> = Vec::new();
 
@@ -237,20 +254,22 @@ impl EditorState {
                     let editor = text_widget::TextEditor::new(&tb.content)
                         .id(block_editor_id(tb.id))
                         .on_action(move |action| Message::BlockAction(block_idx, action))
-                        .font(syntax::EDITOR_FONT)
+                        .font(self.text_font())
                         .size(self.font_size)
                         .height(Length::Fill)
-                        .padding(Padding { top: title_bar_h, right: 8.0, bottom: 8.0, left: 8.0 })
-                        .wrapping(Wrapping::Word)
+                        .padding(Padding { top: title_bar_h, right: 8.0, bottom: TEXT_BOTTOM_PAD, left: 8.0 })
+                        .wrapping(Wrapping::WordOrGlyph)
                         .key_binding(macos_key_binding)
                         .anchored(anchored_items)
                         .inline_math(self.build_inline_math(tb.id))
                         .tasks(self.build_tasks(&tb.content.text()))
                         .wrap_cutouts(self.anchored_walls())
+                        .conceal(self.render_mode.conceals_source())
                         .show_gutter(true)
                         .gutter_offset(0)
                         .focused(is_focused)
                         .cursor_line(if is_focused { Some(cursor_line) } else { None })
+                        .link_line(self.link_line)
                         .line_indicator(self.line_indicator)
                         .gutter_rainbow(self.gutter_rainbow)
                         .line_decors(decors)
@@ -325,6 +344,7 @@ impl EditorState {
                 editing: self.editing.as_ref(),
                 font_size: self.font_size,
                 is_dark: true,
+                font: self.text_font(),
                 on_text_action: |idx, action| Message::BlockAction(idx, action),
                 on_table_msg: |idx, tmsg| Message::TableMsg(idx, tmsg),
                 computed_cells: &self.computed_cells,
@@ -344,12 +364,6 @@ impl EditorState {
                 continue;
             }
 
-            if let Some(tree) = any.downcast_ref::<TreeBlock>() {
-                let layered = <TreeBlock as BlockTrait<Message>>::view(tree, &ctx);
-                block_elements.push(layered.base);
-                global_line += 1;
-                continue;
-            }
         }
 
         let inner: Element<'_, Message, Theme, iced_wgpu::Renderer> = if block_elements.is_empty() {
@@ -364,7 +378,7 @@ impl EditorState {
                 iced_widget::column(block_elements)
                     .width(Length::Fill)
             )
-            .id(WidgetId::new(DOC_SCROLLABLE_ID))
+            .id(WidgetId::from(self.ids.scroll.clone()))
             .height(Length::Fill)
             .style(|theme, status| {
                 let mut s = iced_widget::scrollable::default(theme, status);
@@ -424,7 +438,7 @@ impl EditorState {
         let copy_btn = iced_widget::button(
             iced_widget::text("Copy")
                 .size(11.0)
-                .font(syntax::EDITOR_FONT)
+                .font(crate::fonts::TEXT_FONT)
         )
         .padding(Padding { top: 2.0, right: 8.0, bottom: 2.0, left: 8.0 })
         .style(context_menu_item_style)
@@ -433,7 +447,7 @@ impl EditorState {
         let close_btn = iced_widget::button(
             iced_widget::text("\u{2715}")
                 .size(11.0)
-                .font(syntax::EDITOR_FONT)
+                .font(crate::fonts::TEXT_FONT)
         )
         .padding(Padding { top: 2.0, right: 8.0, bottom: 2.0, left: 8.0 })
         .style(context_menu_item_style)
@@ -451,7 +465,7 @@ impl EditorState {
             iced_widget::container(
                 iced_widget::text(cell_text)
                     .size(self.font_size)
-                    .font(syntax::EDITOR_FONT)
+                    .font(crate::fonts::TEXT_FONT)
                     .color(p.text)
             )
             .padding(Padding { top: 6.0, right: 12.0, bottom: 6.0, left: 12.0 })
@@ -497,7 +511,7 @@ impl EditorState {
         let lh = self.line_height();
         self.collect_layer_items(block_id)
             .iter()
-            .map(|(line, item)| (*line, item.element_height(lh, self.font_size)))
+            .map(|(line, item)| (*line, item.element_height(lh, self.font_size, self.graph_room())))
             .collect()
     }
 
@@ -576,6 +590,53 @@ impl EditorState {
             .collect()
     }
 
+    fn highlighted_result<'a>(&self, value: String, value_color: Color) -> Element<'a, Message, Theme, iced_wgpu::Renderer> {
+        let Some(rules) = &self.eval_highlight else {
+            let bold = Font { weight: iced_wgpu::core::font::Weight::Bold, ..crate::fonts::TEXT_FONT };
+            return iced_widget::text(value).font(bold).size(self.font_size).color(value_color).into();
+        };
+        let spans = syntax::highlight_eval_spans(&value, rules);
+        let mut rich: Vec<iced_wgpu::core::text::Span<'a, ()>> = Vec::new();
+        let mut cursor = 0usize;
+        for (range, kind) in &spans {
+            if range.start > cursor {
+                rich.push(iced_widget::span(value[cursor..range.start].to_string()).color(value_color));
+            }
+            let mut s = iced_widget::span(value[range.start..range.end].to_string()).color(syntax::highlight_color(*kind));
+            if let Some(f) = syntax::highlight_font(*kind) {
+                s = s.font(f);
+            }
+            rich.push(s);
+            cursor = range.end;
+        }
+        if cursor < value.len() {
+            rich.push(iced_widget::span(value[cursor..].to_string()).color(value_color));
+        }
+        iced_widget::text::Rich::with_spans(rich).size(self.font_size).into()
+    }
+
+    fn highlighted_code<'a>(&self, line: &str) -> Element<'a, Message, Theme, iced_wgpu::Renderer> {
+        let plain = palette::current().text;
+        let spans = syntax::highlight_code_spans(line, &self.cached_user_idents, &self.syntax_rules);
+        let mut rich: Vec<iced_wgpu::core::text::Span<'a, ()>> = Vec::new();
+        let mut cursor = 0usize;
+        for (range, kind) in &spans {
+            if range.start > cursor {
+                rich.push(iced_widget::span(line[cursor..range.start].to_string()).color(plain));
+            }
+            let mut s = iced_widget::span(line[range.start..range.end].to_string()).color(syntax::highlight_color(*kind));
+            if let Some(f) = syntax::highlight_font(*kind) {
+                s = s.font(f);
+            }
+            rich.push(s);
+            cursor = range.end;
+        }
+        if cursor < line.len() {
+            rich.push(iced_widget::span(line[cursor..].to_string()).color(plain));
+        }
+        iced_widget::text::Rich::with_spans(rich).font(crate::fonts::CODE_FONT).size(self.font_size).into()
+    }
+
     fn build_anchored_items<'a>(
         &'a self,
         block_id: crate::selection::BlockId,
@@ -588,24 +649,38 @@ impl EditorState {
         for (after_line, item) in &items {
             match item {
                 LayerItem::Inline(r) => {
-                    let inner = if r.is_warning {
+                    let inner = if r.kind == ResultKind::Warning {
                         iced_widget::container(
                             iced_widget::text(&r.text)
-                                .font(syntax::EDITOR_FONT)
+                                .font(crate::fonts::TEXT_FONT)
                                 .size(self.font_size)
                                 .color(oklab::lighten_for_size(p.yellow, self.font_size))
                         )
                         .padding(Padding { top: 0.0, right: 8.0, bottom: 0.0, left: 40.0 })
                         .width(Length::Fill)
-                    } else if r.is_error {
+                    } else if r.is_error() {
                         iced_widget::container(
                             iced_widget::text(&r.text)
-                                .font(syntax::EDITOR_FONT)
+                                .font(crate::fonts::TEXT_FONT)
                                 .size(self.font_size)
                                 .color(oklab::lighten_for_size(p.red, self.font_size))
                         )
                         .padding(Padding { top: 0.0, right: 8.0, bottom: 0.0, left: 40.0 })
                         .width(Length::Fill)
+                    } else if r.kind == ResultKind::Doc {
+                        let page = r.text.strip_prefix(RESULT_PREFIX).unwrap_or(&r.text);
+                        let (code, body) = page.split_once("\n\n").unwrap_or((page, ""));
+                        let body_color = oklab::lighten_for_size(p.subtext1, self.font_size);
+                        let column = iced_widget::column(code.lines().map(|line| self.highlighted_code(line)))
+                            .push(
+                                iced_widget::text(format!("\n{body}"))
+                                    .font(crate::fonts::TEXT_FONT)
+                                    .size(self.font_size)
+                                    .color(body_color),
+                            );
+                        iced_widget::container(column)
+                            .padding(Padding { top: 0.0, right: 8.0, bottom: 0.0, left: 40.0 })
+                            .width(Length::Fill)
                     } else {
                         let value = r.text
                             .strip_prefix(RESULT_PREFIX)
@@ -613,44 +688,15 @@ impl EditorState {
                             .to_string();
                         let arrow_color = oklab::lighten_for_size(palette::eval_arrow_color(), self.font_size);
                         let value_color = oklab::lighten_for_size(palette::eval_value_color(), self.font_size);
-                        let bold = Font {
-                            weight: iced_wgpu::core::font::Weight::Bold,
-                            ..syntax::EDITOR_FONT
-                        };
-                        let value_mid: Element<'a, Message, Theme, iced_wgpu::Renderer> = match &self.eval_highlight {
-                            Some(rules) => {
-                                let spans = syntax::highlight_eval_spans(&value, rules);
-                                let mut rich: Vec<iced_wgpu::core::text::Span<'a, ()>> = Vec::new();
-                                let mut cursor = 0usize;
-                                for (range, kind) in &spans {
-                                    if range.start > cursor {
-                                        rich.push(iced_widget::span(value[cursor..range.start].to_string()).color(value_color));
-                                    }
-                                    let mut s = iced_widget::span(value[range.start..range.end].to_string())
-                                        .color(syntax::highlight_color(*kind));
-                                    if let Some(f) = syntax::highlight_font(*kind) { s = s.font(f); }
-                                    rich.push(s);
-                                    cursor = range.end;
-                                }
-                                if cursor < value.len() {
-                                    rich.push(iced_widget::span(value[cursor..].to_string()).color(value_color));
-                                }
-                                iced_widget::text::Rich::with_spans(rich).size(self.font_size).into()
-                            }
-                            None => iced_widget::text(value)
-                                .font(bold)
-                                .size(self.font_size)
-                                .color(value_color)
-                                .into(),
-                        };
+                        let value_mid = self.highlighted_result(value, value_color);
                         let row = iced_widget::row![
                             iced_widget::text("→ ")
-                                .font(syntax::EDITOR_FONT)
+                                .font(crate::fonts::TEXT_FONT)
                                 .size(self.font_size)
                                 .color(arrow_color),
                             value_mid,
                             iced_widget::text(" ←")
-                                .font(syntax::EDITOR_FONT)
+                                .font(crate::fonts::TEXT_FONT)
                                 .size(self.font_size)
                                 .color(arrow_color),
                         ]
@@ -659,7 +705,7 @@ impl EditorState {
                             .padding(Padding { top: 0.0, right: 8.0, bottom: 0.0, left: 40.0 })
                             .width(Length::Fill)
                     };
-                    let el: Element<'a, Message, Theme, iced_wgpu::Renderer> = if r.is_error || r.is_warning {
+                    let el: Element<'a, Message, Theme, iced_wgpu::Renderer> = if r.kind == ResultKind::Warning {
                         inner.into()
                     } else {
                         let bid = r.anchor.block_id;
@@ -672,7 +718,7 @@ impl EditorState {
                     };
                     anchored.push(AnchoredItem {
                         after_line: *after_line,
-                        height: item.element_height(lh, self.font_size),
+                        height: item.element_height(lh, self.font_size, self.graph_room()),
                         element: el,
                     });
                 }
@@ -685,15 +731,25 @@ impl EditorState {
                             .into();
                     anchored.push(AnchoredItem {
                         after_line: *after_line,
-                        height: item.element_height(lh, self.font_size),
+                        height: item.element_height(lh, self.font_size, self.graph_room()),
                         element: el,
                     });
                 }
                 LayerItem::Tree(ct) => {
-                    let el = crate::tree_block::build(&ct.data, self.font_size);
+                    let Anchor { block_id, after_line: tree_line } = ct.anchor.clone();
+                    let el = crate::tree_block::build(&ct.tree, self.font_size, self.graph_room(), &self.ids.graph_for(&ct.anchor)).map(
+                        move |message| match message {
+                            TreeMessage::Toggle(path) => Message::TreeToggle {
+                                block_id,
+                                after_line: tree_line,
+                                path,
+                            },
+                            TreeMessage::Act(act) => Message::TreeAct(act),
+                        },
+                    );
                     anchored.push(AnchoredItem {
                         after_line: *after_line,
-                        height: item.element_height(lh, self.font_size),
+                        height: item.element_height(lh, self.font_size, self.graph_room()),
                         element: el,
                     });
                 }
@@ -716,7 +772,7 @@ impl EditorState {
                         } else {
                             iced_widget::container(
                                 iced_widget::text(format!("[image: {}]", img.alt))
-                                    .font(syntax::EDITOR_FONT)
+                                    .font(crate::fonts::TEXT_FONT)
                                     .size(self.font_size)
                                     .color(p.overlay0)
                             )
@@ -732,7 +788,7 @@ impl EditorState {
                     );
                     anchored.push(AnchoredItem {
                         after_line: *after_line,
-                        height: item.element_height(lh, self.font_size),
+                        height: item.element_height(lh, self.font_size, self.graph_room()),
                         element: wrapped,
                     });
                 }
@@ -751,7 +807,7 @@ impl EditorState {
                         } else {
                             iced_widget::container(
                                 iced_widget::text(format!("$$ {} $$", m.latex))
-                                    .font(syntax::EDITOR_FONT)
+                                    .font(crate::fonts::TEXT_FONT)
                                     .size(self.font_size)
                                     .color(p.overlay0)
                             )
@@ -761,7 +817,7 @@ impl EditorState {
                         };
                     anchored.push(AnchoredItem {
                         after_line: *after_line,
-                        height: item.element_height(lh, self.font_size),
+                        height: item.element_height(lh, self.font_size, self.graph_room()),
                         element: el,
                     });
                 }
@@ -789,16 +845,17 @@ impl EditorState {
         let editor = text_widget::TextEditor::new(&tb.content)
             .id(block_editor_id(tb.id))
             .on_action(move |action| Message::BlockAction(block_idx, action))
-            .font(syntax::EDITOR_FONT)
+            .font(self.text_font())
             .size(self.font_size)
             .height(Length::Shrink)
             .padding(Padding { top: top_pad, right: 8.0, bottom: 4.0, left: 8.0 })
-            .wrapping(Wrapping::Word)
+            .wrapping(Wrapping::WordOrGlyph)
             .key_binding(macos_key_binding)
             .anchored(anchored_items)
             .inline_math(self.build_inline_math(tb.id))
             .tasks(self.build_tasks(&tb.content.text()))
             .wrap_cutouts(self.anchored_walls())
+            .conceal(self.render_mode.conceals_source())
             .show_gutter(true)
             .gutter_offset(this_global_line)
             .focused(is_focused)
@@ -852,7 +909,7 @@ impl EditorState {
             match slice {
                 SliceLayout::Prose { text, .. } => stack.push(
                     iced_widget::text(text.clone())
-                        .font(syntax::EDITOR_FONT)
+                        .font(crate::fonts::TEXT_FONT)
                         .size(self.font_size)
                         .line_height(iced_wgpu::core::text::LineHeight::Absolute(
                             self.line_height().into(),
@@ -887,11 +944,11 @@ impl EditorState {
                 .map(|(ci, cell)| {
                     let cw = ct.col_widths.get(ci).copied().unwrap_or(80.0);
                     let mut txt = iced_widget::text(cell)
-                        .font(syntax::EDITOR_FONT)
+                        .font(crate::fonts::TEXT_FONT)
                         .size(self.font_size)
                         .color(oklab::lighten_for_size(p.text, self.font_size));
                     if is_header {
-                        txt = txt.font(Font { weight: iced_wgpu::core::font::Weight::Bold, ..syntax::EDITOR_FONT });
+                        txt = txt.font(Font { weight: iced_wgpu::core::font::Weight::Bold, ..crate::fonts::TEXT_FONT });
                     }
                     iced_widget::container(txt)
                         .width(Length::Fixed(cw))
@@ -960,7 +1017,7 @@ impl EditorState {
             iced_widget::button(
                 iced_widget::text(label.to_string())
                     .size(12.0)
-                    .font(syntax::EDITOR_FONT)
+                    .font(crate::fonts::TEXT_FONT)
             )
             .width(Length::Fill)
             .padding(Padding { top: 4.0, right: 12.0, bottom: 4.0, left: 12.0 })
@@ -988,6 +1045,10 @@ impl EditorState {
             CtxTarget::TableCell { block_idx } => {
                 let block_idx = *block_idx;
                 vec![
+                    item("Cut", Message::CutFocusedTableSelection),
+                    item("Copy", Message::CopyFocusedTableSelection),
+                    item("Paste", Message::PasteIntoFocusedTable),
+                    sep(),
                     item("Insert row above", Message::FocusedTableOp(TableMessage::InsertRowAbove)),
                     item("Insert row below", Message::FocusedTableOp(TableMessage::InsertRowBelow)),
                     item("Delete row", Message::FocusedTableOp(TableMessage::DeleteRow)),
@@ -1084,7 +1145,7 @@ impl EditorState {
                 iced_widget::button(
                     iced_widget::text(label.to_string())
                         .size(strip_label_size)
-                        .font(syntax::EDITOR_FONT)
+                        .font(crate::fonts::TEXT_FONT)
                 )
                 .width(Length::Fixed(cat_btn_width(label, char_w, cat_pad_x)))
                 .padding(Padding { top: strip_pad_y, right: cat_pad_x, bottom: strip_pad_y, left: cat_pad_x })
@@ -1133,11 +1194,11 @@ impl EditorState {
         let item = |label: &str, shortcut: &str, msg: Message| -> Element<'_, Message, Theme, iced_wgpu::Renderer> {
             let label_w = iced_widget::text(label.to_string())
                 .size(label_size)
-                .font(syntax::EDITOR_FONT)
+                .font(crate::fonts::TEXT_FONT)
                 .width(Length::Fill);
             let hint_w = iced_widget::text(shortcut.to_string())
                 .size(hint_size)
-                .font(syntax::EDITOR_FONT)
+                .font(crate::fonts::TEXT_FONT)
                 .color(p.overlay0);
             iced_widget::button(
                 iced_widget::row![label_w, hint_w].spacing(f)
@@ -1172,7 +1233,6 @@ impl EditorState {
                 item("Save",                    "Ctrl+S",       Message::Shell(ShellAction::Save)),
                 item("Save As...",              "Ctrl+Shift+S", Message::Shell(ShellAction::SaveAs)),
                 sep(),
-                item("Export as Rust Library", "Ctrl+Shift+E", Message::Shell(ShellAction::ExportCrate)),
                 item("Print...",                "Ctrl+P",       Message::Shell(ShellAction::Print)),
                 sep(),
                 item("Settings...",             "Ctrl+,",       Message::Shell(ShellAction::Settings)),
@@ -1217,7 +1277,7 @@ impl EditorState {
 
         let dropdown_width = {
             let max_label_chars = match cat {
-                MenuCategory::File => "Export as Rust Library".len(),
+                MenuCategory::File => "Documents...".len(),
                 MenuCategory::Edit => "Insert Table".len(),
                 MenuCategory::Render => "Evaluate".len(),
                 MenuCategory::Mode => "Anchored".len(),
@@ -1266,7 +1326,7 @@ impl EditorState {
 
         let title = iced_widget::text("Settings")
             .size(title_size)
-            .font(syntax::EDITOR_FONT)
+            .font(crate::fonts::TEXT_FONT)
             .color(p.text);
 
         let theme_row = self.settings_segment_row(
@@ -1304,20 +1364,34 @@ impl EditorState {
             |v| Message::Shell(ShellAction::SetGutterRainbow(v == "true")),
         );
 
+        let quit_row = self.settings_view.unsaved_on_quit.as_deref().map(|current| {
+            self.settings_segment_row(
+                "Unsaved files on quit",
+                label_size,
+                &[
+                    ("Ask", "ask"),
+                    ("Save", "save"),
+                    ("Don't save", "discard"),
+                ],
+                current,
+                |v| Message::Shell(ShellAction::SetUnsavedOnQuit(v.to_string())),
+            )
+        });
+
         let dir_label = iced_widget::text("Auto-save folder")
             .size(label_size)
-            .font(syntax::EDITOR_FONT)
+            .font(crate::fonts::TEXT_FONT)
             .color(p.text)
             .width(Length::Fill);
         let dir_value = iced_widget::text(self.settings_view.auto_save_dir.clone())
             .size(label_size)
-            .font(syntax::EDITOR_FONT)
+            .font(crate::fonts::TEXT_FONT)
             .color(p.subtext0)
             .width(Length::Fill);
         let dir_btn = iced_widget::button(
             iced_widget::text("Choose…")
                 .size(label_size)
-                .font(syntax::EDITOR_FONT)
+                .font(crate::fonts::TEXT_FONT)
         )
         .padding(Padding { top: item_pad_y * 0.6, right: item_pad_x * 0.7, bottom: item_pad_y * 0.6, left: item_pad_x * 0.7 })
         .on_press(Message::Shell(ShellAction::PickAutoSaveDir))
@@ -1332,24 +1406,25 @@ impl EditorState {
         let close_btn = iced_widget::button(
             iced_widget::text("Close")
                 .size(label_size)
-                .font(syntax::EDITOR_FONT)
+                .font(crate::fonts::TEXT_FONT)
         )
         .padding(Padding { top: item_pad_y * 0.6, right: item_pad_x, bottom: item_pad_y * 0.6, left: item_pad_x })
         .on_press(Message::Shell(ShellAction::Settings))
         .style(context_menu_item_style);
 
-        let panel = iced_widget::container(
-            iced_widget::column![
-                title,
-                theme_row,
-                line_row,
-                rainbow_row,
-                dir_row,
-                iced_widget::row![
-                    iced_widget::Space::new().width(Length::Fill).height(Length::Shrink),
-                    close_btn,
-                ],
+        let mut rows: Vec<Element<'_, Message, Theme, iced_wgpu::Renderer>> =
+            vec![title.into(), theme_row, line_row, rainbow_row];
+        rows.extend(quit_row);
+        rows.push(dir_row);
+        rows.push(
+            iced_widget::row![
+                iced_widget::Space::new().width(Length::Fill).height(Length::Shrink),
+                close_btn,
             ]
+            .into(),
+        );
+        let panel = iced_widget::container(
+            iced_widget::column(rows)
             .spacing(row_gap)
             .width(Length::Fixed(panel_width))
         )
@@ -1400,7 +1475,7 @@ impl EditorState {
                 iced_widget::button(
                     iced_widget::text(display)
                         .size(label_size)
-                        .font(syntax::EDITOR_FONT)
+                        .font(crate::fonts::TEXT_FONT)
                 )
                 .padding(Padding { top: f * 0.18, right: f * 0.55, bottom: f * 0.18, left: f * 0.55 })
                 .style(move |_t: &Theme, _s| iced_widget::button::Style {
@@ -1416,7 +1491,7 @@ impl EditorState {
         }
         let label_w = iced_widget::text(label.to_string())
             .size(label_size)
-            .font(syntax::EDITOR_FONT)
+            .font(crate::fonts::TEXT_FONT)
             .color(p.text)
             .width(Length::Fill);
         iced_widget::row![
@@ -1433,8 +1508,8 @@ impl EditorState {
         let search_input = text_input::TextInput::new("Find...", &self.find.query)
             .on_input(Message::FindQueryChanged)
             .on_submit(Message::FindNext)
-            .id(WidgetId::new(FIND_INPUT_ID))
-            .font(Font::MONOSPACE)
+            .id(WidgetId::from(self.ids.find.clone()))
+            .font(crate::fonts::TEXT_FONT)
             .size(13.0)
             .padding(Padding { top: 3.0, right: 6.0, bottom: 3.0, left: 6.0 })
             .width(Length::FillPortion(3))
@@ -1443,8 +1518,8 @@ impl EditorState {
         let replace_input = text_input::TextInput::new("Replace...", &self.find.replacement)
             .on_input(Message::ReplaceQueryChanged)
             .on_submit(Message::ReplaceOne)
-            .id(WidgetId::new(REPLACE_INPUT_ID))
-            .font(Font::MONOSPACE)
+            .id(WidgetId::from(self.ids.replace.clone()))
+            .font(crate::fonts::TEXT_FONT)
             .size(13.0)
             .padding(Padding { top: 3.0, right: 6.0, bottom: 3.0, left: 6.0 })
             .width(Length::FillPortion(3))
@@ -1464,14 +1539,14 @@ impl EditorState {
 
         let label: Element<'_, Message, Theme, iced_wgpu::Renderer> =
             iced_widget::text(match_label)
-                .font(Font::MONOSPACE)
+                .font(crate::fonts::TEXT_FONT)
                 .size(11.0)
                 .color(oklab::lighten_for_size(p.overlay1, 11.0))
                 .into();
 
         let btn = |txt: String, msg: Message| -> Element<'_, Message, Theme, iced_wgpu::Renderer> {
             iced_widget::button(
-                iced_widget::text(txt).font(Font::MONOSPACE).size(11.0)
+                iced_widget::text(txt).font(crate::fonts::TEXT_FONT).size(11.0)
             )
             .on_press(msg)
             .padding(Padding { top: 2.0, right: 6.0, bottom: 2.0, left: 6.0 })
@@ -1709,6 +1784,8 @@ fn lang_from_extension(ext: &str) -> Option<String> {
         "zig" => "zig",
         "sql" => "sql",
         "mk" => "make",
+        "kicad_mod" | "kicad_pcb" | "kicad_sch" | "kicad_sym" | "kicad_wks" | "kicad_dru" => "kicad",
+        "sexp" | "scm" | "ss" | "sls" => "sexp",
         // cordial uses a dedicated line-classifier, no tree-sitter binding.
         "cord" | "cordial" => return None,
         _ => return None,
@@ -1716,3 +1793,399 @@ fn lang_from_extension(ext: &str) -> Option<String> {
     Some(lang.to_string())
 }
 
+
+const SEXP_ROOTS: &[&str] = &[
+    "kicad_pcb",
+    "kicad_sch",
+    "kicad_symbol_lib",
+    "kicad_wks",
+    "footprint",
+    "module",
+    "fp_lib_table",
+    "sym_lib_table",
+    "drawing_sheet",
+    "design_rules",
+    "export",
+];
+
+fn lang_from_text(text: &str) -> Option<String> {
+    let rest = text.trim_start().strip_prefix('(')?;
+    let head = rest.split(|c: char| c.is_whitespace() || c == '(' || c == ')').next()?;
+    SEXP_ROOTS.contains(&head).then(|| "kicad".to_string())
+}
+
+#[cfg(test)]
+mod lang_tests {
+    use super::*;
+    use crate::editor::EditorState;
+
+    #[test]
+    fn every_kicad_document_and_every_bare_s_expression_reaches_the_same_grammar() {
+        for ext in ["kicad_mod", "kicad_pcb", "kicad_sch", "kicad_sym", "kicad_wks", "kicad_dru"] {
+            assert_eq!(lang_from_extension(ext).as_deref(), Some("kicad"), "{ext:?}");
+        }
+        for ext in ["sexp", "scm", "ss", "sls"] {
+            assert_eq!(lang_from_extension(ext).as_deref(), Some("sexp"), "{ext:?}");
+        }
+
+        assert_eq!(
+            lang_from_extension("kicad_prl"),
+            None,
+            "a kicad file that is not an s-expression is left alone"
+        );
+    }
+
+    #[test]
+    fn a_pasted_document_is_recognised_by_the_word_it_opens_with() {
+        let pasted = "(footprint \"clipboard:a2280f5f\"\n\t(version 20260206)\n)\n";
+        assert_eq!(lang_from_text(pasted).as_deref(), Some("kicad"));
+        assert_eq!(
+            lang_from_text("\n\n  (kicad_pcb (version 20260206))").as_deref(),
+            Some("kicad"),
+            "whatever blank space it arrives with, the opening word is still the opening word"
+        );
+
+        assert_eq!(
+            lang_from_text("(note to self) buy milk\n"),
+            None,
+            "prose that happens to open with a bracket is prose, so the opening word has to be one of ours"
+        );
+        assert_eq!(
+            lang_from_text("version 20260206\n(footprint \"x\")\n"),
+            None,
+            "the document has to open with it, or any file quoting a footprint would become one"
+        );
+    }
+
+    #[test]
+    fn pasting_a_footprint_into_an_unnamed_note_colours_it_without_anyone_naming_a_language() {
+        let mut pasted = EditorState::new();
+        pasted.set_text("(footprint \"clipboard:a2280f5f\"\n\t(version 20260206)\n)\n");
+        assert_eq!(pasted.lang.as_deref(), Some("kicad"));
+
+        let mut prose = EditorState::new();
+        prose.set_text("(note to self) buy milk\n");
+        assert_eq!(
+            prose.lang, None,
+            "a note that is not one of ours is left with no language at all, as it was before"
+        );
+    }
+
+    #[test]
+    fn a_named_file_keeps_the_language_its_name_gives_it() {
+        let mut named = EditorState::new();
+        named.set_lang_from_ext("rs");
+        named.set_text("(footprint \"x\")\n");
+        assert_eq!(
+            named.lang.as_deref(),
+            Some("rust"),
+            "a rust file holding a footprint in a string is still a rust file"
+        );
+
+        let mut unnamed = EditorState::new();
+        unnamed.set_lang_from_ext("");
+        unnamed.set_text("(footprint \"x\")\n");
+        assert_eq!(
+            unnamed.lang.as_deref(),
+            Some("kicad"),
+            "take the name away and the text is all there is to go on, so the text decides"
+        );
+    }
+}
+
+#[cfg(test)]
+mod error_expansion {
+    use crate::editor::types::Anchor;
+    use crate::editor::EditorState;
+    use acord_core::interp::Span;
+
+    fn opened(source: &str) -> (EditorState, Anchor) {
+        let mut ed = EditorState::new();
+        ed.load_doc(source);
+        let block_id = *ed.layout.first().expect("a loaded document holds a block");
+        (ed, Anchor { block_id, after_line: 0 })
+    }
+
+    #[test]
+    fn an_expanded_error_carries_the_line_it_is_about_under_its_message() {
+        let (ed, anchor) = opened("let q = nowhere\n");
+        let full = ed.error_in_full(&anchor, "undefined variable 'nowhere'", Some(Span::new(8, 15)), None);
+        let lines: Vec<&str> = full.lines().collect();
+
+        assert_eq!(lines[0], "⚠ undefined variable 'nowhere'");
+        assert_eq!(lines[1], "let q = nowhere", "the source line comes with the message");
+        assert_eq!(
+            lines[2], "        ^^^^^^^",
+            "and the caret sits under the span the diagnostic named"
+        );
+
+        let short = ed.error_in_full(&anchor, "undefined variable 'nowhere'", None, None);
+        assert_eq!(
+            short.lines().count(),
+            2,
+            "without a span there is nothing to point at, so no caret row is invented"
+        );
+    }
+
+    #[test]
+    fn a_caret_counts_characters_rather_than_bytes() {
+        let (ed, anchor) = opened("let \u{4e2d} = nowhere\n");
+        let full = ed.error_in_full(&anchor, "boom", Some(Span::new(8, 15)), None);
+        let caret = full.lines().nth(2).expect("a spanned error draws a caret row");
+
+        assert_eq!(
+            caret.chars().take_while(|c| *c == ' ').count(),
+            6,
+            "a three-byte character is one column, so the caret lands under `nowhere`"
+        );
+
+        let ascii = {
+            let (ed, anchor) = opened("let x = nowhere\n");
+            ed.error_in_full(&anchor, "boom", Some(Span::new(8, 15)), None)
+        };
+        let ascii_caret = ascii.lines().nth(2).expect("a spanned error draws a caret row");
+        assert_eq!(
+            ascii_caret.chars().take_while(|c| *c == ' ').count(),
+            8,
+            "the same byte span on an all-ascii line indents by its byte count, which is what makes the multibyte case a real difference"
+        );
+    }
+}
+
+#[cfg(test)]
+mod host_notices {
+    use crate::editor::types::Notice;
+    use crate::editor::EditorState;
+
+    fn walked(detail: Option<&str>) -> EditorState {
+        let mut ed = EditorState::new();
+        ed.load_doc("a note\n\n/= nowhere_at_all\n");
+        if let Some(detail) = detail {
+            ed.set_notices(vec![Notice { line: 2, detail: detail.to_string() }]);
+        }
+        ed.run_eval();
+        ed
+    }
+
+    fn shown(ed: &EditorState) -> String {
+        ed.eval_results
+            .iter()
+            .find(|r| r.is_error())
+            .map(|r| r.text.clone())
+            .expect("the document raises an error to carry a long form")
+    }
+
+    fn expand(ed: &mut EditorState) {
+        let at = ed
+            .eval_results
+            .iter()
+            .find(|r| r.is_error())
+            .map(|r| r.anchor.clone())
+            .expect("there is an error to expand");
+        ed.handle_result_extract(at.block_id, at.after_line);
+        ed.run_eval();
+    }
+
+    #[test]
+    fn an_error_extends_to_the_long_form_its_host_supplied() {
+        let mut told = walked(Some("the rule, in full"));
+        assert_eq!(
+            shown(&told),
+            "⚠ undefined variable 'nowhere_at_all'",
+            "a long form does not change what shows beside the line; the error still says what went wrong"
+        );
+
+        expand(&mut told);
+        assert_eq!(
+            shown(&told),
+            "⚠ undefined variable 'nowhere_at_all'\nthe rule, in full",
+            "extending it opens the long form the host gave, rather than anything the editor worked out"
+        );
+
+        let mut alone = walked(None);
+        expand(&mut alone);
+        assert_eq!(
+            shown(&alone),
+            "⚠ undefined variable 'nowhere_at_all'\n/= nowhere_at_all\n   ^^^^^^^^^^^^^^",
+            "the same error with no long form falls back to the line and a caret, which is all the editor knows by itself"
+        );
+    }
+
+    #[test]
+    fn a_long_form_rides_the_field_the_double_click_already_reads() {
+        let told = walked(Some("the rule, in full"));
+        let carried = told
+            .eval_results
+            .iter()
+            .find(|r| r.is_error())
+            .and_then(|r| r.source.clone());
+        assert_eq!(carried.as_deref(), Some("the rule, in full"));
+
+        let alone = walked(None);
+        let nothing = alone
+            .eval_results
+            .iter()
+            .find(|r| r.is_error())
+            .and_then(|r| r.source.clone());
+        assert_eq!(
+            nothing, None,
+            "an error nobody supplied a long form for carries none, so the field says whether there is more to open"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tree_folds {
+    use crate::editor::types::Message;
+    use crate::editor::EditorState;
+
+    fn is<T: PartialEq + std::fmt::Debug>(got: T, wanted: T, what: &str) -> Result<(), String> {
+        if got == wanted {
+            return Ok(());
+        }
+        Err(format!("{what}: got {got:?}, wanted {wanted:?}"))
+    }
+
+    fn evaluated() -> EditorState {
+        let mut ed = EditorState::new();
+        ed.load_doc("/=\\ [[1, 2], [3]]\n");
+        ed.run_eval();
+        ed
+    }
+
+    fn folds(ed: &EditorState) -> Vec<bool> {
+        let [ct] = &ed.computed_trees[..] else {
+            panic!("the document evaluates one tree, got {}", ed.computed_trees.len());
+        };
+        ct.tree.nodes.iter().map(|n| n.folded).collect()
+    }
+
+    #[test]
+    fn a_node_the_reader_folded_stays_folded_when_the_line_is_evaluated_again() {
+        let mut ed = evaluated();
+        let at = ed.computed_trees[0].anchor.clone();
+        ed.update(Message::TreeToggle { block_id: at.block_id, after_line: at.after_line, path: vec![0] });
+        is(folds(&ed), vec![true, false], "after folding the first list")
+            .expect("the toggle folds the node it names and nothing beside it");
+
+        ed.run_eval();
+        is(folds(&ed), vec![true, false], "after evaluating again")
+            .expect("the reader's choice is laid back over the fresh tree, so evaluating does not undo it");
+
+        let mut untouched = evaluated();
+        untouched.run_eval();
+        is(folds(&untouched), vec![false, false], "evaluated twice with nothing folded")
+            .expect("a tree nobody folded comes back open, so the fold above is the reader's and not the evaluation's");
+    }
+
+    #[test]
+    fn a_declared_act_reaches_the_host_and_an_undeclared_one_is_refused_in_place() {
+        use acord_core::interp::Act;
+
+        let mut declared = evaluated();
+        declared.update(Message::TreeAct(Act::new("open", vec!["3".into()])));
+        is(
+            (declared.take_acts(), declared.refused_act.clone()),
+            (vec![Act::new("open", vec!["3".into()])], None),
+            "a click on a node whose act its host declared",
+        )
+        .expect("the act waits for the host to take it, and nothing is refused");
+
+        let mut undeclared = evaluated();
+        let mut refused = Act::new("open", vec!["3".into()]);
+        refused.undeclared = true;
+        undeclared.update(Message::TreeAct(refused));
+        is(
+            (undeclared.take_acts(), undeclared.refused_act.clone()),
+            (vec![], Some("`open` is not an act its host declared, so nothing was done".to_string())),
+            "the same click on an act its host never declared",
+        )
+        .expect("an undeclared act never reaches the host, and says so where the reader clicked");
+    }
+}
+
+#[cfg(test)]
+mod extracting_a_result {
+    use crate::editor::{EditorState, ResultKind};
+
+    fn extracted(doc: &str) -> EditorState {
+        let mut ed = EditorState::new();
+        ed.load_doc(doc);
+        ed.run_eval();
+        let at = ed
+            .eval_results
+            .iter()
+            .find(|r| r.kind == ResultKind::Value)
+            .map(|r| r.anchor.clone())
+            .expect("the document produces a result to extract");
+        ed.handle_result_extract(at.block_id, at.after_line);
+        ed
+    }
+
+    fn caret(ed: &EditorState) -> (usize, usize) {
+        let c = ed.content().cursor();
+        (c.position.line, c.position.column)
+    }
+
+    #[test]
+    fn a_doc_page_is_shown_as_a_page_and_never_bound() {
+        let source = "fn f(x) {x}\n/= f\n";
+        let mut ed = EditorState::new();
+        ed.load_doc(source);
+        ed.run_eval();
+        let kinds: Vec<ResultKind> = ed.eval_results.iter().map(|r| r.kind).collect();
+        assert_eq!(kinds, vec![ResultKind::Doc], "`/= f` on a function shows its page");
+        let page = ed.eval_results[0].anchor.clone();
+        ed.handle_result_extract(page.block_id, page.after_line);
+        assert_eq!(ed.full_text(), source, "a page is documentation, so it is never written back as a binding");
+    }
+
+    #[test]
+    fn the_binding_lands_under_the_line_it_came_from() {
+        let third = extracted("alpha\nbeta\n/= 1 + 1\n");
+        assert_eq!(
+            third.full_text(),
+            "alpha\nbeta\n/= 1 + 1\n\nlet  = 2\n",
+            "the binding is written below the line that produced the value, not at the document end",
+        );
+        assert_eq!(
+            caret(&third),
+            (4, 4),
+            "the caret waits in the name slot, between 'let ' and ' ='",
+        );
+
+        let first = extracted("/= 1 + 1\nalpha\nbeta\n");
+        assert_eq!(
+            first.full_text(),
+            "/= 1 + 1\n\nlet  = 2\nalpha\nbeta\n",
+            "the same value from a different line lands under that line instead, so the position follows the anchor",
+        );
+        assert_eq!(
+            caret(&first),
+            (2, 4),
+            "and the caret follows it there, rather than sitting at a fixed line",
+        );
+    }
+
+    #[test]
+    fn the_name_slot_does_not_move_with_the_value() {
+        let short = extracted("/= 1 + 1\n");
+        let long = extracted("/= 100000 * 100000 + 7\n");
+
+        assert_eq!(
+            short.full_text(),
+            "/= 1 + 1\n\nlet  = 2\n",
+            "a short value writes its own binding",
+        );
+        assert_eq!(
+            long.full_text(),
+            "/= 100000 * 100000 + 7\n\nlet  = 10000000007\n",
+            "a long value writes a longer one, so the two really do differ in length",
+        );
+        assert_eq!(
+            caret(&short),
+            caret(&long),
+            "the caret is placed from the binding template, so a value eleven characters longer does not move it",
+        );
+    }
+}

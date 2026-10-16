@@ -2,8 +2,6 @@ use crate::interp::ast::Expr;
 use crate::interp::value::Value;
 use crate::interp::Interpreter;
 
-const MAX_RANGE: usize = 1_000_000;
-
 /// container builtins.
 pub(crate) fn try_call(
     interp: &mut Interpreter,
@@ -43,11 +41,8 @@ fn call_range(interp: &mut Interpreter, args: &[Expr], depth: u32) -> Result<Val
         Value::Number(n) => n as i64,
         _ => return Err("range() expects numbers".into()),
     };
-    let items: Vec<Value> = (start..end).map(|n| Value::Number(n as f64)).collect();
-    if items.len() > MAX_RANGE {
-        return Err(format!("range too large ({} elements)", items.len()));
-    }
-    Ok(Value::Array(items))
+    interp.check_range(start, end)?;
+    Ok(Value::Array((start..end).map(|n| Value::Number(n as f64)).collect()))
 }
 
 fn call_push(interp: &mut Interpreter, args: &[Expr], depth: u32) -> Result<Value, String> {

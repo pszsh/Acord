@@ -77,20 +77,18 @@ Math
 let m = 100
 let v = 9.8
 /= 0.5 * m * v^2
-    → 4802
 ```
 
-With `use spice` enabled, write with units and SPICE conventions. 
+With `spice` enabled, write with units and standard SPICE with automatic conversions. 
 
 ```cordial
-use spice
+enable spice
 
 fn L(f: Hz, c: F) -> H {
     return 1 / (((2pi * f)^2) * c)
 }
 
 /= L(1000, 22n)
-    → 1.15H
 ```
 
 Take any function and invert it on a chosen variable in one line:
@@ -99,7 +97,6 @@ Take any function and invert it on a chosen variable in one line:
 let f0 = solve!(f, L)
 
 /= f0(1.15H, 22n)
-    → 1000
 ```
 
 Tables work the way you'd expect from Numbers or Excel: cells, formulas, ranges, references between tables, mutation from text blocks. Headings carry scope, so a table under `### Budget` becomes `@Budget` from anywhere in the document.

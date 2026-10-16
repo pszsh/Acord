@@ -1,4 +1,9 @@
 pub(super) mod helpers;
+pub(crate) mod expectation;
+mod closures_and_chains;
+mod statement_ends;
+mod implicit_return;
+mod type_arguments;
 mod arithmetic;
 mod values_display;
 mod types;
@@ -29,3 +34,6 @@ mod loader;
 mod module_paths;
 mod operators;
 mod diagnostics;
+mod trees;
+mod docs;
+mod enables;

@@ -8,7 +8,7 @@ use crate::interp::value_tower::f64_to_dbig;
 
 use super::canonical::{canonical_type, is_known_type};
 
-pub(crate) fn value_is_kind(v: &Value, kind: &str) -> bool {
+pub fn value_is_kind(v: &Value, kind: &str) -> bool {
     match (canonical_type(kind), v) {
         ("int", Value::Number(n)) => *n == n.trunc() && n.is_finite(),
         ("int", Value::Big(Num::Int(_))) => true,

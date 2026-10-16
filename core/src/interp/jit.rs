@@ -2,12 +2,27 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
-use super::ast::{Expr, Stmt};
+use super::ast::{Expr, LambdaDef, Stmt};
 use super::value::Value;
+use super::Interpreter;
 
 pub fn definition_hash(stmt: &Stmt) -> u64 {
     let mut h = DefaultHasher::new();
-    format!("{:?}", stmt).hash(&mut h);
+    format!("{:?}", stmt.undocumented()).hash(&mut h);
+    h.finish()
+}
+
+pub fn fn_identity(params: &[(String, Option<String>)], return_type: Option<&str>, body: &[Stmt]) -> u64 {
+    let body: Vec<Stmt> = body.iter().map(Stmt::undocumented).collect();
+    let mut h = DefaultHasher::new();
+    format!("{params:?}{return_type:?}{body:?}").hash(&mut h);
+    h.finish()
+}
+
+pub fn closure_identity(params: &[String], body: &[Stmt]) -> u64 {
+    let body: Vec<Stmt> = body.iter().map(Stmt::undocumented).collect();
+    let mut h = DefaultHasher::new();
+    format!("{params:?}{body:?}").hash(&mut h);
     h.finish()
 }
 
@@ -65,15 +80,69 @@ pub fn dirty_definitions(prev: &HashMap<String, u64>, stmts: &[Stmt]) -> Vec<Str
     dirty
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompiledTypes {
+    pub vars: HashMap<String, String>,
+    pub returns: String,
+}
+
 pub trait CompiledDispatch {
-    fn call(&self, name: &str, args: &[Value]) -> Option<Value>;
+    fn call(&self, interp: &mut Interpreter, depth: u32, name: &str, args: &[Value]) -> Option<Result<Value, String>>;
+    fn call_closure(
+        &self,
+        interp: &mut Interpreter,
+        depth: u32,
+        def: &LambdaDef,
+        args: &[Value],
+    ) -> Option<Result<Value, String>>;
+    fn compiled_types(&self, interp: &Interpreter, name: &str) -> Vec<CompiledTypes>;
 }
 
 const DISPATCH_BUILTINS: &[&str] = &[
     "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "hypot", "pow", "copysign", "fmod",
     "sqrt", "cbrt", "abs", "ln", "log", "floor", "ceil", "round",
-    "min", "max", "sum", "avg", "count", "len", "range",
+    "min", "max", "sum", "avg", "count", "len", "range", "push",
 ];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TypedHigher {
+    Map,
+    Filter,
+    Fold,
+    Reduce,
+    All,
+    Any,
+}
+
+impl TypedHigher {
+    pub fn arguments(self) -> usize {
+        match self {
+            TypedHigher::Fold => 3,
+            _ => 2,
+        }
+    }
+
+    pub fn takes(self) -> usize {
+        match self {
+            TypedHigher::Fold | TypedHigher::Reduce => 2,
+            _ => 1,
+        }
+    }
+}
+
+pub fn typed_higher<'e>(name: &str, args: &'e [Expr]) -> Option<(TypedHigher, &'e crate::interp::LambdaDef)> {
+    let higher = match name.to_ascii_lowercase().as_str() {
+        "map" => TypedHigher::Map,
+        "filter" => TypedHigher::Filter,
+        "fold" => TypedHigher::Fold,
+        "reduce" => TypedHigher::Reduce,
+        "all" => TypedHigher::All,
+        "any" => TypedHigher::Any,
+        _ => return None,
+    };
+    let Some(Expr::Lambda(def)) = args.last() else { return None };
+    (args.len() == higher.arguments() && def.params.len() == higher.takes()).then_some((higher, &**def))
+}
 
 pub fn is_pure_numeric_body(body: &[Stmt], self_name: &str, is_user_fn: &dyn Fn(&str) -> bool) -> bool {
     body.iter().all(|s| stmt_is_pure(s, self_name, is_user_fn))
@@ -83,6 +152,9 @@ fn stmt_is_pure(s: &Stmt, me: &str, is_user_fn: &dyn Fn(&str) -> bool) -> bool {
     match s {
         Stmt::Let(_, ann, e) => ann.is_none() && expr_is_pure(e, me, is_user_fn),
         Stmt::Assign(_, e) | Stmt::Return(e) | Stmt::ExprStmt(e) => expr_is_pure(e, me, is_user_fn),
+        Stmt::PathAssign(Expr::Index(root, at), e) => {
+            matches!(**root, Expr::Ident(_)) && expr_is_pure(at, me, is_user_fn) && expr_is_pure(e, me, is_user_fn)
+        }
         Stmt::While(c, b) => {
             expr_is_pure(c, me, is_user_fn) && b.iter().all(|s| stmt_is_pure(s, me, is_user_fn))
         }
@@ -108,13 +180,18 @@ fn expr_is_pure(e: &Expr, me: &str, is_user_fn: &dyn Fn(&str) -> bool) -> bool {
         Expr::UnaryOp(_, a) | Expr::Field(a, _) | Expr::IsCheck(a, _) => expr_is_pure(a, me, is_user_fn),
         Expr::Array(xs) => xs.iter().all(|x| expr_is_pure(x, me, is_user_fn)),
         Expr::Struct(fs) => fs.iter().all(|(_, v)| expr_is_pure(v, me, is_user_fn)),
+        Expr::Call(name, args) if typed_higher(name, args).is_some() => {
+            let (closure, rest) = args.split_last().expect("a higher-order call has its closure last");
+            let Expr::Lambda(def) = closure else { return false };
+            is_pure_numeric_body(&def.body, me, is_user_fn) && rest.iter().all(|a| expr_is_pure(a, me, is_user_fn))
+        }
         Expr::Call(name, args) => {
             (name == me
                 || is_user_fn(name)
                 || DISPATCH_BUILTINS.contains(&name.to_ascii_lowercase().as_str()))
                 && args.iter().all(|a| expr_is_pure(a, me, is_user_fn))
         }
-        Expr::Path { segments, args: Some(args) } => {
+        Expr::Path { segments, args: Some(args), .. } => {
             segments.first().map(|s| s.as_str()) == Some("crate")
                 && args.iter().all(|a| expr_is_pure(a, me, is_user_fn))
         }
@@ -203,21 +280,50 @@ mod tests {
     }
 
     #[test]
-    fn routes_pure_numeric_calls_and_interprets_the_rest() {
+    fn writing_an_element_of_a_named_array_and_pushing_are_candidates_and_deeper_writes_are_not() {
+        let none = |_: &str| false;
+        let body_of = |src: &str| match parse_program(src).unwrap().remove(0) {
+            Stmt::FnDef { body, .. } => body,
+            other => panic!("not a function: {other:?}"),
+        };
+        let flat = body_of("fn f(x) {\n    let a = [x, x]\n    a[0] = x + 1\n    a = push(a, x)\n    return a\n}");
+        assert!(is_pure_numeric_body(&flat, "f", &none));
+        let nested = body_of("fn f(x) {\n    let a = [[x]]\n    a[0][0] = x\n    return a\n}");
+        assert!(!is_pure_numeric_body(&nested, "f", &none));
+        let field = body_of("fn f(x) {\n    let p = {a: x}\n    p.a = 1\n    return p\n}");
+        assert!(!is_pure_numeric_body(&field, "f", &none));
+    }
+
+    #[test]
+    fn the_interpreter_offers_every_call_and_runs_what_the_jit_declines() {
         use crate::interp::Interpreter;
         use std::rc::Rc;
 
         struct Mock;
         impl CompiledDispatch for Mock {
-            fn call(&self, name: &str, args: &[Value]) -> Option<Value> {
+            fn call(&self, _interp: &mut Interpreter, _depth: u32, name: &str, args: &[Value]) -> Option<Result<Value, String>> {
                 let a0 = match args.first() {
                     Some(Value::Number(n)) => *n,
                     _ => return None,
                 };
                 match name {
-                    "sq" | "ptyped" => Some(Value::Number(a0 * a0 + 1000.0)),
+                    "sq" | "ptyped" => Some(Ok(Value::Number(a0 * a0 + 1000.0))),
                     _ => None,
                 }
+            }
+
+            fn call_closure(
+                &self,
+                _interp: &mut Interpreter,
+                _depth: u32,
+                _def: &crate::interp::LambdaDef,
+                _args: &[Value],
+            ) -> Option<Result<Value, String>> {
+                None
+            }
+
+            fn compiled_types(&self, _interp: &Interpreter, _name: &str) -> Vec<CompiledTypes> {
+                Vec::new()
             }
         }
 
@@ -229,30 +335,10 @@ mod tests {
         i.set_compiled_dispatch(Rc::new(Mock));
 
         assert_eq!(i.eval("sq(3)").unwrap().display(), "1009");
+        assert_eq!(i.eval("ptyped(3)").unwrap().display(), "1009");
         assert_eq!(i.eval("cube(3)").unwrap().display(), "27");
-        assert_eq!(i.eval("ptyped(3)").unwrap().display(), "9");
 
         i.clear_compiled_dispatch();
         assert_eq!(i.eval("sq(3)").unwrap().display(), "9");
-    }
-
-    #[test]
-    fn redefining_a_function_reclears_dispatch_safe() {
-        use crate::interp::Interpreter;
-        use std::rc::Rc;
-
-        struct Sentinel;
-        impl CompiledDispatch for Sentinel {
-            fn call(&self, name: &str, _args: &[Value]) -> Option<Value> {
-                if name == "f" { Some(Value::Number(777.0)) } else { None }
-            }
-        }
-
-        let mut i = Interpreter::new();
-        i.set_compiled_dispatch(Rc::new(Sentinel));
-        i.exec("fn f(x) {\n    return g(x)\n}").unwrap();
-        assert!(i.eval("f(1)").is_err());
-        i.exec("fn g(x) {\n    return x + 1\n}").unwrap();
-        assert_eq!(i.eval("f(1)").unwrap().display(), "777");
     }
 }

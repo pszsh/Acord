@@ -67,11 +67,16 @@ class RustBridge {
         return str
     }
 
-    func saveNote(_ id: UUID, path: String) -> Bool {
-        guard let ptr = docs[id] else { return false }
-        return path.withCString { cstr in
-            acord_doc_save(ptr, cstr)
+    func writeDocument(_ data: Data, to url: URL) -> String? {
+        let refusal = url.path.withCString { path in
+            data.withUnsafeBytes { raw in
+                acord_write_document(path, raw.bindMemory(to: UInt8.self).baseAddress, UInt(raw.count))
+            }
         }
+        guard let refusal else { return nil }
+        let reason = String(cString: refusal)
+        acord_free_string(refusal)
+        return reason
     }
 
     func loadNote(path: String) -> (UUID, String)? {

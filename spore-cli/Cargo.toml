@@ -1,0 +1,40 @@
+[package]
+name = "spore-cli"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "spore"
+path = "src/main.rs"
+
+[lib]
+name = "spore_cli"
+path = "src/lib.rs"
+
+[dependencies]
+acord-core = { path = "../core" }
+acord-compile = { path = "../compile" }
+anyhow = "1"
+cargo = { version = "0.100", features = ["all-static"] }
+cargo-platform = "0.3.3"
+cargo-util-schemas = "0.14.3"
+cargo-util = "0.2.32"
+cargo-util-terminal = "0.1.2"
+flate2 = "1.1.9"
+libz-sys = { version = "1.1.29", features = ["static"] }
+serde_json = "1"
+tar = "0.4.46"
+
+[build-dependencies]
+flate2 = "1.1.9"
+tar = "0.4.46"
+
+[dev-dependencies]
+acord-viewport = { path = "../viewport" }
+clif-module = { path = "../clif-module" }
+clif-optimize = { path = "../clif-optimize" }
+cranelift-codegen = "0.135.0"
+cranelift-frontend = "0.135.0"
+cranelift-jit = "0.135.0"
+cranelift-module = "0.135.0"
+cranelift-native = "0.135.0"

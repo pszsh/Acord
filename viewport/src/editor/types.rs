@@ -19,6 +19,12 @@ pub enum RenderMode {
     View,
 }
 
+impl RenderMode {
+    pub fn conceals_source(self) -> bool {
+        self != RenderMode::Editor
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LayoutMode {
     /// objects float on layers above zero with absolute coordinates
@@ -53,6 +59,7 @@ impl LineIndicator {
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub enum Message {
+    Resolve(super::Choice),
     BlockAction(usize, text_widget::Action),
     FocusBlock(usize),
     EditorAction(text_widget::Action),
@@ -128,6 +135,8 @@ pub enum Message {
     CopyLiteral(String),
     /// copies the current table selection as TSV
     CopyFocusedTableSelection,
+    CutFocusedTableSelection,
+    PasteIntoFocusedTable,
     /// escape from cell edit mode
     ExitCellEdit,
     /// replaces the selected cell with one character and enters edit mode
@@ -142,6 +151,8 @@ pub enum Message {
     InlineResultRelease,
     /// double-click on an inline result
     InlineResultDoubleClick { block_id: crate::selection::BlockId, after_line: usize },
+    TreeToggle { block_id: crate::selection::BlockId, after_line: usize, path: Vec<usize> },
+    TreeAct(acord_core::interp::Act),
     /// mouse pressed on a heading or hr block, arms a free-layer drag.
     BlockPromotePress(crate::selection::BlockId),
     /// mouse pressed on an inline image, arms a free-layer drag.
@@ -185,13 +196,15 @@ pub enum ShellAction {
     SaveAs,
     Quit,
     Settings,
-    ExportCrate,
     Print,
     ToggleBrowser,
     SetThemeMode(String),
     SetLineIndicator(String),
     SetGutterRainbow(bool),
+    SetUnsavedOnQuit(String),
     PickAutoSaveDir,
+    Resolved { choice: super::Choice, conflicted: bool },
+    Review(super::ReviewStep),
 }
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -237,14 +250,31 @@ pub struct InlineResult {
     pub anchor: Anchor,
     pub text: String,
     pub source: Option<String>,
-    pub is_error: bool,
-    pub is_warning: bool,
+    pub kind: ResultKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResultKind {
+    Value,
+    Doc,
+    Error,
+    Warning,
 }
 
 impl InlineResult {
     pub fn element_height(&self, line_h: f32) -> f32 {
         line_h * self.text.lines().count().max(1) as f32
     }
+
+    pub fn is_error(&self) -> bool {
+        self.kind == ResultKind::Error
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Notice {
+    pub line: usize,
+    pub detail: String,
 }
 
 #[derive(Debug, Clone)]
@@ -277,12 +307,12 @@ impl ComputedTable {
 #[derive(Debug, Clone)]
 pub struct ComputedTree {
     pub anchor: Anchor,
-    pub data: serde_json::Value,
+    pub tree: acord_core::interp::Tree,
 }
 
 impl ComputedTree {
-    pub fn element_height(&self, font_size: f32) -> f32 {
-        crate::tree_block::element_height(&self.data, font_size)
+    pub fn element_height(&self, font_size: f32, room: f32) -> f32 {
+        crate::tree_block::element_height(&self.tree, font_size, room)
     }
 }
 
@@ -409,21 +439,45 @@ pub struct ResizeDragState {
 }
 
 impl LayerItem<'_> {
-    pub(super) fn element_height(&self, line_h: f32, font_size: f32) -> f32 {
+    pub(super) fn element_height(&self, line_h: f32, font_size: f32, room: f32) -> f32 {
         match self {
             Self::Inline(r) => r.element_height(line_h),
             Self::Table(t) => t.element_height(line_h),
-            Self::Tree(t) => t.element_height(font_size),
+            Self::Tree(t) => t.element_height(font_size, room),
             Self::Image(img) => img.display_height + IMAGE_VPAD * 2.0,
             Self::Math(m) => m.height + IMAGE_VPAD * 2.0,
         }
     }
 }
 
-pub const FIND_INPUT_ID: &str = "find_input";
-pub const REPLACE_INPUT_ID: &str = "replace_input";
+const FIND_INPUT_ID: &str = "find_input";
+const REPLACE_INPUT_ID: &str = "replace_input";
+const GRAPH_ID: &str = "graph";
 /// stable widget id for the document scrollable
-pub const DOC_SCROLLABLE_ID: &str = "doc_scrollable";
+const DOC_SCROLLABLE_ID: &str = "doc_scrollable";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditorIds {
+    pub scroll: String,
+    pub find: String,
+    pub replace: String,
+    pub graph: String,
+}
+
+impl EditorIds {
+    pub fn prefixed(prefix: &str) -> Self {
+        Self {
+            scroll: format!("{prefix}{DOC_SCROLLABLE_ID}"),
+            find: format!("{prefix}{FIND_INPUT_ID}"),
+            replace: format!("{prefix}{REPLACE_INPUT_ID}"),
+            graph: format!("{prefix}{GRAPH_ID}"),
+        }
+    }
+
+    pub fn graph_for(&self, anchor: &Anchor) -> String {
+        format!("{}/{:?}/{}", self.graph, anchor.block_id, anchor.after_line)
+    }
+}
 pub(super) const UNDO_MAX: usize = 200;
 pub(super) const COALESCE_MS: u128 = 500;
 
@@ -484,6 +538,7 @@ pub struct SettingsView {
     pub line_indicator: String,
     pub gutter_rainbow: bool,
     pub auto_save_dir: String,
+    pub unsaved_on_quit: Option<String>,
 }
 
 impl Default for SettingsView {
@@ -493,6 +548,7 @@ impl Default for SettingsView {
             line_indicator: "on".to_string(),
             gutter_rainbow: true,
             auto_save_dir: String::new(),
+            unsaved_on_quit: None,
         }
     }
 }
@@ -546,8 +602,8 @@ pub(super) fn md_style() -> markdown::Style {
         },
         inline_code_padding: padding::left(2).right(2),
         inline_code_color: p.green,
-        inline_code_font: Font::MONOSPACE,
-        code_block_font: Font::MONOSPACE,
+        inline_code_font: crate::fonts::CODE_FONT,
+        code_block_font: crate::fonts::CODE_FONT,
         link_color: p.blue,
     }
 }

@@ -32,7 +32,21 @@ fn call_aggregate(
         return aggregate_tower(name, &v);
     }
     let nums = flatten_numbers(&v);
+    if matches!(name, "sum" | "avg")
+        && !interp.on(crate::interp::enables::F64)
+        && let Some(total) = whole_total(&nums)
+    {
+        return match (name, nums.len()) {
+            ("sum", _) => Ok(value_tower::whole_number(total)),
+            (_, 0) => Err(crate::interp::errors::empty_range("avg")),
+            (_, count) => Ok(Value::Number(total as f64 / count as f64)),
+        };
+    }
     aggregate(name, &nums)
+}
+
+fn whole_total(nums: &[f64]) -> Option<i128> {
+    nums.iter().try_fold(0i128, |total, n| Some(total + value_tower::exact_integer(*n)?))
 }
 
 fn contains_big(v: &Value) -> bool {
@@ -67,7 +81,7 @@ fn aggregate_tower(name: &str, v: &Value) -> Result<Value, String> {
         out
     };
     if vals.is_empty() {
-        return Err(format!("{}() of empty range", name));
+        return Err(crate::interp::errors::empty_range(name));
     }
     match name {
         "sum" | "avg" => {
@@ -126,20 +140,20 @@ pub(crate) fn aggregate(name: &str, nums: &[f64]) -> Result<Value, String> {
         "count" => Ok(Value::Number(nums.len() as f64)),
         "avg" => {
             if nums.is_empty() {
-                return Err("avg() of empty range".into());
+                return Err(crate::interp::errors::empty_range("avg"));
             }
             Ok(Value::Number(nums.iter().sum::<f64>() / nums.len() as f64))
         }
         "min" => nums.iter().copied().fold(None::<f64>, |acc, n| {
             Some(match acc { Some(a) => a.min(n), None => n })
-        }).map(Value::Number).ok_or_else(|| "min() of empty range".into()),
+        }).map(Value::Number).ok_or_else(|| crate::interp::errors::empty_range("min")),
         "max" => nums.iter().copied().fold(None::<f64>, |acc, n| {
             Some(match acc { Some(a) => a.max(n), None => n })
-        }).map(Value::Number).ok_or_else(|| "max() of empty range".into()),
+        }).map(Value::Number).ok_or_else(|| crate::interp::errors::empty_range("max")),
         "std_devp" | "std_devs" => {
             let n = nums.len();
             if n == 0 {
-                return Err(format!("{}() of empty range", name));
+                return Err(crate::interp::errors::empty_range(name));
             }
             if name == "std_devs" && n < 2 {
                 return Err("std_devs() needs at least 2 values".into());

@@ -49,7 +49,7 @@ fn call_transcendental(
         Value::Number(n) => n,
         _ => return Err(format!("{}() expects a number", name)),
     };
-    if interp.dashu_enabled && n < 0.0 && matches!(name, "sqrt" | "ln") {
+    if interp.on(crate::interp::enables::BIGNUM) && n < 0.0 && matches!(name, "sqrt" | "ln") {
         if unit.as_deref().is_some_and(|u| !u.is_empty()) {
             return Err(format!("cannot take {}() of a negative quantity with a unit", name));
         }

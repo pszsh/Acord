@@ -18,65 +18,42 @@ impl Interpreter {
             return self.spit_source(receiver, depth).map(Value::Str);
         }
         let recv_val = self.eval_expr(receiver, depth)?;
-        match &recv_val {
-            Value::Extern(_) => self.dispatch_extern_method(recv_val, method, args, depth),
+        let mut arg_vals = Vec::with_capacity(args.len());
+        for a in args {
+            arg_vals.push(self.eval_expr(a, depth)?);
+        }
+        self.method_values(recv_val, method, arg_vals, depth)
+    }
+
+    pub fn method_values(&mut self, recv: Value, method: &str, args: Vec<Value>, depth: u32) -> Result<Value, String> {
+        match &recv {
+            Value::Extern(h) => {
+                let h = h.clone();
+                let hooks_snapshot: Vec<Rc<dyn InterpreterHook>> = self.hooks.hooks.clone();
+                for hook in &hooks_snapshot {
+                    if let Some(result) = hook.extern_method_call(self, &h, method, &args, depth) {
+                        return result;
+                    }
+                }
+                self.invoke_free_fn_with_values(method, recv, args, depth)
+            }
             Value::Struct(s) => {
                 let type_tag = s.borrow().get(crate::interp::value::TYPE_TAG).and_then(|v| match v {
                     Value::Str(s) => Some(s.clone()),
                     _ => None,
                 });
-                if let Some(tag) = type_tag {
-                    if let Some(fndef) = self.methods.get(&(tag.clone(), method.to_string())).cloned() {
-                        let mut eval_args = vec![recv_val];
-                        for a in args {
-                            eval_args.push(self.eval_expr(a, depth)?);
-                        }
-                        return self.call_fndef(&fndef, &eval_args, depth);
-                    }
+                let Some(tag) = type_tag else {
+                    return self.invoke_free_fn_with_values(method, recv, args, depth);
+                };
+                let Some(fndef) = self.methods.get(&(tag.clone(), method.to_string())).cloned() else {
                     return Err(format!("no method '{}' on type '{}'", method, tag));
-                }
-                self.invoke_free_fn(method, recv_val, args, depth)
+                };
+                let mut with_self = vec![recv];
+                with_self.extend(args);
+                self.call_method(&tag, method, &fndef, &with_self, depth)
             }
-            _ => self.invoke_free_fn(method, recv_val, args, depth),
+            _ => self.invoke_free_fn_with_values(method, recv, args, depth),
         }
-    }
-
-    fn dispatch_extern_method(
-        &mut self,
-        recv: Value,
-        method: &str,
-        args: &[Expr],
-        depth: u32,
-    ) -> Result<Value, String> {
-        let h = match &recv {
-            Value::Extern(h) => h.clone(),
-            _ => unreachable!(),
-        };
-        let mut arg_vals = Vec::with_capacity(args.len());
-        for a in args {
-            arg_vals.push(self.eval_expr(a, depth)?);
-        }
-        let hooks_snapshot: Vec<Rc<dyn InterpreterHook>> = self.hooks.hooks.clone();
-        for hook in &hooks_snapshot {
-            if let Some(result) = hook.extern_method_call(self, &h, method, &arg_vals, depth) {
-                return result;
-            }
-        }
-        self.invoke_free_fn_with_values(method, recv, arg_vals, depth)
-    }
-
-    fn invoke_free_fn(
-        &mut self,
-        fn_name: &str,
-        recv: Value,
-        args: &[Expr],
-        depth: u32,
-    ) -> Result<Value, String> {
-        let mut arg_vals = Vec::with_capacity(args.len());
-        for a in args {
-            arg_vals.push(self.eval_expr(a, depth)?);
-        }
-        self.invoke_free_fn_with_values(fn_name, recv, arg_vals, depth)
     }
 
     fn invoke_free_fn_with_values(

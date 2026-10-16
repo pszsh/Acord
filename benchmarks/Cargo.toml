@@ -1,0 +1,14 @@
+[package]
+name = "acord-benchmarks"
+version = "0.1.0"
+edition = "2024"
+description = "Every benchmark program and every version of it, for every bench to run"
+repository = "https://git.else-if.org/jess/Acord"
+license-file = "../LICENCE"
+publish = false
+
+[lib]
+crate-type = ["rlib"]
+
+[build-dependencies]
+cc = "1"

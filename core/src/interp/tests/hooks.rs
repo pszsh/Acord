@@ -36,6 +36,18 @@ impl InterpreterHook for SinOverrideHook {
     }
 }
 
+struct DeclinedSinHook;
+
+impl InterpreterHook for DeclinedSinHook {
+    fn name(&self) -> &str { "declined_sin" }
+    fn try_call(&self, _i: &mut Interpreter, name: &str, _args: &[Expr], _depth: u32)
+        -> Option<Result<Value, String>>
+    {
+        if name == "sin" { Some(Ok(Value::Str("intercepted".into()))) } else { None }
+    }
+    fn takes_call(&self, name: &str) -> bool { name != "sin" }
+}
+
 struct TokenSwapHook;
 
 impl InterpreterHook for TokenSwapHook {
@@ -122,4 +134,47 @@ fn shared_returns_none_for_unprovided_type() {
     let i = Interpreter::new();
     let got: Option<Rc<u64>> = i.shared();
     assert!(got.is_none());
+}
+
+fn sin_of_zero(hook: Rc<dyn InterpreterHook>) -> Result<String, String> {
+    let mut i = Interpreter::new();
+    i.register_hook(hook).unwrap();
+    i.eval("sin(0)").map(|v| v.display()).map_err(|e| e.to_string())
+}
+
+#[test]
+fn a_hook_is_asked_only_for_the_calls_it_takes() {
+    assert_eq!(
+        (sin_of_zero(Rc::new(SinOverrideHook)), sin_of_zero(Rc::new(DeclinedSinHook))),
+        (Ok("intercepted".to_string()), Ok("0".to_string())),
+    );
+}
+
+#[test]
+fn a_name_reaches_the_builtin_only_when_nothing_takes_it_first() {
+    let plain = Interpreter::new();
+    let mut hooked = Interpreter::new();
+    hooked.register_hook(Rc::new(SinOverrideHook)).unwrap();
+    let mut declined = Interpreter::new();
+    declined.register_hook(Rc::new(DeclinedSinHook)).unwrap();
+    let mut custom = Interpreter::new();
+    custom.register_builtin("map", |_, _| Ok(Value::Void));
+    let mut defined = Interpreter::new();
+    defined.exec("fn map(xs, f) {\n    return xs\n}").unwrap();
+    let mut solved = Interpreter::new();
+    solved.exec("fn square(x) {\n    return x * x\n}\nlet map = solve!(x, square)").unwrap();
+    let mut aliased = Interpreter::new();
+    aliased.add_crate_alias("map", vec!["crate".to_string(), "lists".to_string(), "map".to_string()]);
+    assert_eq!(
+        [
+            plain.reaches_builtin("map"),
+            declined.reaches_builtin("sin"),
+            hooked.reaches_builtin("sin"),
+            custom.reaches_builtin("map"),
+            defined.reaches_builtin("map"),
+            solved.reaches_builtin("map"),
+            aliased.reaches_builtin("map"),
+        ],
+        [true, true, false, false, false, false, false],
+    );
 }

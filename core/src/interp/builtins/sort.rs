@@ -37,11 +37,15 @@ fn call_sort_by(interp: &mut Interpreter, args: &[Expr], depth: u32) -> Result<V
         Value::Array(a) => a,
         _ => return Err("sort_by() first argument must be an array".into()),
     };
-    let mut keyed: Vec<(Value, Value)> = Vec::with_capacity(items.len());
-    for v in items {
-        let key = interp.apply_fn(&f, vec![v.clone()], depth)?;
-        keyed.push((key, v));
+    let mut keys: Vec<Value> = Vec::with_capacity(items.len());
+    for v in &items {
+        keys.push(interp.apply_fn(&f, vec![v.clone()], depth)?);
     }
+    sorted_by_keys(items, keys).map(Value::Array)
+}
+
+pub fn sorted_by_keys(items: Vec<Value>, keys: Vec<Value>) -> Result<Vec<Value>, String> {
+    let mut keyed: Vec<(Value, Value)> = keys.into_iter().zip(items).collect();
     let mut keys: Vec<Value> = keyed.iter().map(|(k, _)| k.clone()).collect();
     sort_values(&mut keys)?;
     let mut out: Vec<Value> = Vec::with_capacity(keyed.len());
@@ -52,7 +56,7 @@ fn call_sort_by(interp: &mut Interpreter, args: &[Expr], depth: u32) -> Result<V
             out.push(v);
         }
     }
-    Ok(Value::Array(out))
+    Ok(out)
 }
 
 pub(crate) fn sort_values(items: &mut [Value]) -> Result<(), String> {
