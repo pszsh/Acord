@@ -18,26 +18,40 @@ use cranelift_module::{FuncId, Linkage, Module};
 use acord_core::interp::powi::integer_exponent;
 
 use super::accumulate::{Function, ACC};
-use bounds::{assigned_names, meet, range_ends, steps_every_pass, Bounds, Interval};
+use bounds::{
+    assigned_names, assigned_once, assignment_sites, least_rise, lets_in, meet, powers_of_two, range_ends, rising_step, steps_every_pass, Bounds, Interval,
+    Repeats,
+};
+use super::inline::size;
 use super::batch::Batch;
 use super::imports::Imports;
+use super::inline::{marked_depth, INLINED_DEPTH};
 use super::callrt::{
-    CALL_DEPTH, DEPTH_OFFSET, DIVISION_BY_ZERO, EMPTY_AVG, EMPTY_MAX, EMPTY_MIN, LOOP_EXCEEDED, PAST_EXACT_OFFSET, RANGE_TOO_LARGE, STATUS_OFFSET,
+    CALL_DEPTH, CRATE_BEFORE_PAST_EXACT, CALLED_CRATE_OFFSET, NOT_COMPILED, DEPTH_OFFSET, DIVISION_BY_ZERO, EMPTY_AVG, EMPTY_MAX, EMPTY_MIN, LOOP_EXCEEDED, PAST_EXACT_OFFSET, RANGE_EXPECTS_NUMBERS,
+    RANGE_REQUIRES_TWO_NUMBERS, RANGE_TOO_LARGE, SIGNED_ZERO_OFFSET, STATUS_OFFSET,
 };
 use super::cut::{FrameShape, FrameSpec, Owner, Site};
-use super::integral::{exponent_literal, whole_literal, Integrality, EXACT_INT_LIMIT};
+use super::integral::{nonzero_literal, whole_literal, Integrality, EXACT_INT_LIMIT};
+use super::ranges::Ranges;
 use super::resolve::{is_empty_array, Kind, LayoutRegistry};
 
 mod arrays;
-mod bounds;
+pub(super) mod bounds;
+mod facts;
 mod higher;
+mod hoist;
+pub(super) mod idioms;
 mod select;
 mod sites;
 mod text;
 mod whole;
 
-use arrays::{indexed_by, is_array, is_buffer, is_hidden, movable, Span};
-pub(crate) use arrays::lent_params;
+use arrays::{
+    affine, arrays_read, box_form, counted_base, exact_spans, indexed_by, is_array, is_buffer, is_hidden, movable, names_in, normal, offset_by, reaches_in,
+    seen_through, split, spread_key, summed, unbranched_accesses, whole_product, Affine, Reach, Span,
+};
+use super::interval::combined;
+pub(crate) use arrays::{lending, lent_params, Lending};
 
 pub const F64: types::Type = types::F64;
 
@@ -66,6 +80,8 @@ pub const LIBM: &[&str] = &[
     "pow", "fmod",
 ];
 const TWO_ARG_LIBM: &[&str] = &["atan2", "hypot", "pow", "fmod"];
+const UNROLLED_PASSES: i128 = 16;
+const UNROLLED_SIZE: i128 = 64;
 
 pub fn cl_type(k: Kind) -> types::Type {
     match k {
@@ -73,7 +89,7 @@ pub fn cl_type(k: Kind) -> types::Type {
         Kind::Int
         | Kind::Str
         | Kind::NumArray
-        | Kind::IntArray
+        | Kind::IntArray(_)
         | Kind::StrArray
         | Kind::BoolArray
         | Kind::Handle
@@ -84,15 +100,23 @@ pub fn cl_type(k: Kind) -> types::Type {
 }
 
 pub fn signature_with(module: &JITModule, params: &[Kind], ret: Kind, depth: bool) -> Signature {
+    signature_at(module, params, ret, depth, Width::Narrow)
+}
+
+pub fn signature_at(module: &JITModule, params: &[Kind], ret: Kind, depth: bool, width: Width) -> Signature {
+    let slot = |k: Kind| match k {
+        Kind::Int => width.int_type(),
+        other => cl_type(other),
+    };
     let mut sig = module.make_signature();
     sig.params.push(AbiParam::new(module.target_config().pointer_type()));
     if depth {
         sig.params.push(AbiParam::new(types::I64));
     }
     for &k in params {
-        sig.params.push(AbiParam::new(cl_type(k)));
+        sig.params.push(AbiParam::new(slot(k)));
     }
-    sig.returns.push(AbiParam::new(cl_type(ret)));
+    sig.returns.push(AbiParam::new(slot(ret)));
     sig.returns.push(AbiParam::new(types::I64));
     sig
 }
@@ -227,14 +251,18 @@ pub struct LowerCtx<'a> {
     pub fn_ret: &'a HashMap<String, Kind>,
     pub typed: &'a HashSet<String>,
     pub lent: &'a HashMap<String, Vec<bool>>,
+    pub lending: &'a Lending,
     pub layouts: &'a RefCell<LayoutRegistry>,
     pub integral: &'a Integrality,
+    pub ranges: &'a Ranges,
     pub disasm: Option<&'a RefCell<Vec<(String, String)>>>,
     pub limits: Limits,
     pub fn_params: Option<&'a HashMap<String, Vec<Kind>>>,
     pub owners: Option<&'a HashMap<String, Rc<Owner>>>,
     pub sites: Option<&'a RefCell<Vec<Rc<Site>>>>,
     pub spill_room: Option<usize>,
+    pub notes: bool,
+    pub wide_ids: Option<&'a HashMap<String, FuncId>>,
 }
 
 pub struct FnPlan<'a> {
@@ -259,7 +287,7 @@ impl FnPlan<'_> {
     pub fn signature(&self, module: &JITModule, depth: bool) -> Signature {
         match self.buffered {
             true => buffered_signature(module),
-            false => signature_with(module, &self.param_kinds(), self.ret_kind, depth),
+            false => signature_at(module, &self.param_kinds(), self.ret_kind, depth, self.width),
         }
     }
 }
@@ -285,12 +313,12 @@ pub fn lower_function(
         batch.push(module, id, fctx.func, label)
     });
     if pushed.is_err() {
-        emit_stub(module, id, sig, batch);
+        emit_stub(module, id, sig, ctx.rt["acord_fail"], batch);
     }
     pushed
 }
 
-fn emit_stub(module: &mut JITModule, id: FuncId, sig: Signature, batch: &mut Batch) {
+fn emit_stub(module: &mut JITModule, id: FuncId, sig: Signature, fail: FuncId, batch: &mut Batch) {
     let returns: Vec<types::Type> = sig.returns.iter().map(|r| r.value_type).collect();
     let frontend_config = module.target_config();
     let mut ctx = module.make_context();
@@ -303,17 +331,25 @@ fn emit_stub(module: &mut JITModule, id: FuncId, sig: Signature, batch: &mut Bat
         fb.append_block_params_for_function_params(entry);
         fb.switch_to_block(entry);
         fb.seal_block(entry);
-        let zeros: Vec<Value> = returns
+        let state = fb.block_params(entry)[0];
+        let fail = module.declare_func_in_func(fail, fb.func);
+        let code = fb.ins().iconst(types::I64, NOT_COMPILED);
+        let none = fb.ins().f64const(Ieee64::with_float(0.0));
+        fb.ins().call(fail, &[state, code, none, none]);
+        let mut zeros: Vec<Value> = returns
             .iter()
             .map(|&ty| match ty {
                 F64 => fb.ins().f64const(Ieee64::with_float(0.0)),
                 other => fb.ins().iconst(other, 0),
             })
             .collect();
+        if let [_, flag] = zeros.as_mut_slice() {
+            *flag = fb.ins().iconst(types::I64, 1);
+        }
         fb.ins().return_(&zeros);
         fb.finalize(frontend_config);
     }
-    let _ = batch.push(module, id, ctx.func, None);
+    batch.push(module, id, ctx.func, None).expect("a stub verifies");
 }
 
 fn lower_body(
@@ -351,13 +387,16 @@ fn lower_body(
         limits: ctx.limits,
         vars: HashMap::new(),
         integral: ctx.integral,
+        ranges: ctx.ranges,
         fn_name: plan.of,
         fn_params: plan.params,
         var_kinds: plan.var_kinds,
         fn_ret: ctx.fn_ret,
         typed: ctx.typed,
         fn_lent: ctx.lent,
+        lending: ctx.lending,
         own_lent: HashSet::new(),
+        hoisted: Vec::new(),
         layouts: ctx.layouts,
         imports: Imports::new(module),
         user_ids: ctx.fn_ids,
@@ -393,9 +432,28 @@ fn lower_body(
         bound: HashMap::new(),
         cut_at: None,
         unchecked: HashSet::new(),
+        owned: HashSet::new(),
+        checked_at: HashSet::new(),
+        counting: None,
+        stated: HashMap::new(),
+        offsets: Vec::new(),
+        spreads: HashSet::new(),
+        boxes: Vec::new(),
+        entered: Vec::new(),
+        held: HashMap::new(),
+        holdable: HashSet::new(),
+        start: None,
+        checked: 0,
+        spill_area: None,
+        notes: ctx.notes,
+        wide_ids: ctx.wide_ids,
+        noted: None,
+        inlinable: HashSet::new(),
+        inlined: HashMap::new(),
         steady: HashSet::new(),
         texts: HashMap::new(),
         known: Known::default(),
+        powers: powers_of_two(plan.params, plan.body),
     };
     lower.fb.switch_to_block(entry);
     lower.run(entry, plan.params, plan.body)?;
@@ -411,13 +469,16 @@ struct Lower<'a, 'b> {
     limits: Limits,
     vars: HashMap<String, Variable>,
     integral: &'b Integrality,
+    ranges: &'b Ranges,
     fn_name: &'b str,
     fn_params: &'b [String],
     var_kinds: &'b HashMap<String, Kind>,
     fn_ret: &'b HashMap<String, Kind>,
     typed: &'b HashSet<String>,
     fn_lent: &'b HashMap<String, Vec<bool>>,
+    lending: &'b Lending,
     own_lent: HashSet<String>,
+    hoisted: Vec<hoist::Hoisted>,
     layouts: &'b RefCell<LayoutRegistry>,
     imports: Imports<'b>,
     user_ids: &'b HashMap<String, FuncId>,
@@ -453,9 +514,46 @@ struct Lower<'a, 'b> {
     bound: HashMap<String, Kind>,
     cut_at: Option<CutAt>,
     unchecked: HashSet<(String, String)>,
+    owned: HashSet<String>,
+    checked_at: HashSet<Value>,
+    counting: Option<(String, Value)>,
+    stated: HashMap<String, Value>,
+    offsets: Vec<Offset>,
+    spreads: HashSet<usize>,
+    boxes: Vec<Boxed>,
+    entered: Vec<String>,
+    held: HashMap<String, Expr>,
+    holdable: HashSet<String>,
+    start: Option<(String, i64)>,
+    checked: usize,
+    spill_area: Option<StackSlot>,
+    notes: bool,
+    wide_ids: Option<&'b HashMap<String, FuncId>>,
+    noted: Option<Variable>,
+    inlinable: HashSet<String>,
+    inlined: HashMap<String, Expr>,
     steady: HashSet<String>,
     texts: HashMap<String, String>,
     known: Known,
+    powers: HashSet<String>,
+}
+
+#[derive(Clone)]
+struct Offset {
+    array: String,
+    base: String,
+    scale: Option<(String, Value)>,
+    counter: String,
+    names: Vec<String>,
+    value: Value,
+    boxed: bool,
+    read: String,
+}
+
+impl Offset {
+    fn reads(&self, name: &str) -> bool {
+        self.array == name || self.counter == name || self.names.iter().any(|n| n == name)
+    }
 }
 
 #[derive(Clone, Default)]
@@ -465,18 +563,144 @@ struct Known {
     lengths: HashMap<Value, Value>,
 }
 
+#[derive(Clone)]
+struct Boxed {
+    array: String,
+    index: Expr,
+    counters: Vec<String>,
+    sides: Vec<*const Expr>,
+    base: String,
+    scales: Vec<String>,
+    at: Value,
+    by: Vec<Value>,
+    names: Vec<String>,
+}
+
+impl Boxed {
+    fn kept_through(&self, name: &str, entered: &[String]) -> bool {
+        match self.counters.iter().any(|c| c == name) {
+            true => !entered.iter().any(|e| e == name),
+            false => !self.names.iter().any(|n| n == name),
+        }
+    }
+}
+
+struct Side<'e> {
+    counter: String,
+    cond: &'e Expr,
+    from: &'e Expr,
+    bound: &'e Expr,
+}
+
+struct BoxPlan {
+    array: String,
+    index: Expr,
+    computed: Expr,
+    path: Vec<usize>,
+    base: Expr,
+    scales: Vec<Option<Expr>>,
+}
+
+impl BoxPlan {
+    fn same(&self, other: &BoxPlan) -> bool {
+        self.array == other.array && self.path == other.path && format!("{:?}", self.index) == format!("{:?}", other.index)
+    }
+}
+
+struct Boxing<'a, 'e> {
+    assigned: &'a HashSet<&'a str>,
+    defs: &'a HashMap<String, Expr>,
+    sites: HashMap<&'e str, usize>,
+    sides: Vec<Side<'e>>,
+    plans: Vec<BoxPlan>,
+}
+
 struct Version<'e> {
     index: String,
     bound: &'e Expr,
     arrays: Vec<String>,
+    offsets: Vec<Reach>,
+    sides: Vec<Side<'e>>,
+    boxed: Vec<BoxPlan>,
+    inlinable: HashSet<String>,
+    holdable: HashSet<String>,
+    entered: bool,
     bounded: bool,
     calls: bool,
+    hoists: Vec<hoist::Hoist>,
+    spreads: Vec<Spread>,
+}
+
+struct Spread {
+    array: String,
+    at: usize,
+    base: Expr,
+    least: i64,
+    most: i64,
+}
+
+const WIDEST_REACH: i64 = 1 << 48;
+
+struct Prechecked {
+    fits: Option<Value>,
+    offsets: Vec<Offset>,
+    boxes: Vec<Boxed>,
+    hoists: Vec<hoist::Hoist>,
+    spreads: Vec<usize>,
+    bound: Value,
+    compared: bool,
+}
+
+impl Version<'_> {
+    fn needless(&self) -> bool {
+        self.arrays.is_empty() && self.offsets.is_empty() && self.boxed.is_empty() && self.hoists.is_empty() && self.spreads.is_empty() && !self.bounded && !self.calls
+    }
+}
+
+struct Cap {
+    counter: Variable,
+    end: Value,
+    strict: bool,
+    over: Block,
+}
+
+fn counted_by(cond: &Expr) -> Option<(&str, &Expr, i64)> {
+    let counted = match cond {
+        Expr::BinOp(Op::And, left, _) => &**left,
+        _ => cond,
+    };
+    let (counter, bound, last) = match counted {
+        Expr::BinOp(Op::Lt, c, b) | Expr::BinOp(Op::Gt, b, c) => (&**c, &**b, 0),
+        Expr::BinOp(Op::Lte, c, b) | Expr::BinOp(Op::Gte, b, c) => (&**c, &**b, 1),
+        _ => return None,
+    };
+    match counter {
+        Expr::Ident(name) => Some((name.as_str(), bound, last)),
+        _ => None,
+    }
+}
+
+fn unchanged_by(bound: &Expr, body: &[Stmt]) -> bool {
+    let changed = assigned_names(body);
+    let mut read = Vec::new();
+    names_in(bound, &mut read);
+    !read.iter().any(|name| changed.contains(name.as_str()))
+}
+
+fn arithmetic_of(e: &Expr, whole: &dyn Fn(&str) -> bool) -> bool {
+    match e {
+        Expr::Num(n) => whole_literal(*n),
+        Expr::Ident(name) => whole(name),
+        Expr::UnaryOp(Op::Neg, a) => arithmetic_of(a, whole),
+        Expr::BinOp(Op::Add | Op::Sub | Op::Mul, a, b) => arithmetic_of(a, whole) && arithmetic_of(b, whole),
+        _ => false,
+    }
 }
 
 fn expr_calls(e: &Expr, typed: &HashSet<String>) -> bool {
     let any = |items: &[Expr]| items.iter().any(|x| expr_calls(x, typed));
     match e {
-        Expr::Call(name, args) => typed.contains(name) || any(args),
+        Expr::Call(name, args) => typed.contains(name) || name == INLINED_DEPTH || any(args),
         Expr::BinOp(_, a, b) | Expr::Index(a, b) | Expr::Range(a, b) | Expr::ComplexPair(a, b) => {
             expr_calls(a, typed) || expr_calls(b, typed)
         }
@@ -486,6 +710,14 @@ fn expr_calls(e: &Expr, typed: &HashSet<String>) -> bool {
         Expr::Struct(fields) => fields.iter().any(|(_, v)| expr_calls(v, typed)),
         _ => false,
     }
+}
+
+fn holds_loop(body: &[Stmt]) -> bool {
+    body.iter().any(|s| match s {
+        Stmt::While(..) | Stmt::ForLoop(..) => true,
+        Stmt::IfElse(_, then, els) => holds_loop(then) || els.as_deref().is_some_and(holds_loop),
+        _ => false,
+    })
 }
 
 fn body_calls(body: &[Stmt], typed: &HashSet<String>) -> bool {
@@ -519,10 +751,23 @@ enum LiveShape {
     Array { items: Value, kind: Kind, idx: Variable },
 }
 
+#[derive(Clone, Copy)]
+enum Spelling {
+    Called,
+    Dotted,
+}
+
+fn spelling_of(range: &Expr) -> Spelling {
+    match range {
+        Expr::Range(..) => Spelling::Dotted,
+        _ => Spelling::Called,
+    }
+}
+
 fn as_resolved(kind: Kind) -> Kind {
     match kind {
         Kind::Int => Kind::Num,
-        Kind::IntArray => Kind::NumArray,
+        Kind::IntArray(_) => Kind::NumArray,
         other => other,
     }
 }
@@ -605,14 +850,31 @@ impl Lower<'_, '_> {
             self.fb.def_var(v, bound);
             self.vars.insert(p.clone(), v);
         }
+        if self.width == Width::Narrow {
+            for (p, given) in params.iter().zip(self.ranges.parameters(self.fn_name)) {
+                self.learn_interval(p, given);
+                if let Some(k) = given.least.filter(|&k| given.most == Some(k))
+                    && self.kind_of(p) == Kind::Int
+                {
+                    let held = self.fb.ins().iconst(types::I64, k);
+                    self.fb.def_var(self.vars[p], held);
+                }
+            }
+        }
         if self.result.is_none() {
             let kinds: Vec<Kind> = params.iter().map(|p| self.kind_of(p)).collect();
-            let lent = arrays::lent_params(params, &kinds, body);
+            let lent = arrays::lent_params(params, &kinds, body, self.lending);
             self.own_lent = params.iter().zip(lent).filter(|(_, l)| *l).map(|(p, _)| p.clone()).collect();
         }
         self.declare_arrays(params, body);
         let init = self.zero_of(self.ret_kind);
         self.fb.def_var(self.retval, init);
+        if self.width == Width::Float && self.notes {
+            let noted = self.fb.declare_var(types::I8);
+            let none = self.fb.ins().iconst(types::I8, 0);
+            self.fb.def_var(noted, none);
+            self.noted = Some(noted);
+        }
 
         if self.tracks_depth()
             && let Some(limit) = self.limits.call_depth
@@ -633,6 +895,7 @@ impl Lower<'_, '_> {
         self.fb.switch_to_block(self.exit);
         self.fb.seal_block(self.exit);
         self.release_all();
+        self.store_note();
         let rv = self.fb.use_var(self.retval);
         let none = self.fb.ins().iconst(types::I64, 0);
         self.finish(rv, none);
@@ -643,6 +906,7 @@ impl Lower<'_, '_> {
             let [code, a, b] = self.fb.block_params(self.fail_exit) else { unreachable!("the failure exit takes a code and two operands") };
             let (code, a, b) = (*code, *a, *b);
             self.release_all();
+            self.store_note();
             let _ = self.call_rt("acord_fail", &[self.state, code, a, b]);
             let nothing = self.zero_of(self.ret_kind);
             let failed = self.fb.ins().iconst(types::I64, 1);
@@ -714,6 +978,28 @@ impl Lower<'_, '_> {
         self.guard(within, CALL_DEPTH, zero, zero);
     }
 
+    fn probe_depth(&mut self, below: i64) {
+        let Some(limit) = self.limits.call_depth.filter(|_| self.tracks_depth()) else { return };
+        let depth = self.depth.expect("a function under a depth limit carries its depth");
+        let held = self.fb.use_var(depth);
+        let next = self.fb.ins().iadd_imm_s(held, below);
+        let within = self.fb.ins().icmp_imm_s(IntCC::SignedLessThanOrEqual, next, limit as i64);
+        let zero = self.f64c(0.0);
+        self.guard(within, CALL_DEPTH, zero, zero);
+    }
+
+    fn depth_once_for(&mut self, calls: Value) {
+        let Some(limit) = self.limits.call_depth.filter(|_| self.tracks_depth()) else { return };
+        let depth = self.depth.expect("a function under a depth limit carries its depth");
+        let held = self.fb.use_var(depth);
+        let next = self.fb.ins().iadd_imm_s(held, 1);
+        let within = self.fb.ins().icmp_imm_s(IntCC::SignedLessThanOrEqual, next, limit as i64);
+        let none = self.fb.ins().icmp_imm_s(IntCC::SignedLessThanOrEqual, calls, 0);
+        let ok = self.fb.ins().bor(within, none);
+        let zero = self.f64c(0.0);
+        self.guard(ok, CALL_DEPTH, zero, zero);
+    }
+
     fn leave_depth(&mut self) {
         let depth = self.depth.expect("a function under a depth limit carries its depth");
         let held = self.fb.use_var(depth);
@@ -733,6 +1019,9 @@ impl Lower<'_, '_> {
 
     fn loop_back(&mut self, e: &Expr) -> Result<bool, String> {
         let (Some(top), Some(op), None) = (self.top, self.accumulates, self.returning) else { return Ok(false) };
+        if self.fn_params.iter().any(|p| is_buffer(self.kind_of(p))) {
+            return Err("an accumulating function that takes an array is not lowered".into());
+        }
         let function = Function { name: self.fn_name, params: self.fn_params, kinds: self.var_kinds };
         let Some(looping) = function.looping(e, op) else { return Ok(false) };
         let (operand, _) = self.lower_expr(looping.operand)?;
@@ -763,6 +1052,114 @@ impl Lower<'_, '_> {
     fn publish_depth(&mut self) {
         if let Some(depth) = self.current_depth() {
             self.fb.ins().store(MemFlagsData::trusted(), depth, self.state, DEPTH_OFFSET);
+        }
+    }
+
+    fn passes_within_limit(&self, cond: &Expr, body: &[Stmt]) -> bool {
+        let Some(max) = self.limits.iterations else { return true };
+        let Some((counter, bound, last)) = counted_by(cond) else { return false };
+        let Some(step) = least_rise(counter, cond, body).filter(|&s| s >= 1) else { return false };
+        if !unchanged_by(bound, body) {
+            return false;
+        }
+        let (Some(first), Some(most)) = (self.interval_of(&Expr::Ident(counter.to_string())).least, self.interval_of(bound).most) else {
+            return false;
+        };
+        let span = i128::from(most) - i128::from(first) + i128::from(last);
+        let passes = (span.max(0) + i128::from(step) - 1) / i128::from(step);
+        passes <= max as i128
+    }
+
+    fn cap(&mut self, cond: &Expr, body: &[Stmt]) -> Result<Option<Cap>, String> {
+        let Some(max) = self.limits.iterations else { return Ok(None) };
+        let Some((counter, bound, last)) = counted_by(cond) else { return Ok(None) };
+        let Some(step) = rising_step(counter, body).filter(|&s| s >= 1) else { return Ok(None) };
+        let span = (max as i128 - i128::from(last)) * i128::from(step);
+        let whole = |name: &str| self.kind_of(name) == Kind::Int && self.vars.contains_key(name);
+        let fits = (0..=i128::from(i64::MAX)).contains(&span);
+        if self.width == Width::Float || !fits || !whole(counter) || !arithmetic_of(bound, &whole) || !unchanged_by(bound, body) {
+            return Ok(None);
+        }
+        let highest = self.interval_of(&Expr::Ident(counter.to_string())).most;
+        let counter = self.vars[counter];
+        let (most, kind) = self.lower_expr(bound)?;
+        if kind != Kind::Int {
+            return Err(format!("a capped loop's bound lowered to {kind:?}"));
+        }
+        let first = self.fb.use_var(counter);
+        let reach = self.saturated_sum(first, span, highest);
+        let short = self.fb.ins().icmp(IntCC::SignedLessThan, reach, most);
+        let end = self.fb.ins().select(short, reach, most);
+        let over = self.fb.create_block();
+        Ok(Some(Cap { counter, end, strict: last == 0, over }))
+    }
+
+    fn saturated_sum(&mut self, first: Value, span: i128, most: Option<i64>) -> Value {
+        let ty = self.fb.func.dfg.value_type(first);
+        let top = match ty == types::I128 {
+            true => i128::MAX,
+            false => i128::from(i64::MAX),
+        };
+        if most.is_some_and(|most| i128::from(most) + span <= top) {
+            let span = self.whole_const(ty, span);
+            return self.fb.ins().iadd(first, span);
+        }
+        let room = self.whole_const(ty, top - span);
+        let saturates = self.fb.ins().icmp(IntCC::SignedGreaterThan, first, room);
+        let span = self.whole_const(ty, span);
+        let reached = self.fb.ins().iadd(first, span);
+        let top = self.whole_const(ty, top);
+        self.fb.ins().select(saturates, top, reached)
+    }
+
+    fn whole_const(&mut self, ty: types::Type, n: i128) -> Value {
+        match ty == types::I128 {
+            true => {
+                let low = self.fb.ins().iconst(types::I64, n as i64);
+                let high = self.fb.ins().iconst(types::I64, (n >> 64) as i64);
+                self.fb.ins().iconcat(low, high)
+            }
+            false => self.fb.ins().iconst(ty, n as i64),
+        }
+    }
+
+    fn branch_capped(&mut self, cond: &Expr, cap: &Cap, yes: Block, no: Block) -> Result<(), String> {
+        let counter = self.fb.use_var(cap.counter);
+        let cc = match cap.strict {
+            true => IntCC::SignedLessThan,
+            false => IntCC::SignedLessThanOrEqual,
+        };
+        let within = self.fb.ins().icmp(cc, counter, cap.end);
+        let Expr::BinOp(Op::And, left, rest) = cond else {
+            self.fb.ins().brif(within, yes, &[], cap.over, &[]);
+            return Ok(());
+        };
+        let next = self.fb.create_block();
+        self.fb.ins().brif(within, next, &[], cap.over, &[]);
+        self.fb.switch_to_block(next);
+        self.fb.seal_block(next);
+        self.right_of(Op::And, left, |l| l.branch(rest, yes, no))
+    }
+
+    fn lower_over(&mut self, cond: &Expr, cap: &Cap, after: Block) -> Result<(), String> {
+        let max = self.limits.iterations.expect("a capped loop runs under an iteration limit");
+        self.fb.switch_to_block(cap.over);
+        self.fb.seal_block(cap.over);
+        let exceeded = self.fb.create_block();
+        self.fb.set_cold_block(exceeded);
+        self.branch(cond, exceeded, after)?;
+        self.fb.switch_to_block(exceeded);
+        self.fb.seal_block(exceeded);
+        let limit = self.f64c(max as f64);
+        let zero = self.f64c(0.0);
+        self.fail_with(LOOP_EXCEEDED, limit, zero);
+        Ok(())
+    }
+
+    fn pass_or_leave(&mut self, cond: &Expr, cap: Option<&Cap>, yes: Block, no: Block) -> Result<(), String> {
+        match cap {
+            Some(cap) => self.branch_capped(cond, cap, yes, no),
+            None => self.branch(cond, yes, no),
         }
     }
 
@@ -801,11 +1198,15 @@ impl Lower<'_, '_> {
         self.fb.ins().brif(ok, cont, &[], fail_b, &[]);
         self.fb.switch_to_block(fail_b);
         self.fb.seal_block(fail_b);
+        self.fail_with(code, a, b);
+        self.fb.switch_to_block(cont);
+        self.fb.seal_block(cont);
+    }
+
+    fn fail_with(&mut self, code: i64, a: Value, b: Value) {
         let code = self.fb.ins().iconst(types::I64, code);
         self.fb.ins().jump(self.fail_exit, &[code.into(), a.into(), b.into()]);
         self.fails = true;
-        self.fb.switch_to_block(cont);
-        self.fb.seal_block(cont);
     }
 
     fn recorded(&mut self) -> [BlockArg; 3] {
@@ -828,6 +1229,12 @@ impl Lower<'_, '_> {
             if self.terminated {
                 break;
             }
+            self.start = match (i.checked_sub(1).map(|p| &stmts[p]), s) {
+                (Some(Stmt::Let(name, _, e) | Stmt::Assign(name, e)), Stmt::While(..)) => {
+                    whole_product(e).or_else(|| self.one_value(&Expr::Ident(name.clone()))).map(|k| (name.clone(), k))
+                }
+                _ => None,
+            };
             self.path.push(i);
             self.lower_stmt(s)?;
             self.path.pop();
@@ -876,6 +1283,7 @@ impl Lower<'_, '_> {
 
     fn set_return(&mut self, e: &Expr) -> Result<(), String> {
         let (slot, kind) = match self.returning {
+            Some((_, _, kind)) if is_buffer(kind) => return Err("a closure that returns an array is not lowered".into()),
             Some((_, slot, kind)) => (slot, kind),
             None => (self.retval, self.ret_kind),
         };
@@ -885,8 +1293,8 @@ impl Lower<'_, '_> {
             }
             true => {
                 let held: Vec<&str> = self.spans.keys().filter(|n| !is_hidden(n)).map(String::as_str).collect();
-                self.moving = movable(e, &held);
-                let owned = self.owned_array(e);
+                self.moving = movable(e, &held, self.typed);
+                let owned = self.owned_array_as(e, kind, self.ranges.result_class(self.fn_name));
                 self.moving.clear();
                 let (v, k) = owned?;
                 (self.fit_array(v, k, kind)?, kind)
@@ -948,7 +1356,7 @@ impl Lower<'_, '_> {
     }
 
     fn bind(&mut self, name: &str, e: &Expr) -> Result<(), String> {
-        self.unchecked.retain(|(a, i)| a != name && i != name);
+        self.rebound(name, Some(e));
         if is_buffer(self.kind_of(name)) {
             return self.bind_array(name, e);
         }
@@ -960,6 +1368,30 @@ impl Lower<'_, '_> {
         Ok(())
     }
 
+    fn rebound(&mut self, name: &str, def: Option<&Expr>) {
+        self.unchecked.retain(|(a, i)| a != name && i != name);
+        self.offsets.retain(|o| !o.reads(name));
+        self.boxes.retain(|b| b.kept_through(name, &self.entered));
+        self.inlined.retain(|_, def| {
+            let mut names = Vec::new();
+            names_in(def, &mut names);
+            !names.iter().any(|n| n == name)
+        });
+        match def.filter(|_| self.inlinable.contains(name)) {
+            Some(e) => self.inlined.insert(name.to_string(), e.clone()),
+            None => self.inlined.remove(name),
+        };
+        self.held.retain(|_, def| {
+            let mut names = Vec::new();
+            names_in(def, &mut names);
+            !names.iter().any(|n| n == name)
+        });
+        match def.filter(|_| self.holdable.contains(name)) {
+            Some(e) => self.held.insert(name.to_string(), e.clone()),
+            None => self.held.remove(name),
+        };
+    }
+
     fn lower_if(
         &mut self,
         cond: &Expr,
@@ -967,10 +1399,22 @@ impl Lower<'_, '_> {
         els: &Option<Vec<Stmt>>,
         tail: bool,
     ) -> Result<(), String> {
+        if let Some(taken) = self.decided(cond) {
+            return self.lower_decided(cond, taken, then, els, tail);
+        }
         if !tail && self.width != Width::Float && self.select_if(cond, then, els)? {
             return Ok(());
         }
         self.lower_branches(cond, then, els, tail)
+    }
+
+    fn lower_decided(&mut self, cond: &Expr, taken: bool, then: &[Stmt], els: &Option<Vec<Stmt>>, tail: bool) -> Result<(), String> {
+        self.assume(self.facts_when(cond, taken));
+        let (branch, side) = match taken {
+            true => (0, then),
+            false => (1, els.as_deref().unwrap_or_default()),
+        };
+        self.region(|l| l.within(branch, |l| if tail { l.lower_seq_tail(side) } else { l.lower_seq(side) }))
     }
 
     fn lower_branches(&mut self, cond: &Expr, then: &[Stmt], els: &Option<Vec<Stmt>>, tail: bool) -> Result<(), String> {
@@ -1044,24 +1488,101 @@ impl Lower<'_, '_> {
     fn forget_moved(&mut self, body: &[Stmt]) {
         let moved = assigned_names(body);
         self.unchecked.retain(|(a, i)| !moved.contains(a.as_str()) && !moved.contains(i.as_str()));
+        self.offsets.retain(|o| !moved.iter().any(|m| o.reads(m)));
     }
 
     fn lower_while(&mut self, cond: &Expr, body: &[Stmt]) -> Result<(), String> {
+        let start = self.start.take();
+        if self.halving_loop(cond, body) {
+            return Ok(());
+        }
         self.forget_moved(body);
         let assigned = self.assigned.clone();
         let unique = self.unique_through(body);
         self.unique = unique.clone();
-        let ran = match self.versioned(cond, body) {
-            Some(version) => self.lower_versioned(cond, body, version),
-            None => self.lower_while_body(cond, body, true),
+        let outer_offsets = self.offsets.clone();
+        let side = self.boxes.iter().find_map(|b| b.sides.iter().position(|s| std::ptr::eq(*s, cond)).map(|i| b.counters[i + 1].clone()));
+        if let Some(counter) = &side {
+            self.entered.push(counter.clone());
+            self.activate(cond, counter, body)?;
+        }
+        let ran = match self.versioned(cond, body).map(|v| self.uncovered(v, body)) {
+            Some(version) if !version.needless() => self.lower_versioned(cond, body, version, start.as_ref()),
+            _ => self.lower_while_body(cond, body, true, start.as_ref()),
         };
+        if side.is_some() {
+            self.entered.pop();
+        }
+        self.offsets = outer_offsets;
         self.assigned = assigned;
         self.unique = unique;
         ran
     }
 
-    fn versioned<'e>(&self, cond: &'e Expr, body: &[Stmt]) -> Option<Version<'e>> {
-        if self.width == Width::Wide {
+    fn fresh_through(&self, body: &[Stmt]) -> HashMap<String, Expr> {
+        let assigned = assigned_names(body);
+        self.held
+            .iter()
+            .filter(|(_, def)| {
+                let mut names = Vec::new();
+                names_in(def, &mut names);
+                !names.iter().any(|n| assigned.contains(n.as_str()))
+            })
+            .map(|(name, def)| (name.clone(), def.clone()))
+            .collect()
+    }
+
+    fn activate(&mut self, cond: &Expr, counter: &str, body: &[Stmt]) -> Result<(), String> {
+        let fresh = self.fresh_through(body);
+        let innermost: Vec<Boxed> = self.boxes.iter().filter(|b| b.sides.last().is_some_and(|s| std::ptr::eq(*s, cond))).cloned().collect();
+        for b in innermost {
+            let Some((base, scales)) = box_form(&b.index, &b.counters, &fresh) else { continue };
+            if format!("{base:?}") != b.base || !scales.iter().map(|s| format!("{s:?}")).eq(b.scales.iter().cloned()) {
+                continue;
+            }
+            let Some(expanded) = counted_base(&b.index, counter, &fresh) else { continue };
+            let mut value = b.at;
+            for (outer, by) in b.counters.iter().zip(&b.by).take(b.counters.len() - 1) {
+                let (v, k) = self.lower_expr(&Expr::Ident(outer.clone()))?;
+                let step = match k {
+                    Kind::Int => v,
+                    _ => self.fb.ins().fcvt_to_sint_sat(types::I64, v),
+                };
+                let part = self.fb.ins().imul(step, *by);
+                value = self.fb.ins().iadd(value, part);
+            }
+            let by = *b.by.last().expect("a boxed reach has its innermost counter");
+            let (at, scale) = expanded;
+            let mut names = b.names.clone();
+            names.extend(b.counters.iter().cloned());
+            names_in(&at, &mut names);
+            self.offsets.push(Offset {
+                array: b.array,
+                base: format!("{at:?}"),
+                scale: scale.map(|s| (format!("{s:?}"), by)),
+                counter: counter.to_string(),
+                names,
+                value,
+                boxed: true,
+                read: format!("{:?}", b.index),
+            });
+        }
+        Ok(())
+    }
+
+    fn uncovered<'e>(&self, mut version: Version<'e>, body: &[Stmt]) -> Version<'e> {
+        let fresh = self.fresh_through(body);
+        version.offsets.retain(|reach| {
+            let (base, scale) = (normal(&reach.base, &fresh), reach.scale.as_ref().map(|s| normal(s, &fresh)));
+            let read = format!("{:?}", reach.read);
+            !self.offsets.iter().any(|o| o.counter == version.index && o.array == reach.array && o.base == base && o.scale.as_ref().map(|(s, _)| s) == scale.as_ref() && o.read == read)
+        });
+        version.spreads.retain(|s| !self.spreads.contains(&s.at));
+        version
+    }
+
+    fn versioned<'e>(&self, cond: &'e Expr, body: &'e [Stmt]) -> Option<Version<'e>> {
+        if self.width == Width::Wide || self.checked > 0 {
             return None;
         }
         let counted = match cond {
@@ -1071,7 +1592,11 @@ impl Lower<'_, '_> {
         let Expr::BinOp(Op::Lt, counter, bound) = counted else { return None };
         let Expr::Ident(index) = &**counter else { return None };
         let assigned = assigned_names(body);
-        if !self.steady_bound(bound, &assigned) || !matches!(self.kind_of(index), Kind::Num | Kind::Int) || !self.nonnegative_through(index, body) {
+        if !self.steady_bound(bound, &assigned) || !matches!(self.kind_of(index), Kind::Num | Kind::Int) {
+            return None;
+        }
+        let entered = !self.nonnegative_through(index, body);
+        if entered && !steps_every_pass(index, body) {
             return None;
         }
         let mut arrays: Vec<String> = Vec::new();
@@ -1079,12 +1604,434 @@ impl Lower<'_, '_> {
         arrays.retain(|a| is_array(self.kind_of(a)) && !matches!(self.kind_of(a), Kind::Tuple(_)) && !assigned.contains(a.as_str()));
         arrays.sort();
         arrays.dedup();
-        let bounded = self.limits.iterations.is_some_and(|max| match &**bound {
-            Expr::Num(n) => *n <= max as f64,
-            _ => true,
-        }) && steps_every_pass(index, body);
-        let calls = body_calls(body, self.typed);
-        (!arrays.is_empty() || bounded).then(|| Version { index: index.clone(), bound, arrays, bounded, calls })
+        let once = assigned_once(body);
+        let defs: HashMap<String, Expr> = body
+            .iter()
+            .filter_map(|s| match s {
+                Stmt::Let(name, None, e) if once.contains(name.as_str()) => Some((name.clone(), e.clone())),
+                _ => None,
+            })
+            .collect();
+        let mut offsets: Vec<Reach> = Vec::new();
+        offset_by(body, index, &defs, &mut offsets);
+        offsets.retain(|reach| {
+            is_array(self.kind_of(&reach.array))
+                && !matches!(self.kind_of(&reach.array), Kind::Tuple(_))
+                && !assigned.contains(reach.array.as_str())
+                && self.steady_bound(&reach.base, &assigned)
+                && reach.scale.as_ref().is_none_or(|s| self.steady_bound(s, &assigned))
+                && affine(&reach.base).is_some()
+        });
+        let mut seen: HashSet<(String, String, String, String)> = HashSet::new();
+        offsets.retain(|reach| seen.insert((reach.array.clone(), format!("{:?}", reach.base), format!("{:?}", reach.scale), format!("{:?}", reach.read))));
+        let bounded = self.limits.iterations.is_some() && steps_every_pass(index, body) && !self.passes_within_limit(cond, body);
+        let calls = body_calls(body, self.typed) && self.limits.call_depth.is_some() && self.tracks_depth();
+        let mut nested = defs.clone();
+        lets_in(body, &once, &mut nested);
+        let (sides, boxed) = match self.boxes.is_empty() {
+            true => self.box_plans(index, body, &assigned, &nested),
+            false => (Vec::new(), Vec::new()),
+        };
+        let hoists = self.hoists_in(body, &assigned);
+        let spreads = match self.width {
+            Width::Narrow => self.spreads_in(body, index, bound, &defs, &assigned, &offsets, &hoists),
+            _ => Vec::new(),
+        };
+        let inlinable = defs.into_keys().collect();
+        let holdable = nested.into_keys().collect();
+        (!arrays.is_empty() || !offsets.is_empty() || !boxed.is_empty() || !hoists.is_empty() || !spreads.is_empty() || bounded || calls).then(|| Version {
+            index: index.clone(),
+            bound,
+            arrays,
+            offsets,
+            sides,
+            boxed,
+            inlinable,
+            holdable,
+            entered,
+            bounded,
+            calls,
+            hoists,
+            spreads,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spreads_in(
+        &self,
+        body: &[Stmt],
+        counter: &str,
+        bound: &Expr,
+        defs: &HashMap<String, Expr>,
+        assigned: &HashSet<&str>,
+        offsets: &[Reach],
+        hoists: &[hoist::Hoist],
+    ) -> Vec<Spread> {
+        let mut inside = self.kept_through(body);
+        match self.counter_range(counter, bound, body) {
+            Some(range) => inside.insert(counter.to_string(), range),
+            None => inside.remove(counter),
+        };
+        let offset = |array: &str, at: &Expr| {
+            counted_base(at, counter, defs).is_some_and(|(base, scale)| {
+                offsets.iter().any(|reach| {
+                    reach.array == array
+                        && format!("{:?}", reach.base) == format!("{base:?}")
+                        && format!("{:?}", reach.scale) == format!("{scale:?}")
+                        && format!("{:?}", reach.read) == format!("{at:?}")
+                })
+            })
+        };
+        let mut seen = Vec::new();
+        unbranched_accesses(body, &mut seen);
+        let mut found: Vec<Spread> = Vec::new();
+        for (array, at) in seen {
+            let kind = self.kind_of(array);
+            let counted = matches!(at, Expr::Ident(i) if i == counter);
+            let hoisted = hoists.iter().any(|h| h.reads(array, at));
+            if !is_array(kind) || matches!(kind, Kind::Tuple(_)) || assigned.contains(array) || counted || hoisted || offset(array, at) || self.covered(array, at) {
+                continue;
+            }
+            let (steady, moving): (Vec<_>, Vec<_>) = split(at, defs).into_iter().partition(|(_, e)| self.steady_bound(e, assigned));
+            let moving: Vec<(bool, Expr)> = moving.into_iter().map(|(positive, e)| (positive, seen_through(&e, defs, &mut Vec::new()))).collect();
+            let known = |e: &Expr| {
+                let mut names = Vec::new();
+                names_in(e, &mut names);
+                let mut read = Vec::new();
+                arrays_read(e, &mut read);
+                names.iter().all(|n| !assigned.contains(n.as_str()) || (n == counter && inside.contains_key(counter)))
+                    && read.iter().all(|a| self.ranges.held(self.fn_name, a).fits())
+            };
+            if !moving.iter().all(|(_, e)| known(e)) {
+                continue;
+            }
+            let reach = moving.iter().fold(Interval::exactly(0), |reach, (positive, e)| {
+                combined(if *positive { Op::Add } else { Op::Sub }, reach, self.interval_in(e, &inside))
+            });
+            let (Some(least), Some(most)) = (reach.least, reach.most) else { continue };
+            if most.checked_sub(least).is_none_or(|width| width >= WIDEST_REACH) {
+                continue;
+            }
+            let base = summed(steady.iter()).unwrap_or(Expr::Num(0.0));
+            found.push(Spread { array: array.to_string(), at: spread_key(at), base, least, most });
+        }
+        found
+    }
+
+    fn counter_range(&self, counter: &str, bound: &Expr, body: &[Stmt]) -> Option<Interval> {
+        let last = matches!(body.last(), Some(Stmt::Assign(name, _)) if name == counter);
+        rising_step(counter, body).filter(|&step| step >= 1 && last)?;
+        let first = self.interval_of(&Expr::Ident(counter.to_string())).least?;
+        let below = self.interval_of(bound).most?.checked_sub(1)?;
+        Some(Interval::between(first, below))
+    }
+
+    fn box_plans<'e>(&self, index: &str, body: &'e [Stmt], assigned: &HashSet<&str>, defs: &HashMap<String, Expr>) -> (Vec<Side<'e>>, Vec<BoxPlan>) {
+        let mut boxing = Boxing { assigned, defs, sites: assignment_sites(body), sides: Vec::new(), plans: Vec::new() };
+        self.sides_in(body, &[index.to_string()], &[], &mut boxing);
+        (boxing.sides, boxing.plans)
+    }
+
+    fn sides_in<'e>(&self, body: &'e [Stmt], counters: &[String], path: &[usize], boxing: &mut Boxing<'_, 'e>) {
+        for (at, s) in body.iter().enumerate() {
+            match s {
+                Stmt::While(cond, inner) => {
+                    let Some(side) = self.side(body, at, cond, inner, boxing) else { continue };
+                    let counters = [counters, std::slice::from_ref(&side.counter)].concat();
+                    let path = [path, &[boxing.sides.len()]].concat();
+                    boxing.sides.push(side);
+                    let mut reaches = Vec::new();
+                    reaches_in(inner, &mut reaches);
+                    for (array, index) in reaches {
+                        if let Some(plan) = self.box_plan(array, index, &counters, &path, boxing)
+                            && !boxing.plans.iter().any(|p| p.same(&plan))
+                        {
+                            boxing.plans.push(plan);
+                        }
+                    }
+                    self.sides_in(inner, &counters, &path, boxing);
+                }
+                Stmt::IfElse(_, then, els) => {
+                    self.sides_in(then, counters, path, boxing);
+                    if let Some(els) = els {
+                        self.sides_in(els, counters, path, boxing);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn side<'e>(&self, body: &'e [Stmt], at: usize, cond: &'e Expr, inner: &[Stmt], boxing: &Boxing) -> Option<Side<'e>> {
+        let Expr::BinOp(Op::Lt, counter, bound) = cond else { return None };
+        let Expr::Ident(counter) = &**counter else { return None };
+        let from = match body.get(at.checked_sub(1)?)? {
+            Stmt::Let(name, _, e) | Stmt::Assign(name, e) if name == counter => e,
+            _ => return None,
+        };
+        (matches!(self.kind_of(counter), Kind::Num | Kind::Int)
+            && self.steady_bound(from, boxing.assigned)
+            && self.steady_bound(bound, boxing.assigned)
+            && steps_every_pass(counter, inner)
+            && boxing.sites.get(counter.as_str()) == Some(&2))
+        .then(|| Side { counter: counter.clone(), cond, from, bound })
+    }
+
+    fn box_plan(&self, array: String, index: Expr, counters: &[String], path: &[usize], boxing: &Boxing) -> Option<BoxPlan> {
+        let kind = self.kind_of(&array);
+        if !is_array(kind) || matches!(kind, Kind::Tuple(_)) || boxing.assigned.contains(array.as_str()) {
+            return None;
+        }
+        counted_base(&index, counters.last()?, boxing.defs)?;
+        let (base, scales) = box_form(&index, counters, boxing.defs)?;
+        let absent = |s: &Option<Expr>| matches!(s, Some(Expr::Num(z)) if *z == 0.0);
+        let steady = self.steady_bound(&base, boxing.assigned) && scales.iter().flatten().all(|s| self.steady_bound(s, boxing.assigned));
+        let computed = seen_through(&index, boxing.defs, &mut Vec::new());
+        (steady && affine(&base).is_some() && scales.last().is_some_and(|s| !absent(s))).then(|| BoxPlan { array, index, computed, path: path.to_vec(), base, scales })
+    }
+
+    fn entry_count(&mut self, version: &Version, checks: &mut Vec<Value>) -> Result<Option<Value>, String> {
+        if !version.entered {
+            return Ok(None);
+        }
+        let (v, k) = self.lower_expr(&Expr::Ident(version.index.clone()))?;
+        let (first, whole) = self.whole_index(v, k);
+        checks.extend(whole);
+        Ok(Some(first))
+    }
+
+    fn whole_index(&mut self, v: Value, kind: Kind) -> (Value, Option<Value>) {
+        match kind {
+            Kind::Int => (v, None),
+            _ => {
+                let i = self.fb.ins().fcvt_to_sint_sat(types::I64, v);
+                let back = self.fb.ins().fcvt_from_sint(F64, i);
+                (i, Some(self.fb.ins().fcmp(FloatCC::Equal, back, v)))
+            }
+        }
+    }
+
+    fn whole_expr(&mut self, e: &Expr, checks: &mut Vec<Value>) -> Result<Value, String> {
+        if let Some(k) = whole_product(e) {
+            return Ok(self.fb.ins().iconst(types::I64, k));
+        }
+        let (v, k) = self.lower_expr(e)?;
+        let (at, whole) = self.whole_index(v, k);
+        checks.extend(whole);
+        Ok(at)
+    }
+
+    fn offsets_checked(&mut self, version: &Version, first: Option<Value>, checks: &mut Vec<Value>) -> Result<Vec<Offset>, String> {
+        let mut found = Vec::new();
+        if version.offsets.is_empty() {
+            return Ok(found);
+        }
+        let count = self.whole_expr(version.bound, checks)?;
+        checks.push(self.fb.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, count, 0));
+        if self.rounds_as_floats() {
+            let start = first.unwrap_or_else(|| self.fb.ins().iconst(types::I64, 0));
+            let last = self.fb.ins().iadd_imm_s(count, -1);
+            for reach in &version.offsets {
+                self.exact_float_span(&reach.computed, &[(&version.index, start, last)], checks)?;
+            }
+        }
+        let mut groups: Vec<(&String, &Option<Expr>, Vec<&Reach>)> = Vec::new();
+        for reach in &version.offsets {
+            let shared = format!("{:?}", reach.scale);
+            match groups.iter_mut().find(|(a, s, _)| **a == reach.array && format!("{s:?}") == shared) {
+                Some((_, _, reaches)) => reaches.push(reach),
+                None => groups.push((&reach.array, &reach.scale, vec![reach])),
+            }
+        }
+        for (array, scale, reaches) in groups {
+            self.array_var(array)?;
+            let len = self.fb.use_var(self.spans[array].len);
+            let scaled = match scale {
+                Some(scale) => {
+                    let by = self.whole_expr(scale, checks)?;
+                    checks.push(self.fb.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, by, 0));
+                    Some((format!("{scale:?}"), by))
+                }
+                None => None,
+            };
+            let forms: Vec<Affine> = reaches.iter().map(|r| affine(&r.base).expect("a versioned reach has an affine base")).collect();
+            for spanned in exact_spans(&forms) {
+                let members: Vec<&Affine> = spanned.iter().map(|&i| &forms[i]).collect();
+                let (span, ats) = self.affine_span(&members, checks)?;
+                self.reach_checked(span, len, count, first, scaled.as_ref().map(|(_, by)| *by), checks);
+                for (reach, at) in spanned.into_iter().map(|i| reaches[i]).zip(ats) {
+                    let mut names = Vec::new();
+                    names_in(&reach.base, &mut names);
+                    if let Some(scale) = scale {
+                        names_in(scale, &mut names);
+                    }
+                    found.push(Offset {
+                        array: array.clone(),
+                        base: format!("{:?}", reach.base),
+                        scale: scaled.clone(),
+                        counter: version.index.clone(),
+                        names,
+                        value: at,
+                        boxed: false,
+                        read: format!("{:?}", reach.read),
+                    });
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    fn affine_span(&mut self, forms: &[&Affine], checks: &mut Vec<Value>) -> Result<((Value, Value), Vec<Value>), String> {
+        let mut factors: Vec<(&str, &Expr)> = Vec::new();
+        for (key, factor, _) in forms.iter().flat_map(|f| &f.factors) {
+            if !factors.iter().any(|(k, _)| k == key) {
+                factors.push((key, factor));
+            }
+        }
+        let steady = |times: &[i64]| times.iter().all(|&t| t == times[0]);
+        let mut shared: Vec<(i64, &Expr)> = Vec::new();
+        let mut varying: Vec<(&Expr, Vec<i64>)> = Vec::new();
+        for (key, factor) in factors {
+            let times: Vec<i64> = forms.iter().map(|f| f.coefficient(key)).collect();
+            match steady(&times) {
+                true => shared.push((times[0], factor)),
+                false => varying.push((factor, times)),
+            }
+        }
+        let constants: Vec<i64> = forms.iter().map(|f| f.constant).collect();
+        let constant = match steady(&constants) {
+            true => constants[0],
+            false => 0,
+        };
+        let summed = self.exact_sum(constant, &shared, checks)?;
+        let (mut lowest, mut highest) = (summed, summed);
+        let mut ats = vec![summed; forms.len()];
+        for (factor, times) in varying {
+            let by = self.whole_expr(factor, checks)?;
+            let low = self.checked_times(by, *times.iter().min().expect("a group holds a reach"), checks);
+            let high = self.checked_times(by, *times.iter().max().expect("a group holds a reach"), checks);
+            let least = self.fb.ins().smin(low, high);
+            let most = self.fb.ins().smax(low, high);
+            lowest = self.checked_sum(lowest, least, checks);
+            highest = self.checked_sum(highest, most, checks);
+            for (at, times) in ats.iter_mut().zip(times) {
+                let part = self.fb.ins().imul_imm_s(by, times);
+                *at = self.fb.ins().iadd(*at, part);
+            }
+        }
+        if !steady(&constants) {
+            let least = self.fb.ins().iconst(types::I64, *constants.iter().min().expect("a group holds a reach"));
+            let most = self.fb.ins().iconst(types::I64, *constants.iter().max().expect("a group holds a reach"));
+            lowest = self.checked_sum(lowest, least, checks);
+            highest = self.checked_sum(highest, most, checks);
+            for (at, constant) in ats.iter_mut().zip(constants) {
+                *at = self.fb.ins().iadd_imm_s(*at, constant);
+            }
+        }
+        Ok(((lowest, highest), ats))
+    }
+
+    fn exact_sum(&mut self, constant: i64, parts: &[(i64, &Expr)], checks: &mut Vec<Value>) -> Result<Value, String> {
+        let mut summed = self.fb.ins().iconst(types::I64, constant);
+        for &(times, factor) in parts {
+            let by = self.whole_expr(factor, checks)?;
+            let part = self.checked_times(by, times, checks);
+            summed = self.checked_sum(summed, part, checks);
+        }
+        Ok(summed)
+    }
+
+    fn rounds_as_floats(&self) -> bool {
+        self.width == Width::Float && !self.notes
+    }
+
+    fn exact_float_span(&mut self, e: &Expr, counters: &[(&str, Value, Value)], checks: &mut Vec<Value>) -> Result<(Value, Value), String> {
+        let (low, high) = match e {
+            Expr::Ident(name) if let Some(&(_, first, last)) = counters.iter().find(|(c, _, _)| c == name) => {
+                (self.fb.ins().fcvt_from_sint(F64, first), self.fb.ins().fcvt_from_sint(F64, last))
+            }
+            Expr::BinOp(op @ (Op::Add | Op::Sub | Op::Mul), a, b) => {
+                let (a_low, a_high) = self.exact_float_span(a, counters, checks)?;
+                let (b_low, b_high) = self.exact_float_span(b, counters, checks)?;
+                match op {
+                    Op::Add => (self.fb.ins().fadd(a_low, b_low), self.fb.ins().fadd(a_high, b_high)),
+                    Op::Sub => (self.fb.ins().fsub(a_low, b_high), self.fb.ins().fsub(a_high, b_low)),
+                    _ => {
+                        let corners = [(a_low, b_low), (a_low, b_high), (a_high, b_low), (a_high, b_high)].map(|(x, y)| self.fb.ins().fmul(x, y));
+                        let low = corners.into_iter().reduce(|m, c| self.fb.ins().fmin(m, c)).expect("a product has four corners");
+                        let high = corners.into_iter().reduce(|m, c| self.fb.ins().fmax(m, c)).expect("a product has four corners");
+                        (low, high)
+                    }
+                }
+            }
+            steady => {
+                let (v, k) = self.lower_expr(steady)?;
+                let v = match k {
+                    Kind::Int => self.fb.ins().fcvt_from_sint(F64, v),
+                    _ => v,
+                };
+                let below = self.fb.ins().floor(v);
+                checks.push(self.fb.ins().fcmp(FloatCC::Equal, below, v));
+                (v, v)
+            }
+        };
+        let least = self.f64c(-EXACT_INT_LIMIT);
+        let most = self.f64c(EXACT_INT_LIMIT);
+        checks.push(self.fb.ins().fcmp(FloatCC::GreaterThan, low, least));
+        checks.push(self.fb.ins().fcmp(FloatCC::LessThan, high, most));
+        Ok((low, high))
+    }
+
+    fn checked_times(&mut self, v: Value, times: i64, checks: &mut Vec<Value>) -> Value {
+        match times {
+            0 => self.fb.ins().iconst(types::I64, 0),
+            1 => v,
+            _ => {
+                let times = self.fb.ins().iconst(types::I64, times);
+                self.checked_product(v, times, checks)
+            }
+        }
+    }
+
+    fn checked_product(&mut self, a: Value, b: Value, checks: &mut Vec<Value>) -> Value {
+        let product = self.fb.ins().imul(a, b);
+        let high = self.fb.ins().smulhi(a, b);
+        let sign = self.fb.ins().sshr_imm_u(product, 63);
+        checks.push(self.fb.ins().icmp(IntCC::Equal, high, sign));
+        product
+    }
+
+    fn checked_sum(&mut self, a: Value, b: Value, checks: &mut Vec<Value>) -> Value {
+        let sum = self.fb.ins().iadd(a, b);
+        let from_a = self.fb.ins().bxor(a, sum);
+        let from_b = self.fb.ins().bxor(b, sum);
+        let flipped = self.fb.ins().band(from_a, from_b);
+        checks.push(self.fb.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, flipped, 0));
+        sum
+    }
+
+    fn reach_checked(&mut self, (lowest, highest): (Value, Value), len: Value, count: Value, first: Option<Value>, by: Option<Value>, checks: &mut Vec<Value>) {
+        let start = match (first, by) {
+            (Some(first), Some(by)) => Some(self.checked_product(first, by, checks)),
+            (first, _) => first,
+        };
+        let least = match start {
+            None => lowest,
+            Some(first) => self.checked_sum(lowest, first, checks),
+        };
+        checks.push(self.fb.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, least, 0));
+        match by {
+            None => {
+                let room = self.fb.ins().isub(len, count);
+                checks.push(self.fb.ins().icmp(IntCC::SignedLessThanOrEqual, highest, room));
+            }
+            Some(by) => {
+                let last = self.fb.ins().iadd_imm_s(count, -1);
+                let reach = self.checked_product(last, by, checks);
+                let most = self.checked_sum(highest, reach, checks);
+                checks.push(self.fb.ins().icmp(IntCC::SignedLessThan, most, len));
+            }
+        }
     }
 
     fn steady_bound(&self, e: &Expr, assigned: &HashSet<&str>) -> bool {
@@ -1092,12 +2039,40 @@ impl Lower<'_, '_> {
             Expr::Num(_) => true,
             Expr::Ident(n) => !assigned.contains(n.as_str()) && matches!(self.kind_of(n), Kind::Num | Kind::Int),
             Expr::BinOp(Op::Add | Op::Sub | Op::Mul, a, b) => self.steady_bound(a, assigned) && self.steady_bound(b, assigned),
+            Expr::BinOp(Op::Mod, a, b) => nonzero_literal(b).is_some() && self.steady_bound(a, assigned),
             Expr::Call(name, args) => match (name.as_str(), args.as_slice()) {
                 ("len", [Expr::Ident(n)]) => !assigned.contains(n.as_str()) && is_buffer(self.kind_of(n)),
+                ("floor", [Expr::BinOp(Op::Div, a, b)]) => nonzero_literal(b).is_some() && self.steady_bound(a, assigned),
                 _ => false,
             },
             _ => false,
         }
+    }
+
+    fn counted_from(&mut self, index: &str) -> Result<Value, String> {
+        let (v, k) = self.lower_expr(&Expr::Ident(index.to_string()))?;
+        Ok(match k {
+            Kind::Int => v,
+            _ => {
+                let below = self.fb.ins().floor(v);
+                self.fb.ins().fcvt_to_sint_sat(types::I64, below)
+            }
+        })
+    }
+
+    fn passes_fit(&mut self, most: Value, kind: Kind, first: Value, highest: Option<i64>, max: usize, checks: &mut Vec<Value>) {
+        let span = i64::try_from(max).unwrap_or(i64::MAX);
+        let highest = match kind {
+            Kind::Int => highest,
+            _ => {
+                let exact = 1i64 << 53;
+                checks.push(self.fb.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, first, (-exact).saturating_sub(span)));
+                checks.push(self.fb.ins().icmp_imm_s(IntCC::SignedLessThanOrEqual, first, exact.saturating_sub(span)));
+                Some(exact.saturating_sub(span))
+            }
+        };
+        let reach = self.saturated_sum(first, i128::from(span), highest);
+        checks.push(self.at_most(most, kind, reach));
     }
 
     fn at_most(&mut self, most: Value, kind: Kind, limit: Value) -> Value {
@@ -1110,7 +2085,69 @@ impl Lower<'_, '_> {
         }
     }
 
-    fn prechecked(&mut self, version: &Version) -> Result<Option<Value>, String> {
+    fn boxes_checked(&mut self, version: &Version, first: Option<Value>, checks: &mut Vec<Value>) -> Result<Vec<Boxed>, String> {
+        let mut found = Vec::new();
+        if version.boxed.is_empty() {
+            return Ok(found);
+        }
+        let count = self.whole_expr(version.bound, checks)?;
+        let start = first.unwrap_or_else(|| self.fb.ins().iconst(types::I64, 0));
+        let mut ranges = vec![(start, self.fb.ins().iadd_imm_s(count, -1))];
+        for side in &version.sides {
+            let from = self.whole_expr(side.from, checks)?;
+            let bound = self.whole_expr(side.bound, checks)?;
+            ranges.push((from, self.fb.ins().iadd_imm_s(bound, -1)));
+        }
+        for plan in &version.boxed {
+            if self.rounds_as_floats() {
+                let sides = plan.path.iter().map(|&p| (version.sides[p].counter.as_str(), ranges[p + 1]));
+                let counters: Vec<(&str, Value, Value)> = std::iter::once((version.index.as_str(), ranges[0])).chain(sides).map(|(c, (from, to))| (c, from, to)).collect();
+                self.exact_float_span(&plan.computed, &counters, checks)?;
+            }
+            self.array_var(&plan.array)?;
+            let len = self.fb.use_var(self.spans[&plan.array].len);
+            let form = affine(&plan.base).expect("a box's base is affine");
+            let parts: Vec<(i64, &Expr)> = form.factors.iter().map(|(_, factor, times)| (*times, factor)).collect();
+            let at = self.exact_sum(form.constant, &parts, checks)?;
+            let (mut lowest, mut highest) = (at, at);
+            let mut by = Vec::new();
+            let mut names = Vec::new();
+            names_in(&plan.base, &mut names);
+            for (scale, range) in plan.scales.iter().zip(std::iter::once(0).chain(plan.path.iter().map(|p| p + 1))) {
+                let s = match scale {
+                    Some(scale) => {
+                        names_in(scale, &mut names);
+                        self.whole_expr(scale, checks)?
+                    }
+                    None => self.fb.ins().iconst(types::I64, 1),
+                };
+                checks.push(self.fb.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, s, 0));
+                let (from, to) = ranges[range];
+                let low = self.checked_product(from, s, checks);
+                let high = self.checked_product(to, s, checks);
+                lowest = self.checked_sum(lowest, low, checks);
+                highest = self.checked_sum(highest, high, checks);
+                by.push(s);
+            }
+            checks.push(self.fb.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, lowest, 0));
+            checks.push(self.fb.ins().icmp(IntCC::SignedLessThan, highest, len));
+            let sides: Vec<&Side> = plan.path.iter().map(|&p| &version.sides[p]).collect();
+            found.push(Boxed {
+                array: plan.array.clone(),
+                index: plan.index.clone(),
+                counters: std::iter::once(version.index.clone()).chain(sides.iter().map(|s| s.counter.clone())).collect(),
+                sides: sides.iter().map(|s| s.cond as *const Expr).collect(),
+                base: format!("{:?}", plan.base),
+                scales: plan.scales.iter().map(|s| format!("{s:?}")).collect(),
+                at,
+                by,
+                names,
+            });
+        }
+        Ok(found)
+    }
+
+    fn prechecked(&mut self, version: &Version) -> Result<Prechecked, String> {
         let (most, kind) = self.lower_expr(version.bound)?;
         let mut checks = Vec::new();
         for a in &version.arrays {
@@ -1118,10 +2155,24 @@ impl Lower<'_, '_> {
             let len = self.fb.use_var(self.spans[a].len);
             checks.push(self.at_most(most, kind, len));
         }
-        if version.bounded && !matches!(version.bound, Expr::Num(_)) {
+        let first = self.entry_count(version, &mut checks)?;
+        if let Some(first) = first
+            && !version.arrays.is_empty()
+        {
+            checks.push(self.fb.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, first, 0));
+        }
+        let offsets = self.offsets_checked(version, first, &mut checks)?;
+        let boxes = self.boxes_checked(version, first, &mut checks)?;
+        let hoists = self.hoists_checked(version.hoists.clone(), &mut checks)?;
+        let spreads = self.spreads_checked(&version.spreads, &mut checks)?;
+        if version.bounded {
             let max = self.limits.iterations.expect("a bounded loop runs under an iteration limit");
-            let max = self.fb.ins().iconst(types::I64, max as i64);
-            checks.push(self.at_most(most, kind, max));
+            let start = match first {
+                Some(first) => first,
+                None => self.counted_from(&version.index)?,
+            };
+            let highest = self.interval_of(&Expr::Ident(version.index.clone())).most;
+            self.passes_fit(most, kind, start, highest, max, &mut checks);
         }
         if version.calls
             && let Some(limit) = self.limits.call_depth.filter(|_| self.tracks_depth())
@@ -1130,13 +2181,37 @@ impl Lower<'_, '_> {
             let next = self.fb.ins().iadd_imm_s(depth, 1);
             checks.push(self.fb.ins().icmp_imm_s(IntCC::SignedLessThanOrEqual, next, limit as i64));
         }
-        Ok(checks.into_iter().reduce(|all, check| self.fb.ins().band(all, check)))
+        let compared = self.compares_whole_numbers(&checks);
+        let fits = checks.into_iter().reduce(|all, check| self.fb.ins().band(all, check));
+        Ok(Prechecked { fits, offsets, boxes, hoists, spreads, bound: most, compared })
     }
 
-    fn lower_versioned(&mut self, cond: &Expr, body: &[Stmt], version: Version) -> Result<(), String> {
-        let Some(fits) = self.prechecked(&version)? else {
-            return self.lower_while_body(cond, body, false);
+    fn spreads_checked(&mut self, spreads: &[Spread], checks: &mut Vec<Value>) -> Result<Vec<usize>, String> {
+        let mut found = Vec::new();
+        for spread in spreads {
+            self.array_var(&spread.array)?;
+            let len = self.fb.use_var(self.spans[&spread.array].len);
+            let base = self.whole_expr(&spread.base, checks)?;
+            let least = self.fb.ins().iconst(types::I64, spread.least);
+            let lowest = self.checked_sum(base, least, checks);
+            checks.push(self.fb.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, lowest, 0));
+            let most = self.fb.ins().iconst(types::I64, spread.most);
+            let highest = self.checked_sum(base, most, checks);
+            checks.push(self.fb.ins().icmp(IntCC::SignedLessThan, highest, len));
+            found.push(spread.at);
+        }
+        Ok(found)
+    }
+
+    fn lower_versioned(&mut self, cond: &Expr, body: &[Stmt], version: Version, start: Option<&(String, i64)>) -> Result<(), String> {
+        let Prechecked { fits, offsets, boxes, hoists, spreads, bound, compared } = self.prechecked(&version)?;
+        let Some(fits) = fits else {
+            return self.lower_while_body(cond, body, false, start);
         };
+        let plain = matches!(cond, Expr::BinOp(Op::Lt, counter, _) if matches!(&**counter, Expr::Ident(i) if *i == version.index));
+        if compared && plain && self.kind_of(&version.index) == Kind::Int && self.enters_nonnegative(&version) {
+            self.counting = Some((version.index.clone(), bound));
+        }
         let fast = self.fb.create_block();
         let slow = self.fb.create_block();
         let joined = self.fb.create_block();
@@ -1145,15 +2220,44 @@ impl Lower<'_, '_> {
         self.fb.switch_to_block(fast);
         self.fb.seal_block(fast);
         let outer = self.unchecked.clone();
+        let outer_offsets = self.offsets.clone();
+        let outer_spreads = self.spreads.clone();
+        let outer_boxes = self.boxes.clone();
+        let outer_inlinable = std::mem::replace(&mut self.inlinable, version.inlinable.clone());
+        let outer_inlined = std::mem::take(&mut self.inlined);
         self.unchecked.extend(version.arrays.iter().map(|a| (a.clone(), version.index.clone())));
-        let ran = self.region(|l| l.lower_while_body(cond, body, !version.bounded));
+        self.offsets.extend(offsets);
+        self.spreads.extend(spreads);
+        let rooted = !boxes.is_empty();
+        let outer_held = match rooted {
+            true => Some((std::mem::take(&mut self.held), std::mem::replace(&mut self.holdable, version.holdable.clone()))),
+            false => None,
+        };
+        self.boxes.extend(boxes);
+        self.entered.push(version.index.clone());
+        let hoisted = self.hoisted.len();
+        self.load_hoisted(hoists)?;
+        let ran = self.region(|l| l.lower_while_body(cond, body, !version.bounded, start));
+        self.hoisted.truncate(hoisted);
+        self.entered.pop();
+        if let Some((held, holdable)) = outer_held {
+            (self.held, self.holdable) = (held, holdable);
+        }
         self.unchecked = outer.clone();
+        self.offsets = outer_offsets;
+        self.spreads = outer_spreads;
+        self.boxes = outer_boxes;
+        self.inlinable = outer_inlinable;
+        self.inlined = outer_inlined;
         ran?;
         self.fb.ins().jump(joined, &[]);
         (self.bounds, self.assigned, self.unique) = before;
         self.fb.switch_to_block(slow);
         self.fb.seal_block(slow);
-        self.region(|l| l.lower_while_body(cond, body, true))?;
+        self.checked += 1;
+        let ran = self.region(|l| l.lower_while_body(cond, body, true, start));
+        self.checked -= 1;
+        ran?;
         self.unchecked = outer;
         self.fb.ins().jump(joined, &[]);
         self.fb.switch_to_block(joined);
@@ -1161,27 +2265,97 @@ impl Lower<'_, '_> {
         Ok(())
     }
 
-    fn lower_while_body(&mut self, cond: &Expr, body: &[Stmt], counted: bool) -> Result<(), String> {
-        let iterations = match counted {
+    fn unrolled_passes(&self, cond: &Expr, body: &[Stmt], start: Option<&(String, i64)>) -> Option<i64> {
+        if self.checked > 0 {
+            return None;
+        }
+        let (counter, from) = start?;
+        let Expr::BinOp(Op::Lt, c, bound) = cond else { return None };
+        if !matches!(&**c, Expr::Ident(name) if name == counter) {
+            return None;
+        }
+        let changed = assigned_names(body);
+        let mut read = Vec::new();
+        names_in(bound, &mut read);
+        if read.iter().any(|name| changed.contains(name.as_str())) {
+            return None;
+        }
+        let to = self.one_value(bound)?;
+        let step = rising_step(counter, body).filter(|&s| s >= 1)?;
+        let span = (i128::from(to) - i128::from(*from)).max(0);
+        let passes = (span + i128::from(step) - 1) / i128::from(step);
+        let short = (1..=UNROLLED_PASSES).contains(&passes) && size(body) as i128 * passes <= UNROLLED_SIZE && !holds_loop(body);
+        let limited = self.limits.iterations.is_some_and(|max| passes > max as i128);
+        (short && !limited).then_some(passes as i64)
+    }
+
+    fn one_value(&self, e: &Expr) -> Option<i64> {
+        if let Some(k) = whole_product(e) {
+            return Some(k);
+        }
+        let held = self.interval_of(e);
+        held.least.filter(|&k| self.width == Width::Narrow && held.most == Some(k))
+    }
+
+    fn lower_unrolled(&mut self, body: &[Stmt], passes: i64) -> Result<(), String> {
+        let (offsets, unchecked) = (self.offsets.clone(), self.unchecked.clone());
+        for _ in 0..passes {
+            if self.terminated {
+                break;
+            }
+            self.offsets = offsets.clone();
+            self.unchecked = unchecked.clone();
+            self.within(0, |l| l.lower_seq(body))?;
+        }
+        Ok(())
+    }
+
+    fn lower_while_body(&mut self, cond: &Expr, body: &[Stmt], counted: bool, start: Option<&(String, i64)>) -> Result<(), String> {
+        let limited = counted && !self.passes_within_limit(cond, body);
+        if self.copied(cond, body, limited)? || self.filled(cond, body, limited)? {
+            return Ok(());
+        }
+        if let Some(passes) = self.unrolled_passes(cond, body, start) {
+            return self.lower_unrolled(body, passes);
+        }
+        let cap = match limited {
+            true => self.cap(cond, body)?,
+            false => None,
+        };
+        let iterations = match limited && cap.is_none() {
             true => self.loop_counter(),
             false => None,
         };
         let body_b = self.fb.create_block();
         let after = self.fb.create_block();
-        self.branch(cond, body_b, after)?;
+        self.pass_or_leave(cond, cap.as_ref(), body_b, after)?;
 
-        let kept = self.kept_through(body);
+        let kept = self.carried_through(Repeats::While(cond), body);
         self.bounds = kept.clone();
         self.assume(self.facts_when(cond, true));
         self.fb.switch_to_block(body_b);
+        let counted = self.counting.take().map(|(index, bound)| {
+            let counter = self.fb.use_var(self.vars[&index]);
+            self.state_counter(counter, bound);
+            self.stated.insert(index.clone(), counter);
+            (index, counter)
+        });
         self.count_iteration(iterations);
         self.terminated = false;
-        self.within(0, |l| l.lower_seq(body))?;
+        let ran = self.within(0, |l| l.lower_seq(body));
+        if let Some((index, counter)) = counted {
+            self.stated.remove(&index);
+            self.unstate_unless_relied_on(counter);
+        }
+        ran?;
         if !self.terminated {
-            self.branch(cond, body_b, after)?;
+            self.pass_or_leave(cond, cap.as_ref(), body_b, after)?;
         }
         self.fb.seal_block(body_b);
         self.bounds = kept;
+        if let Some(cap) = &cap {
+            self.lower_over(cond, cap, after)?;
+        }
         self.assume(self.facts_when(cond, false));
 
         self.fb.switch_to_block(after);
@@ -1223,7 +2397,7 @@ impl Lower<'_, '_> {
             Some(k) => self.bounds.insert(var.to_string(), k),
             None => self.bounds.remove(var),
         };
-        let mut outside = self.kept_through(body);
+        let mut outside = self.carried_through(Repeats::Over(iter), body);
         let start = outside.remove(var);
         self.bounds = outside.clone();
         let ran = self.lower_loop_over(var, iter, ends, start, body, before);
@@ -1241,7 +2415,7 @@ impl Lower<'_, '_> {
         before: Option<Value>,
     ) -> Result<(), String> {
         match ends {
-            Some((a, b)) => self.lower_for_range(var, a, b, start, body, before),
+            Some((a, b)) => self.lower_for_range(var, a, b, spelling_of(iter), start, body, before),
             None => self.lower_for_array(var, iter, body, before),
         }
     }
@@ -1251,11 +2425,13 @@ impl Lower<'_, '_> {
         self.fb.ins().fcvt_from_sint(F64, i)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn lower_for_range(
         &mut self,
         var: &str,
         a: &Expr,
         b: &Expr,
+        spelling: Spelling,
         start: Option<Interval>,
         body: &[Stmt],
         before: Option<Value>,
@@ -1263,15 +2439,17 @@ impl Lower<'_, '_> {
         let var_kind = self.kind_of(var);
         let (lo, hi) = match var_kind {
             Kind::Int => {
-                let lo = self.lower_index_bound(a)?;
-                let hi = self.lower_index_bound(b)?;
+                let lo = self.lower_index_bound(a, spelling)?;
+                let hi = self.lower_index_bound(b, spelling)?;
                 let (flo, fhi) = (self.float_of(lo), self.float_of(hi));
                 self.check_range_size(flo, fhi);
                 (lo, hi)
             }
             _ => {
                 let lo = self.lower_num(a)?;
+                self.stop_past_exact(a, lo, spelling);
                 let hi = self.lower_num(b)?;
+                self.stop_past_exact(b, hi, spelling);
                 let lo = self.whole(lo);
                 let hi = self.whole(hi);
                 self.check_range_size(lo, hi);
@@ -1333,16 +2511,62 @@ impl Lower<'_, '_> {
         Ok(())
     }
 
-    pub(super) fn lower_index_bound(&mut self, e: &Expr) -> Result<Value, String> {
+    fn lower_index_bound(&mut self, e: &Expr, spelling: Spelling) -> Result<Value, String> {
         let (v, k) = self.lower_expr(e)?;
         match k {
-            Kind::Int => Ok(v),
+            Kind::Int => {
+                let none = self.f64c(0.0);
+                match spelling {
+                    Spelling::Called if !self.interval_of(e).exact_in_floats().fits() => {
+                        let held = self.held_as_a_number(v);
+                        self.guard(held, RANGE_EXPECTS_NUMBERS, none, none);
+                    }
+                    Spelling::Dotted if self.width == Width::Wide && !self.interval_of(e).fits() => {
+                        let narrow = self.fb.ins().ireduce(types::I64, v);
+                        let back = self.fb.ins().sextend(types::I128, narrow);
+                        let held = self.fb.ins().icmp(IntCC::Equal, back, v);
+                        self.guard(held, RANGE_REQUIRES_TWO_NUMBERS, none, none);
+                    }
+                    Spelling::Called | Spelling::Dotted => {}
+                }
+                Ok(v)
+            }
             Kind::Num => {
+                self.stop_past_exact(e, v, spelling);
                 let narrow = self.fb.ins().fcvt_to_sint_sat(types::I64, v);
                 Ok(self.widen(narrow))
             }
             other => Err(format!("a range bound of {other:?} is not lowered")),
         }
+    }
+
+    fn stop_past_exact(&mut self, e: &Expr, v: Value, spelling: Spelling) {
+        if self.interval_of(e).exact_in_floats().fits() {
+            return;
+        }
+        let Some(past) = self.noted_past_exact(v) else { return };
+        let exact = self.fb.ins().icmp_imm_s(IntCC::Equal, past, 0);
+        let refused = match spelling {
+            Spelling::Called => RANGE_EXPECTS_NUMBERS,
+            Spelling::Dotted => RANGE_REQUIRES_TWO_NUMBERS,
+        };
+        let none = self.f64c(0.0);
+        self.guard(exact, refused, none, none);
+    }
+
+    fn held_as_a_number(&mut self, v: Value) -> Value {
+        let wide = self.fb.func.dfg.value_type(v) == types::I128;
+        let mut bound = |k: i64| {
+            let narrow = self.fb.ins().iconst(types::I64, k);
+            match wide {
+                true => self.fb.ins().sextend(types::I128, narrow),
+                false => narrow,
+            }
+        };
+        let (top, bottom) = (bound(EXACT_INT_LIMIT as i64), bound(-(EXACT_INT_LIMIT as i64)));
+        let below = self.fb.ins().icmp(IntCC::SignedLessThanOrEqual, v, top);
+        let above = self.fb.ins().icmp(IntCC::SignedGreaterThanOrEqual, v, bottom);
+        self.fb.ins().band(below, above)
     }
 
     fn lower_for_array(&mut self, var: &str, iter: &Expr, body: &[Stmt], before: Option<Value>) -> Result<(), String> {
@@ -1360,23 +2584,31 @@ impl Lower<'_, '_> {
         let zero = self.fb.ins().iconst(types::I64, 0);
         self.fb.def_var(idx, zero);
         let elem = self.var_for(var);
-        let iterations = self.loop_counter();
+        let limit = self.limits.iterations.and_then(|max| i64::try_from(max).ok());
+        let end = match limit {
+            Some(max) => {
+                let most = self.fb.ins().iconst(types::I64, max);
+                let short = self.fb.ins().icmp(IntCC::SignedLessThan, len, most);
+                self.fb.ins().select(short, len, most)
+            }
+            None => len,
+        };
 
         let header = self.fb.create_block();
         let body_b = self.fb.create_block();
         let after = self.fb.create_block();
+        let over = limit.map(|_| self.fb.create_block());
         self.fb.ins().jump(header, &[]);
 
         self.fb.switch_to_block(header);
         let cur = self.fb.use_var(idx);
-        let c = self.fb.ins().icmp(IntCC::SignedLessThan, cur, len);
-        self.fb.ins().brif(c, body_b, &[], after, &[]);
+        let c = self.fb.ins().icmp(IntCC::SignedLessThan, cur, end);
+        self.fb.ins().brif(c, body_b, &[], over.unwrap_or(after), &[]);
 
         self.fb.switch_to_block(body_b);
         self.fb.seal_block(body_b);
-        self.count_iteration(iterations);
         let cur = self.fb.use_var(idx);
-        let x = self.load_element(data, cur, elem_kind);
+        let x = self.load_element(data, cur, kind);
         let x = self.coerce(x, elem_kind, self.kind_of(var))?;
         self.fb.def_var(elem, x);
         self.terminated = false;
@@ -1394,6 +2626,20 @@ impl Lower<'_, '_> {
             self.fb.ins().jump(header, &[]);
         }
         self.fb.seal_block(header);
+        if let (Some(over), Some(max)) = (over, limit) {
+            self.fb.switch_to_block(over);
+            self.fb.seal_block(over);
+            let exceeded = self.fb.create_block();
+            self.fb.set_cold_block(exceeded);
+            let cur = self.fb.use_var(idx);
+            let left = self.fb.ins().icmp(IntCC::SignedLessThan, cur, len);
+            self.fb.ins().brif(left, exceeded, &[], after, &[]);
+            self.fb.switch_to_block(exceeded);
+            self.fb.seal_block(exceeded);
+            let limit = self.f64c(max as f64);
+            let zero = self.f64c(0.0);
+            self.fail_with(LOOP_EXCEEDED, limit, zero);
+        }
 
         self.fb.switch_to_block(after);
         self.fb.seal_block(after);
@@ -1412,6 +2658,7 @@ impl Lower<'_, '_> {
             2.0 => Some(self.fb.ins().fmul(base, base)),
             -1.0 => {
                 let one = self.f64c(1.0);
+                let base = self.unsigned_zero(base);
                 Some(self.fb.ins().fdiv(one, base))
             }
             n => integer_exponent(n).map(|k| self.compensated_powi(base, k)),
@@ -1576,7 +2823,7 @@ impl Lower<'_, '_> {
             Kind::Int => Ok(self.float_of(v)),
             Kind::Str
             | Kind::NumArray
-            | Kind::IntArray
+            | Kind::IntArray(_)
             | Kind::StrArray
             | Kind::BoolArray
             | Kind::Handle
@@ -1611,7 +2858,7 @@ impl Lower<'_, '_> {
                 Ok((self.int_const(-(n as i64)), Kind::Int))
             }
             Expr::UnaryOp(Op::Neg, a) => match self.lower_expr(a)? {
-                (v, Kind::Int) => Ok((self.neg_int(v), Kind::Int)),
+                (v, Kind::Int) => Ok((self.negated(a, v), Kind::Int)),
                 (v, Kind::Num) => Ok((self.fb.ins().fneg(v), Kind::Num)),
                 (_, k) => Err(format!("expected a number, got {k:?}")),
             },
@@ -1622,8 +2869,11 @@ impl Lower<'_, '_> {
                 Ok((self.cond_to_bool(is_zero), Kind::Bool))
             }
             Expr::BinOp(op, a, b) => self.lower_binop(*op, a, b),
-            Expr::Array(xs) => self.lower_array_lit(xs),
+            Expr::Array(xs) => self.lower_array_lit(xs, None, None),
             Expr::Index(a, i) => {
+                if let Some(found) = self.hoisted_read(a, i) {
+                    return Ok(found);
+                }
                 if matches!(&**a, Expr::Ident(n) if is_array(self.kind_of(n))) {
                     let borrowed = self.borrow_array(a)?;
                     return self.element_of(borrowed, i);
@@ -1677,6 +2927,21 @@ impl Lower<'_, '_> {
     }
 
     fn call_crate(&mut self, fref: FuncRef, mangled: &str, arg_vals: &[(Value, Kind)], ret: Kind) -> Value {
+        if let Some(noted) = self.noted {
+            let held = self.fb.use_var(noted);
+            let exact = self.fb.ins().icmp_imm_s(IntCC::Equal, held, 0);
+            let none = self.f64c(0.0);
+            self.guard(exact, CRATE_BEFORE_PAST_EXACT, none, none);
+        }
+        let called = self.called_crate(fref, mangled, arg_vals, ret);
+        if self.noted.is_some() {
+            let called = self.fb.ins().iconst(types::I64, 1);
+            self.fb.ins().store(MemFlagsData::trusted(), called, self.state, CALLED_CRATE_OFFSET);
+        }
+        called
+    }
+
+    fn called_crate(&mut self, fref: FuncRef, mangled: &str, arg_vals: &[(Value, Kind)], ret: Kind) -> Value {
         if ret == Kind::Num
             && arg_vals.iter().all(|&(_, k)| k == Kind::Num)
             && let Some(&flat_id) = self.crate_flat_ids.get(mangled)
@@ -1718,7 +2983,7 @@ impl Lower<'_, '_> {
             Kind::Bool => self.call_rt("acord_str_bool", &[v]),
             Kind::Int => self.str_of_int(v),
             Kind::NumArray
-            | Kind::IntArray
+            | Kind::IntArray(_)
             | Kind::StrArray
             | Kind::BoolArray
             | Kind::Handle
@@ -1790,10 +3055,13 @@ impl Lower<'_, '_> {
                     Op::Mul => self.fb.ins().fmul(la, lb),
                     _ => match self.fold_pow(la, b) {
                         Some(v) => v,
-                        None => self.call_rt("acord_pow", &[la, lb]),
+                        None => {
+                            let base = self.unsigned_zero(la);
+                            self.call_rt("acord_pow", &[base, lb])
+                        }
                     },
                 };
-                self.note_past_exact(op, v, a, b);
+                self.note_past_exact(v, a, b);
                 (v, Kind::Num)
             }
             Op::Div => (self.checked_div(la, lb, b), Kind::Num),
@@ -1859,24 +3127,39 @@ impl Lower<'_, '_> {
         }
     }
 
-    fn note_past_exact(&mut self, op: Op, v: Value, a: &Expr, b: &Expr) {
-        let whole_operands = self.statically_integral(Some(a))
-            && match op {
-                Op::Pow => exponent_literal(b).is_some(),
-                _ => self.statically_integral(Some(b)),
-            };
-        if self.width != Width::Float || !whole_operands {
-            return;
+    fn unsigned_zero(&mut self, v: Value) -> Value {
+        let signed = self.fb.ins().load(types::I64, MemFlagsData::trusted(), self.state, SIGNED_ZERO_OFFSET);
+        let zero = self.f64c(0.0);
+        let plus = self.fb.ins().fadd(v, zero);
+        self.fb.ins().select(signed, v, plus)
+    }
+
+    fn note_past_exact(&mut self, v: Value, a: &Expr, b: &Expr) {
+        if self.statically_integral(Some(a)) && self.statically_integral(Some(b)) {
+            self.noted_past_exact(v);
         }
+    }
+
+    fn noted_past_exact(&mut self, v: Value) -> Option<Value> {
+        let noted = self.noted?;
         let magnitude = self.fb.ins().fabs(v);
         let lim = self.f64c(EXACT_INT_LIMIT);
         let past = self.fb.ins().fcmp(FloatCC::GreaterThanOrEqual, magnitude, lim);
+        let held = self.fb.use_var(noted);
+        let either = self.fb.ins().bor(held, past);
+        self.fb.def_var(noted, either);
+        Some(past)
+    }
+
+    fn store_note(&mut self) {
+        let Some(noted) = self.noted else { return };
+        let held = self.fb.use_var(noted);
         let note = self.fb.create_block();
         let cont = self.fb.create_block();
-        self.fb.ins().brif(past, note, &[], cont, &[]);
+        self.fb.set_cold_block(note);
+        self.fb.ins().brif(held, note, &[], cont, &[]);
         self.fb.switch_to_block(note);
         self.fb.seal_block(note);
-        self.fb.set_cold_block(note);
         let one = self.fb.ins().iconst(types::I64, 1);
         self.fb.ins().store(MemFlagsData::trusted(), one, self.state, PAST_EXACT_OFFSET);
         self.fb.ins().jump(cont, &[]);
@@ -1944,12 +3227,16 @@ impl Lower<'_, '_> {
         if self.width != Width::Float && name == EXACT_DIV {
             return self.exact_quotient(args);
         }
+        if name == INLINED_DEPTH {
+            self.probe_depth(marked_depth(args)?);
+            return Ok((self.zero_of(Kind::Num), Kind::Num));
+        }
         if self.typed.contains(name) {
             return self.call_user(call, name, args);
         }
         if let Some((higher, def)) = typed_higher(name, args) {
             return match (self.width, higher) {
-                (Width::Float, _) | (_, TypedHigher::Map | TypedHigher::Filter) => self.lower_higher(higher, def, args),
+                (Width::Float, _) | (_, TypedHigher::Map | TypedHigher::Filter) => self.lower_higher(higher, def, args, None, None),
                 _ => Err(format!("{name}() with a closure is lowered only on f64")),
             };
         }
@@ -1968,8 +3255,8 @@ impl Lower<'_, '_> {
             return Ok(done);
         }
         match (name, args) {
-            ("push", [items, value]) => self.push_onto(items, value),
-            ("range", [from, to]) => self.range_of(from, to),
+            ("push", [items, value]) => self.push_onto(items, value, None),
+            ("range", [from, to]) => self.range_of(from, to, None),
             _ => Err(format!("call to '{name}' is not lowerable")),
         }
     }
@@ -2052,9 +3339,9 @@ impl Lower<'_, '_> {
             }
         };
         let ok = match name {
-            "len" => matches!(borrowed.kind, Kind::NumArray | Kind::IntArray | Kind::StrArray | Kind::Array(_) | Kind::Tuple(_) | Kind::Str),
+            "len" => matches!(borrowed.kind, Kind::NumArray | Kind::IntArray(_) | Kind::StrArray | Kind::Array(_) | Kind::Tuple(_) | Kind::Str),
             "avg" => borrowed.kind == Kind::NumArray,
-            _ => matches!(borrowed.kind, Kind::NumArray | Kind::IntArray),
+            _ => matches!(borrowed.kind, Kind::NumArray | Kind::IntArray(_)),
         };
         if !ok {
             return Err(format!("{name}() on {:?} declines", borrowed.kind));
@@ -2075,7 +3362,7 @@ impl Lower<'_, '_> {
             let zero = self.f64c(0.0);
             self.guard(filled, code, zero, zero);
         }
-        if borrowed.kind == Kind::IntArray {
+        if matches!(borrowed.kind, Kind::IntArray(_)) {
             let reduced = self.whole_reduction(name, &borrowed);
             self.give_back(borrowed);
             return Ok(Some((reduced, Kind::Int)));
@@ -2108,6 +3395,7 @@ impl Lower<'_, '_> {
                     2 => self.lower_num(&args[1])?,
                     n => return Err(format!("copysign() with {n} args declines")),
                 };
+                let b = self.unsigned_zero(b);
                 Ok(self.fb.ins().fcopysign(a, b))
             }
             "fmod" => {
@@ -2145,6 +3433,10 @@ impl Lower<'_, '_> {
                 }
                 let a = self.lower_num(&args[0])?;
                 let b = self.lower_num(&args[1])?;
+                let (a, b) = match name {
+                    "atan2" => (self.unsigned_zero(a), self.unsigned_zero(b)),
+                    _ => (a, b),
+                };
                 self.call_libm(name, &[a, b])
             }
             "pow" => {
@@ -2159,6 +3451,7 @@ impl Lower<'_, '_> {
                     return Ok(v);
                 }
                 let b = self.lower_num(exp)?;
+                let a = self.unsigned_zero(a);
                 Ok(self.call_rt("acord_pow", &[a, b]))
             }
             "log" => {
@@ -2298,6 +3591,27 @@ impl Lower<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::recip_pow2;
+
+    #[test]
+    fn a_call_to_a_function_that_did_not_compile_fails_and_says_so() {
+        use super::{buffered_signature, declare_runtime, emit_stub, Batch, Linkage, Module, NOT_COMPILED};
+        use crate::decomposer::callrt::{take_failure, CallState};
+        let (mut module, mut optimizer) = crate::decomposer::engine::make_module(&[]).expect("a module is made");
+        let rt = declare_runtime(&mut module).expect("the runtime is declared");
+        let sig = buffered_signature(&module);
+        let id = module.declare_function("stubbed", Linkage::Local, &sig).expect("the function is declared");
+        let mut batch = Batch::default();
+        emit_stub(&mut module, id, sig, rt["acord_fail"], &mut batch);
+        batch.define(&mut module, &mut optimizer, None).expect("the stub is defined");
+        module.finalize_definitions().expect("the module is finalized");
+        let run = unsafe { std::mem::transmute::<*const u8, extern "C" fn(*mut CallState, *mut u8) -> i64>(module.get_finalized_function(id)) };
+        let mut interp = acord_core::interp::Interpreter::new();
+        let mut state = CallState::new(&mut interp, std::ptr::null(), 0, std::ptr::null_mut());
+        let mut out = [0u8; 16];
+        run(&mut state, out.as_mut_ptr());
+        let failed = (state.status, (state.status != 0).then(take_failure));
+        assert_eq!(failed, (NOT_COMPILED, Some("this function did not compile".to_string())));
+    }
 
     #[test]
     fn div_by_power_of_two_is_bit_identical() {

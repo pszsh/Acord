@@ -141,6 +141,10 @@ impl super::EditorState {
         }
 
         let target = dir.join("lib.rs");
+        let ours = body.lines().next().unwrap_or_default();
+        if std::fs::read_to_string(&target).is_ok_and(|held| held.lines().next() != Some(ours)) {
+            return;
+        }
         let _ = std::fs::write(target, body);
     }
 
@@ -1311,5 +1315,33 @@ mod svg_presentation {
     fn css_hex_renders_a_colour_channelwise() {
         let c = iced_wgpu::core::Color::from_rgb(1.0, 0.0, 0.5);
         assert_eq!(css_hex(c), "#ff0080");
+    }
+}
+
+#[cfg(test)]
+mod notes_lib {
+    use crate::editor::EditorState;
+
+    #[test]
+    fn the_notes_folders_lib_rs_is_refreshed_when_acord_wrote_it_and_left_alone_when_someone_else_did() {
+        let dir = std::env::temp_dir().join(format!("acord-notes-lib-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a scratch notes folder");
+        std::fs::write(dir.join("plan.md"), "# Plan").expect("a note is written");
+        let mut state = EditorState::new();
+        state.settings_view.auto_save_dir = dir.to_string_lossy().into_owned();
+        let lib = dir.join("lib.rs");
+        let read = || std::fs::read_to_string(&lib).expect("lib.rs is there");
+
+        state.refresh_notes_lib_rs();
+        let written = read();
+        std::fs::write(dir.join("other.md"), "# Other").expect("a second note is written");
+        state.refresh_notes_lib_rs();
+        assert_eq!(read(), written.replace("pub mod plan;", "pub mod other;\npub mod plan;"));
+
+        std::fs::write(&lib, "pub fn mine() {}\n").expect("someone writes their own lib.rs");
+        state.refresh_notes_lib_rs();
+        assert_eq!(read(), "pub fn mine() {}\n");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

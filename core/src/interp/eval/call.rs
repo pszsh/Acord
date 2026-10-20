@@ -24,7 +24,7 @@ impl Interpreter {
 
     pub fn call_named_with_values(&mut self, name: &str, args: Vec<Value>, depth: u32) -> Result<Value, String> {
         let slots: Vec<String> = (0..args.len())
-            .map(|i| format!("__fn_arg_{}_{}", depth, i))
+            .map(|i| format!("fn arg {} {}", depth, i))
             .collect();
         let saved: Vec<Option<Value>> = slots
             .iter()
@@ -93,7 +93,7 @@ impl Interpreter {
         for stmt in &def.body {
             match self.exec_stmt(stmt, depth + 1) {
                 Ok(v) => result = v,
-                Err(e) if e.starts_with('\x00') => {
+                Err(e) if e == super::RETURNED => {
                     result = self.return_slot.take().unwrap_or(Value::Void);
                     break;
                 }
@@ -151,7 +151,7 @@ impl Interpreter {
         for stmt in &fdef.body {
             match self.exec_stmt(stmt, depth + 1) {
                 Ok(v) => result = v,
-                Err(e) if e.starts_with('\x00') => {
+                Err(e) if e == super::RETURNED => {
                     self.restore_frame(frame);
                     let raw = self.return_slot.take().unwrap_or(Value::Void);
                     return self.apply_return_annotation(&fdef.return_type, raw, name);
@@ -210,7 +210,7 @@ impl Interpreter {
         for stmt in &fndef.body {
             match self.exec_stmt(stmt, depth + 1) {
                 Ok(v) => result = v,
-                Err(e) if e.starts_with('\x00') => {
+                Err(e) if e == super::RETURNED => {
                     self.restore_frame(frame);
                     return Ok(self.return_slot.take().unwrap_or(Value::Void));
                 }

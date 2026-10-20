@@ -2,6 +2,8 @@
 mod codegen;
 mod dead;
 mod decided;
+#[cfg(test)]
+mod facts;
 mod inline;
 mod promote;
 mod share;

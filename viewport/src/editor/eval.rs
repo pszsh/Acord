@@ -151,11 +151,19 @@ const SHIM_EXT: &str = if cfg!(target_os = "windows") {
     "so"
 };
 
-fn source_tag(src: &str) -> u64 {
-    use std::hash::{Hash, Hasher};
+fn stage_shim(debug: &std::path::Path, built: &std::path::Path) -> Result<PathBuf, String> {
+    use std::hash::Hasher;
+    let bytes = std::fs::read(built).map_err(|e| format!("{}: {e}", built.display()))?;
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    src.hash(&mut h);
-    h.finish()
+    h.write(&bytes);
+    let staged = debug.join(format!("{}{:016x}.{}", SHIM_STAGE_PREFIX, h.finish(), SHIM_EXT));
+    if !staged.is_file() {
+        let partial = staged.with_extension("partial");
+        std::fs::write(&partial, &bytes).map_err(|e| format!("{}: {e}", partial.display()))?;
+        std::fs::rename(&partial, &staged).map_err(|e| format!("{}: {e}", staged.display()))?;
+    }
+    prune_staged_shims(debug, &staged);
+    Ok(staged)
 }
 
 fn prune_staged_shims(debug: &std::path::Path, keep: &std::path::Path) {
@@ -592,13 +600,13 @@ impl super::EditorState {
         let mut in_degree: Vec<usize> = vec![0; formulas.len()];
 
         for (i, f) in formulas.iter().enumerate() {
-            let refs = f.ast.refs(&f.table_key);
-            for r in refs {
-                let resolved = resolve_ref_key(&r, table_index);
-                if let Some(key) = resolved
-                    && let Some(&dep) = node_key.get(&(key, r.cell.0, r.cell.1))
-                    && dep != i
-                {
+            for r in f.ast.refs(&f.table_key) {
+                let Some(key) = resolve_ref_key(&r, table_index) else { continue };
+                let deps: Vec<usize> = match r.from == r.to {
+                    true => node_key.get(&(key, r.from.0, r.from.1)).copied().into_iter().collect(),
+                    false => formulas.iter().enumerate().filter(|(_, g)| g.table_key == key && r.covers((g.col, g.row))).map(|(dep, _)| dep).collect(),
+                };
+                for dep in deps.into_iter().filter(|&dep| dep != i) {
                     edges[dep].push(i);
                     in_degree[i] += 1;
                 }
@@ -901,10 +909,7 @@ impl super::EditorState {
         if !from_settings.is_empty() {
             return PathBuf::from(from_settings);
         }
-        if let Ok(home) = std::env::var("HOME") {
-            return PathBuf::from(home).join(".acord").join("notes");
-        }
-        PathBuf::from(".")
+        acord_core::persist::acord_dir().join("notes")
     }
 
     pub(super) fn compilercache_dir(&self) -> PathBuf {
@@ -1017,7 +1022,7 @@ impl super::EditorState {
         self.doc_layer = Some(acord_compile::DocumentLayer::new(&src, shim));
     }
 
-    fn spawn_shim_build(spore: Spore, build_dir: PathBuf, tag: u64) -> std::thread::JoinHandle<Result<PathBuf, String>> {
+    fn spawn_shim_build(spore: Spore, build_dir: PathBuf) -> std::thread::JoinHandle<Result<PathBuf, String>> {
         std::thread::spawn(move || -> Result<PathBuf, String> {
             let (succeeded, said) = spore.asked(&build_dir, &["build", "--llvm", SHIM_PACKAGE])?;
             if !succeeded {
@@ -1030,10 +1035,7 @@ impl super::EditorState {
             }
             // dyld keys a loaded image by path and dlclose rarely unloads, so a second build at the
             // same path hands back the first build's image. One path per distinct shim source.
-            let staged = debug.join(format!("{}{:016x}.{}", SHIM_STAGE_PREFIX, tag, SHIM_EXT));
-            std::fs::copy(&built, &staged).map_err(|e| e.to_string())?;
-            prune_staged_shims(&debug, &staged);
-            Ok(staged)
+            stage_shim(&debug, &built)
         })
     }
 
@@ -1070,7 +1072,7 @@ impl super::EditorState {
             return;
         }
         self.set_crate_error(None);
-        let handle = Self::spawn_shim_build(self.spore.clone(), dir, source_tag(&probe_src));
+        let handle = Self::spawn_shim_build(self.spore.clone(), dir);
         self.crate_job = Some(CrateJob {
             handle,
             calls: calls.to_vec(),
@@ -1113,9 +1115,8 @@ impl super::EditorState {
         match job.phase {
             ShimPhase::Probe => {
                 let mut calls = job.calls;
-                acord_compile::crate_shim::classify_arg_kinds_from_path(&lib_path, &mut calls);
-                let rettypes =
-                    acord_compile::crate_shim::query_rettypenames_from_path(&lib_path, &calls);
+                unsafe { acord_compile::crate_shim::classify_arg_kinds_from_path(&lib_path, &mut calls) };
+                let rettypes = unsafe { acord_compile::crate_shim::query_rettypenames_from_path(&lib_path, &calls) };
                 let methods =
                     acord_compile::crate_shim::collect_method_wrappers(&job.stmts, &rettypes);
                 calls.extend(methods);
@@ -1126,7 +1127,7 @@ impl super::EditorState {
                     self.crate_failed_key = Some(job.failure_key);
                     return;
                 }
-                let handle = Self::spawn_shim_build(self.spore.clone(), dir, source_tag(&real_src));
+                let handle = Self::spawn_shim_build(self.spore.clone(), dir);
                 self.crate_job = Some(CrateJob {
                     handle,
                     calls,
@@ -1138,7 +1139,7 @@ impl super::EditorState {
             }
             ShimPhase::Real => {
                 let mangled: Vec<String> = job.calls.iter().map(|c| c.mangled.clone()).collect();
-                match acord_compile::LoadedShim::load(&lib_path, &mangled) {
+                match unsafe { acord_compile::LoadedShim::load(&lib_path, &mangled) } {
                     Ok(shim) => {
                         self.crate_shim = Some((shim, job.calls_key));
                             self.crate_error = None;
@@ -1613,7 +1614,7 @@ fn module_text_from_blocks(module: &crate::module::Module, blocks: &[crate::bloc
 }
 
 pub(super) fn parse_let_binding(line: &str) -> Option<String> {
-    let rest = line.strip_prefix("let ")?;
+    let rest = line.strip_prefix("let ").or_else(|| line.strip_prefix("const "))?;
     let eq_pos = rest.find('=')?;
     if rest.as_bytes().get(eq_pos + 1) == Some(&b'=') {
         return None;
@@ -1643,5 +1644,27 @@ mod spore_tests {
             (false, format!("$ spore add libm — spore could not start from {}: No such file or directory (os error 2)", missing.display())),
             "the note shows what it asked spore for and the path nothing answered at"
         );
+    }
+}
+
+#[cfg(test)]
+mod staged_shims {
+    use super::*;
+
+    #[test]
+    fn a_shim_rebuilt_into_other_bytes_is_staged_at_a_path_of_its_own_and_the_same_bytes_at_the_same_path() {
+        let debug = std::env::temp_dir().join(format!("acord-staged-shims-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&debug);
+        std::fs::create_dir_all(&debug).expect("a scratch build folder");
+        let built = debug.join(SHIM_LIB);
+        let stage = |bytes: &[u8]| {
+            std::fs::write(&built, bytes).expect("a library is built");
+            stage_shim(&debug, &built).expect("the library is staged")
+        };
+        let (first, again, rebuilt) = (stage(b"first build"), stage(b"first build"), stage(b"rebuilt against new dependencies"));
+        let held = std::fs::read(&rebuilt).expect("the staged library is there");
+        let kept = std::fs::read_dir(&debug).expect("the build folder lists").filter(|e| e.as_ref().is_ok_and(|e| e.path() != built)).count();
+        std::fs::remove_dir_all(&debug).ok();
+        assert_eq!((first == again, first == rebuilt, held, kept), (true, false, b"rebuilt against new dependencies".to_vec(), 1));
     }
 }

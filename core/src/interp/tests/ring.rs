@@ -223,3 +223,27 @@ mod call_ring {
         }
     }
 }
+
+#[test]
+fn a_ring_holding_itself_shows_the_repeat_as_dots_and_one_holding_a_number_shows_it() {
+    let shown = |pushed: &str| {
+        let mut i = crate::interp::Interpreter::new();
+        i.exec(&format!("enable ring\nlet r = ring(3)\nr.push({pushed})")).expect("the program runs");
+        i.eval("r").expect("r answers").display()
+    };
+    assert_eq!([shown("r"), shown("7")], ["ring(ring(...))", "ring(7)"]);
+}
+
+#[test]
+fn a_ring_is_refused_past_the_iteration_limit_or_past_what_memory_can_hold() {
+    let made = |volume: &str, iterations: Option<usize>| {
+        let mut i = crate::interp::Interpreter::new();
+        i.set_limits(crate::interp::limits::Limits { call_depth: None, iterations });
+        i.exec("enable ring").expect("rings are enabled");
+        i.eval(&format!("ring({volume})")).map(|v| v.display()).map_err(|e| e.to_string())
+    };
+    assert_eq!(
+        [made("10", Some(10)), made("11", Some(10)), made("1e18", None)],
+        [Ok("ring()".to_string()), Err("ring too large (11 slots)".to_string()), Err("ring too large (1000000000000000000 slots)".to_string())],
+    );
+}

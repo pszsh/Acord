@@ -4,6 +4,7 @@ use cranelift_codegen::ir::{types, Block, InstBuilder, InstructionData, Opcode, 
 
 use super::{float_cc, Kind, Lower, Width, DIVISION_BY_ZERO, EXACT_DIV, F64};
 use crate::decomposer::integral::{exponent_literal, nonzero_literal};
+use crate::decomposer::interval::{literal, power, two_to};
 use crate::decomposer::widert::{CEIL, EXACT, FLOOR, REM};
 
 const SQUARE_ROOT_OF_MAX: i64 = 3037000499;
@@ -101,6 +102,47 @@ impl Lower<'_, '_> {
         self.fb.ins().load(types::I128, cranelift_codegen::ir::MemFlagsData::trusted(), out, 0)
     }
 
+    fn one_slot(&mut self, v: Value) -> (Value, Value) {
+        let narrow = self.fb.ins().ireduce(types::I64, v);
+        let back = self.fb.ins().sextend(types::I128, narrow);
+        (narrow, self.fb.ins().icmp(IntCC::Equal, back, v))
+    }
+
+    fn wide_or_helper(&mut self, small: Value, fast: impl FnOnce(&mut Self) -> Value, helper: impl FnOnce(&mut Self) -> Value) -> Value {
+        let inline = self.fb.create_block();
+        let slow = self.fb.create_block();
+        let done = self.fb.create_block();
+        let joined = self.fb.append_block_param(done, types::I128);
+        self.fb.set_cold_block(slow);
+        self.fb.ins().brif(small, inline, &[], slow, &[]);
+        self.fb.switch_to_block(inline);
+        self.fb.seal_block(inline);
+        let quick = fast(self);
+        self.fb.ins().jump(done, &[quick.into()]);
+        self.fb.switch_to_block(slow);
+        self.fb.seal_block(slow);
+        let general = helper(self);
+        self.fb.ins().jump(done, &[general.into()]);
+        self.fb.switch_to_block(done);
+        self.fb.seal_block(done);
+        joined
+    }
+
+    fn wide_product(&mut self, a: Value, b: Value) -> Value {
+        let (_, a_fits) = self.one_slot(a);
+        let (_, b_fits) = self.one_slot(b);
+        let small = self.fb.ins().band(a_fits, b_fits);
+        self.wide_or_helper(
+            small,
+            |s| s.fb.ins().imul(a, b),
+            |s| {
+                let (out, flag) = s.wide_call("acord_wide_mul", None, a, b);
+                s.overflow(flag);
+                s.wide_result(out)
+            },
+        )
+    }
+
     pub(super) fn checked(&mut self, op: Op, a: Value, b: Value) -> Value {
         let key = match op {
             Op::Sub => (op, a, b),
@@ -124,11 +166,7 @@ impl Lower<'_, '_> {
 
     fn emit_checked(&mut self, op: Op, a: Value, b: Value) -> Value {
         match self.width {
-            Width::Wide if op == Op::Mul => {
-                let (out, flag) = self.wide_call("acord_wide_mul", None, a, b);
-                self.overflow(flag);
-                self.wide_result(out)
-            }
+            Width::Wide if op == Op::Mul => self.wide_product(a, b),
             Width::Wide => {
                 let r = match op {
                     Op::Add => self.fb.ins().iadd(a, b),
@@ -239,10 +277,67 @@ impl Lower<'_, '_> {
         self.fb.ins().select(negative, negated, a)
     }
 
+    fn above_lowest(&self, e: &Expr) -> bool {
+        self.width == Width::Narrow && self.interval_of(e).least.is_some_and(|k| k > i64::MIN)
+    }
+
+    pub(super) fn negated(&mut self, e: &Expr, a: Value) -> Value {
+        match self.above_lowest(e) {
+            true => self.fb.ins().ineg(a),
+            false => self.neg_int(a),
+        }
+    }
+
+    fn magnitude_of(&mut self, e: &Expr, a: Value) -> Value {
+        match self.above_lowest(e) {
+            true => self.fb.ins().iabs(a),
+            false => self.abs_int(a),
+        }
+    }
+
     fn wide_divide(&mut self, code: i64, a: Value, b: Value) -> Value {
-        let (out, flag) = self.wide_call("acord_wide_div", Some(code), a, b);
-        self.overflow(flag);
-        self.wide_result(out)
+        let (a64, a_fits) = self.one_slot(a);
+        let (b64, b_fits) = self.one_slot(b);
+        let nonzero = self.fb.ins().icmp_imm_s(IntCC::NotEqual, b64, 0);
+        let above_lowest = self.fb.ins().icmp_imm_s(IntCC::NotEqual, a64, i64::MIN);
+        let fits = self.fb.ins().band(a_fits, b_fits);
+        let safe = self.fb.ins().band(nonzero, above_lowest);
+        let small = self.fb.ins().band(fits, safe);
+        self.wide_or_helper(
+            small,
+            |s| s.one_slot_quotient(code, a64, b64),
+            |s| {
+                let (out, flag) = s.wide_call("acord_wide_div", Some(code), a, b);
+                s.overflow(flag);
+                s.wide_result(out)
+            },
+        )
+    }
+
+    fn one_slot_quotient(&mut self, code: i64, a: Value, b: Value) -> Value {
+        let q = self.fb.ins().sdiv(a, b);
+        let back = self.fb.ins().imul(q, b);
+        let r = self.fb.ins().isub(a, back);
+        let result = match code {
+            REM => r,
+            EXACT => q,
+            _ => {
+                let left = self.fb.ins().icmp_imm_s(IntCC::NotEqual, r, 0);
+                let signs = self.fb.ins().bxor(r, b);
+                let toward = match code {
+                    FLOOR => IntCC::SignedLessThan,
+                    _ => IntCC::SignedGreaterThanOrEqual,
+                };
+                let side = self.fb.ins().icmp_imm_s(toward, signs, 0);
+                let moved = self.fb.ins().band(left, side);
+                let step = self.fb.ins().uextend(types::I64, moved);
+                match code {
+                    FLOOR => self.fb.ins().isub(q, step),
+                    _ => self.fb.ins().iadd(q, step),
+                }
+            }
+        };
+        self.fb.ins().sextend(types::I128, result)
     }
 
     fn unsigned_division(&self, numerator: &Expr, divisor: &Expr) -> bool {
@@ -281,6 +376,87 @@ impl Lower<'_, '_> {
             Width::Float | Width::Narrow => self.fb.ins().srem(a, safe),
         };
         (zero, r)
+    }
+
+    fn rem_whole(&mut self, a: Value, b: Value, divisor: &Expr) -> Value {
+        let span = self.interval_of(divisor);
+        if !(span.least.is_some_and(|k| k >= 1) || span.most.is_some_and(|k| k <= -1)) {
+            let zero = self.compare_const(IntCC::Equal, b, 0);
+            self.overflow(zero);
+        }
+        match self.width {
+            Width::Wide => self.wide_divide(REM, a, b),
+            Width::Float | Width::Narrow => self.fb.ins().srem(a, b),
+        }
+    }
+
+    fn pow_whole(&mut self, base: Value, exponent: Value, base_expr: &Expr, exponent_expr: &Expr) -> Value {
+        if !self.nonnegative(exponent_expr) {
+            let negative = self.compare_const(IntCC::SignedLessThan, exponent, 0);
+            self.overflow(negative);
+        }
+        if self.width == Width::Wide && literal(base_expr) == Some(2) {
+            let past = self.compare_const(IntCC::UnsignedGreaterThan, exponent, 126);
+            self.overflow(past);
+            let one = self.int_const(1);
+            let amount = self.fb.ins().ireduce(types::I64, exponent);
+            return self.fb.ins().ishl(one, amount);
+        }
+        if self.width == Width::Wide {
+            let (out, flag) = self.wide_call("acord_wide_pow", None, base, exponent);
+            self.overflow(flag);
+            return self.wide_result(out);
+        }
+        if literal(base_expr) == Some(2) {
+            if !two_to(self.interval_of(exponent_expr)).fits() {
+                let past = self.fb.ins().icmp_imm_u(IntCC::UnsignedGreaterThan, exponent, 62);
+                self.overflow(past);
+            }
+            let one = self.fb.ins().iconst(types::I64, 1);
+            return self.fb.ins().ishl(one, exponent);
+        }
+        self.squared_and_multiplied(base, exponent)
+    }
+
+    fn squared_and_multiplied(&mut self, base: Value, exponent: Value) -> Value {
+        let (acc, square, left) = (self.fb.declare_var(types::I64), self.fb.declare_var(types::I64), self.fb.declare_var(types::I64));
+        let one = self.fb.ins().iconst(types::I64, 1);
+        self.fb.def_var(acc, one);
+        self.fb.def_var(square, base);
+        self.fb.def_var(left, exponent);
+        let (head, bit, multiplied, next, done) =
+            (self.fb.create_block(), self.fb.create_block(), self.fb.create_block(), self.fb.create_block(), self.fb.create_block());
+        self.fb.ins().jump(head, &[]);
+        self.fb.switch_to_block(head);
+        let e = self.fb.use_var(left);
+        self.fb.ins().brif(e, bit, &[], done, &[]);
+        self.fb.switch_to_block(bit);
+        self.fb.seal_block(bit);
+        let low = self.fb.ins().band_imm_s(e, 1);
+        self.fb.ins().brif(low, multiplied, &[], next, &[]);
+        self.fb.switch_to_block(multiplied);
+        self.fb.seal_block(multiplied);
+        let (held, by) = (self.fb.use_var(acc), self.fb.use_var(square));
+        let product = self.emit_checked(Op::Mul, held, by);
+        self.fb.def_var(acc, product);
+        self.fb.ins().jump(next, &[]);
+        self.fb.switch_to_block(next);
+        self.fb.seal_block(next);
+        let e = self.fb.use_var(left);
+        let rest = self.fb.ins().ushr_imm_u(e, 1);
+        self.fb.def_var(left, rest);
+        let squaring = self.fb.create_block();
+        self.fb.ins().brif(rest, squaring, &[], done, &[]);
+        self.fb.switch_to_block(squaring);
+        self.fb.seal_block(squaring);
+        let held = self.fb.use_var(square);
+        let squared = self.emit_checked(Op::Mul, held, held);
+        self.fb.def_var(square, squared);
+        self.fb.ins().jump(head, &[]);
+        self.fb.seal_block(head);
+        self.fb.switch_to_block(done);
+        self.fb.seal_block(done);
+        self.fb.use_var(acc)
     }
 
     fn exact_div(&mut self, a: Value, b: Value, divisor: &Expr, unsigned: bool) -> Value {
@@ -322,7 +498,65 @@ impl Lower<'_, '_> {
         }
     }
 
+    fn shifted_div(&mut self, a: Value, d: i64, k: u32, ceil: bool) -> Value {
+        if self.width == Width::Wide {
+            let amount = self.fb.ins().iconst(types::I64, i64::from(k));
+            let q = self.fb.ins().sshr(a, amount);
+            if !ceil {
+                return q;
+            }
+            let back = self.fb.ins().ishl(q, amount);
+            let left = self.fb.ins().icmp(IntCC::NotEqual, back, a);
+            let up = self.fb.ins().uextend(types::I128, left);
+            return self.fb.ins().iadd(q, up);
+        }
+        let q = self.fb.ins().sshr_imm_s(a, k as i64);
+        if !ceil {
+            return q;
+        }
+        let low = self.fb.ins().band_imm_s(a, d - 1);
+        let left = self.fb.ins().icmp_imm_s(IntCC::NotEqual, low, 0);
+        let up = self.fb.ins().uextend(types::I64, left);
+        self.fb.ins().iadd(q, up)
+    }
+
+    fn proved_power_of_two(&self, divisor: &Expr) -> bool {
+        match divisor {
+            Expr::BinOp(Op::Pow, base, exponent) => {
+                let shift = self.interval_of(exponent);
+                literal(base) == Some(2) && shift.least.is_some_and(|k| k >= 0) && shift.most.is_some_and(|k| k <= 62)
+            }
+            Expr::Ident(name) if self.powers.contains(name) => {
+                let held = self.interval_of(divisor);
+                held.least.is_some_and(|k| k >= 1) && held.most.is_some_and(|k| k <= 1 << 62)
+            }
+            _ => false,
+        }
+    }
+
+    fn shifted_by(&mut self, a: Value, power: Value, ceil: bool) -> Value {
+        let k = self.fb.ins().ctz(power);
+        let q = self.fb.ins().sshr(a, k);
+        if !ceil {
+            return q;
+        }
+        let mask = self.fb.ins().iadd_imm_s(power, -1);
+        let low = self.fb.ins().band(a, mask);
+        let left = self.fb.ins().icmp_imm_s(IntCC::NotEqual, low, 0);
+        let up = self.fb.ins().uextend(types::I64, left);
+        self.fb.ins().iadd(q, up)
+    }
+
     fn rounded_div(&mut self, a: Value, b: Value, divisor: &Expr, ceil: bool, unsigned: bool) -> Value {
+        if let Some(d) = nonzero_literal(divisor).map(|d| d as i64)
+            && d > 0
+            && let Some(k) = power_of_two(d)
+        {
+            return self.shifted_div(a, d, k, ceil);
+        }
+        if self.width == Width::Narrow && self.proved_power_of_two(divisor) {
+            return self.shifted_by(a, b, ceil);
+        }
         if nonzero_literal(divisor).is_none() {
             let nonzero = self.compare_const(IntCC::NotEqual, b, 0);
             let zero = self.f64c(0.0);
@@ -376,7 +610,7 @@ impl Lower<'_, '_> {
         self.fb.ins().select(adjust, moved, q)
     }
 
-    fn int_pow(&mut self, base: Value, n: u32) -> Value {
+    fn int_pow(&mut self, base: Value, n: u32, proved: bool) -> Value {
         let mut acc = self.int_const(1);
         let mut square = base;
         let mut k = n;
@@ -385,16 +619,23 @@ impl Lower<'_, '_> {
             if k & 1 == 1 {
                 acc = match first {
                     true => square,
-                    false => self.checked(Op::Mul, acc, square),
+                    false => self.multiplied(proved, acc, square),
                 };
                 first = false;
             }
             k >>= 1;
             if k > 0 {
-                square = self.checked(Op::Mul, square, square);
+                square = self.multiplied(proved, square, square);
             }
         }
         acc
+    }
+
+    fn multiplied(&mut self, proved: bool, a: Value, b: Value) -> Value {
+        match proved {
+            true => self.unchecked(Op::Mul, a, b),
+            false => self.checked(Op::Mul, a, b),
+        }
     }
 
     pub(super) fn whole_binop(
@@ -408,19 +649,19 @@ impl Lower<'_, '_> {
         Some(match op {
             Op::Add | Op::Sub | Op::Mul if self.fits(op, numerator, divisor) => (self.unchecked(op, la, lb), Kind::Int),
             Op::Add | Op::Sub | Op::Mul => (self.checked(op, la, lb), Kind::Int),
-            Op::Mod => match nonzero_literal(divisor) {
-                Some(d) => (self.rem_literal(la, d as i64, self.unsigned_division(numerator, divisor)), Kind::Int),
-                None => {
-                    let (zero, r) = self.rem_var(la, lb);
-                    let as_float = self.float_of(r);
-                    let nan = self.f64c(f64::NAN);
-                    (self.fb.ins().select(zero, nan, as_float), Kind::Num)
-                }
+            Op::Mod => match (nonzero_literal(divisor), literal(divisor)) {
+                (Some(d), _) => (self.rem_literal(la, d as i64, self.unsigned_division(numerator, divisor)), Kind::Int),
+                (None, Some(0)) => return None,
+                (None, _) => (self.rem_whole(la, lb, divisor), Kind::Int),
             },
-            Op::Pow => {
-                let n = exponent_literal(divisor)?;
-                (self.int_pow(la, n), Kind::Int)
-            }
+            Op::Pow => match (exponent_literal(divisor), literal(divisor)) {
+                (Some(n), _) => {
+                    let proved = n <= 63 && power(self.interval_of(numerator), n).fits();
+                    (self.int_pow(la, n, proved), Kind::Int)
+                }
+                (None, Some(_)) => return None,
+                (None, None) => (self.pow_whole(la, lb, numerator, divisor), Kind::Int),
+            },
             _ => {
                 let cc = int_cc(op)?;
                 let c = self.fb.ins().icmp(cc, la, lb);
@@ -562,7 +803,7 @@ impl Lower<'_, '_> {
                 let (v, k) = self.lower_expr(arg)?;
                 Ok(Some(match (name, k) {
                     ("round", Kind::Int) => (v, Kind::Int),
-                    ("abs", Kind::Int) => (self.abs_int(v), Kind::Int),
+                    ("abs", Kind::Int) => (self.magnitude_of(arg, v), Kind::Int),
                     ("round", _) => {
                         let (f, _) = self.float_operand(v, k);
                         (self.call_libm("round", &[f])?, Kind::Num)

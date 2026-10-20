@@ -18,28 +18,26 @@ impl super::EditorState {
 
     fn update_find_matches_plain(&mut self, text: &str) {
         use super::types::FindMatch;
-        let query_lower = self.find.query.to_lowercase();
-        let text_lower = text.to_lowercase();
+        let query: Vec<char> = self.find.query.chars().flat_map(char::to_lowercase).collect();
+        let folded: Vec<(usize, char)> = text.char_indices().flat_map(|(at, ch)| ch.to_lowercase().map(move |low| (at, low))).collect();
 
         let mut line = 0usize;
         let mut col = 0usize;
 
-        for (i, ch) in text_lower.char_indices() {
+        for (k, &(at, ch)) in folded.iter().enumerate() {
+            if k > 0 && folded[k - 1].0 == at {
+                continue;
+            }
             if ch == '\n' {
                 line += 1;
                 col = 0;
                 continue;
             }
-            if text_lower[i..].starts_with(&query_lower) {
-                let byte_end = text.char_indices()
-                    .skip_while(|(bi, _)| *bi < i)
-                    .skip(query_lower.chars().count())
-                    .map(|(bi, _)| bi)
-                    .next()
-                    .unwrap_or(text.len());
-                self.find.matches.push(FindMatch {
-                    line, col, byte_start: i, byte_end,
-                });
+            let rest = &folded[k..];
+            if rest.len() >= query.len() && rest[..query.len()].iter().map(|&(_, c)| c).eq(query.iter().copied()) {
+                let last = rest[query.len() - 1].0;
+                let byte_end = rest[query.len()..].iter().map(|&(next, _)| next).find(|&next| next > last).unwrap_or(text.len());
+                self.find.matches.push(FindMatch { line, col, byte_start: at, byte_end });
             }
             col += 1;
         }
@@ -92,5 +90,26 @@ impl super::EditorState {
             position: Position { line: m.line, column: m.col },
             selection: None,
         });
+    }
+}
+
+#[cfg(test)]
+mod folding {
+    use crate::editor::EditorState;
+
+    fn found(text: &str, query: &str) -> Vec<(usize, usize, usize, usize)> {
+        let mut ed = EditorState::new();
+        ed.set_text(text);
+        ed.find.query = query.to_string();
+        ed.update_find_matches();
+        ed.find.matches.iter().map(|m| (m.line, m.col, m.byte_start, m.byte_end)).collect()
+    }
+
+    #[test]
+    fn a_match_beside_a_letter_that_grows_when_lowercased_lies_where_it_is_in_the_text() {
+        let text = "\u{130}x\n\u{130}\u{130} ab \u{130}";
+        assert_eq!(found(text, "x"), vec![(0, 1, 2, 3)]);
+        assert_eq!(found(text, "\u{130}"), vec![(0, 0, 0, 2), (1, 0, 4, 6), (1, 1, 6, 8), (1, 6, 12, 14)]);
+        assert_eq!(found("ab\nAB", "b"), vec![(0, 1, 1, 2), (1, 1, 4, 5)]);
     }
 }

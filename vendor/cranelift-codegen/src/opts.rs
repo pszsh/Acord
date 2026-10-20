@@ -48,6 +48,10 @@ impl IsleContext<'_, '_, '_> {
     pub(crate) fn dfg(&self) -> &crate::ir::DataFlowGraph {
         &self.ctx.func.dfg
     }
+
+    pub(crate) fn opaque(&self, value: Value) -> bool {
+        self.ctx.pinned.contains(&value)
+    }
 }
 
 pub(crate) struct InstDataEtorIter<'a, 'b, 'c> {
@@ -102,7 +106,9 @@ where
                     self.stack.push(y);
                     continue;
                 }
-                ValueDef::Result(inst, _) if ctx.ctx.func.dfg.inst_results(inst).len() == 1 => {
+                ValueDef::Result(inst, _)
+                    if ctx.ctx.func.dfg.inst_results(inst).len() == 1 && !ctx.opaque(value) =>
+                {
                     // Charge one unit of fuel per yielded match. When
                     // fuel is exhausted, terminate iteration early:
                     // returning no matches is always semantically valid

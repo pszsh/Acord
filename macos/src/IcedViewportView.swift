@@ -3,7 +3,7 @@ import SwiftUI
 
 class IcedViewportView: NSView {
     private(set) var viewportHandle: OpaquePointer?
-    private var displayLink: CVDisplayLink?
+    private var frameLink: CADisplayLink?
     private var isTornDown = false
     // latest text snapshot from Rust, read each render tick
     private var cachedText: String = ""
@@ -68,32 +68,18 @@ class IcedViewportView: NSView {
     // MARK: - Display Link
 
     private func startDisplayLink() {
-        guard displayLink == nil else { return }
-        var link: CVDisplayLink?
-        CVDisplayLinkCreateWithActiveCGDisplays(&link)
-        guard let link = link else { return }
-
-        let selfPtr = UnsafeMutableRawPointer(Unmanaged.passUnretained(self).toOpaque())
-        CVDisplayLinkSetOutputCallback(link, { _, _, _, _, _, userInfo -> CVReturn in
-            guard let userInfo = userInfo else { return kCVReturnSuccess }
-            let view = Unmanaged<IcedViewportView>.fromOpaque(userInfo).takeUnretainedValue()
-            DispatchQueue.main.async {
-                view.renderFrame()
-            }
-            return kCVReturnSuccess
-        }, selfPtr)
-
-        CVDisplayLinkStart(link)
-        displayLink = link
+        guard frameLink == nil else { return }
+        let link = displayLink(target: self, selector: #selector(renderFrame))
+        link.add(to: .main, forMode: .common)
+        frameLink = link
     }
 
     private func stopDisplayLink() {
-        guard let link = displayLink else { return }
-        CVDisplayLinkStop(link)
-        displayLink = nil
+        frameLink?.invalidate()
+        frameLink = nil
     }
 
-    private func renderFrame() {
+    @objc private func renderFrame() {
         if isTornDown { return }
         guard let handle = viewportHandle else { return }
         viewport_render(handle)
@@ -108,6 +94,11 @@ class IcedViewportView: NSView {
 
     override func setBoundsSize(_ newSize: NSSize) {
         super.setBoundsSize(newSize)
+        resizeViewport()
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
         resizeViewport()
     }
 

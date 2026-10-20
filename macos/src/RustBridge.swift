@@ -6,17 +6,6 @@ struct NoteInfo: Identifiable {
     var lastModified: Date
 }
 
-enum EvalFormat: String {
-    case inline
-    case table
-    case tree
-}
-
-struct EvalEntry {
-    let result: String
-    let format: EvalFormat
-}
-
 class RustBridge {
     static let shared = RustBridge()
 
@@ -52,21 +41,6 @@ class RustBridge {
         return str
     }
 
-    func evaluate(_ id: UUID) -> [Int: EvalEntry] {
-        guard let ptr = docs[id] else { return [:] }
-        guard let cstr = acord_doc_evaluate(ptr) else { return [:] }
-        let json = String(cString: cstr)
-        acord_free_string(cstr)
-        return parseEvalJSON(json)
-    }
-
-    func evaluateLine(_ line: String) -> String {
-        guard let cstr = line.withCString({ acord_eval_line($0) }) else { return "" }
-        let str = String(cString: cstr)
-        acord_free_string(cstr)
-        return str
-    }
-
     func writeDocument(_ data: Data, to url: URL) -> String? {
         let refusal = url.path.withCString { path in
             data.withUnsafeBytes { raw in
@@ -77,6 +51,37 @@ class RustBridge {
         let reason = String(cString: refusal)
         acord_free_string(refusal)
         return reason
+    }
+
+    struct Refusal: Error {
+        let reason: String
+    }
+
+    func followTitle(_ url: URL, text: String) -> Result<URL, Refusal> {
+        var followed: UnsafeMutablePointer<CChar>? = nil
+        let refusal = url.path.withCString { path in
+            text.withCString { t in acord_follow_title(path, t, &followed) }
+        }
+        if let refusal = RustBridge.takeString(refusal) {
+            return .failure(Refusal(reason: refusal))
+        }
+        return .success(URL(fileURLWithPath: RustBridge.takeString(followed)!))
+    }
+
+    func newDocumentPath(in folder: String, text: String) -> URL {
+        let path = folder.withCString { f in text.withCString { t in acord_new_document_path(f, t) } }
+        return URL(fileURLWithPath: RustBridge.takeString(path)!)
+    }
+
+    func adoptTitle(open: String, disk: String) -> String? {
+        RustBridge.takeString(open.withCString { o in disk.withCString { d in acord_adopt_title(o, d) } })
+    }
+
+    private static func takeString(_ cstr: UnsafeMutablePointer<CChar>?) -> String? {
+        guard let cstr else { return nil }
+        let string = String(cString: cstr)
+        acord_free_string(cstr)
+        return string
     }
 
     func loadNote(path: String) -> (UUID, String)? {
@@ -204,20 +209,6 @@ class RustBridge {
         let str = String(cString: cstr)
         acord_free_string(cstr)
         return str
-    }
-
-    private func parseEvalJSON(_ json: String) -> [Int: EvalEntry] {
-        guard let data = json.data(using: .utf8) else { return [:] }
-        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [:] }
-        guard let results = obj["results"] as? [[String: Any]] else { return [:] }
-        var dict: [Int: EvalEntry] = [:]
-        for item in results {
-            if let line = item["line"] as? Int, let result = item["result"] as? String {
-                let fmt = EvalFormat(rawValue: item["format"] as? String ?? "inline") ?? .inline
-                dict[line] = EvalEntry(result: result, format: fmt)
-            }
-        }
-        return dict
     }
 
     private func parseNoteListJSON(_ json: String) -> [NoteInfo] {

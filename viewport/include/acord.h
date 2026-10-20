@@ -60,8 +60,6 @@ typedef struct ViewportHandle ViewportHandle;
 
 
 
-
-
 struct ViewportHandle *viewport_create(void *nsview, float width, float height, float scale);
 
 void viewport_destroy(struct ViewportHandle *handle);
@@ -204,6 +202,14 @@ void browser_refresh(struct BrowserHandle *handle);
  * dispatches a zoom command into the browser scale state.
  */
 void browser_send_command(struct BrowserHandle *handle, uint32_t command);
+
+uint32_t browser_moved_count(struct BrowserHandle *handle);
+
+char *browser_moved_item(struct BrowserHandle *handle, uint32_t index, bool destination);
+
+void browser_clear_moved(struct BrowserHandle *handle);
+
+char *browser_followed_path(const char *path, const char *from, const char *to);
 
 uint32_t viewport_render_mode(struct ViewportHandle *handle);
 

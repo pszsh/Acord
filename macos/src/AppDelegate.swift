@@ -4,8 +4,6 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 extension Notification.Name {
-    static let focusEditor = Notification.Name("focusEditor")
-    static let focusTitle = Notification.Name("focusTitle")
     static let newNoteSeeded = Notification.Name("newNoteSeeded")
     static let settingsChanged = Notification.Name("settingsChanged")
 }
@@ -40,9 +38,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         applyThemeAppearance()
         setupMenuBar()
 
-        DocumentBrowserController.shared = DocumentBrowserController { [weak self] path in
-            self?.openInActiveEditor(URL(fileURLWithPath: path))
-        }
+        DocumentBrowserController.shared = DocumentBrowserController(
+            onOpenPath: { [weak self] path in
+                self?.openInActiveEditor(URL(fileURLWithPath: path))
+            },
+            onMoved: { [weak self] from, to in
+                self?.editorWindows.forEach { $0.followMove(from: from, to: to) }
+            }
+        )
 
         // first URL loads into the main window, extras spawn new ones.
         let urls = pendingOpenURLs
@@ -595,6 +598,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     }
 
     @objc private func newWindow() {
+        if let browser = DocumentBrowserController.shared, browser.isKeyWindow {
+            browser.sendCommand(10)
+            return
+        }
         spawnEditorWindow(loadingURL: nil, isMain: false)
     }
 

@@ -142,7 +142,7 @@ pub(crate) fn reconstruct(data: &[u8]) -> Result<Reconstructed, Error> {
     let bbox_bytes = slice(bbox_size)?.to_vec();
     let instruction_bytes = slice(instruction_size)?.to_vec();
 
-    let bitmap_len = num_glyphs.div_ceil(8);
+    let bitmap_len = 4 * num_glyphs.div_ceil(32);
     if bbox_bytes.len() < bitmap_len {
         return Err(Error::BadGlyfStream);
     }
@@ -319,5 +319,40 @@ mod tests {
     #[test]
     fn a_truncated_stream_is_an_error_not_a_panic() {
         assert!(reconstruct(&[0, 0, 0]).is_err());
+    }
+
+    fn one_composite_then_empties(num_glyphs: u16) -> Vec<u8> {
+        let mut contours = vec![0xFF, 0xFF];
+        contours.resize(2 * num_glyphs as usize, 0);
+        let composite = [0x00, 0x03, 0x00, 0x01, 0x00, 0x0A, 0x00, 0x14];
+        let mut bbox = vec![0u8; 4 * (num_glyphs as usize).div_ceil(32)];
+        bbox[0] = 0x80;
+        bbox.extend_from_slice(&[0x00, 0x01, 0x00, 0x02, 0x00, 0x03, 0x00, 0x04]);
+
+        let mut stream = vec![0, 0, 0, 0];
+        stream.extend_from_slice(&num_glyphs.to_be_bytes());
+        stream.extend_from_slice(&[0, 1]);
+        for size in [contours.len(), 0, 0, 0, composite.len(), bbox.len(), 0] {
+            stream.extend_from_slice(&(size as u32).to_be_bytes());
+        }
+        stream.extend_from_slice(&contours);
+        stream.extend_from_slice(&composite);
+        stream.extend_from_slice(&bbox);
+        stream
+    }
+
+    #[test]
+    fn a_stored_bounding_box_is_read_after_a_bitmap_padded_to_whole_32_bit_words() {
+        let header_of_glyph_zero = |num_glyphs: u16| {
+            let rebuilt = reconstruct(&one_composite_then_empties(num_glyphs)).expect("a well formed stream rebuilds");
+            rebuilt.glyf[..10].to_vec()
+        };
+        let composite_with_box = vec![0xFF, 0xFF, 0x00, 0x01, 0x00, 0x02, 0x00, 0x03, 0x00, 0x04];
+        assert_eq!(
+            [header_of_glyph_zero(3), header_of_glyph_zero(32)],
+            [composite_with_box.clone(), composite_with_box],
+            "3 glyphs need 1 byte of bitmap and 3 of padding, 32 need 4 and none; read from 1 byte in, the box \\
+             of a composite or of any glyph whose box is stored is garbage and draws it far from its place"
+        );
     }
 }

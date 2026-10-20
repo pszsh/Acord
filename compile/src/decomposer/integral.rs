@@ -484,6 +484,14 @@ pub fn nonzero_literal(e: &Expr) -> Option<f64> {
     }
 }
 
+fn literal_value(e: &Expr) -> Option<f64> {
+    match e {
+        Expr::Num(n) => Some(*n),
+        Expr::UnaryOp(Op::Neg, a) => literal_value(a).map(|n| -n),
+        _ => None,
+    }
+}
+
 pub fn exponent_literal(e: &Expr) -> Option<u32> {
     match e {
         Expr::Num(n) if whole_literal(*n) && *n >= 0.0 && *n <= u32::MAX as f64 => Some(*n as u32),
@@ -502,13 +510,13 @@ fn expr_integral(e: &Expr, ctx: &Ctx) -> bool {
         Expr::UnaryOp(Op::Not, _) => true,
         Expr::BinOp(op, a, b) => match op {
             Op::Add | Op::Sub | Op::Mul => expr_integral(a, ctx) && expr_integral(b, ctx),
-            Op::Mod => expr_integral(a, ctx) && nonzero_literal(b).is_some(),
+            Op::Mod => expr_integral(a, ctx) && expr_integral(b, ctx) && literal_value(b) != Some(0.0),
             Op::Div => {
                 ctx.facts.exact_divisions.contains(&address(e))
                     && expr_integral(a, ctx)
                     && expr_integral(b, ctx)
             }
-            Op::Pow => expr_integral(a, ctx) && exponent_literal(b).is_some(),
+            Op::Pow => expr_integral(a, ctx) && expr_integral(b, ctx) && literal_value(b).is_none_or(|e| e >= 0.0),
             Op::Lt | Op::Gt | Op::Lte | Op::Gte | Op::Eq | Op::Neq | Op::And | Op::Or => true,
             _ => false,
         },
@@ -529,6 +537,7 @@ fn expr_integral(e: &Expr, ctx: &Ctx) -> bool {
             "floor" | "ceil" => args.len() == 1 && (expr_integral(&args[0], ctx) || whole_quotient(&args[0], ctx)),
             "round" | "abs" => args.len() == 1 && expr_integral(&args[0], ctx),
             "len" | "count" => args.len() == 1,
+            super::inline::INLINED_DEPTH => super::inline::marked_depth(args).is_ok(),
             _ => ctx.fns.fns.get(name).map(|f| f.returns).unwrap_or(false),
         },
         _ => false,
@@ -747,9 +756,18 @@ mod tests {
     }
 
     #[test]
-    fn a_remainder_by_a_literal_is_whole_and_by_a_variable_is_not() {
+    fn a_remainder_by_a_whole_divisor_is_whole_and_by_a_fraction_or_a_literal_zero_is_not() {
         assert_eq!(whole("fn f(n) {\n let r = n % 3\n return r\n}"), vec!["r"]);
-        assert_eq!(whole("fn f(n) {\n let d = 3\n let r = n % d\n return r\n}"), vec!["d"]);
+        assert_eq!(whole("fn f(n) {\n let d = 3\n let r = n % d\n return r\n}"), vec!["d", "r"]);
+        assert_eq!(whole("fn f(n) {\n let d = 1.5\n let r = n % d\n return r\n}"), Vec::<String>::new());
+        assert_eq!(whole("fn f(n) {\n let r = n % 0\n return r\n}"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_power_to_a_whole_exponent_is_whole_and_to_a_negative_literal_or_a_fraction_is_not() {
+        assert_eq!(whole("fn f(n) {\n let e = n * 2\n let p = 3 ^ e\n return p\n}"), vec!["e", "p"]);
+        assert_eq!(whole("fn f(n) {\n let p = 3 ^ -2\n return p\n}"), Vec::<String>::new());
+        assert_eq!(whole("fn f(n) {\n let e = n / 2\n let p = 3 ^ e\n return p\n}"), Vec::<String>::new());
     }
 
     #[test]

@@ -13,14 +13,21 @@ pub struct RingBuf {
     pub len: usize,
 }
 
+fn empty_slots(volume: usize) -> Result<Vec<Option<Value>>, String> {
+    let mut slots = Vec::new();
+    slots.try_reserve_exact(volume).map_err(|_| crate::interp::errors::ring_too_large(volume as u64))?;
+    slots.resize(volume, None);
+    Ok(slots)
+}
+
 impl RingBuf {
-    pub fn flat(volume: usize) -> Self {
-        RingBuf { volume, shape: None, slots: vec![None; volume], head: 0, len: 0 }
+    pub fn flat(volume: usize) -> Result<Self, String> {
+        Ok(RingBuf { volume, shape: None, slots: empty_slots(volume)?, head: 0, len: 0 })
     }
 
-    pub fn rect(length: usize, width: usize) -> Self {
+    pub fn rect(length: usize, width: usize) -> Result<Self, String> {
         let v = length.saturating_mul(width);
-        RingBuf { volume: v, shape: Some((length, width)), slots: vec![None; v], head: 0, len: 0 }
+        Ok(RingBuf { volume: v, shape: Some((length, width)), slots: empty_slots(v)?, head: 0, len: 0 })
     }
 
     /// push run with FIFO eviction on overflow.
@@ -52,11 +59,11 @@ impl RingBuf {
 
     /// renders the logical sequence as an array-style display string.
     pub fn display(&self) -> String {
-        let parts: Vec<String> = self.snapshot().into_iter().map(|v| match v {
-            Value::Str(s) => format!("\"{}\"", s),
-            Value::Void => "null".to_string(),
-            other => other.display(),
-        }).collect();
+        self.display_on(&mut Vec::new())
+    }
+
+    pub(crate) fn display_on(&self, path: &mut Vec<*const ()>) -> String {
+        let parts: Vec<String> = self.snapshot().into_iter().map(|v| v.element_on(crate::interp::value::Notation::Plain, path)).collect();
         let shape = match self.shape {
             Some((l, w)) => format!(" [{}x{}]", l, w),
             None => String::new(),

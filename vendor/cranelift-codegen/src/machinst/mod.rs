@@ -79,6 +79,8 @@ const BIT_LITTLE_ENDIAN: u16 = 1 << 2;
 /// Load multi-byte values from memory in a big-endian format.
 const BIT_BIG_ENDIAN: u16 = 1 << 3;
 
+const BIT_CHECKED: u16 = 1 << 4;
+
 /// Trap code, if any, for this memory operation.
 const MASK_TRAP_CODE: u16 = ((1 << TRAP_CODE_BITS) - 1) << TRAP_CODE_OFFSET;
 const TRAP_CODE_BITS: u16 = 8;
@@ -194,6 +196,16 @@ impl MachMemFlags {
         self.read_bit(BIT_READONLY)
     }
 
+    /// Test if the `checked` flag is set.
+    pub const fn checked(self) -> bool {
+        self.read_bit(BIT_CHECKED)
+    }
+
+    /// Set the `checked` flag, returning new flags.
+    pub const fn with_checked(self) -> Self {
+        self.with_bit(BIT_CHECKED)
+    }
+
     /// Set the `readonly` flag, returning new flags.
     pub const fn with_readonly(self) -> Self {
         self.with_bit(BIT_READONLY)
@@ -242,6 +254,9 @@ impl fmt::Display for MachMemFlags {
         if self.read_bit(BIT_LITTLE_ENDIAN) {
             write!(f, " little")?;
         }
+        if self.checked() {
+            write!(f, " checked")?;
+        }
         Ok(())
     }
 }
@@ -266,6 +281,7 @@ pub use helpers::*;
 pub mod valueregs;
 pub use reg::*;
 pub use valueregs::*;
+pub mod pcc;
 pub mod reg;
 
 /// A machine instruction.

@@ -59,7 +59,8 @@ fn promote_round(func: &mut Function) -> usize {
     if shares_branch_tables(func) {
         return 0;
     }
-    func.dfg.resolve_all_aliases();
+    func.resolve_all_aliases();
+    drop_unreached(func);
     let cfg = ControlFlowGraph::with_function(func);
     let domtree = DominatorTree::with_function(func, &cfg);
     let (uses, escaped) = survey(func, &domtree);
@@ -73,6 +74,18 @@ fn promote_round(func: &mut Function) -> usize {
         func.sized_stack_slots[slot].size = 0;
     }
     promoted.len()
+}
+
+fn drop_unreached(func: &mut Function) {
+    let cfg = ControlFlowGraph::with_function(func);
+    let domtree = DominatorTree::with_function(func, &cfg);
+    let unreached: Vec<Block> = func.layout.blocks().filter(|&block| !domtree.is_reachable(block)).collect();
+    for block in unreached {
+        while let Some(inst) = func.layout.first_inst(block) {
+            func.layout.remove_inst(inst);
+        }
+        func.layout.remove_block(block);
+    }
 }
 
 fn shares_branch_tables(func: &Function) -> bool {
@@ -583,6 +596,43 @@ mod tests {
         count
     }
 
+    const UNREACHED: &str = "
+function %unreached(i64, i64) -> i64 {
+    ss0 = explicit_slot 8
+
+block0(v0: i64, v1: i64):
+    v2 = stack_addr.i64 ss0
+    store notrap v0, v2
+    brif v1, block1, block2
+
+block1:
+    v3 = iconst.i64 5
+    store notrap v3, v2
+    jump block3
+
+block2:
+    jump block3
+
+block4:
+    jump block3
+
+block3:
+    v4 = load.i64 notrap v2
+    return v4
+}
+";
+
+    #[test]
+    fn a_slot_promoted_into_a_block_that_an_unreached_block_jumps_to_leaves_the_unreached_block_out() -> Result<(), String> {
+        let mut functions = parsed(UNREACHED);
+        let slots = promoted(&mut functions, "%unreached");
+        is(
+            (slots, run(&functions, "%unreached", &[7, 1]), run(&functions, "%unreached", &[7, 0])),
+            (1, vec![5], vec![7]),
+            "the slot promoted past a block nothing reaches",
+        )
+    }
+
     const FIELDS: &str = "
 function %sum(i64, i64) -> i64 {
     ss0 = explicit_slot 16
@@ -908,7 +958,7 @@ block2:
         let slots = promoted(&mut functions, "%carried");
         let func = functions.iter_mut().find(|func| func.name.to_string() == "%carried").expect("the named function");
         let shared_after = shares_its_list(func, jump, copy);
-        func.dfg.resolve_all_aliases();
+        func.resolve_all_aliases();
         is(
             (shared_before, shared_after, slots, destination(func, jump), destination(func, copy)),
             (

@@ -17,6 +17,9 @@ impl Parser {
             let saved = self.pos;
             let depth = self.group_depth;
             if let Some(result) = hook.try_parse_stmt(self) {
+                if result.is_ok() && self.pos == saved {
+                    return Err(format!("hook '{}' parsed a statement from no tokens", hook.name()).into());
+                }
                 return result.map_err(Into::into);
             }
             self.pos = saved;
@@ -24,6 +27,7 @@ impl Parser {
         }
         match self.peek().clone() {
             TokenKind::Let => self.parse_let(),
+            TokenKind::Const => self.parse_const(),
             TokenKind::While => self.parse_while(),
             TokenKind::If => self.parse_if(),
             TokenKind::For => self.parse_for(),
@@ -152,6 +156,21 @@ impl Parser {
         if self.peek() == &TokenKind::LParen {
             return self.parse_let_with_params(name);
         }
+        let (type_ann, expr) = self.parse_binding(&name)?;
+        Ok(Stmt::Let(name, type_ann, expr))
+    }
+
+    fn parse_const(&mut self) -> Result<Stmt, Diagnostic> {
+        self.expect(&TokenKind::Const)?;
+        let name = match self.advance() {
+            TokenKind::Ident(n) => n,
+            t => return self.err_prev(format!("expected identifier after 'const', got {:?}", t)),
+        };
+        let (type_ann, expr) = self.parse_binding(&name)?;
+        Ok(Stmt::Const(name, type_ann, expr))
+    }
+
+    fn parse_binding(&mut self, name: &str) -> Result<(Option<String>, Expr), Diagnostic> {
         let type_ann = if self.peek() == &TokenKind::Colon {
             self.advance();
             Some(self.parse_type_name()?)
@@ -161,9 +180,9 @@ impl Parser {
         self.expect(&TokenKind::Eq)?;
         self.skip_newlines();
         let expr = self.parse_expr()?;
-        self.note_local(&name);
+        self.note_local(name);
         self.skip_newlines();
-        Ok(Stmt::Let(name, type_ann, expr))
+        Ok((type_ann, expr))
     }
 
     fn parse_let_with_params(&mut self, name: String) -> Result<Stmt, Diagnostic> {

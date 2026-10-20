@@ -35,12 +35,14 @@ fn call_ring(interp: &mut Interpreter, args: &[Expr], depth: u32) -> Result<Valu
     let v = interp.eval_expr(&args[0], depth)?;
     match v {
         Value::Number(n) if n >= 0.0 && n.is_finite() && n == n.trunc() => {
-            Ok(Value::Ring(Rc::new(RefCell::new(RingBuf::flat(n as usize)))))
+            interp.check_ring(n as u64)?;
+            Ok(Value::Ring(Rc::new(RefCell::new(RingBuf::flat(n as usize)?))))
         }
         Value::Array(items) if items.len() == 2 => {
             let l = expect_usize(&items[0], "ring(): length")?;
             let w = expect_usize(&items[1], "ring(): width")?;
-            Ok(Value::Ring(Rc::new(RefCell::new(RingBuf::rect(l, w)))))
+            interp.check_ring((l as u64).saturating_mul(w as u64))?;
+            Ok(Value::Ring(Rc::new(RefCell::new(RingBuf::rect(l, w)?))))
         }
         other => Err(format!("{}, got {}", RING_SHAPE, crate::interp::value::type_name(&other))),
     }

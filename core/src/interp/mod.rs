@@ -51,7 +51,7 @@ pub use ring::RingBuf;
 pub use tables::{display_addr, parse_cell_address};
 pub use token::{lex_source, tokenize, InlineDoc, Lexed, Lexicon, Token, TokenKind};
 pub use tree::{Act, Lead, NodeAction, Role, Tree, TreeNode};
-pub use value::{display_value_with_type, ExternHandle, Value, Vars, TYPE_TAG};
+pub use value::{display_value_with_type, format_number, ExternHandle, Notation, Value, Vars, TYPE_TAG};
 
 pub fn value_source(v: &Value) -> Option<String> {
     unparse::value_source(v).ok()
@@ -120,6 +120,7 @@ pub struct Interpreter {
     pub(crate) module_docs: HashMap<String, crate::docgen::ModuleDoc>,
     pub(crate) limits: limits::Limits,
     pub(crate) enables: Vec<bool>,
+    pub(crate) consts: std::collections::HashSet<String>,
 }
 
 impl Default for Interpreter {
@@ -155,6 +156,7 @@ impl Interpreter {
             module_docs: HashMap::new(),
             limits: limits::Limits::default(),
             enables: enables::defaults(),
+            consts: std::collections::HashSet::new(),
         }
     }
 
@@ -211,10 +213,17 @@ impl Interpreter {
         self.limits
     }
 
-    pub(crate) fn check_range(&self, start: i64, end: i64) -> Result<(), String> {
-        let elements = end.saturating_sub(start).max(0) as usize;
+    pub(crate) fn check_ring(&self, slots: u64) -> Result<(), String> {
         match self.limits.iterations {
-            Some(max) if elements > max => Err(errors::range_too_large(elements)),
+            Some(max) if slots > max as u64 => Err(errors::ring_too_large(slots)),
+            _ => Ok(()),
+        }
+    }
+
+    pub(crate) fn check_range(&self, start: i64, end: i64) -> Result<(), String> {
+        let elements = end.saturating_sub(start).max(0) as u64;
+        match self.limits.iterations {
+            Some(max) if elements > max as u64 => Err(errors::range_too_large(elements)),
             _ => Ok(()),
         }
     }
@@ -384,6 +393,14 @@ impl Interpreter {
         v.clone()
     }
 
+    pub fn notation(&self) -> Notation {
+        match (self.on(enables::SCINOTE), self.on(enables::SPICE)) {
+            (true, _) => Notation::Scientific,
+            (false, true) => Notation::Metric,
+            (false, false) => Notation::Plain,
+        }
+    }
+
     pub fn render_tree(&self, v: &Value) -> Tree {
         if let Value::Extern(h) = v {
             for hook in &self.hooks.hooks {
@@ -400,7 +417,7 @@ impl Interpreter {
     }
 
     pub fn display_value(&self, v: &Value, fmt: DisplayFormat) -> String {
-        self.render_value(v, fmt).display()
+        self.render_value(v, fmt).shown(self.notation())
     }
 
     /// hook-aware Value materialization for variable binding.
@@ -510,6 +527,8 @@ impl Interpreter {
             .ok_or_else(|| format!("unknown table '{}'", key))?;
         let (cmin, cmax) = if c0 <= c1 { (c0, c1) } else { (c1, c0) };
         let (rmin, rmax) = if r0 <= r1 { (r0, r1) } else { (r1, r0) };
+        let cells = (i64::from(rmax - rmin) + 1) * (i64::from(cmax - cmin) + 1);
+        self.check_range(0, cells)?;
         let mut out_rows = Vec::with_capacity((rmax - rmin + 1) as usize);
         for r in rmin..=rmax {
             let src_row = rows.get(r as usize);
@@ -542,7 +561,7 @@ impl Interpreter {
         for hook in &hooks_snapshot {
             hook.rewrite_tokens(&mut tokens);
         }
-        let mut parser = Parser::with_hooks(tokens, hooks_snapshot).with_inline_docs(inline_docs);
+        let mut parser = Parser::with_hooks(tokens, hooks_snapshot).with_inline_docs(inline_docs).with_consts(self.consts.clone());
         let stmts = parser.parse_program_spanned()?;
         let mut last = Value::Void;
         for (stmt, span) in stmts {
@@ -617,7 +636,7 @@ impl Interpreter {
 
     /// function call with pre-evaluated Values.
     pub fn call(&mut self, fn_name: &str, args: &[Value]) -> Result<Value, String> {
-        let tmps: Vec<String> = (0..args.len()).map(|i| format!("__call_arg_{}", i)).collect();
+        let tmps: Vec<String> = (0..args.len()).map(|i| format!("call arg {}", i)).collect();
         let saved: Vec<Option<Value>> = tmps.iter().zip(args.iter())
             .map(|(t, v)| self.vars.insert(t.clone(), v.clone()))
             .collect();

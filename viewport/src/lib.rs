@@ -127,7 +127,7 @@ pub unsafe extern "C" fn viewport_create(
         ios_dlog!("viewport_create: nsview NULL — bailing");
         return std::ptr::null_mut();
     }
-    match handle::create(nsview, width, height, scale) {
+    match unsafe { handle::create(nsview, width, height, scale) } {
         Some(h) => {
             ios_dlog!("viewport_create: ok — surface ready");
             Box::into_raw(Box::new(h))
@@ -233,10 +233,12 @@ pub unsafe extern "C" fn viewport_set_text(handle: *mut ViewportHandle, text: *c
         Some(h) => h,
         None => return,
     };
-    let s = if text.is_null() {
-        ""
-    } else {
-        unsafe { CStr::from_ptr(text) }.to_str().unwrap_or("")
+    let s = match text.is_null() {
+        true => "",
+        false => match unsafe { CStr::from_ptr(text) }.to_str() {
+            Ok(s) => s,
+            Err(_) => return,
+        },
     };
     h.state.load_doc(s);
     h.needs_redraw = true;
@@ -251,10 +253,11 @@ pub unsafe extern "C" fn viewport_open_conflict(
 ) {
     let Some(h) = (unsafe { handle.as_mut() }) else { return };
     let text = |p: *const c_char| match p.is_null() {
-        true => "",
-        false => unsafe { CStr::from_ptr(p) }.to_str().unwrap_or(""),
+        true => Some(""),
+        false => unsafe { CStr::from_ptr(p) }.to_str().ok(),
     };
-    h.state.open_conflict(text(base), text(acord), text(disk));
+    let (Some(base), Some(acord), Some(disk)) = (text(base), text(acord), text(disk)) else { return };
+    h.state.open_conflict(base, acord, disk);
     h.needs_redraw = true;
 }
 
@@ -296,8 +299,10 @@ pub unsafe extern "C" fn viewport_get_text(handle: *mut ViewportHandle) -> *mut 
         Some(h) => h,
         None => return std::ptr::null_mut(),
     };
-    let text = h.state.save_doc();
-    CString::new(text).unwrap_or_default().into_raw()
+    match CString::new(h.state.save_doc()) {
+        Ok(text) => text.into_raw(),
+        Err(_) => std::ptr::null_mut(),
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -377,9 +382,15 @@ pub unsafe extern "C" fn viewport_render_pdf(
     title: *const c_char,
     out_len: *mut usize,
 ) -> *mut u8 {
+    if out_len.is_null() {
+        return std::ptr::null_mut();
+    }
     let h = match unsafe { handle.as_mut() } {
         Some(h) => h,
-        None => return std::ptr::null_mut(),
+        None => {
+            unsafe { *out_len = 0; }
+            return std::ptr::null_mut();
+        }
     };
     let title_str = if title.is_null() {
         "Acord Document".to_string()
@@ -557,7 +568,7 @@ pub unsafe extern "C" fn browser_create(
     };
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     {
-        match browser::handle::create_from_native(nsview, width, height, scale, dir) {
+        match unsafe { browser::handle::create_from_native(nsview, width, height, scale, dir) } {
             Some(h) => Box::into_raw(Box::new(h)),
             None => std::ptr::null_mut(),
         }
@@ -663,10 +674,39 @@ pub unsafe extern "C" fn browser_send_command(handle: *mut BrowserHandle, comman
         7 => browser::BrowserMessage::ScaleUp,
         8 => browser::BrowserMessage::ScaleDown,
         9 => browser::BrowserMessage::ScaleReset,
+        10 => browser::BrowserMessage::NewDocument,
         _ => return,
     };
     h.state.update(msg);
     h.needs_redraw = true;
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn browser_moved_count(handle: *mut BrowserHandle) -> u32 {
+    let h = match unsafe { handle.as_mut() } { Some(h) => h, None => return 0 };
+    h.state.moved.len() as u32
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn browser_moved_item(handle: *mut BrowserHandle, index: u32, destination: bool) -> *mut c_char {
+    let h = match unsafe { handle.as_mut() } { Some(h) => h, None => return std::ptr::null_mut() };
+    let Some((from, to)) = h.state.moved.get(index as usize) else { return std::ptr::null_mut() };
+    let path = if destination { to } else { from };
+    CString::new(path.to_string_lossy().into_owned()).map(|c| c.into_raw()).unwrap_or(std::ptr::null_mut())
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn browser_clear_moved(handle: *mut BrowserHandle) {
+    let h = match unsafe { handle.as_mut() } { Some(h) => h, None => return };
+    h.state.moved.clear();
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn browser_followed_path(path: *const c_char, from: *const c_char, to: *const c_char) -> *mut c_char {
+    if path.is_null() || from.is_null() || to.is_null() { return std::ptr::null_mut(); }
+    let [path, from, to] = [path, from, to].map(|p| std::path::PathBuf::from(unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()));
+    let Some(followed) = browser::model::followed(&path, &from, &to) else { return std::ptr::null_mut() };
+    CString::new(followed.to_string_lossy().into_owned()).map(|c| c.into_raw()).unwrap_or(std::ptr::null_mut())
 }
 
 #[unsafe(no_mangle)]

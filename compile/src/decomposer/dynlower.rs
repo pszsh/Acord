@@ -217,7 +217,7 @@ fn local_names(params: &[String], body: &[Stmt]) -> Vec<String> {
     fn walk(stmts: &[Stmt], out: &mut Vec<String>) {
         for s in stmts {
             match s {
-                Stmt::Let(name, _, _) | Stmt::Assign(name, _) => push_name(name, out),
+                Stmt::Let(name, _, _) | Stmt::Const(name, _, _) | Stmt::Assign(name, _) => push_name(name, out),
                 Stmt::PathAssign(lhs, _) => {
                     if let Some(root) = assigned_root(lhs) {
                         push_name(root, out);
@@ -251,6 +251,17 @@ fn local_names(params: &[String], body: &[Stmt]) -> Vec<String> {
     out
 }
 
+fn unbound_in(body: &[Stmt]) -> Vec<&str> {
+    body.iter()
+        .flat_map(|s| match s {
+            Stmt::Let(name, _, Expr::SolveMacro { .. }) | Stmt::SolveDef { name, .. } => vec![name.as_str()],
+            Stmt::ForLoop(_, _, body) | Stmt::While(_, body) => unbound_in(body),
+            Stmt::IfElse(_, then, els) => [unbound_in(then), els.as_deref().map(unbound_in).unwrap_or_default()].concat(),
+            _ => Vec::new(),
+        })
+        .collect()
+}
+
 fn touches_variables(body: &[Stmt]) -> bool {
     body.iter().any(|s| match s {
         Stmt::Use(..) | Stmt::SolveDef { .. } | Stmt::Let(_, _, Expr::SolveMacro { .. }) => true,
@@ -264,7 +275,7 @@ pub(crate) fn mentioned_names(body: &[Stmt]) -> HashSet<String> {
     fn stmts(body: &[Stmt], out: &mut HashSet<String>) {
         for s in body {
             match s {
-                Stmt::Let(name, _, e) | Stmt::Assign(name, e) => {
+                Stmt::Let(name, _, e) | Stmt::Const(name, _, e) | Stmt::Assign(name, e) => {
                     out.insert(name.clone());
                     expr(e, out);
                 }
@@ -533,6 +544,14 @@ impl DynLower<'_, '_> {
         }
     }
 
+    fn probe_depth(&mut self, below: i64) {
+        let Some(limit) = self.limits.call_depth else { return };
+        let depth = self.fb.ins().load(I64, MemFlagsData::trusted(), self.state, DEPTH_OFFSET);
+        let next = self.fb.ins().iadd_imm_s(depth, below);
+        let within = self.fb.ins().icmp_imm_s(IntCC::SignedLessThanOrEqual, next, limit as i64);
+        self.guard(within, CALL_DEPTH, 0.0);
+    }
+
     fn leave_depth(&mut self) {
         let depth = self.fb.ins().load(I64, MemFlagsData::trusted(), self.state, DEPTH_OFFSET);
         let back = self.fb.ins().iadd_imm_s(depth, -1);
@@ -696,7 +715,7 @@ impl DynLower<'_, '_> {
                 self.through_interpreter(s);
                 Ok(())
             }
-            Stmt::Let(name, ann, e) if is_complex_annotation(ann.as_deref()) => {
+            Stmt::Let(name, ann, e) | Stmt::Const(name, ann, e) if is_complex_annotation(ann.as_deref()) => {
                 self.imaginary = true;
                 let bound = self.bind(name, ann.as_deref(), e);
                 self.imaginary = false;
@@ -709,7 +728,7 @@ impl DynLower<'_, '_> {
                     false => Ok(()),
                 }
             }
-            Stmt::Let(name, ann, e) => self.bind(name, ann.as_deref(), e),
+            Stmt::Let(name, ann, e) | Stmt::Const(name, ann, e) => self.bind(name, ann.as_deref(), e),
             Stmt::PathAssign(lhs, e) => self.assign_path(lhs, e),
             Stmt::CellAssign { value, .. } => {
                 let v = self.expr(value)?;
@@ -749,6 +768,12 @@ impl DynLower<'_, '_> {
     fn through_interpreter(&mut self, s: &Stmt) {
         let at = self.statement(s);
         self.fallible("acord_dyn_exec", &[self.state, at]);
+    }
+
+    fn forget_unbound_in(&mut self, body: &[Stmt]) {
+        for name in unbound_in(body) {
+            self.bound.remove(name);
+        }
     }
 
     fn unbind(&mut self, name: &str) {
@@ -944,6 +969,7 @@ impl DynLower<'_, '_> {
 
         self.fb.switch_to_block(body_b);
         self.count_iteration(iterations);
+        self.forget_unbound_in(body);
         let before = self.bound.clone();
         self.terminated = false;
         self.seq(body)?;
@@ -1005,6 +1031,7 @@ impl DynLower<'_, '_> {
         let i = self.fb.use_var(index);
         let item = self.call_rt("acord_dyn_item", &[items_v, i]);
         self.assign_local(local, item);
+        self.forget_unbound_in(body);
         let before = self.bound.clone();
         self.bound.insert(var.to_string());
         self.terminated = false;
@@ -1135,6 +1162,11 @@ impl DynLower<'_, '_> {
                 Ok(self.own(r))
             }
             Expr::Call(name, _) if name.eq_ignore_ascii_case("spit") => Ok(self.through(e)),
+            Expr::Call(name, args) if name == super::inline::INLINED_DEPTH => {
+                self.probe_depth(super::inline::marked_depth(args)?);
+                let void = self.void();
+                Ok(self.own(void))
+            }
             Expr::Call(name, args) => {
                 if let Some((higher, def)) = self.closures.higher(name, args) {
                     return self.higher(name, higher, def, args);

@@ -130,13 +130,17 @@ fn call_binary(
             _ => unreachable!(),
         }
     };
+    let unsigned = |n: f64| match n == 0.0 && !interp.on(crate::interp::enables::F64) {
+        true => 0.0,
+        false => n,
+    };
     let result = match name {
-        "atan2" => a.atan2(b),
+        "atan2" => unsigned(a).atan2(unsigned(b)),
         "hypot" => a.hypot(b),
-        "pow" => crate::interp::powi::pow_f64(a, b),
+        "pow" => crate::interp::powi::pow_f64(unsigned(a), b),
         // log10 keeps full precision for the implicit base.
         "log" => if args.len() == 2 { a.log(b) } else { a.log10() },
-        "copysign" => a.copysign(b),
+        "copysign" => a.copysign(unsigned(b)),
         "fmod" => a % b,
         _ => unreachable!(),
     };

@@ -462,6 +462,10 @@ impl MachLabel {
         MachLabel(bindex.index() as u32)
     }
 
+    pub(crate) fn block(self) -> BlockIndex {
+        BlockIndex::new(self.0 as usize)
+    }
+
     /// Creates a string representing this label, for convenience.
     pub fn to_string(&self) -> String {
         format!("label{}", self.0)

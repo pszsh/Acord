@@ -11,6 +11,7 @@ pub const SPICE: usize = 2;
 pub const SI: usize = 3;
 pub const BIGNUM: usize = 4;
 pub const RING: usize = 5;
+pub const SCINOTE: usize = 6;
 
 pub const ENABLES: &[Enable] = &[
     Enable {
@@ -29,7 +30,7 @@ pub const ENABLES: &[Enable] = &[
         names: &["spice"],
         pair: None,
         default: false,
-        info: "Turns on unit literals such as `10k` and `1nF`.",
+        info: "Turns on unit literals such as `10k` and `1nF`, and shows numbers with metric prefixes.",
     },
     Enable {
         names: &["SI", "si", "metric"],
@@ -48,6 +49,12 @@ pub const ENABLES: &[Enable] = &[
         pair: None,
         default: false,
         info: "Turns on ring buffers: fixed-size queues that drop their oldest item when full, made with `ring(8)`.",
+    },
+    Enable {
+        names: &["scinote", "enote"],
+        pair: None,
+        default: false,
+        info: "Shows every number in scientific notation, such as `8.854e-12`.",
     },
 ];
 

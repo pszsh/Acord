@@ -21,7 +21,7 @@ pub struct PanesHandle {
 }
 
 impl PanesHandle {
-    pub fn create_native(
+    pub unsafe fn create_native(
         raw_display: RawDisplayHandle,
         raw_window: RawWindowHandle,
         width: f32,
@@ -30,7 +30,7 @@ impl PanesHandle {
         count: usize,
         layout: Layout,
     ) -> Option<PanesHandle> {
-        let gpu = Gpu::create_native(raw_display, raw_window, width, height, scale)?;
+        let gpu = unsafe { Gpu::create_native(raw_display, raw_window, width, height, scale)? };
         let mut panes = Panes::new(count, layout);
         panes.resize(Size::new(width, height));
         Some(PanesHandle {
@@ -51,7 +51,7 @@ impl PanesHandle {
     }
 
     pub fn relayout(&mut self, layout: Layout) {
-        self.panes.layout = layout;
+        self.panes.set_layout(layout);
         let size = self.gpu.viewport.logical_size();
         self.panes.resize(Size::new(size.width, size.height));
         self.needs_redraw = true;

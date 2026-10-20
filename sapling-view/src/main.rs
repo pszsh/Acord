@@ -613,7 +613,7 @@ impl ApplicationHandler for Bench {
         let win = window.window_handle().expect("window handle").as_raw();
 
         acord_viewport::set_palette_theme("kicad");
-        match PanesHandle::create_native(display, win, w, h, self.scale, 1 + DOCS.len(), self.layout()) {
+        match unsafe { PanesHandle::create_native(display, win, w, h, self.scale, 1 + DOCS.len(), self.layout()) } {
             Some(mut handle) => {
                 for ed in &mut handle.panes.editors {
                     ed.update(Message::SetRenderMode(RenderMode::Live));

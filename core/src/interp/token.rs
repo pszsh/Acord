@@ -48,6 +48,7 @@ pub enum TokenKind {
     Arrow,
     At,
     Let,
+    Const,
     While,
     Fn,
     If,
@@ -445,6 +446,7 @@ pub fn lex_source(input: &str, lex: Lexicon) -> Result<Lexed, Diagnostic> {
                 let sp = span(start, i);
                 let kind = match word.as_str() {
                     "let" => TokenKind::Let,
+                    "const" => TokenKind::Const,
                     "while" => TokenKind::While,
                     "fn" => TokenKind::Fn,
                     "if" => TokenKind::If,

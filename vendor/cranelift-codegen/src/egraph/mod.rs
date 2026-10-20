@@ -9,13 +9,16 @@ use crate::dominator_tree::DominatorTree;
 use crate::egraph::elaborate::Elaborator;
 use crate::flowgraph::ControlFlowGraph;
 use crate::inst_predicates::{is_mergeable_for_egraph, is_pure_for_egraph};
+use crate::ir::pcc::Fact;
 use crate::ir::{
-    Block, DataFlowGraph, Function, Inst, InstructionData, Type, Value, ValueDef, ValueListPool,
+    Block, DataFlowGraph, Function, Inst, InstructionData, Opcode, Type, Value, ValueDef,
+    ValueListPool,
 };
 use crate::loop_analysis::LoopAnalysis;
 use crate::opts::IsleContext;
 use crate::opts::generated_code::SkeletonInstSimplification;
 use crate::scoped_hash_map::{Entry as ScopedEntry, ScopedHashMap};
+use crate::settings::Flags;
 use crate::take_and_replace::TakeAndReplace;
 use crate::trace;
 use alloc::{vec, vec::Vec};
@@ -107,6 +110,8 @@ pub struct EgraphPass<'a> {
     /// Loop analysis results, used for built-in LICM during
     /// elaboration.
     loop_analysis: &'a LoopAnalysis,
+    /// Compiler flags.
+    flags: &'a Flags,
     /// Chaos-mode control-plane so we can test that we still get
     /// correct results when our heuristics make bad decisions.
     ctrl_plane: &'a mut ControlPlane,
@@ -149,6 +154,7 @@ where
     pub(crate) gvn_map: &'opt mut ScopedHashMap<(Type, InstructionData), Option<Value>>,
     pub(crate) gvn_map_blocks: &'opt Vec<Block>,
     pub(crate) remat_values: &'opt mut FxHashSet<Value>,
+    pub(crate) pinned: &'opt FxHashSet<Value>,
     pub(crate) stats: &'opt mut Stats,
     domtree: &'opt DominatorTree,
     /// The pre-egraph control-flow graph, used by the alias analysis to lazily
@@ -156,6 +162,7 @@ where
     cfg: &'opt ControlFlowGraph,
     pub(crate) alias_analysis: &'opt mut AliasAnalysis<'analysis>,
     pub(crate) alias_analysis_state: &'opt mut LastStores,
+    flags: &'opt Flags,
     pub(crate) branch_to_trap_analysis: &'opt mut BranchToTrapAnalysis,
     ctrl_plane: &'opt mut ControlPlane,
     // Held locally during optimization of one node (recursively):
@@ -232,6 +239,7 @@ where
                 let result = self.func.dfg.first_result(inst);
                 self.value_to_opt_value[result] = orig_result;
                 self.available_block[result] = self.available_block[orig_result];
+                self.func.dfg.merge_facts(result, orig_result);
             }
             orig_result
         } else {
@@ -254,6 +262,8 @@ where
                     (inst, result, ty)
                 }
             };
+
+            self.attach_constant_fact(inst, result, ty);
 
             self.available_block[result] = self.get_available_block(inst);
             let opt_value = self.optimize_pure_enode(inst);
@@ -446,6 +456,7 @@ where
                 ctx.eclass_size[union_value] = eclass_size - 1;
                 ctx.stats.union += 1;
                 trace!(" -> union: now {}", union_value);
+                ctx.func.dfg.merge_facts(old_union_value, optimized_value);
                 ctx.available_block[union_value] =
                     ctx.merge_availability(old_union_value, optimized_value);
             }
@@ -562,6 +573,7 @@ where
                 );
                 self.value_to_opt_value[result] = new_result;
                 self.available_block[result] = self.available_block[new_result];
+                self.func.dfg.merge_facts(result, new_result);
                 Some(SkeletonInstSimplification::Remove)
             }
             OptResult::IdempotentStore => {
@@ -742,6 +754,23 @@ where
         // Return the best simplification!
         best
     }
+
+    /// Helper to propagate facts on constant values: if PCC is
+    /// enabled, then unconditionally add a fact attesting to the
+    /// Value's concrete value.
+    fn attach_constant_fact(&mut self, inst: Inst, value: Value, ty: Type) {
+        if self.flags.enable_pcc() {
+            if let InstructionData::UnaryImm {
+                opcode: Opcode::Iconst,
+                imm,
+            } = self.func.dfg.insts[inst]
+            {
+                let imm: i64 = imm.into();
+                self.func.dfg.facts[value] =
+                    Some(Fact::constant(ty.bits().try_into().unwrap(), imm as u64));
+            }
+        }
+    }
 }
 
 impl SkeletonInstSimplification {
@@ -781,6 +810,7 @@ impl<'a> EgraphPass<'a> {
         domtree: &'a DominatorTree,
         loop_analysis: &'a LoopAnalysis,
         alias_analysis: &'a mut AliasAnalysis<'a>,
+        flags: &'a Flags,
         ctrl_plane: &'a mut ControlPlane,
         cfg: &'a mut ControlFlowGraph,
     ) -> Self {
@@ -789,6 +819,7 @@ impl<'a> EgraphPass<'a> {
             domtree,
             loop_analysis,
             alias_analysis,
+            flags,
             ctrl_plane,
             cfg,
             branch_to_trap_analysis: BranchToTrapAnalysis::default(),
@@ -861,6 +892,7 @@ impl<'a> EgraphPass<'a> {
         let mut cfg_maybe_changed = false;
         let mut value_to_opt_value: SecondaryMap<Value, Value> =
             SecondaryMap::with_default(Value::reserved_value());
+        let pinned: FxHashSet<Value> = crate::ir::pcc::named_values(cursor.func).into_iter().collect();
 
         // Map from instruction to value for hash-consing of pure ops
         // into the egraph. This can be a standard (non-scoped)
@@ -988,18 +1020,25 @@ impl<'a> EgraphPass<'a> {
                     extractor_fuel: EXTRACTOR_FUEL,
                     subsume_values: FxHashSet::default(),
                     remat_values: &mut self.remat_values,
+                    pinned: &pinned,
                     stats: &mut self.stats,
                     domtree: &self.domtree,
                     cfg: &*self.cfg,
                     alias_analysis: self.alias_analysis,
                     alias_analysis_state: &mut alias_analysis_state,
+                    flags: self.flags,
                     branch_to_trap_analysis: &mut self.branch_to_trap_analysis,
                     ctrl_plane: self.ctrl_plane,
                     optimized_values: Default::default(),
                     optimized_insts: Default::default(),
                 };
 
-                if is_pure_for_egraph(ctx.func, inst) {
+                if ctx.func.dfg.inst_results(inst).iter().any(|result| pinned.contains(result)) {
+                    for &result in ctx.func.dfg.inst_results(inst) {
+                        ctx.value_to_opt_value[result] = result;
+                        ctx.available_block[result] = block;
+                    }
+                } else if is_pure_for_egraph(ctx.func, inst) {
                     // Insert into GVN map and optimize any new nodes
                     // inserted (recursively performing this work for
                     // any nodes the optimization rules produce).

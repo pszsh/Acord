@@ -1163,6 +1163,9 @@ macro_rules! isle_common_prelude_methods {
 
         #[inline]
         fn def_inst(&mut self, val: Value) -> Option<Inst> {
+            if self.opaque(val) {
+                return None;
+            }
             self.dfg().value_def(val).inst()
         }
     };

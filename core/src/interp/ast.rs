@@ -38,6 +38,7 @@ impl Op {
 #[derive(Debug, Clone)]
 pub enum Stmt {
     Let(String, Option<String>, Expr),
+    Const(String, Option<String>, Expr),
     Assign(String, Expr),
     PathAssign(Expr, Expr),
     While(Expr, Vec<Stmt>),
@@ -165,6 +166,33 @@ impl Stmt {
         }
     }
 
+    pub fn visit_exprs<F: FnMut(&Expr)>(&self, f: &mut F) {
+        let body = |stmts: &[Stmt], f: &mut F| stmts.iter().for_each(|s| s.visit_exprs(f));
+        match self {
+            Stmt::Let(_, _, e)
+            | Stmt::Const(_, _, e)
+            | Stmt::Assign(_, e)
+            | Stmt::Return(e)
+            | Stmt::ExprStmt(e)
+            | Stmt::CellAssign { value: e, .. } => e.visit(f),
+            Stmt::PathAssign(target, e) => {
+                target.visit(f);
+                e.visit(f);
+            }
+            Stmt::While(c, stmts) | Stmt::ForLoop(_, c, stmts) => {
+                c.visit(f);
+                body(stmts, f);
+            }
+            Stmt::IfElse(c, then, els) => {
+                c.visit(f);
+                body(then, f);
+                body(els.as_deref().unwrap_or_default(), f);
+            }
+            Stmt::FnDef { body: stmts, .. } | Stmt::ImplBlock { methods: stmts, .. } => body(stmts, f),
+            Stmt::Use(..) | Stmt::Enable(..) | Stmt::SolveDef { .. } | Stmt::TraitDef { .. } | Stmt::StructDef { .. } => {}
+        }
+    }
+
     pub(crate) fn made_public(mut self) -> Stmt {
         if let Stmt::FnDef { public, .. } | Stmt::StructDef { public, .. } | Stmt::TraitDef { public, .. } =
             &mut self
@@ -233,6 +261,37 @@ pub enum Expr {
         type_args: Vec<String>,
         args: Option<Vec<Expr>>,
     },
+}
+
+impl Expr {
+    pub fn visit<F: FnMut(&Expr)>(&self, f: &mut F) {
+        f(self);
+        match self {
+            Expr::Lambda(def) => def.body.iter().for_each(|s| s.visit_exprs(f)),
+            Expr::ComplexPair(a, b) | Expr::BinOp(_, a, b) | Expr::Index(a, b) | Expr::Range(a, b) => {
+                a.visit(f);
+                b.visit(f);
+            }
+            Expr::UnaryOp(_, a) | Expr::IsCheck(a, _) | Expr::Field(a, _) => a.visit(f),
+            Expr::Call(_, items) | Expr::Array(items) | Expr::StaticCall(_, _, items) => items.iter().for_each(|e| e.visit(f)),
+            Expr::MethodCall(receiver, _, args) => {
+                receiver.visit(f);
+                args.iter().for_each(|e| e.visit(f));
+            }
+            Expr::Struct(fields) => fields.iter().for_each(|(_, e)| e.visit(f)),
+            Expr::Path { args, .. } => args.iter().flatten().for_each(|e| e.visit(f)),
+            Expr::Num(_)
+            | Expr::BigInt(_)
+            | Expr::Rational(_)
+            | Expr::Spice(..)
+            | Expr::Str(_)
+            | Expr::Bool(_)
+            | Expr::Ident(_)
+            | Expr::CellRef { .. }
+            | Expr::SolveMacro { .. }
+            | Expr::Qualified(..) => {}
+        }
+    }
 }
 
 /// checks whether an expression names a writable lvalue.

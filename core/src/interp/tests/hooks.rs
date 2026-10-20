@@ -178,3 +178,58 @@ fn a_name_reaches_the_builtin_only_when_nothing_takes_it_first() {
         [true, true, false, false, false, false, false],
     );
 }
+
+struct FirstOf { id: &'static str, ahead_of: &'static [&'static str] }
+
+impl InterpreterHook for FirstOf {
+    fn name(&self) -> &str { self.id }
+    fn before(&self) -> &'static [&'static str] { self.ahead_of }
+}
+
+#[test]
+fn a_hook_whose_order_closes_a_cycle_is_refused_and_left_out_and_one_that_does_not_is_kept() {
+    let registered = |ahead_of: &'static [&'static str]| {
+        let mut i = Interpreter::new();
+        i.register_hook(Rc::new(FirstOf { id: "a", ahead_of: &["b"] })).expect("the first hook registers");
+        let second = i.register_hook(Rc::new(FirstOf { id: "b", ahead_of }));
+        (second, i.list_hooks().into_iter().map(|(n, _)| n).collect::<Vec<_>>())
+    };
+    let named = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+    assert_eq!(
+        [registered(&[]), registered(&["a"])],
+        [(Ok(()), named(&["a", "b"])), (Err("hook ordering has a cycle".to_string()), named(&["a"]))],
+    );
+}
+
+#[test]
+fn an_error_that_begins_with_nul_is_raised_and_only_a_return_returns() {
+    let ran = |message: &'static str| {
+        let mut i = Interpreter::new();
+        i.register_builtin("boom", move |_, _| Err(message.to_string()));
+        i.exec("fn f(x) {\n    let y = boom(x)\n    return 7\n}").expect("the program runs");
+        i.eval("f(1)").map(|v| v.display()).map_err(|e| e.to_string())
+    };
+    assert_eq!([ran("boom"), ran("\0boom")], [Err("boom".to_string()), Err("\0boom".to_string())]);
+}
+
+struct Claims { consumes: bool }
+
+impl InterpreterHook for Claims {
+    fn name(&self) -> &str { "claims" }
+    fn try_parse_stmt(&self, p: &mut Parser) -> Option<Result<Stmt, String>> {
+        if self.consumes {
+            p.advance();
+        }
+        Some(Ok(Stmt::ExprStmt(Expr::Num(7.0))))
+    }
+}
+
+#[test]
+fn a_hook_that_parses_a_statement_from_no_tokens_is_refused_and_one_that_reads_a_token_is_kept() {
+    let ran = |consumes: bool| {
+        let mut i = Interpreter::new();
+        i.register_hook(Rc::new(Claims { consumes })).expect("the hook registers");
+        i.exec("1").map(|v| v.map(|v| v.display())).map_err(|e| e.to_string())
+    };
+    assert_eq!([ran(true), ran(false)], [Ok(Some("7".to_string())), Err("hook 'claims' parsed a statement from no tokens".to_string())]);
+}

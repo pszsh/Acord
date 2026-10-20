@@ -60,12 +60,12 @@ final class ViewportController: ObservableObject {
     }
 
     func openDocument() {
-        guard let h = view?.viewportHandle else {
+        guard let view, view.viewportHandle != nil else {
             dlog("openDocument: no handle")
             return
         }
         dlog("openDocument: dispatching to picker")
-        DocumentPicker.presentOpen(handle: h)
+        DocumentPicker.presentOpen(view: view)
     }
 
     func saveDocument() {

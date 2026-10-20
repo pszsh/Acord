@@ -4,6 +4,7 @@ use crate::entity::{self, PrimaryMap, SecondaryMap};
 use crate::ir;
 use crate::ir::dynamic_type::{DynamicTypeData, DynamicTypes};
 use crate::ir::instructions::{CallInfo, InstructionData};
+use crate::ir::pcc::Fact;
 use crate::ir::user_stack_maps::{UserStackMapEntry, UserStackMapEntryVec};
 use crate::ir::{
     AliasRegionSet, Block, BlockArg, BlockCall, ConstantData, ConstantPool, DynamicType,
@@ -142,6 +143,9 @@ pub struct DataFlowGraph {
     /// Primary value table with entries for all values.
     values: PrimaryMap<Value, ValueDataPacked>,
 
+    /// Facts: proof-carrying-code assertions about values.
+    pub facts: SecondaryMap<Value, Option<Fact>>,
+
     /// Function signature table. These signatures are referenced by indirect call instructions as
     /// well as the external function references.
     pub signatures: PrimaryMap<SigRef, Signature>,
@@ -182,6 +186,7 @@ impl DataFlowGraph {
             dynamic_types: DynamicTypes::new(),
             value_lists: ValueListPool::new(),
             values: PrimaryMap::new(),
+            facts: SecondaryMap::new(),
             signatures: PrimaryMap::new(),
             ext_funcs: PrimaryMap::new(),
             values_labels: None,
@@ -209,6 +214,7 @@ impl DataFlowGraph {
         self.constants.clear();
         self.immediates.clear();
         self.jump_tables.clear();
+        self.facts.clear();
         self.mem_flags.clear();
         self.alias_regions.clear();
     }
@@ -436,7 +442,7 @@ impl DataFlowGraph {
 
     /// Replace all uses of value aliases with their resolved values, and delete
     /// the aliases.
-    pub fn resolve_all_aliases(&mut self) {
+    pub(crate) fn resolve_all_aliases(&mut self) {
         let invalid_value = ValueDataPacked::from(ValueData::Alias {
             ty: types::INVALID,
             original: Value::reserved_value(),
@@ -499,6 +505,23 @@ impl DataFlowGraph {
         // - `values` only has value references in aliases (which we've
         //   removed), and unions (but the egraph pass ensures there are no
         //   aliases before creating unions).
+
+        // Merge `facts` from any alias onto the aliased value. Note that if
+        // there was a chain of aliases, at this point every alias that was in
+        // the chain points to the same final value, so their facts will all be
+        // merged together.
+        for value in self.facts.keys() {
+            if let ValueData::Alias { original, .. } = self.values[value].into() {
+                if let Some(new_fact) = self.facts[value].take() {
+                    self.add_fact(original, new_fact);
+                }
+            }
+        }
+        for expr in self.facts.values_mut().flatten().flat_map(Fact::exprs_mut) {
+            if let Some(ValueData::Alias { original, .. }) = expr.base.map(|value| self.values[value].into()) {
+                expr.base = Some(original);
+            }
+        }
 
         // - `signatures` and `ext_funcs` have no values.
 
@@ -1066,7 +1089,13 @@ impl DataFlowGraph {
         // Get the controlling type variable.
         let ctrl_typevar = self.ctrl_typevar(inst);
         // Create new result values.
-        self.make_inst_results(new_inst, ctrl_typevar);
+        let num_results = self.make_inst_results(new_inst, ctrl_typevar);
+        // Copy over PCC facts, if any.
+        for i in 0..num_results {
+            let old_result = self.inst_results(inst)[i];
+            let new_result = self.inst_results(new_inst)[i];
+            self.facts[new_result] = self.facts[old_result].clone();
+        }
         new_inst
     }
 
@@ -1400,6 +1429,61 @@ impl DataFlowGraph {
     /// `change_to_alias()`.
     pub fn detach_inst_results(&mut self, inst: Inst) {
         self.results[inst].clear(&mut self.value_lists);
+    }
+
+    /// Merge the facts for two values. If both values have facts and
+    /// they differ, both values get a special "conflict" fact that is
+    /// never satisfied.
+    pub fn merge_facts(&mut self, a: Value, b: Value) {
+        let a = self.resolve_aliases(a);
+        let b = self.resolve_aliases(b);
+        let (a_takes, b_takes) = (self.takes_moved_facts(a), self.takes_moved_facts(b));
+        match (&self.facts[a], &self.facts[b]) {
+            (Some(a), Some(b)) if a == b => { /* nothing */ }
+            (None, None) => { /* nothing */ }
+            (Some(a), None) => {
+                if b_takes {
+                    self.facts[b] = Some(a.clone());
+                }
+            }
+            (None, Some(b)) => {
+                if a_takes {
+                    self.facts[a] = Some(b.clone());
+                }
+            }
+            (Some(a_fact), Some(b_fact)) => {
+                assert_eq!(self.value_type(a), self.value_type(b));
+                let merged = Fact::intersect(a_fact, b_fact);
+                crate::trace!(
+                    "facts merge on {} and {}: {:?}, {:?} -> {:?}",
+                    a,
+                    b,
+                    a_fact,
+                    b_fact,
+                    merged,
+                );
+                if a_takes {
+                    self.facts[a] = Some(merged.clone());
+                }
+                if b_takes {
+                    self.facts[b] = Some(merged);
+                }
+            }
+        }
+    }
+
+    fn takes_moved_facts(&self, value: Value) -> bool {
+        !matches!(self.value_def(value), ValueDef::Param(..))
+    }
+
+    pub(crate) fn add_fact(&mut self, value: Value, fact: Fact) {
+        if !self.takes_moved_facts(value) {
+            return;
+        }
+        self.facts[value] = Some(match self.facts[value].take() {
+            Some(old) => Fact::intersect(&old, &fact),
+            None => fact,
+        });
     }
 }
 

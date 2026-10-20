@@ -60,6 +60,14 @@ use super::helpers::*;
     }
 
     #[test]
+    fn a_fraction_below_a_tenth_keeps_ten_significant_digits_and_one_above_keeps_ten_decimals() {
+        let mu_0 = 4.0 * std::f64::consts::PI * 1e-7;
+        assert_eq!([format_number(8.854187812e-12), format_number(mu_0)], ["0.000000000008854187812", "0.000001256637061"]);
+        assert_eq!([format_number(1.0 / 3.0), format_number(std::f64::consts::PI)], ["0.3333333333", "3.1415926536"]);
+        assert_eq!(eval("/= \"eps \" + 8.854187812e-12"), "eps 0.000000000008854187812");
+    }
+
+    #[test]
     fn display_spice_value_uses_unit_form() {
         let v = Value::Spice(crate::interp::value::Mag::Float(1e-9), "F".into());
         assert_eq!(v.display(), "1nF");

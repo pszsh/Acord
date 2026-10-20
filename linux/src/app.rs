@@ -43,8 +43,8 @@ pub struct App {
     disk: DiskWatch,
     close_after_resolving: bool,
 
-    browser_window: Option<Window>,
     browser_handle: Option<BrowserHandle>,
+    browser_window: Option<Window>,
     browser_cursor: PhysicalPosition<f64>,
     browser_scale: f32,
 }
@@ -161,6 +161,7 @@ impl App {
             self.close_after_resolving = true;
             return true;
         }
+        let Some(path) = self.follow_title(path, &open) else { return true };
         self.write_to(&path);
         false
     }
@@ -191,10 +192,7 @@ impl App {
             Choice::KeepBoth => match acord_viewport::disk::keep_both(&path) {
                 Ok(acord) => {
                     self.write_to(&acord);
-                    if let Some(w) = &self.window {
-                        let name = acord.file_name().and_then(|n| n.to_str()).unwrap_or("Acord");
-                        w.set_title(&format!("{name} - Acord"));
-                    }
+                    self.show_file_name(&acord);
                     self.current_file = Some(acord);
                     None
                 }
@@ -248,7 +246,7 @@ impl App {
         let notes_dir = self.config.notes_dir();
         let _ = std::fs::create_dir_all(&notes_dir);
 
-        match browser::handle::create(display, win_handle, w, h, self.browser_scale, notes_dir) {
+        match unsafe { browser::handle::create(display, win_handle, w, h, self.browser_scale, notes_dir) } {
             Some(handle) => {
                 self.browser_handle = Some(handle);
                 self.browser_window = Some(window);
@@ -309,6 +307,36 @@ impl App {
         self.close_browser();
     }
 
+    fn drain_browser_moves(&mut self) {
+        let Some(handle) = self.browser_handle.as_mut() else { return };
+        for (from, to) in browser::handle::take_moved(handle) {
+            let followed = self.current_file.as_deref().and_then(|current| browser::model::followed(current, &from, &to));
+            if let Some(path) = followed {
+                self.follow_move(path);
+            }
+        }
+    }
+
+    fn follow_move(&mut self, path: PathBuf) {
+        if let (Some(open), Ok(bytes)) = (self.open_text(), std::fs::read(&path)) {
+            let (disk, _archive) = sidecar::extract_from_md(&bytes);
+            let adopted = acord_viewport::persist::adopt_title(&open, &String::from_utf8_lossy(&disk));
+            if let Some(c) = adopted.and_then(|text| CString::new(text).ok()) {
+                unsafe { viewport_set_text(self.handle, c.as_ptr()) };
+            }
+        }
+        self.show_file_name(&path);
+        self.disk.record(&path, self.is_acord_note(&path));
+        self.current_file = Some(path);
+    }
+
+    fn show_file_name(&self, path: &std::path::Path) {
+        if let Some(w) = &self.window {
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("Acord");
+            w.set_title(&format!("{name} - Acord"));
+        }
+    }
+
     /// pushes file bytes into the viewport, splitting the binary archive when the file qualifies.
     fn load_file_bytes(&mut self, path: &std::path::Path, bytes: Vec<u8>) {
         let (text_bytes, archive) = if self.is_acord_note(path) {
@@ -316,8 +344,11 @@ impl App {
         } else {
             (bytes, self.read_external_sidecar(path))
         };
-        let text = String::from_utf8_lossy(&text_bytes).into_owned();
-        let c = CString::new(text).unwrap_or_default();
+        let Some(text) = acord_viewport::disk::readable_text(text_bytes) else {
+            refuse_unreadable(path);
+            return;
+        };
+        let c = CString::new(text).expect("readable text holds no NUL");
         unsafe { viewport_set_text(self.handle, c.as_ptr()) };
         if let Some(zip) = archive {
             unsafe { viewport_apply_sidecar_bytes(self.handle, zip.as_ptr(), zip.len()) };
@@ -325,9 +356,8 @@ impl App {
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("md");
         let c_ext = CString::new(ext).unwrap();
         unsafe { viewport_set_lang(self.handle, c_ext.as_ptr()) };
+        self.show_file_name(path);
         if let Some(w) = &self.window {
-            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("Acord");
-            w.set_title(&format!("{name} - Acord"));
             w.focus_window();
         }
         self.current_file = Some(path.to_path_buf());
@@ -452,6 +482,7 @@ impl App {
                         MenuAction::ZoomIn => Some(browser::BrowserMessage::ScaleUp),
                         MenuAction::ZoomOut => Some(browser::BrowserMessage::ScaleDown),
                         MenuAction::ZoomReset => Some(browser::BrowserMessage::ScaleReset),
+                        MenuAction::NewNote => Some(browser::BrowserMessage::NewDocument),
                         _ => None,
                     };
                     if let Some(msg) = msg {
@@ -502,19 +533,38 @@ impl App {
     }
 
     fn save_file(&mut self) {
-        if let Some(path) = self.current_file.clone() {
-            let Some(open) = self.open_text() else { return };
-            if self.opens_conflict(&path, &open) {
-                return;
-            }
+        let Some(open) = self.open_text() else { return };
+        let Some(path) = self.current_file.clone() else {
+            let notes_dir = self.config.notes_dir();
+            let _ = std::fs::create_dir_all(&notes_dir);
+            let path = acord_viewport::persist::new_document_path(&notes_dir, &open);
             self.write_to(&path);
+            self.show_file_name(&path);
+            self.current_file = Some(path);
+            return;
+        };
+        if self.opens_conflict(&path, &open) {
             return;
         }
-        let notes_dir = self.config.notes_dir();
-        let _ = std::fs::create_dir_all(&notes_dir);
-        let path = notes_dir.join(format!("{}.md", self.derive_default_filename()));
+        let Some(path) = self.follow_title(path, &open) else { return };
         self.write_to(&path);
-        self.current_file = Some(path);
+    }
+
+    fn follow_title(&mut self, path: PathBuf, open: &str) -> Option<PathBuf> {
+        if !self.is_acord_note(&path) {
+            return Some(path);
+        }
+        match acord_viewport::persist::follow_title(&path, acord_viewport::persist::title_of(open)) {
+            Ok(followed) => {
+                self.show_file_name(&followed);
+                self.current_file = Some(followed.clone());
+                Some(followed)
+            }
+            Err(why) => {
+                refuse_save(&why.to_string());
+                None
+            }
+        }
     }
 
     fn save_file_as(&mut self) {
@@ -575,28 +625,9 @@ impl App {
     }
 
     fn derive_default_filename(&self) -> String {
-        let text_ptr = unsafe { viewport_get_text(self.handle) };
-        let text = if text_ptr.is_null() {
-            String::new()
-        } else {
-            let s = unsafe { std::ffi::CStr::from_ptr(text_ptr) }
-                .to_string_lossy()
-                .into_owned();
-            unsafe { viewport_free_string(text_ptr) };
-            s
-        };
-        let title = text.lines().next().unwrap_or("").trim_start();
-        let title = title.trim_start_matches('#').trim();
-        let cleaned: String = title
-            .chars()
-            .filter(|c| !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
-            .collect();
-        let cleaned = cleaned.trim();
-        if cleaned.is_empty() {
-            "Untitled".to_string()
-        } else {
-            cleaned.chars().take(60).collect()
-        }
+        let text = self.open_text().unwrap_or_default();
+        acord_viewport::persist::file_stem_for(acord_viewport::persist::title_of(&text))
+            .unwrap_or_else(|| "Untitled".to_string())
     }
 
     fn new_note(&mut self) {
@@ -668,7 +699,7 @@ impl ApplicationHandler for App {
         let display = window.display_handle().expect("display handle").as_raw();
         let win_handle = window.window_handle().expect("window handle").as_raw();
 
-        match viewport_handle::create_native(display, win_handle, w, h, self.scale) {
+        match unsafe { viewport_handle::create_native(display, win_handle, w, h, self.scale) } {
             Some(h) => {
                 self.handle = Box::into_raw(Box::new(h));
                 self.sync_settings();
@@ -790,6 +821,7 @@ impl ApplicationHandler for App {
             self.try_autosave();
         }
         self.drain_shell_actions(event_loop);
+        self.drain_browser_moves();
         self.drain_browser_open();
         if let Some(w) = &self.window && !self.handle.is_null() {
             w.request_redraw();
@@ -802,6 +834,23 @@ impl ApplicationHandler for App {
             Instant::now() + Duration::from_millis(500),
         ));
     }
+}
+
+fn refuse_unreadable(path: &std::path::Path) {
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    rfd::MessageDialog::new()
+        .set_level(rfd::MessageLevel::Warning)
+        .set_title("Acord")
+        .set_description(format!("{name} is not UTF-8 text, so Acord did not open it."))
+        .show();
+}
+
+fn refuse_save(why: &str) {
+    rfd::MessageDialog::new()
+        .set_level(rfd::MessageLevel::Warning)
+        .set_title("Save failed")
+        .set_description(why)
+        .show();
 }
 
 fn text_hash(s: &str) -> u64 {

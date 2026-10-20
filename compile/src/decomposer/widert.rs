@@ -46,6 +46,26 @@ extern "C" fn wide_div(code: i64, alo: i64, ahi: i64, blo: i64, bhi: i64, out: *
     }
 }
 
+fn power(base: i128, exponent: i128) -> Option<i128> {
+    match (base, exponent) {
+        (_, e) if e < 0 => None,
+        (_, 0) => Some(1),
+        (0 | 1, _) => Some(base),
+        (-1, e) => Some(if e % 2 == 0 { 1 } else { -1 }),
+        (b, e) => u32::try_from(e).ok().and_then(|e| b.checked_pow(e)),
+    }
+}
+
+extern "C" fn wide_pow(blo: i64, bhi: i64, elo: i64, ehi: i64, out: *mut u8) -> i64 {
+    match power(joined(blo, bhi), joined(elo, ehi)) {
+        Some(p) => {
+            put(out, p);
+            0
+        }
+        None => 1,
+    }
+}
+
 extern "C" fn wide_float(lo: i64, hi: i64) -> f64 {
     joined(lo, hi) as f64
 }
@@ -62,6 +82,7 @@ pub fn symbols() -> Vec<RtSym> {
     vec![
         RtSym { name: "acord_wide_mul", ptr: wide_mul as *const u8, int_params: 5, float_params: 0, returns_int: true },
         RtSym { name: "acord_wide_div", ptr: wide_div as *const u8, int_params: 6, float_params: 0, returns_int: true },
+        RtSym { name: "acord_wide_pow", ptr: wide_pow as *const u8, int_params: 5, float_params: 0, returns_int: true },
         RtSym { name: "acord_wide_float", ptr: wide_float as *const u8, int_params: 2, float_params: 0, returns_int: false },
         RtSym { name: "acord_wide_str", ptr: wide_str as *const u8, int_params: 2, float_params: 0, returns_int: true },
         RtSym { name: "acord_str_int", ptr: str_int as *const u8, int_params: 1, float_params: 0, returns_int: true },
@@ -78,6 +99,14 @@ mod tests {
         assert_eq!(quotient(FLOOR, 7, 2), Some(3));
         assert_eq!(quotient(CEIL, -7, 2), Some(-3));
         assert_eq!(quotient(CEIL, 7, 2), Some(4));
+    }
+
+    #[test]
+    fn a_power_that_fits_in_two_slots_is_exact_and_one_past_them_overflows() {
+        assert_eq!(power(-2, 127), Some(i128::MIN));
+        assert_eq!(power(2, 127), None);
+        assert_eq!((power(0, 0), power(0, 9), power(-1, 1 << 100), power(-1, (1 << 100) + 1)), (Some(1), Some(0), Some(1), Some(-1)));
+        assert_eq!(power(3, -1), None);
     }
 
     #[test]

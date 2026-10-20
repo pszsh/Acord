@@ -6,7 +6,7 @@ enum DocumentPicker {
     private static var openDelegate: OpenDelegate?
     private static var saveDelegate: SaveDelegate?
 
-    static func presentOpen(handle: OpaquePointer) {
+    static func presentOpen(view: IcedViewportView) {
         dlog("presentOpen called")
         guard let root = topViewController() else {
             dlog("presentOpen: topViewController returned nil — picker NOT shown")
@@ -18,7 +18,7 @@ enum DocumentPicker {
         if let md = UTType("net.daringfireball.markdown") { types.insert(md, at: 0) }
         dlog("presentOpen: types=\(types.map(\.identifier))")
         let picker = UIDocumentPickerViewController(forOpeningContentTypes: types, asCopy: true)
-        let delegate = OpenDelegate(handle: handle)
+        let delegate = OpenDelegate(view: view)
         openDelegate = delegate
         picker.delegate = delegate
         picker.allowsMultipleSelection = false
@@ -52,7 +52,7 @@ enum DocumentPicker {
         }
 
         let picker = UIDocumentPickerViewController(forExporting: [tmp], asCopy: true)
-        let delegate = SaveDelegate(handle: handle, source: tmp)
+        let delegate = SaveDelegate(source: tmp)
         saveDelegate = delegate
         picker.delegate = delegate
         root.present(picker, animated: true) {
@@ -76,13 +76,17 @@ enum DocumentPicker {
 }
 
 private final class OpenDelegate: NSObject, UIDocumentPickerDelegate {
-    let handle: OpaquePointer
-    init(handle: OpaquePointer) { self.handle = handle }
+    weak var view: IcedViewportView?
+    init(view: IcedViewportView) { self.view = view }
 
     func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
         dlog("open delegate fired with \(urls.count) urls")
         guard let url = urls.first else {
             dlog("open: no url in selection")
+            return
+        }
+        guard let handle = view?.viewportHandle else {
+            dlog("open: the viewport is gone")
             return
         }
         dlog("open: url=\(url.path)")
@@ -108,10 +112,8 @@ private final class OpenDelegate: NSObject, UIDocumentPickerDelegate {
 }
 
 private final class SaveDelegate: NSObject, UIDocumentPickerDelegate {
-    let handle: OpaquePointer
     let source: URL
-    init(handle: OpaquePointer, source: URL) {
-        self.handle = handle
+    init(source: URL) {
         self.source = source
     }
 

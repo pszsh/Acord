@@ -530,6 +530,7 @@ pub struct TextEditor<
     highlighter_format: fn(
         &Highlighter::Highlight,
         &Theme,
+        Font,
     ) -> highlighter::Format<Font>,
     last_status: Option<Status>,
     // Acord extensions
@@ -575,7 +576,7 @@ where
             key_binding: None,
             on_edit: None,
             highlighter_settings: (),
-            highlighter_format: |_highlight, _theme| {
+            highlighter_format: |_highlight, _theme, _font| {
                 highlighter::Format::default()
             },
             last_status: None,
@@ -695,6 +696,7 @@ where
         to_format: fn(
             &H::Highlight,
             &Theme,
+            Font,
         ) -> highlighter::Format<Font>,
     ) -> TextEditor<'a, H, Message, Theme> {
         TextEditor {
@@ -1820,7 +1822,7 @@ where
                                     clipboard.read(clipboard::Kind::Standard)
                                 {
                                     publish(Action::Edit(Edit::Paste(
-                                        Arc::new(contents),
+                                        Arc::new(contents.replace('\0', "")),
                                     )));
                                 }
                             }
@@ -1947,7 +1949,7 @@ where
         internal.editor.highlight(
             font,
             state.highlighter.borrow_mut().deref_mut(),
-            |highlight| (self.highlighter_format)(highlight, theme),
+            |highlight| (self.highlighter_format)(highlight, theme, font),
         );
 
         let style = theme

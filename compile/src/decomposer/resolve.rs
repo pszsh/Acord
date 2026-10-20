@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use acord_core::interp::{typed_higher, Expr, LambdaDef, Op, Stmt, TypedHigher};
 
+use super::arrt::Stored;
 use super::lower::is_numeric_builtin;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -13,7 +14,7 @@ pub enum Kind {
     Bool,
     Str,
     NumArray,
-    IntArray,
+    IntArray(Stored),
     StrArray,
     BoolArray,
     Handle,
@@ -29,7 +30,7 @@ impl Kind {
             Kind::Num | Kind::Int => "a64",
             Kind::Bool => "bool",
             Kind::Str => "str",
-            Kind::NumArray | Kind::IntArray => "array of a64",
+            Kind::NumArray | Kind::IntArray(_) => "array of a64",
             Kind::StrArray => "array of str",
             Kind::BoolArray => "array of bool",
             Kind::Handle => "extern",
@@ -43,7 +44,7 @@ impl Kind {
     pub fn array_elem(self) -> Option<Kind> {
         match self {
             Kind::NumArray => Some(Kind::Num),
-            Kind::IntArray => Some(Kind::Int),
+            Kind::IntArray(_) => Some(Kind::Int),
             Kind::StrArray => Some(Kind::Str),
             Kind::BoolArray => Some(Kind::Bool),
             _ => None,
@@ -110,7 +111,7 @@ impl LayoutRegistry {
         }
         match elem {
             Kind::Array(id) if self.elements[id as usize] == Element::Itself => Some(elem),
-            Kind::NumArray | Kind::IntArray | Kind::StrArray | Kind::BoolArray | Kind::Array(_) | Kind::Tuple(_) => {
+            Kind::NumArray | Kind::IntArray(_) | Kind::StrArray | Kind::BoolArray | Kind::Array(_) | Kind::Tuple(_) => {
                 Some(self.intern_element(Element::Of(elem)))
             }
             _ => None,
@@ -338,7 +339,7 @@ fn expr_kind(e: &Expr, vars: &HashMap<String, Kind>, ctx: &Ctx) -> Option<Kind> 
         }
         Expr::Call(name, args) => {
             let kinds = args.iter().map(|a| expr_kind(a, vars, ctx)).collect::<Option<Vec<Kind>>>()?;
-            if is_numeric_builtin(name) {
+            if is_numeric_builtin(name) || name == super::inline::INLINED_DEPTH {
                 Some(Kind::Num)
             } else {
                 ctx.returns(name, kinds.clone()).or_else(|| array_builtin(name, &kinds, ctx))
@@ -555,7 +556,7 @@ fn learn_var(
 pub fn array_of(elem: Kind) -> Option<Kind> {
     match elem {
         Kind::Num => Some(Kind::NumArray),
-        Kind::Int => Some(Kind::IntArray),
+        Kind::Int => Some(Kind::IntArray(Stored::I64)),
         Kind::Str => Some(Kind::StrArray),
         Kind::Bool => Some(Kind::BoolArray),
         _ => None,
@@ -638,7 +639,7 @@ fn validate_ret(stmts: &[Stmt], vars: &HashMap<String, Kind>, ctx: &Ctx) -> Opti
 }
 
 fn holds_elements(kind: Kind) -> bool {
-    matches!(kind, Kind::NumArray | Kind::IntArray | Kind::StrArray | Kind::BoolArray | Kind::Array(_))
+    matches!(kind, Kind::NumArray | Kind::IntArray(_) | Kind::StrArray | Kind::BoolArray | Kind::Array(_))
 }
 
 fn collect_ret(

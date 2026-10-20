@@ -13,7 +13,10 @@ unsafe fn cstr_to_str<'a>(ptr: *const c_char) -> Option<&'a str> {
 }
 
 fn str_to_cstr(s: &str) -> *mut c_char {
-    CString::new(s).unwrap_or_default().into_raw()
+    match CString::new(s) {
+        Ok(text) => text.into_raw(),
+        Err(_) => std::ptr::null_mut(),
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -83,6 +86,39 @@ pub unsafe extern "C" fn acord_write_document(path: *const c_char, bytes: *const
         Ok(()) => std::ptr::null_mut(),
         Err(refused) => str_to_cstr(&refused.to_string()),
     }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn acord_follow_title(path: *const c_char, text: *const c_char, followed: *mut *mut c_char) -> *mut c_char {
+    let (Some(path), Some(text)) = (unsafe { cstr_to_str(path) }, unsafe { cstr_to_str(text) }) else {
+        return str_to_cstr("The path or the text is not valid UTF-8.");
+    };
+    match persist::follow_title(Path::new(path), persist::title_of(text)) {
+        Ok(dest) => {
+            unsafe { *followed = str_to_cstr(&dest.display().to_string()) };
+            std::ptr::null_mut()
+        }
+        Err(refused) => str_to_cstr(&refused.to_string()),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn acord_adopt_title(open: *const c_char, disk: *const c_char) -> *mut c_char {
+    let (Some(open), Some(disk)) = (unsafe { cstr_to_str(open) }, unsafe { cstr_to_str(disk) }) else {
+        return std::ptr::null_mut();
+    };
+    match persist::adopt_title(open, disk) {
+        Some(adopted) => str_to_cstr(&adopted),
+        None => std::ptr::null_mut(),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn acord_new_document_path(folder: *const c_char, text: *const c_char) -> *mut c_char {
+    let (Some(folder), Some(text)) = (unsafe { cstr_to_str(folder) }, unsafe { cstr_to_str(text) }) else {
+        return std::ptr::null_mut();
+    };
+    str_to_cstr(&persist::new_document_path(Path::new(folder), text).display().to_string())
 }
 
 #[unsafe(no_mangle)]

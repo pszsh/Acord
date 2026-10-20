@@ -150,6 +150,11 @@ macro_rules! isle_lower_prelude_methods {
         }
 
         #[inline]
+        fn ensure_in_vreg(&mut self, reg: Reg, ty: Type) -> Reg {
+            self.lower_ctx.ensure_in_vreg(reg, ty)
+        }
+
+        #[inline]
         fn value_regs_get(&mut self, regs: ValueRegs, i: usize) -> Reg {
             regs.regs()[i]
         }
@@ -789,6 +794,11 @@ macro_rules! isle_lower_prelude_methods {
             targets.len() as u32
         }
 
+        fn add_range_fact(&mut self, reg: Reg, bits: u16, min: u64, max: u64) -> Reg {
+            self.lower_ctx.add_range_fact(reg, bits, min, max);
+            reg
+        }
+
         fn value_is_unused(&mut self, val: Value) -> bool {
             self.lower_ctx.value_is_unused(val)
         }
@@ -857,5 +867,9 @@ where
 {
     pub(crate) fn dfg(&self) -> &crate::ir::DataFlowGraph {
         &self.lower_ctx.f.dfg
+    }
+
+    pub(crate) fn opaque(&self, value: Value) -> bool {
+        self.lower_ctx.is_fact_named(value)
     }
 }

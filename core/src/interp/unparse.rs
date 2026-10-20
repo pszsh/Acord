@@ -10,13 +10,8 @@ pub(crate) fn expr(e: &Expr) -> Result<String, String> {
 pub(crate) fn stmt(s: &Stmt, indent: usize) -> Result<String, String> {
     let pad = "    ".repeat(indent);
     let out = match s {
-        Stmt::Let(name, ann, e) => {
-            let a = match ann {
-                Some(t) => format!(": {}", t),
-                None => String::new(),
-            };
-            format!("{}let {}{} = {}", pad, name, a, expr(e)?)
-        }
+        Stmt::Let(name, ann, e) => format!("{}let {}{} = {}", pad, name, annotation(ann), expr(e)?),
+        Stmt::Const(name, ann, e) => format!("{}const {}{} = {}", pad, name, annotation(ann), expr(e)?),
         Stmt::Assign(name, e) => format!("{}{} = {}", pad, name, expr(e)?),
         Stmt::PathAssign(lhs, e) => format!("{}{} = {}", pad, expr(lhs)?, expr(e)?),
         Stmt::Return(e) => format!("{}return {}", pad, expr(e)?),
@@ -101,6 +96,13 @@ pub(crate) fn stmt(s: &Stmt, indent: usize) -> Result<String, String> {
     Ok(out)
 }
 
+fn annotation(ann: &Option<String>) -> String {
+    match ann {
+        Some(t) => format!(": {}", t),
+        None => String::new(),
+    }
+}
+
 fn doc_lines(doc: Option<&str>, pad: &str) -> String {
     doc.map(|text| {
         text.lines()
@@ -151,9 +153,10 @@ pub(crate) fn fn_def(name: &str, f: &FnDef, doc: &Doc, public: bool) -> Result<S
 }
 
 fn with_local_doc(line: &str, doc: &Doc) -> String {
-    let bound = line
-        .trim_start()
+    let code = line.trim_start();
+    let bound = code
         .strip_prefix("let ")
+        .or_else(|| code.strip_prefix("const "))
         .map(|rest| rest.split([' ', ':', '=']).next().unwrap_or(""));
     match bound.and_then(|name| doc.local(name)) {
         Some(text) => format!("{line} \\\\ {text} \\\\"),

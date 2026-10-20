@@ -4,16 +4,17 @@ use acord_core::interp::Expr;
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{types, InstBuilder, MemFlagsData, StackSlotData, StackSlotKind, Value};
 
+use super::arrays::Indexed;
 use super::{as_resolved, is_buffer, is_hidden, FrameShape, FrameSpec, Kind, LiveShape, Lower, Site, Width, SLOT, STATUS_OFFSET};
 use crate::decomposer::callrt::{CARRIED, PENDING, PENDING_OFFSET, SPILL_OFFSET};
-use crate::decomposer::cut::{cut, entry_site, live_in, Owner, Target};
+use crate::decomposer::cut::{cut, entry_site, live_in, Called, Owner, Target};
 use crate::decomposer::integral::address;
 use crate::decomposer::resolve::variant_name;
 
 enum Held {
     Done(Value, Kind),
     Named,
-    Element { data: Value, at: Value, kind: Kind },
+    Element { data: Value, at: Value, array: Kind, kind: Kind },
 }
 
 impl Lower<'_, '_> {
@@ -22,18 +23,26 @@ impl Lower<'_, '_> {
     }
 
     pub(super) fn overflow(&mut self, flag: Value) {
+        self.leave_when(flag, None);
+    }
+
+    pub(super) fn overflow_into_two_slots(&mut self, flag: Value, class: usize) {
+        self.leave_when(flag, Some(class));
+    }
+
+    fn leave_when(&mut self, flag: Value, learns: Option<usize>) {
         let cold = self.fb.create_block();
         let cont = self.fb.create_block();
         self.fb.set_cold_block(cold);
         self.fb.ins().brif(flag, cold, &[], cont, &[]);
         self.fb.switch_to_block(cold);
         self.fb.seal_block(cold);
-        self.hand_over(None);
+        self.hand_over(None, learns);
         self.fb.switch_to_block(cont);
         self.fb.seal_block(cont);
     }
 
-    pub(super) fn propagate_or_carry(&mut self, call: &Expr, kind: Kind) {
+    pub(super) fn propagate_or_carry(&mut self, call: Called) {
         let status = self.fb.ins().load(types::I64, MemFlagsData::trusted(), self.state, STATUS_OFFSET);
         let failed = self.fb.ins().icmp_imm_s(IntCC::NotEqual, status, 0);
         let check = self.fb.create_block();
@@ -50,12 +59,12 @@ impl Lower<'_, '_> {
         self.fails = true;
         self.fb.switch_to_block(carry);
         self.fb.seal_block(carry);
-        self.hand_over(Some((address(call), kind)));
+        self.hand_over(Some(call), None);
         self.fb.switch_to_block(cont);
         self.fb.seal_block(cont);
     }
 
-    fn hand_over(&mut self, call: Option<(usize, Kind)>) {
+    fn hand_over(&mut self, call: Option<Called>, learns: Option<usize>) {
         let owner = self.owner.clone().expect("an integer lowering always has its owner");
         let mut released = self.temp_handles();
         let (path, kept, vars) = match &self.cut_at {
@@ -100,14 +109,25 @@ impl Lower<'_, '_> {
             };
             frames.push(FrameSpec { shape, before });
         }
-        let target = match self.width {
-            Width::Wide => Target::Big,
-            Width::Float | Width::Narrow => Target::Wide,
+        let call = if self.cut_at.is_some() { None } else { call };
+        let target = match (self.width, &call, learns) {
+            (Width::Wide, None, None) => Target::Big,
+            _ => Target::Wide,
         };
         let mut every = locals.clone();
         every.extend(names.iter().map(|n| (n.clone(), self.outer_kind_of(n))));
-        let call = if self.cut_at.is_some() { None } else { call };
-        let probe = Site { owner: owner.clone(), path: path.clone(), locals: every, frames: frames.clone(), call, width: self.width, target };
+        let probe = Site {
+            owner: owner.clone(),
+            path: path.clone(),
+            locals: every,
+            frames: frames.clone(),
+            call: call.clone(),
+            width: self.width,
+            target,
+            expects: self.ret_kind,
+            learns,
+            enters: false,
+        };
         let live = live_in(&cut(&probe, target).body);
         for name in names {
             let kind = self.outer_kind_of(&name);
@@ -130,13 +150,14 @@ impl Lower<'_, '_> {
                 }
             }
         }
-        let site = Site { owner, path, locals, frames, call, width: self.width, target };
+        let carries = call.is_some();
+        let site = Site { owner, path, locals, frames, call, width: self.width, target, expects: self.ret_kind, learns, enters: false };
         let fits = self.spill_room.is_none_or(|room| values.len() <= room);
-        if self.width == Width::Narrow && call.is_none() && self.top.is_none() && fits {
+        if self.width == Width::Narrow && !carries && self.top.is_none() && fits {
             let id = self.register(site);
             return self.leave_pending(id, &values, &released);
         }
-        let buffer = self.spill(&values, call.is_some());
+        let buffer = self.spill(&values, carries);
         self.release_many(&released);
         let id = self.register(site);
         self.resume_into(id, buffer);
@@ -157,7 +178,7 @@ impl Lower<'_, '_> {
         self.finish(nothing, failed);
     }
 
-    fn after_call(&mut self, call: &Expr, kind: Kind, v: Value, failed: Value) -> Value {
+    fn after_call(&mut self, call: Called, v: Value, failed: Value) -> Value {
         let ty = self.fb.func.dfg.value_type(v);
         let check = self.fb.create_block();
         let settle = self.fb.create_block();
@@ -199,7 +220,7 @@ impl Lower<'_, '_> {
 
         self.fb.switch_to_block(carry);
         self.fb.seal_block(carry);
-        self.hand_over(Some((address(call), kind)));
+        self.hand_over(Some(call), None);
 
         self.fb.switch_to_block(cont);
         self.fb.seal_block(cont);
@@ -209,7 +230,18 @@ impl Lower<'_, '_> {
     fn spill(&mut self, values: &[Value], carried: bool) -> Value {
         let slots = values.len() + usize::from(carried);
         let size = (slots.max(1) as u32) * SLOT as u32;
-        let buffer = self.fb.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, size, 4));
+        let buffer = match self.spill_area {
+            Some(area) => {
+                let held = &mut self.fb.func.sized_stack_slots[area];
+                held.size = held.size.max(size);
+                area
+            }
+            None => {
+                let area = self.fb.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, size, 4));
+                self.spill_area = Some(area);
+                area
+            }
+        };
         for (i, &v) in values.iter().enumerate() {
             self.fb.ins().stack_store(self.ptr_type, v, buffer, i as i32 * SLOT);
         }
@@ -256,14 +288,14 @@ impl Lower<'_, '_> {
             return Ok(None);
         };
         let borrowed = self.borrow_array(base)?;
-        let at = self.index_into(index, borrowed.len)?;
-        Ok(Some(Held::Element { data: borrowed.data, at, kind: elem }))
+        let at = self.index_into(index, borrowed.len, Indexed::Array)?;
+        Ok(Some(Held::Element { data: borrowed.data, at, array: kind, kind: elem }))
     }
 
     pub(super) fn call_user(&mut self, call: &Expr, name: &str, args: &[Expr]) -> Result<(Value, Kind), String> {
         let mut lowered: Vec<Held> = Vec::with_capacity(args.len());
         let mut kinds: Vec<Kind> = Vec::with_capacity(args.len());
-        for a in args {
+        for (at, a) in args.iter().enumerate() {
             match a {
                 Expr::Ident(n) if is_buffer(self.kind_of(n)) => {
                     lowered.push(Held::Named);
@@ -275,7 +307,8 @@ impl Lower<'_, '_> {
                         kinds.push(kind);
                     }
                     _ => {
-                        let (v, k) = self.lower_expr(a)?;
+                        let class = self.ranges.parameter_class(name, at);
+                        let (v, k) = self.owned_array_as(a, Kind::IntArray(self.ranges.parameter(name, at)), class)?;
                         lowered.push(Held::Done(v, k));
                         kinds.push(as_resolved(k));
                     }
@@ -286,7 +319,13 @@ impl Lower<'_, '_> {
         let id = *self.user_ids.get(&variant).ok_or_else(|| format!("{variant} is not compiled"))?;
         let fref = self.import(id);
         let ret = self.fn_ret.get(&variant).copied().unwrap_or(Kind::Num);
-        let lends = self.fn_lent.get(&variant).cloned().unwrap_or_default();
+        let continued = self.width == Width::Wide
+            && self.owners.is_some_and(|o| o.contains_key(&variant))
+            && !self.wide_ids.is_some_and(|w| w.contains_key(&variant));
+        let lends = match continued {
+            true => Vec::new(),
+            false => self.fn_lent.get(&variant).cloned().unwrap_or_default(),
+        };
         let mut given = Vec::with_capacity(args.len());
         let mut lent = Vec::new();
         for (i, (a, held)) in args.iter().zip(lowered).enumerate() {
@@ -297,8 +336,8 @@ impl Lower<'_, '_> {
                     (self.array_var(n)?, self.kind_of(n))
                 }
                 (Held::Named, false) => self.owned_array(a)?,
-                (Held::Element { data, at, kind }, lend) => {
-                    let element = self.load_element(data, at, kind);
+                (Held::Element { data, at, array, kind }, lend) => {
+                    let element = self.load_element(data, at, array);
                     if !lend {
                         self.retain(element);
                     }
@@ -311,7 +350,8 @@ impl Lower<'_, '_> {
                 (Held::Done(v, k), false) => (v, k),
             });
         }
-        let (v, ret) = self.emit_user_call(call, &variant, fref, given, &lends, ret)?;
+        let called = Called { at: address(call), kind: ret, callee: name.to_string() };
+        let (v, ret) = self.emit_user_call(called, &variant, fref, given)?;
         for borrowed in lent {
             self.give_back(borrowed);
         }
@@ -320,12 +360,10 @@ impl Lower<'_, '_> {
 
     fn emit_user_call(
         &mut self,
-        call: &Expr,
+        mut called: Called,
         variant: &str,
         fref: cranelift_codegen::ir::FuncRef,
         given: Vec<(Value, Kind)>,
-        lends: &[bool],
-        ret: Kind,
     ) -> Result<(Value, Kind), String> {
         if self.width == Width::Float {
             let mut arg_vals = vec![self.state];
@@ -336,28 +374,44 @@ impl Lower<'_, '_> {
             let call_inst = self.fb.ins().call(fref, &arg_vals);
             let &[v, failed] = self.fb.inst_results(call_inst) else { unreachable!("a typed call returns its value and whether it failed") };
             self.propagate_failure(failed);
-            return Ok((v, ret));
+            return Ok((v, called.kind));
         }
-        let params = self.callee_params(variant, given.len());
+        let wide = match self.width {
+            Width::Wide => self.owners.and_then(|o| o.get(variant)).cloned(),
+            _ => None,
+        };
+        let mut params = self.callee_params(variant, given.len());
+        if let Some(owner) = &wide {
+            params = owner.params.iter().zip(params).map(|(p, k)| self.ranges.learned_kind(&owner.of, p, k)).collect();
+            called.kind = self.ranges.learned_result(&owner.of, called.kind);
+        }
         let mut lowered = Vec::with_capacity(given.len());
         for ((v, k), &want) in given.into_iter().zip(&params) {
             lowered.push(self.argument(v, k, want)?);
         }
-        if self.width == Width::Wide
-            && let Some(owner) = self.owners.and_then(|o| o.get(variant)).cloned()
+        if wide.is_some()
+            && let Some(&id) = self.wide_ids.and_then(|w| w.get(variant))
         {
-            for (&v, _) in lowered.iter().zip(lends).filter(|(_, lend)| **lend) {
-                self.retain(v);
-            }
-            return self.call_wide(call, owner, &lowered, ret);
+            let fref = self.import(id);
+            let mut arg_vals = vec![self.state];
+            arg_vals.extend(self.current_depth());
+            arg_vals.extend(lowered);
+            let call_inst = self.fb.ins().call(fref, &arg_vals);
+            let &[v, failed] = self.fb.inst_results(call_inst) else { unreachable!("a typed call returns its value and whether it failed") };
+            let ret = called.kind;
+            return Ok((self.after_call(called, v, failed), ret));
+        }
+        if let Some(owner) = wide {
+            return self.call_wide(called, owner, &lowered);
         }
         let mut arg_vals = vec![self.state];
         arg_vals.extend(self.current_depth());
         arg_vals.extend(lowered);
         let call_inst = self.fb.ins().call(fref, &arg_vals);
         let &[v, failed] = self.fb.inst_results(call_inst) else { unreachable!("a typed call returns its value and whether it failed") };
+        let ret = called.kind;
         match self.width {
-            Width::Narrow => Ok((self.after_call(call, ret, v, failed), ret)),
+            Width::Narrow => Ok((self.after_call(called, v, failed), ret)),
             _ => {
                 self.propagate_failure(failed);
                 Ok((v, ret))
@@ -381,8 +435,9 @@ impl Lower<'_, '_> {
         }
     }
 
-    fn call_wide(&mut self, call: &Expr, owner: Rc<Owner>, args: &[Value], ret: Kind) -> Result<(Value, Kind), String> {
-        let id = self.entry_site(&owner);
+    fn call_wide(&mut self, called: Called, owner: Rc<Owner>, args: &[Value]) -> Result<(Value, Kind), String> {
+        let ret = called.kind;
+        let id = entry_site(self.sites.expect("an integer lowering always records its sites"), &owner, ret);
         let buffer = self.spill(args, false);
         let site = self.fb.ins().iconst(types::I64, id as i64);
         let out = {
@@ -391,12 +446,8 @@ impl Lower<'_, '_> {
         };
         self.publish_depth();
         let _ = self.call_rt("acord_resume", &[self.state, site, buffer, out]);
-        self.propagate_or_carry(call, ret);
+        self.propagate_or_carry(called);
         let ty = self.ty(ret);
         Ok((self.fb.ins().load(ty, MemFlagsData::trusted(), out, 0), ret))
-    }
-
-    fn entry_site(&mut self, owner: &Rc<Owner>) -> usize {
-        entry_site(self.sites.expect("an integer lowering always records its sites"), owner)
     }
 }

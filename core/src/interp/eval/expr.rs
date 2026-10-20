@@ -42,6 +42,10 @@ fn counter_value(n: i64, exact: bool) -> Value {
 
 impl Interpreter {
     pub fn eval_expr(&mut self, expr: &Expr, depth: u32) -> Result<Value, String> {
+        stacker::maybe_grow(64 * 1024, 2 * 1024 * 1024, || self.eval_expr_inner(expr, depth))
+    }
+
+    fn eval_expr_inner(&mut self, expr: &Expr, depth: u32) -> Result<Value, String> {
         match expr {
             Expr::Num(n) => Ok(Value::Number(*n)),
             Expr::Lambda(def) => Ok(Value::Fn(std::rc::Rc::new(
@@ -274,7 +278,7 @@ impl Interpreter {
                 let exact = self.on(crate::interp::enables::BIGNUM);
                 Ok(Value::Array((a..b).map(|n| counter_value(n, exact)).collect()))
             }
-            _ => Err("range requires two numbers".into()),
+            _ => Err(crate::interp::errors::range_requires_two_numbers()),
         }
     }
 
@@ -300,7 +304,7 @@ impl Interpreter {
                     _ => Err("cannot index a scalar complex number".into()),
                 }
             }
-            _ => Err(format!("cannot index {} with {}", type_name(target_val), type_name(index_val))),
+            _ => Err(crate::interp::errors::cannot_index(type_name(target_val), type_name(index_val))),
         }
     }
 

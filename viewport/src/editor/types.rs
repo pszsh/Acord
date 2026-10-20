@@ -155,6 +155,7 @@ pub enum Message {
     TreeAct(acord_core::interp::Act),
     /// mouse pressed on a heading or hr block, arms a free-layer drag.
     BlockPromotePress(crate::selection::BlockId),
+    OpenHeading(crate::selection::BlockId),
     /// mouse pressed on an inline image, arms a free-layer drag.
     ImagePromotePress { block_id: crate::selection::BlockId, after_line: usize, src: String },
     /// mouse released after a block or image promote press.

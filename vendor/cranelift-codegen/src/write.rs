@@ -6,6 +6,7 @@
 use crate::entity::SecondaryMap;
 use crate::ir::entities::AnyEntity;
 use crate::ir::immediates::Ieee128;
+use crate::ir::pcc::Fact;
 use crate::ir::{Block, DataFlowGraph, Function, Inst, Opcode, SigRef, Type, Value, ValueDef};
 use crate::packed_option::ReservedValue;
 use alloc::string::{String, ToString};
@@ -44,12 +45,12 @@ pub trait FuncWriter {
 
         for (ss, slot) in func.dynamic_stack_slots.iter() {
             any = true;
-            self.write_entity_definition(w, func, ss.into(), slot)?;
+            self.write_entity_definition(w, func, ss.into(), slot, None)?;
         }
 
         for (ss, slot) in func.sized_stack_slots.iter() {
             any = true;
-            self.write_entity_definition(w, func, ss.into(), slot)?;
+            self.write_entity_definition(w, func, ss.into(), slot, None)?;
         }
 
         for (ar, ar_data) in func.dfg.alias_regions.iter() {
@@ -59,6 +60,7 @@ pub trait FuncWriter {
                 func,
                 ar.into(),
                 &format_args!("{} \"{}\"", ar_data.user_id, ar_data.description),
+                None,
             )?;
         }
 
@@ -69,14 +71,20 @@ pub trait FuncWriter {
                 func,
                 gv.into(),
                 &gv_data.display(&func.dfg.mem_flags),
+                None,
             )?;
+        }
+
+        for (mt, mt_data) in &func.memory_types {
+            any = true;
+            self.write_entity_definition(w, func, mt.into(), mt_data, None)?;
         }
 
         // Write out all signatures before functions since function declarations can refer to
         // signatures.
         for (sig, sig_data) in &func.dfg.signatures {
             any = true;
-            self.write_entity_definition(w, func, sig.into(), &sig_data)?;
+            self.write_entity_definition(w, func, sig.into(), &sig_data, None)?;
         }
 
         for (fnref, ext_func) in &func.dfg.ext_funcs {
@@ -87,18 +95,19 @@ pub trait FuncWriter {
                     func,
                     fnref.into(),
                     &ext_func.display(Some(&func.params)),
+                    None,
                 )?;
             }
         }
 
         for (&cref, cval) in func.dfg.constants.iter() {
             any = true;
-            self.write_entity_definition(w, func, cref.into(), cval)?;
+            self.write_entity_definition(w, func, cref.into(), cval, None)?;
         }
 
         if let Some(limit) = func.stack_limit {
             any = true;
-            self.write_entity_definition(w, func, AnyEntity::StackLimit, &limit)?;
+            self.write_entity_definition(w, func, AnyEntity::StackLimit, &limit, None)?;
         }
 
         Ok(any)
@@ -111,8 +120,9 @@ pub trait FuncWriter {
         func: &Function,
         entity: AnyEntity,
         value: &dyn fmt::Display,
+        maybe_fact: Option<&Fact>,
     ) -> fmt::Result {
-        self.super_entity_definition(w, func, entity, value)
+        self.super_entity_definition(w, func, entity, value, maybe_fact)
     }
 
     /// Default impl of `write_entity_definition`
@@ -122,8 +132,13 @@ pub trait FuncWriter {
         _func: &Function,
         entity: AnyEntity,
         value: &dyn fmt::Display,
+        maybe_fact: Option<&Fact>,
     ) -> fmt::Result {
-        writeln!(w, "    {entity} = {value}")
+        if let Some(fact) = maybe_fact {
+            writeln!(w, "    {entity} ! {fact} = {value}")
+        } else {
+            writeln!(w, "    {entity} = {value}")
+        }
     }
 }
 
@@ -209,7 +224,11 @@ pub fn write_function_spec(w: &mut dyn Write, func: &Function) -> fmt::Result {
 
 fn write_arg(w: &mut dyn Write, func: &Function, arg: Value) -> fmt::Result {
     let ty = func.dfg.value_type(arg);
-    write!(w, "{arg}: {ty}")
+    if let Some(f) = &func.dfg.facts[arg] {
+        write!(w, "{arg} ! {f}: {ty}")
+    } else {
+        write!(w, "{arg}: {ty}")
+    }
 }
 
 /// Write out the basic block header, outdented:
@@ -362,6 +381,9 @@ fn write_instruction(
             write!(w, "{r}")?;
         } else {
             write!(w, ", {r}")?;
+        }
+        if let Some(f) = &func.dfg.facts[*r] {
+            write!(w, " ! {f}")?;
         }
     }
     if has_results {

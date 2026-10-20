@@ -47,6 +47,10 @@ impl DiskWatch {
     }
 }
 
+pub fn readable_text(bytes: Vec<u8>) -> Option<String> {
+    String::from_utf8(bytes).ok().filter(|text| !text.contains('\0'))
+}
+
 pub fn keep_both(path: &Path) -> Result<PathBuf, String> {
     let acord = merge::sibling(path, merge::ACORD_TAG);
     let disk = merge::sibling(path, merge::DISK_TAG);
@@ -76,6 +80,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("a scratch directory");
         dir
+    }
+
+    #[test]
+    fn a_file_opens_as_its_text_only_when_it_is_utf8_with_no_nul() {
+        let utf16: Vec<u8> = "plan".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let latin1 = vec![b'c', b'a', b'f', 0xE9];
+        let opened = [b"plan".to_vec(), utf16, latin1].map(readable_text);
+        is(opened, [Some("plan".to_string()), None, None], "UTF-8 text, then UTF-16 text, then Latin-1 text")
+            .expect("only UTF-8 with no NUL opens, so a write back never replaces bytes Acord could not read");
     }
 
     #[test]

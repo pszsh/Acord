@@ -10,5 +10,9 @@ publish = false
 [lib]
 crate-type = ["rlib"]
 
+[dependencies]
+acord-natives = { path = "natives" }
+acord-natives-scalar = { path = "natives-scalar" }
+
 [build-dependencies]
 cc = "1"

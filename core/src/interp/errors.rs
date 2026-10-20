@@ -14,6 +14,10 @@ pub fn index_out_of_bounds(index: i64, len: usize) -> String {
     format!("index {index} out of bounds (len {len})")
 }
 
+pub fn cannot_index(target: &str, index: &str) -> String {
+    format!("cannot index {target} with {index}")
+}
+
 pub fn empty_range(builtin: &str) -> String {
     format!("{builtin}() of empty range")
 }
@@ -26,8 +30,20 @@ pub fn loop_exceeded(limit: usize) -> String {
     format!("loop exceeded {limit} iterations")
 }
 
-pub fn range_too_large(elements: usize) -> String {
+pub fn range_too_large(elements: u64) -> String {
     format!("range too large ({elements} elements)")
+}
+
+pub fn ring_too_large(slots: u64) -> String {
+    format!("ring too large ({slots} slots)")
+}
+
+pub fn range_expects_numbers() -> String {
+    "range() expects numbers".to_string()
+}
+
+pub fn range_requires_two_numbers() -> String {
+    "range requires two numbers".to_string()
 }
 
 pub fn reduce_of_empty() -> String {
@@ -40,4 +56,12 @@ pub fn not_iterable() -> String {
 
 pub fn variable_not_defined(name: &str) -> String {
     format!("variable '{name}' not defined")
+}
+
+pub fn constant_assigned(name: &str) -> String {
+    format!("cannot assign to constant '{name}'")
+}
+
+pub fn constant_bound_again(name: &str) -> String {
+    format!("'{name}' is a constant and cannot be bound again")
 }

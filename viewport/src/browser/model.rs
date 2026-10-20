@@ -155,7 +155,7 @@ struct BrowserCache {
 
 static CACHE_FILE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-fn cache_file() -> PathBuf {
+pub fn cache_file() -> PathBuf {
     acord_core::persist::cache_dir().join("browser.json")
 }
 
@@ -203,9 +203,9 @@ fn from_cached(c: &CachedItem) -> BrowserItem {
     }
 }
 
-pub fn load_cache_entry(dir: &Path) -> Vec<BrowserItem> {
+pub fn load_cache_entry(file: &Path, dir: &Path) -> Vec<BrowserItem> {
     let _held = CACHE_FILE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Ok(data) = std::fs::read_to_string(cache_file()) else { return Vec::new() };
+    let Ok(data) = std::fs::read_to_string(file) else { return Vec::new() };
     let Ok(cache) = serde_json::from_str::<BrowserCache>(&data) else { return Vec::new() };
     match cache.dirs.get(dir) {
         Some(items) => items.iter().map(from_cached).collect(),
@@ -213,20 +213,19 @@ pub fn load_cache_entry(dir: &Path) -> Vec<BrowserItem> {
     }
 }
 
-pub fn save_cache_entry(dir: &Path, items: &[BrowserItem]) {
+pub fn save_cache_entry(file: &Path, dir: &Path, items: &[BrowserItem]) {
     let _held = CACHE_FILE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut cache: BrowserCache = std::fs::read_to_string(cache_file())
+    let mut cache: BrowserCache = std::fs::read_to_string(file)
         .ok()
         .and_then(|d| serde_json::from_str(&d).ok())
         .unwrap_or_default();
     cache.dirs.insert(dir.to_path_buf(), items.iter().map(to_cached).collect());
     cache.dirs.retain(|d, _| d.exists());
-    let file = cache_file();
     if let Some(parent) = file.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
     if let Ok(data) = serde_json::to_string(&cache) {
-        let _ = std::fs::write(&file, data);
+        let _ = std::fs::write(file, data);
     }
 }
 
@@ -276,11 +275,46 @@ pub fn rename(item_path: &Path, new_name: &str, is_file: bool) -> std::io::Resul
     } else {
         parent.join(trimmed)
     };
+    if dest == item_path {
+        return Ok(dest);
+    }
     if dest.exists() {
         return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "destination exists"));
     }
     std::fs::rename(item_path, &dest)?;
     Ok(dest)
+}
+
+pub fn is_document(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+}
+
+pub fn create_document(parent: &Path) -> std::io::Result<PathBuf> {
+    let dest = acord_core::persist::new_document_path(parent, "");
+    let title = dest.file_stem().and_then(|s| s.to_str()).expect("a new document's name is its title");
+    std::fs::write(&dest, format!("# {title}\n"))?;
+    Ok(dest)
+}
+
+pub fn rename_document(document: &Path, title: &str) -> std::io::Result<PathBuf> {
+    if title.trim().is_empty() {
+        return Ok(document.to_path_buf());
+    }
+    retitle(document, title)?;
+    acord_core::persist::follow_title(document, title)
+}
+
+pub fn followed(path: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
+    match path.strip_prefix(from) {
+        Ok(rest) if rest.as_os_str().is_empty() => Some(to.to_path_buf()),
+        Ok(rest) => Some(to.join(rest)),
+        Err(_) => None,
+    }
+}
+
+fn retitle(document: &Path, title: &str) -> std::io::Result<()> {
+    let bytes = std::fs::read(document)?;
+    std::fs::write(document, acord_core::persist::retitled(&bytes, title))
 }
 
 /// copies the file to a sibling with a name N.ext suffix, picking the lowest free N.
@@ -460,6 +494,61 @@ mod tests {
 
         is(rewritten_preview("moved", |modified| modified + std::time::Duration::from_secs(1)), "first".to_string(), "the preview after a rewrite that moved the time")
             .expect_err("a note modified since it was last read is read again and shows what it says now");
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join("acord-browser-tests").join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("the scratch folder is created");
+        dir
+    }
+
+    #[test]
+    fn a_new_document_takes_the_first_free_untitled_name_and_is_titled_with_it() {
+        let dir = scratch("new-document");
+        let first = create_document(&dir).expect("the first document is created");
+        let second = create_document(&dir).expect("the second document is created");
+        let made = [&first, &second].map(|path| {
+            (path.file_name().map(|n| n.to_string_lossy().into_owned()), std::fs::read_to_string(path).ok())
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        is(
+            made,
+            [
+                (Some("Untitled.md".to_string()), Some("# Untitled\n".to_string())),
+                (Some("Untitled 2.md".to_string()), Some("# Untitled 2\n".to_string())),
+            ],
+            "two new documents in one folder",
+        )
+        .expect("the second takes the next free name, and each is titled with its own");
+    }
+
+    #[test]
+    fn a_retitled_document_replaces_a_heading_title_and_keeps_every_byte_after_it() {
+        let dir = scratch("retitle");
+        let headed = dir.join("headed.md");
+        let plain = dir.join("plain.md");
+        std::fs::write(&headed, b"# Old\nbody\n\0archive").expect("the headed document is written");
+        std::fs::write(&plain, b"a first line\nbody").expect("the plain document is written");
+        retitle(&headed, "New").expect("the headed document is retitled");
+        retitle(&plain, "New").expect("the plain document is retitled");
+        let read = [&headed, &plain].map(|path| std::fs::read(path).ok());
+        let _ = std::fs::remove_dir_all(&dir);
+        is(read, [Some(b"# New\nbody\n\0archive".to_vec()), Some(b"# New\na first line\nbody".to_vec())], "a heading first line and a plain one")
+            .expect("a heading is replaced, a plain first line keeps its place under the new title");
+    }
+
+    #[test]
+    fn renaming_to_the_same_name_keeps_the_document_and_a_taken_name_is_refused() {
+        let dir = scratch("rename");
+        let note = dir.join("note.md");
+        std::fs::write(&note, "# note\n").expect("the note is written");
+        std::fs::write(dir.join("other.md"), "# other\n").expect("the other note is written");
+        let same = rename(&note, "note", true).map_err(|e| e.kind());
+        let taken = rename(&note, "other", true).map_err(|e| e.kind());
+        let _ = std::fs::remove_dir_all(&dir);
+        is((same, taken), (Ok(note.clone()), Err(std::io::ErrorKind::AlreadyExists)), "renaming to its own name, then to a taken one")
+            .expect("its own name commits as no change, and another note's name is refused");
     }
 
     #[test]

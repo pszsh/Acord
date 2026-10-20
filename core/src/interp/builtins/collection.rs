@@ -35,11 +35,11 @@ fn call_range(interp: &mut Interpreter, args: &[Expr], depth: u32) -> Result<Val
     }
     let start = match interp.eval_expr(&args[0], depth)? {
         Value::Number(n) => n as i64,
-        _ => return Err("range() expects numbers".into()),
+        _ => return Err(crate::interp::errors::range_expects_numbers()),
     };
     let end = match interp.eval_expr(&args[1], depth)? {
         Value::Number(n) => n as i64,
-        _ => return Err("range() expects numbers".into()),
+        _ => return Err(crate::interp::errors::range_expects_numbers()),
     };
     interp.check_range(start, end)?;
     Ok(Value::Array((start..end).map(|n| Value::Number(n as f64)).collect()))

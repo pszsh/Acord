@@ -36,6 +36,12 @@ const COR_TYPE_ANN: u8 = 64;
 const USER_IDENT_BASE: u8 = 70;
 pub const USER_IDENT_PALETTE_SIZE: u8 = 8;
 pub const USER_IDENT_HOP: u32 = 3;
+const USER_CONST_OFFSET: u8 = USER_IDENT_PALETTE_SIZE;
+const USER_IDENT_KINDS: std::ops::Range<u8> = USER_IDENT_BASE..USER_IDENT_BASE + 2 * USER_IDENT_PALETTE_SIZE;
+
+fn is_user_const(kind: u8) -> bool {
+    USER_IDENT_KINDS.contains(&kind) && kind - USER_IDENT_BASE >= USER_CONST_OFFSET
+}
 
 /// maps an index into the 8-slot rainbow palette via hop-of-3 stride.
 pub fn rainbow_color(idx: u32) -> Color {
@@ -408,47 +414,26 @@ pub fn scan_user_idents_in(source: &str) -> HashMap<String, u8> {
         let trimmed = line.trim_start();
         let bytes = trimmed.as_bytes();
 
-        if let Some(rest) = trimmed.strip_prefix("let ") {
-            let mut i = 0;
-            let rb = rest.as_bytes();
-            while i < rb.len() && rb[i] == b' ' { i += 1; }
-            let name_start = i;
-            while i < rb.len() && (rb[i].is_ascii_alphanumeric() || rb[i] == b'_') { i += 1; }
-            if i > name_start {
-                assign_user_ident(&mut map, &mut next_slot, &rest[name_start..i]);
-            }
-            while i < rb.len() && rb[i] == b' ' { i += 1; }
-            if i < rb.len() && rb[i] == b'(' {
-                extract_paren_idents(&rest[i + 1..], &mut map, &mut next_slot);
+        if let Some(rest) = trimmed.strip_prefix("let ").or_else(|| trimmed.strip_prefix("fn ")) {
+            let (name, after) = leading_ident(rest);
+            assign_user_ident(&mut map, &mut next_slot, name);
+            if let Some(params) = after.trim_start().strip_prefix('(') {
+                extract_paren_idents(params, &mut map, &mut next_slot);
             }
             continue;
         }
 
-        if let Some(rest) = trimmed.strip_prefix("fn ") {
-            let mut i = 0;
-            let rb = rest.as_bytes();
-            while i < rb.len() && rb[i] == b' ' { i += 1; }
-            let name_start = i;
-            while i < rb.len() && (rb[i].is_ascii_alphanumeric() || rb[i] == b'_') { i += 1; }
-            if i > name_start {
-                assign_user_ident(&mut map, &mut next_slot, &rest[name_start..i]);
-            }
-            while i < rb.len() && rb[i] == b' ' { i += 1; }
-            if i < rb.len() && rb[i] == b'(' {
-                extract_paren_idents(&rest[i + 1..], &mut map, &mut next_slot);
+        if let Some(rest) = trimmed.strip_prefix("const ") {
+            let (name, _) = leading_ident(rest);
+            assign_user_ident(&mut map, &mut next_slot, name);
+            if let Some(slot) = map.get_mut(name).filter(|slot| **slot < USER_CONST_OFFSET) {
+                *slot += USER_CONST_OFFSET;
             }
             continue;
         }
 
         if let Some(rest) = trimmed.strip_prefix("for ") {
-            let rb = rest.as_bytes();
-            let mut i = 0;
-            while i < rb.len() && rb[i] == b' ' { i += 1; }
-            let name_start = i;
-            while i < rb.len() && (rb[i].is_ascii_alphanumeric() || rb[i] == b'_') { i += 1; }
-            if i > name_start {
-                assign_user_ident(&mut map, &mut next_slot, &rest[name_start..i]);
-            }
+            assign_user_ident(&mut map, &mut next_slot, leading_ident(rest).0);
             continue;
         }
 
@@ -471,6 +456,12 @@ pub fn scan_user_idents_in(source: &str) -> HashMap<String, u8> {
     }
 
     map
+}
+
+fn leading_ident(rest: &str) -> (&str, &str) {
+    let rest = rest.trim_start_matches(' ');
+    let end = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(rest.len());
+    rest.split_at(end)
 }
 
 fn assign_user_ident(map: &mut HashMap<String, u8>, slot: &mut u32, name: &str) {
@@ -729,7 +720,7 @@ fn is_operator_byte(b: u8) -> bool {
 }
 
 fn is_cordial_keyword(w: &str) -> bool {
-    matches!(w, "let" | "fn" | "if" | "else" | "while" | "for" | "in"
+    matches!(w, "let" | "const" | "fn" | "if" | "else" | "while" | "for" | "in"
         | "return" | "use" | "enable" | "disable" | "is" | "true" | "false" | "and" | "or" | "not"
         | "solve" | "where" | "from" | "impl" | "trait" | "pub")
 }
@@ -1197,8 +1188,8 @@ impl highlighter::Highlighter for SyntaxHighlighter {
 
 pub fn highlight_color(kind: u8) -> Color {
     let p = palette::current();
-    if (USER_IDENT_BASE..USER_IDENT_BASE + USER_IDENT_PALETTE_SIZE).contains(&kind) {
-        return match kind - USER_IDENT_BASE {
+    if USER_IDENT_KINDS.contains(&kind) {
+        return match (kind - USER_IDENT_BASE) % USER_IDENT_PALETTE_SIZE {
             0 => p.red,
             1 => p.dark_green,
             2 => p.peach,
@@ -1278,8 +1269,9 @@ pub fn highlight_color(kind: u8) -> Color {
     }
 }
 
-pub fn highlight_font(kind: u8) -> Option<Font> {
+pub fn highlight_font(kind: u8, base: Font) -> Option<Font> {
     match kind {
+        _ if is_user_const(kind) => Some(Font { weight: Weight::Bold, ..base }),
         MD_HEADING_MARKER => Some(Font { weight: Weight::Bold, ..HEADING_FONT }),
         MD_H1 => Some(Font { weight: Weight::Black, ..HEADING_FONT }),
         MD_H2 => Some(Font { weight: Weight::Bold, ..HEADING_FONT }),
@@ -1407,6 +1399,24 @@ mod rainbow_tests {
             is(slots_reading_as_strings(&with_string_green), vec![], &format!("{theme}'s rainbow with the string's own green in slot 1"))
                 .expect_err("the string's own green in the rainbow reads as part of the string");
         }
+    }
+}
+
+#[cfg(test)]
+mod constant_tests {
+    use super::*;
+
+    #[test]
+    fn a_constant_takes_its_rainbow_colour_in_bold_and_a_variable_keeps_its_font() {
+        let source = "const K1: f64 = 2.34\nlet mu = 4\nfn scaled(n) {\n    const K2 = 2\n    K1 * n\n}";
+        let idents = scan_user_idents_in(source);
+        let spans = highlight_code_spans("K1 * mu + K2 * n", &idents, &SyntaxRules::cordial());
+        let kinds: Vec<u8> = spans.iter().filter(|(_, kind)| USER_IDENT_KINDS.contains(kind)).map(|(_, kind)| *kind).collect();
+        let fonts: Vec<Option<Font>> = kinds.iter().map(|&kind| highlight_font(kind, CODE_FONT)).collect();
+        let bold = Some(Font { weight: Weight::Bold, ..CODE_FONT });
+        assert_eq!(fonts, [bold, None, bold, None]);
+        let colours: Vec<Color> = kinds.iter().map(|&kind| highlight_color(kind)).collect();
+        assert_eq!(colours, [0, 1, 4, 3].map(rainbow_color));
     }
 }
 

@@ -1,0 +1,155 @@
+fn gen_mv(drawn, total_bits, spel_bits) {
+    drawn = (drawn * 3877 + 29573) % 139968
+    let bits = drawn % 2^spel_bits
+    let more = 1
+    while (more == 1) {
+        drawn = (drawn * 3877 + 29573) % 139968
+        bits = bits + drawn % 2 * 2^spel_bits
+        drawn = (drawn * 3877 + 29573) % 139968
+        more = 0
+        if (drawn % 2 == 1) {
+            spel_bits = spel_bits + 1
+            if (spel_bits < total_bits) { more = 1 }
+        }
+    }
+    drawn = (drawn * 3877 + 29573) % 139968
+    if (drawn % 2 == 1) { bits = 0 - bits }
+    return [drawn, bits]
+}
+
+fn save_tmvs_c(rp, rp_at, stride, blocks, b_at, ref_sign, rs_at, col_end8, row_end8, col_start8, row_start8, block_dimensions) {
+    let y = row_start8
+    while (y < row_end8) {
+        let row = b_at + (y % 16) * 256 * 8
+        let out = rp_at + (y - row_start8) * stride * 3
+        let x = col_start8
+        while (x < col_end8) {
+            let cb = row + (x * 2 + 1) * 8
+            let bw8 = floor((block_dimensions[blocks[cb + 6] * 4] + 1) / 2)
+            let mvy = 0
+            let mvx = 0
+            let r = 0
+            let found = 0
+            let r1 = blocks[cb + 5]
+            if (r1 > 0) {
+                if (ref_sign[rs_at + r1 - 1] != 0 && abs(blocks[cb + 2]) < 4096 && abs(blocks[cb + 3]) < 4096) {
+                    mvy = blocks[cb + 2]
+                    mvx = blocks[cb + 3]
+                    r = r1
+                    found = 1
+                }
+            }
+            let r0 = blocks[cb + 4]
+            if (found == 0 && r0 > 0) {
+                if (ref_sign[rs_at + r0 - 1] != 0 && abs(blocks[cb]) < 4096 && abs(blocks[cb + 1]) < 4096) {
+                    mvy = blocks[cb]
+                    mvx = blocks[cb + 1]
+                    r = r0
+                }
+            }
+            let k = 0
+            while (k < bw8) {
+                rp[out + (x + k) * 3] = mvy
+                rp[out + (x + k) * 3 + 1] = mvx
+                rp[out + (x + k) * 3 + 2] = r
+                k = k + 1
+            }
+            x = x + bw8
+        }
+        y = y + 1
+    }
+    return rp
+}
+
+fn save_tmvs(calls) {
+    let block_dimensions = [
+        32, 32, 5, 5,
+        32, 16, 5, 4,
+        16, 32, 4, 5,
+        16, 16, 4, 4,
+        16, 8, 4, 3,
+        16, 4, 4, 2,
+        8, 16, 3, 4,
+        8, 8, 3, 3,
+        8, 4, 3, 2,
+        8, 2, 3, 1,
+        4, 16, 2, 4,
+        4, 8, 2, 3,
+        4, 4, 2, 2,
+        4, 2, 2, 1,
+        4, 1, 2, 0,
+        2, 8, 1, 3,
+        2, 4, 1, 2,
+        2, 2, 1, 1,
+        2, 1, 1, 0,
+        1, 4, 0, 2,
+        1, 2, 0, 1,
+        1, 1, 0, 0
+    ]
+    let sets = 64
+    let rows = 16
+    let cols = 128
+    let n = rows * cols * 2 * 8
+    let drawn = 42
+    let blocks = []
+    let ref_signs = []
+    let s = 0
+    while (s < sets) {
+        let k = 0
+        while (k < 7) {
+            drawn = (drawn * 3877 + 29573) % 139968
+            ref_signs = push(ref_signs, drawn % 2)
+            k = k + 1
+        }
+        k = 0
+        while (k < n) {
+            blocks = push(blocks, 0)
+            k = k + 1
+        }
+        let i = 0
+        while (i < rows) {
+            let j = 0
+            while (j < cols) {
+                drawn = (drawn * 3877 + 29573) % 139968
+                let bs = drawn % 22
+                while (j + floor((block_dimensions[bs * 4] + 1) / 2) > cols) { bs = bs + 1 }
+                let b = s * n + (i * cols * 2 + j * 2 + 1) * 8
+                let r = gen_mv(drawn, 14, 10)
+                drawn = r[0]
+                blocks[b + 1] = r[1]
+                r = gen_mv(drawn, 14, 10)
+                drawn = r[0]
+                blocks[b] = r[1]
+                r = gen_mv(drawn, 14, 10)
+                drawn = r[0]
+                blocks[b + 3] = r[1]
+                r = gen_mv(drawn, 14, 10)
+                drawn = r[0]
+                blocks[b + 2] = r[1]
+                drawn = (drawn * 3877 + 29573) % 139968
+                blocks[b + 4] = drawn % 9 - 1
+                drawn = (drawn * 3877 + 29573) % 139968
+                blocks[b + 5] = drawn % 9 - 1
+                blocks[b + 6] = bs
+                j = j + floor((block_dimensions[bs * 4] + 1) / 2)
+            }
+            i = i + 1
+        }
+        s = s + 1
+    }
+    let saved = map(range(0, sets * rows * cols * 3), |k| 0)
+    let c = 0
+    while (c < calls) {
+        let set = c % sets
+        saved = save_tmvs_c(saved, set * rows * cols * 3, cols, blocks, set * n, ref_signs, set * 7, cols, rows, 0, 0, block_dimensions)
+        c = c + 1
+    }
+    let folded = 0
+    let k = 0
+    while (k < sets * rows * cols * 3) {
+        folded = ((folded * 31 + saved[k]) % 2147483648 + 2147483648) % 2147483648
+        k = k + 1
+    }
+    return folded
+}
+/= save_tmvs(64)

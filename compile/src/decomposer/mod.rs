@@ -9,11 +9,14 @@ mod dynrt;
 pub mod crate_shim;
 mod engine;
 mod imports;
+mod inline;
 mod integral;
+mod interval;
 mod mathrt;
 mod program;
 #[cfg(test)]
 mod proof;
+mod ranges;
 pub mod foreign_hook;
 mod lower;
 mod resolve;
@@ -22,7 +25,7 @@ mod strrt;
 mod structrt;
 mod widert;
 
-pub use engine::{Decomposer, LoadedShim};
+pub use engine::{check_facts, Decomposer, LoadedShim};
 pub use document_layer::DocumentLayer;
 pub use program::run_cord;
 pub use foreign_hook::{CrateLayer, ForeignHook};

@@ -1238,6 +1238,18 @@
       (with_flags_reg (cmp (operand_size ty) x y)
                       (csel cc x y))))
 
+(rule cmp_and_choose_zero_right 3 (cmp_and_choose (ty_32_or_64 ty) cc _ x y)
+      (if (zero_value y))
+      (let ((x Reg (put_in_reg x)))
+       (with_flags_reg (cmp_imm (operand_size ty) x (u8_into_imm12 0))
+                       (csel cc x (zero_reg)))))
+
+(rule cmp_and_choose_zero_left 2 (cmp_and_choose (ty_32_or_64 ty) cc _ x y)
+      (if (zero_value x))
+      (let ((y Reg (put_in_reg y)))
+       (with_flags_reg (cmp_imm (operand_size ty) y (u8_into_imm12 0))
+                       (csel cc y (zero_reg)))))
+
 (rule umin 2 (lower (umin (and (fits_in_64 ty) (ty_int _)) x y))
       (cmp_and_choose ty (Cond.Lo) false x y))
 (rule smin 2 (lower (smin (and (fits_in_64 ty) (ty_int _)) x y))
@@ -1246,6 +1258,15 @@
       (cmp_and_choose ty (Cond.Hi) false x y))
 (rule smax 2 (lower (smax (and (fits_in_64 ty) (ty_int _)) x y))
       (cmp_and_choose ty (Cond.Gt) true x y))
+
+(rule umin_i128 3 (lower (umin $I128 x y))
+      (lower_select $I128 (emit_icmp (IntCC.UnsignedLessThan) x y) x y))
+(rule smin_i128 3 (lower (smin $I128 x y))
+      (lower_select $I128 (emit_icmp (IntCC.SignedLessThan) x y) x y))
+(rule umax_i128 3 (lower (umax $I128 x y))
+      (lower_select $I128 (emit_icmp (IntCC.UnsignedGreaterThan) x y) x y))
+(rule smax_i128 3 (lower (smax $I128 x y))
+      (lower_select $I128 (emit_icmp (IntCC.SignedGreaterThan) x y) x y))
 
 ;; Vector types.
 

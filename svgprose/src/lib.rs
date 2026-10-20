@@ -227,11 +227,24 @@ fn stack(runs: &[Run], drawings: &[Rect], body: f32) -> Vec<Slab> {
     let rows = rows_of(runs, body);
     let mut slabs: Vec<Slab> = rows.into_iter().map(Slab::Text).collect();
     slabs.extend(drawings.iter().copied().map(Slab::Art));
-    slabs.sort_by(|a, b| match (top(runs, a) - top(runs, b)).abs() < body * 0.5 {
-        true => left(runs, a).total_cmp(&left(runs, b)),
-        false => top(runs, a).total_cmp(&top(runs, b)),
-    });
-    slabs
+    slabs.sort_by(|a, b| top(runs, a).total_cmp(&top(runs, b)));
+    let mut read: Vec<Slab> = Vec::with_capacity(slabs.len());
+    let mut row: Vec<Slab> = Vec::new();
+    let mut row_top = 0.0;
+    for slab in slabs {
+        let at = top(runs, &slab);
+        if !row.is_empty() && at - row_top >= body * 0.5 {
+            row.sort_by(|a, b| left(runs, a).total_cmp(&left(runs, b)));
+            read.append(&mut row);
+        }
+        if row.is_empty() {
+            row_top = at;
+        }
+        row.push(slab);
+    }
+    row.sort_by(|a, b| left(runs, a).total_cmp(&left(runs, b)));
+    read.append(&mut row);
+    read
 }
 
 fn left(runs: &[Run], slab: &Slab) -> f32 {
@@ -544,6 +557,20 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n\n")
+    }
+
+    #[test]
+    fn slabs_a_little_apart_each_settle_into_one_row_and_read_left_to_right_in_it() {
+        let drawings: Vec<Rect> = (0..30).map(|k| Rect { x: (30 - k) as f32, y: 4.0 * k as f32, w: 1.0, h: 1.0 }).collect();
+        let order: Vec<f32> = stack(&[], &drawings, 10.0)
+            .iter()
+            .map(|slab| match slab {
+                Slab::Art(rect) => rect.y,
+                Slab::Text(_) => f32::NAN,
+            })
+            .collect();
+        let rows: Vec<f32> = (0..15).flat_map(|row| [8.0 * row as f32 + 4.0, 8.0 * row as f32]).collect();
+        assert_eq!(order, rows);
     }
 
     #[test]

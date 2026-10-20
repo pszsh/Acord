@@ -168,3 +168,16 @@ use super::helpers::*;
         i.exec("let a: F = {n: 1}").unwrap();
         assert_eq!(i.eval("a").unwrap().display(), "F {n: 1}");
     }
+
+#[test]
+fn a_struct_holding_itself_shows_the_repeat_as_dots_and_one_holding_another_shows_it_whole() {
+    let shown = |src: &str| {
+        let mut i = Interpreter::new();
+        i.exec(src).expect("the program runs");
+        i.eval("s").expect("s answers").display()
+    };
+    assert_eq!(
+        [shown("let s = {a: 1}\ns.b = s"), shown("let t = {c: 2}\nlet s = {a: 1}\ns.b = t")],
+        ["{a: 1, b: {...}}", "{a: 1, b: {c: 2}}"],
+    );
+}

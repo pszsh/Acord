@@ -1,0 +1,53 @@
+fn pal_pred_c(dst, at, stride, pals, pal_at, idx, idx_at, w, h) {
+    let y = 0
+    while (y < h) {
+        let x = 0
+        while (x < w) {
+            let i = idx[idx_at + floor((y * w + x) / 2)]
+            dst[at + y * stride + x] = pals[pal_at + i % 8]
+            dst[at + y * stride + x + 1] = pals[pal_at + floor(i / 16)]
+            x = x + 2
+        }
+        y = y + 1
+    }
+    return dst
+}
+
+fn pal_pred(calls) {
+    let sets = 64
+    let n = 256
+    let drawn = 42
+    let pals = []
+    let idxs = []
+    let s = 0
+    while (s < sets) {
+        let i = 0
+        while (i < 8) {
+            drawn = (drawn * 3877 + 29573) % 139968
+            pals = push(pals, drawn % 256)
+            i = i + 1
+        }
+        i = 0
+        while (i < n / 2) {
+            drawn = (drawn * 3877 + 29573) % 139968
+            idxs = push(idxs, drawn % 8 + floor(drawn / 16) % 8 * 16)
+            i = i + 1
+        }
+        s = s + 1
+    }
+    let dst = map(range(0, sets * n), |k| 0)
+    let c = 0
+    while (c < calls) {
+        let set = c % sets
+        dst = pal_pred_c(dst, set * n, 16, pals, set * 8, idxs, set * 128, 16, 16)
+        c = c + 1
+    }
+    let folded = 0
+    let k = 0
+    while (k < sets * n) {
+        folded = (folded * 31 + dst[k]) % 2147483648
+        k = k + 1
+    }
+    return folded
+}
+/= pal_pred(64)

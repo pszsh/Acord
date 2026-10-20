@@ -39,7 +39,7 @@ pub fn classify_line(index: usize, raw: &str) -> ClassifiedLine {
 }
 
 fn is_cordial(line: &str) -> bool {
-    if let Some(rest) = line.strip_prefix("let ") {
+    if let Some(rest) = line.strip_prefix("let ").or_else(|| line.strip_prefix("const ")) {
         if let Some(colon_pos) = rest.find(':') {
             let before_colon = rest[..colon_pos].trim();
             if is_ident(before_colon) {

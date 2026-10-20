@@ -4,7 +4,7 @@ use iced_graphics::{Shell, Viewport};
 use iced_runtime::user_interface::{self, UserInterface};
 use iced_wgpu::core::renderer::Style;
 use iced_wgpu::core::{
-    clipboard, mouse, window, Color, Event, Pixels, Point, Size, Theme,
+    mouse, window, Color, Event, Pixels, Point, Size, Theme,
 };
 use iced_wgpu::Engine;
 use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
@@ -38,14 +38,6 @@ pub struct BrowserHandle {
     pub events: Vec<Event>,
     pub cursor: mouse::Cursor,
     pub needs_redraw: bool,
-}
-
-/// clipboard stub, discards all reads and writes.
-struct NoopClipboard;
-
-impl clipboard::Clipboard for NoopClipboard {
-    fn read(&self, _kind: clipboard::Kind) -> Option<String> { None }
-    fn write(&mut self, _kind: clipboard::Kind, _contents: String) {}
 }
 
 /// spacing between staged clipboard writes so a history manager records each.
@@ -94,13 +86,18 @@ fn is_copy_chord(ev: &Event) -> bool {
     false
 }
 
+fn is_escape(ev: &Event) -> bool {
+    use iced_wgpu::core::keyboard::{key::Named, Event as Kbd, Key};
+    matches!(ev, Event::Keyboard(Kbd::KeyPressed { key: Key::Named(Named::Escape), .. }))
+}
+
 fn profiling() -> bool {
     use std::sync::OnceLock;
     static P: OnceLock<bool> = OnceLock::new();
     *P.get_or_init(|| std::env::var("ACORD_BROWSER_PROFILE").is_ok())
 }
 
-pub fn create(
+pub unsafe fn create(
     raw_display: RawDisplayHandle,
     raw_window: RawWindowHandle,
     width: f32,
@@ -237,71 +234,18 @@ pub fn render(handle: &mut BrowserHandle) {
     };
     let view = frame.texture.create_view(&Default::default());
     let logical_size = handle.viewport.logical_size();
+    let size = Size::new(logical_size.width, logical_size.height);
 
     handle
         .events
         .push(Event::Window(window::Event::RedrawRequested(iced_wgpu::core::time::Instant::now())));
-
-    // pre-scan: update modifier and cursor state before message dispatch
-    let mut do_copy = false;
-    for ev in &handle.events {
-        match ev {
-            Event::Keyboard(iced_wgpu::core::keyboard::Event::ModifiersChanged(m)) => {
-                handle.state.current_modifiers = *m;
-            }
-            Event::Mouse(iced_wgpu::core::mouse::Event::CursorMoved { position }) => {
-                handle.state.cursor_pos = *position;
-            }
-            _ => {}
-        }
-        if is_copy_chord(ev) {
-            do_copy = true;
-        }
-    }
-    if do_copy {
-        handle.state.queue_copy();
-    }
+    let events = std::mem::take(&mut handle.events);
+    interact(&mut handle.state, &mut handle.renderer, &mut handle.cache, &events, handle.cursor, size);
 
     let cache = std::mem::take(&mut handle.cache);
-    let mut ui = UserInterface::build(
-        ui::view(&handle.state),
-        Size::new(logical_size.width, logical_size.height),
-        cache,
-        &mut handle.renderer,
-    );
-
-    let mut clipboard = NoopClipboard;
-    let mut messages: Vec<BrowserMessage> = Vec::new();
-
-    let _ = ui.update(
-        &handle.events,
-        handle.cursor,
-        &mut handle.renderer,
-        &mut clipboard,
-        &mut messages,
-    );
-    handle.events.clear();
-
-    let theme = Theme::Dark;
-    let style = Style { text_color: Color::WHITE };
-
-    if messages.is_empty() {
-        ui.draw(&mut handle.renderer, &theme, &style, handle.cursor);
-        handle.cache = ui.into_cache();
-    } else {
-        let cache = ui.into_cache();
-        for msg in messages.drain(..) {
-            handle.state.update(msg);
-        }
-        let mut ui = UserInterface::build(
-            ui::view(&handle.state),
-            Size::new(logical_size.width, logical_size.height),
-            cache,
-            &mut handle.renderer,
-        );
-        ui.draw(&mut handle.renderer, &theme, &style, handle.cursor);
-        handle.cache = ui.into_cache();
-    }
+    let mut ui = UserInterface::build(ui::view(&handle.state), size, cache, &mut handle.renderer);
+    ui.draw(&mut handle.renderer, &Theme::Dark, &Style { text_color: Color::WHITE }, handle.cursor);
+    handle.cache = ui.into_cache();
 
     handle
         .renderer
@@ -315,6 +259,56 @@ pub fn render(handle: &mut BrowserHandle) {
         }
     }
     handle.needs_redraw = false;
+}
+
+pub fn interact(
+    state: &mut BrowserState,
+    renderer: &mut iced_wgpu::Renderer,
+    cache: &mut user_interface::Cache,
+    events: &[Event],
+    cursor: mouse::Cursor,
+    size: Size,
+) {
+    use iced_wgpu::core::widget::operation::{focusable, text_input};
+
+    let mut copies = false;
+    let mut escapes = false;
+    for ev in events {
+        match ev {
+            Event::Keyboard(iced_wgpu::core::keyboard::Event::ModifiersChanged(m)) => {
+                state.current_modifiers = *m;
+            }
+            Event::Mouse(mouse::Event::CursorMoved { position }) => {
+                state.cursor_pos = *position;
+            }
+            _ => {}
+        }
+        copies |= is_copy_chord(ev);
+        escapes |= is_escape(ev);
+    }
+    let renaming = state.renaming.is_some();
+    if copies && !renaming {
+        state.queue_copy();
+    }
+
+    let mut ui = UserInterface::build(ui::view(state), size, std::mem::take(cache), renderer);
+    let mut messages: Vec<BrowserMessage> = Vec::new();
+    let _ = ui.update(events, cursor, renderer, &mut crate::handle::clipboard(), &mut messages);
+    let mut built = ui.into_cache();
+
+    if escapes && renaming {
+        messages.push(BrowserMessage::CancelRename);
+    }
+    for msg in messages {
+        state.update(msg);
+    }
+    if std::mem::take(&mut state.focus_rename) {
+        let mut ui = UserInterface::build(ui::view(state), size, built, renderer);
+        ui.operate(renderer, &mut focusable::focus(ui::RENAME_FIELD.into()));
+        ui.operate(renderer, &mut text_input::select_all(ui::RENAME_FIELD.into()));
+        built = ui.into_cache();
+    }
+    *cache = built;
 }
 
 pub fn resize(handle: &mut BrowserHandle, width: f32, height: f32, scale: f32) {
@@ -347,7 +341,8 @@ pub fn push_mouse_move(handle: &mut BrowserHandle, x: f32, y: f32) {
     let position = Point::new(x, y);
     handle.cursor = mouse::Cursor::Available(position);
     handle.state.cursor_pos = position;
-    if handle.state.drag.is_some() || handle.state.context_menu.is_some() {
+    let state = &handle.state;
+    if state.drag.is_some() || state.context_menu.is_some() || state.renaming.is_some() {
         handle.events.push(Event::Mouse(mouse::Event::CursorMoved { position }));
         handle.needs_redraw = true;
     }
@@ -385,13 +380,17 @@ pub fn take_pending_open(handle: &mut BrowserHandle) -> Option<PathBuf> {
     handle.state.take_pending_open()
 }
 
+pub fn take_moved(handle: &mut BrowserHandle) -> Vec<(PathBuf, PathBuf)> {
+    std::mem::take(&mut handle.state.moved)
+}
+
 pub fn refresh(handle: &mut BrowserHandle) {
     handle.state.reload_async();
     handle.needs_redraw = true;
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
-pub fn create_from_native(
+pub unsafe fn create_from_native(
     native_handle: *mut c_void,
     width: f32,
     height: f32,
@@ -414,7 +413,7 @@ pub fn create_from_native(
         )
     };
 
-    create(raw_display, raw_window, width, height, scale, notes_dir)
+    unsafe { create(raw_display, raw_window, width, height, scale, notes_dir) }
 }
 
 pub fn push_key_native(

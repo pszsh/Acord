@@ -9,8 +9,8 @@ use crate::ir::DebugTags;
 use crate::ir::{
     self, Block, DataFlowGraph, DynamicStackSlot, DynamicStackSlotData, DynamicStackSlots,
     DynamicType, ExtFuncData, FuncRef, GlobalValue, GlobalValueData, Inst, JumpTable,
-    JumpTableData, Layout, ReplaceBuilder, SigRef, Signature, SourceLocs, StackSlot, StackSlotData,
-    StackSlots, Type,
+    JumpTableData, Layout, MemoryType, MemoryTypeData, ReplaceBuilder, SigRef, Signature,
+    SourceLocs, StackSlot, StackSlotData, StackSlots, Type,
 };
 use crate::isa::CallConv;
 use crate::write::{write_function, write_function_spec};
@@ -173,6 +173,9 @@ pub struct FunctionStencil {
     /// Global values referenced.
     pub global_values: PrimaryMap<ir::GlobalValue, ir::GlobalValueData>,
 
+    /// Memory types for proof-carrying code.
+    pub memory_types: PrimaryMap<ir::MemoryType, ir::MemoryTypeData>,
+
     /// Data flow graph containing the primary definition of all instructions, blocks and values.
     pub dfg: DataFlowGraph,
 
@@ -215,6 +218,7 @@ impl FunctionStencil {
         self.sized_stack_slots.clear();
         self.dynamic_stack_slots.clear();
         self.global_values.clear();
+        self.memory_types.clear();
         self.dfg.clear();
         self.layout.clear();
         self.srclocs.clear();
@@ -255,6 +259,30 @@ impl FunctionStencil {
     /// Declares a global value accessible to the function.
     pub fn create_global_value(&mut self, data: GlobalValueData) -> GlobalValue {
         self.global_values.push(data)
+    }
+
+    /// Declares a memory type for use by the function.
+    pub fn create_memory_type(&mut self, data: MemoryTypeData) -> MemoryType {
+        self.memory_types.push(data)
+    }
+
+    /// Resolve every value alias, including those named by facts and memory types.
+    pub fn resolve_all_aliases(&mut self) {
+        for data in self.memory_types.values_mut() {
+            let fields = match data {
+                MemoryTypeData::Array { length, root, fields, .. } => {
+                    *length = self.dfg.resolve_aliases(*length);
+                    *root = self.dfg.resolve_aliases(*root);
+                    fields
+                }
+                MemoryTypeData::Struct { fields, .. } => fields,
+                _ => continue,
+            };
+            for expr in fields.iter_mut().filter_map(|field| field.fact.as_mut()).flat_map(|fact| fact.exprs_mut()) {
+                expr.base = expr.base.map(|value| self.dfg.resolve_aliases(value));
+            }
+        }
+        self.dfg.resolve_all_aliases();
     }
 
     /// Find the global dyn_scale value associated with given DynamicType.
@@ -415,6 +443,7 @@ impl Function {
                 sized_stack_slots: StackSlots::new(),
                 dynamic_stack_slots: DynamicStackSlots::new(),
                 global_values: PrimaryMap::new(),
+                memory_types: PrimaryMap::new(),
                 dfg: DataFlowGraph::new(),
                 layout: Layout::new(),
                 srclocs: SecondaryMap::new(),

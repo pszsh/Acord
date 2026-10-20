@@ -79,6 +79,26 @@ impl WriteDebugInfo for ObjectProduct {
                     (symbol_id, 0)
                 }
             }
+            DebugRelocName::Placed(symbol_id) => match use_section_symbol {
+                true => self.object.symbol_section_and_offset(symbol_id).unwrap_or((symbol_id, 0)),
+                false => (symbol_id, 0),
+            },
+        };
+        let flags = match (reloc.kind, self.object.format(), self.object.architecture()) {
+            (
+                object::RelocationKind::GotRelative,
+                object::BinaryFormat::MachO,
+                object::Architecture::Aarch64,
+            ) => RelocationFlags::MachO {
+                r_type: object::macho::ARM64_RELOC_POINTER_TO_GOT,
+                r_pcrel: true,
+                r_length: 2,
+            },
+            _ => RelocationFlags::Generic {
+                kind: reloc.kind,
+                encoding: RelocationEncoding::Generic,
+                size: reloc.size * 8,
+            },
         };
         self.object
             .add_relocation(
@@ -86,11 +106,7 @@ impl WriteDebugInfo for ObjectProduct {
                 Relocation {
                     offset: u64::from(reloc.offset),
                     symbol,
-                    flags: RelocationFlags::Generic {
-                        kind: reloc.kind,
-                        encoding: RelocationEncoding::Generic,
-                        size: reloc.size * 8,
-                    },
+                    flags,
                     addend: i64::try_from(symbol_offset).unwrap() + reloc.addend,
                 },
             )

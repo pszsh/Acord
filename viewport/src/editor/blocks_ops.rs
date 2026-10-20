@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
 use crate::blocks::BoxedBlock;
+use crate::heading_block::HeadingBlock;
 use crate::table_block::TableBlock;
 use crate::text_block::TextBlock;
 use crate::text_widget::{self, Cursor, Position};
@@ -216,6 +217,27 @@ impl super::EditorState {
         true
     }
 
+    pub(super) fn open_heading(&mut self, block_id: crate::selection::BlockId) {
+        let Some(idx) = self.index_of_block_id(block_id) else { return };
+        let Some(source) = self
+            .block_at(idx)
+            .filter(|b| b.as_any().is::<HeadingBlock>())
+            .map(|b| b.to_md())
+        else {
+            return;
+        };
+        self.remove_block(idx);
+        let lang = self.lang_str();
+        let opened = TextBlock::new(crate::blocks::next_id(), &source, 0, lang);
+        let opened_id = opened.id;
+        self.insert_block(idx, Box::new(opened));
+        self.recount_block_lines();
+        self.set_focused_block(idx);
+        self.safe_move_to(Cursor { position: Position { line: 0, column: source.len() }, selection: None });
+        self.pending_focus = Some(super::block_editor_id(opened_id));
+        self.reparse();
+    }
+
     pub(super) fn merge_with_next(&mut self, idx: usize) -> bool {
         let next_idx = idx + 1;
         if next_idx >= self.block_count() {
@@ -285,5 +307,48 @@ mod reorder_undo_tests {
 
         ed.perform_undo();
         assert_eq!(ed.get_clean_text(), before, "undo should restore original order");
+    }
+}
+
+#[cfg(test)]
+mod open_heading_tests {
+    use crate::editor::{EditorState, Message};
+    use crate::text_widget::{Action, Edit};
+
+    fn is<T: PartialEq + std::fmt::Debug>(got: T, wanted: T, what: &str) -> Result<(), String> {
+        if got == wanted { Ok(()) } else { Err(format!("{what}: got {got:?}, wanted {wanted:?}")) }
+    }
+
+    fn kinds(ed: &EditorState) -> Vec<&'static str> {
+        ed.layout.iter().map(|id| ed.registry[id].kind_tag()).collect()
+    }
+
+    #[test]
+    fn a_double_clicked_heading_opens_as_the_line_it_was_written_as() {
+        let mut ed = EditorState::new();
+        ed.set_text("# Title\n\nbody\n\n---");
+        let written = ed.get_clean_text();
+        ed.update(Message::OpenHeading(ed.layout[0]));
+        is((kinds(&ed), ed.get_clean_text()), (vec!["text", "text", "hr"], written.clone()), "the title after a double-click")
+            .expect("the heading opens as text holding the line it was written as");
+
+        let mut ed = EditorState::new();
+        ed.set_text("# Title\n\nbody\n\n---");
+        ed.update(Message::OpenHeading(ed.layout[2]));
+        is((kinds(&ed), ed.get_clean_text()), (vec!["text", "text", "hr"], written), "a rule after a double-click")
+            .expect_err("only a heading opens, so a rule stays a rule");
+    }
+
+    #[test]
+    fn an_opened_heading_stays_open_while_typing_and_enter_closes_it() {
+        let mut ed = EditorState::new();
+        ed.set_text("# Title\n\nbody");
+        ed.update(Message::OpenHeading(ed.layout[0]));
+        ed.update(Message::BlockAction(0, Action::Edit(Edit::Insert('s'))));
+        is(kinds(&ed), vec!["text", "text"], "an opened title with a letter typed")
+            .expect("typing keeps the heading open as text");
+        ed.update(Message::BlockAction(0, Action::Edit(Edit::Enter)));
+        is((kinds(&ed), ed.get_clean_text()), (vec!["heading", "text"], "# Titles\n\n\nbody".to_string()), "the opened title after Enter")
+            .expect("Enter closes the heading again with the typed letter in it");
     }
 }

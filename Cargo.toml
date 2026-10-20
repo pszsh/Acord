@@ -1,5 +1,7 @@
+cargo-features = ["profile-rustflags"]
+
 [workspace]
-members = ["core", "viewport", "windows", "linux", "xtask", "compile", "awoff2", "svgprose", "sapling", "sapling-cli", "sapling-view", "spore-cli", "clif-optimize", "clif-module", "benchmarks"]
+members = ["core", "viewport", "windows", "linux", "xtask", "compile", "awoff2", "svgprose", "sapling", "sapling-cli", "sapling-view", "spore-cli", "clif-optimize", "clif-module", "benchmarks", "benchmarks/natives", "benchmarks/natives-scalar"]
 # linux and xtask excluded from default; linux built explicitly on linux hosts.
 default-members = ["core", "viewport", "windows", "awoff2", "svgprose", "spore-cli"]
 resolver = "2"
@@ -7,7 +9,19 @@ exclude = ["vendor"]
 
 [patch.crates-io]
 cosmic-text = { path = "vendor/cosmic-text" }
+cranelift-assembler-x64 = { path = "vendor/cranelift-assembler-x64" }
+cranelift-assembler-x64-meta = { path = "vendor/cranelift-assembler-x64-meta" }
 cranelift-codegen = { path = "vendor/cranelift-codegen" }
+cranelift-codegen-meta = { path = "vendor/cranelift-codegen-meta" }
+cranelift-reader = { path = "vendor/cranelift-reader" }
+swash = { path = "vendor/swash" }
 
 [profile.release]
 panic = "abort"
+
+[profile.release.package.acord-natives]
+codegen-units = 1
+
+[profile.release.package.acord-natives-scalar]
+codegen-units = 1
+rustflags = ["-C", "no-vectorize-loops", "-C", "no-vectorize-slp"]

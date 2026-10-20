@@ -242,7 +242,7 @@ fn either<'a>(words: impl Iterator<Item = &'a String>) -> Option<String> {
 
 fn let_annotation(body: &[Stmt], name: &str) -> Option<String> {
     body.iter().find_map(|stmt| match stmt {
-        Stmt::Let(bound, Some(written), _) if bound == name => Some(written.clone()),
+        Stmt::Let(bound, Some(written), _) | Stmt::Const(bound, Some(written), _) if bound == name => Some(written.clone()),
         Stmt::While(_, inner) | Stmt::ForLoop(_, _, inner) => let_annotation(inner, name),
         Stmt::IfElse(_, then, other) => {
             let_annotation(then, name).or_else(|| other.as_deref().and_then(|o| let_annotation(o, name)))

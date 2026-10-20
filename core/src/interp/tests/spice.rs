@@ -40,7 +40,7 @@ use super::helpers::*;
         let mut i = Interpreter::new();
         i.exec("enable spice").unwrap();
         let v = i.eval("80Hz").unwrap();
-        assert_eq!(v.display(), "80HZ");
+        assert_eq!(v.display(), "80Hz");
     }
 
     #[test]
@@ -102,14 +102,60 @@ use super::helpers::*;
         };
         assert!(approx(scale("100kHz"), 1e5));
         assert!(approx(scale("100KHz"), 1e5));
-        assert!(approx(scale("100Mhz"), 1e8));
-        assert!(approx(scale("100mhz"), 0.1));
+        assert!(approx(scale("100MHz"), 1e8));
+        assert!(approx(scale("100mHz"), 0.1));
         assert!(approx(scale("2bHz"), 2e9));
         assert!(approx(scale("2BHz"), 2e9));
         assert!(approx(scale("3THz"), 3e12));
         assert!(approx(scale("3tHz"), 3e12));
         assert!(approx(scale("5PHz"), 5e15));
         assert!(approx(scale("5pHz"), 5e-12));
+    }
+
+    #[test]
+    fn spice_prefixes_reach_quecto_and_quetta() {
+        let mut i = Interpreter::new();
+        i.exec("enable spice").unwrap();
+        let mut scale = |src: &str| match i.eval(src).unwrap() {
+            Value::Spice(n, _) => n.to_f64(),
+            other => panic!("expected a spice value, got {:?}", other),
+        };
+        let small = ["2q", "2r", "2y", "2z", "2a", "2f"].map(&mut scale);
+        assert_eq!(small, [2e-30, 2e-27, 2e-24, 2e-21, 2e-18, 2e-15]);
+        let large = ["2G", "2E", "2Z", "2Y", "2ronna", "2Q"].map(&mut scale);
+        assert_eq!(large, [2e9, 2e18, 2e21, 2e24, 2e27, 2e30]);
+        assert!(matches!(i.eval("2E5").unwrap(), Value::Number(n) if n == 2e5), "2E5 is an exponent, not exa");
+        let shown = [2e-30, 2e-27, 2e-21, 2e-18, 2e18, 2e27, 2e30, 2e33].map(|n| Value::Spice(Mag::Float(n), "F".into()).display());
+        assert_eq!(shown, ["2qF", "2rF", "2zF", "2aF", "2EF", "2ronnaF", "2QF", "2000QF"]);
+    }
+
+    #[test]
+    fn spice_r_alone_stays_ohms_ronna_takes_its_full_name_and_lowercase_f_is_femto() {
+        let mut i = Interpreter::new();
+        i.exec("enable spice").unwrap();
+        let mut parts = |src: &str| match i.eval(src).unwrap() {
+            Value::Spice(n, unit) => (n.to_f64(), unit),
+            other => panic!("expected a spice value, got {:?}", other),
+        };
+        let parsed = ["10R", "3ronnaF", "1f", "1F", "3fF"].map(&mut parts);
+        let fixed = |n: f64, unit: &str| (n, unit.to_string());
+        assert_eq!(parsed, [fixed(10.0, "R"), fixed(3.0 * 1e27, "F"), fixed(1e-15, ""), fixed(1.0, "F"), fixed(3.0 * 1e-15, "F")]);
+    }
+
+    #[test]
+    fn spice_units_are_read_in_the_case_they_are_written() {
+        let mut i = Interpreter::new();
+        i.exec("enable spice").unwrap();
+        let mut parts = |src: &str| match i.eval(src).unwrap() {
+            Value::Spice(n, unit) => (n.to_f64(), unit),
+            other => panic!("expected a spice value, got {:?}", other),
+        };
+        let read = ["1M", "1m", "1MHz", "1mHz", "2kohm", "2kΩ", "1fF"].map(&mut parts);
+        let fixed = |n: f64, unit: &str| (n, unit.to_string());
+        assert_eq!(read, [fixed(1e6, ""), fixed(1e-3, ""), fixed(1e6, "Hz"), fixed(1e-3, "Hz"), fixed(2e3, "ohm"), fixed(2e3, "Ω"), fixed(1e-15, "F")]);
+        let refused = ["1mhz", "1MHZ", "2kOHM", "1ff"].map(|src| i.eval(src).map(|v| v.display()).map_err(|e| e.to_string()));
+        let undefined = |name: &str| Err(format!("undefined variable '{name}'"));
+        assert_eq!(refused, [undefined("mhz"), undefined("MHZ"), undefined("kOHM"), undefined("ff")]);
     }
 
     #[test]

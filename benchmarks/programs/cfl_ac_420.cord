@@ -1,0 +1,90 @@
+fn ctz(v) {
+    let n = 0
+    while (v % 2 == 0) {
+        v = v / 2
+        n = n + 1
+    }
+    return n
+}
+
+fn cfl_ac_c(ac, at, ypx, ypx_at, stride, w_pad, h_pad, width, height) {
+    let rows = height - 4 * h_pad
+    let cols = width - 4 * w_pad
+    let y = 0
+    while (y < rows) {
+        let src = ypx_at + y * stride * 2
+        let x = 0
+        while (x < cols) {
+            let ac_sum = ypx[src + x * 2] + ypx[src + x * 2 + 1] + ypx[src + x * 2 + stride] + ypx[src + x * 2 + 1 + stride]
+            ac[at + y * width + x] = ac_sum * 2
+            x = x + 1
+        }
+        while (x < width) {
+            ac[at + y * width + x] = ac[at + y * width + x - 1]
+            x = x + 1
+        }
+        y = y + 1
+    }
+    while (y < height) {
+        let x = 0
+        while (x < width) {
+            ac[at + y * width + x] = ac[at + (y - 1) * width + x]
+            x = x + 1
+        }
+        y = y + 1
+    }
+    let log2sz = ctz(width) + ctz(height)
+    let sum = floor(2^log2sz / 2)
+    let i = 0
+    while (i < width * height) {
+        sum = sum + ac[at + i]
+        i = i + 1
+    }
+    sum = floor(sum / 2^log2sz)
+    i = 0
+    while (i < width * height) {
+        ac[at + i] = ac[at + i] - sum
+        i = i + 1
+    }
+    return ac
+}
+
+fn cfl_ac_420(calls) {
+    let sets = 64
+    let n = 256
+    let luma_stride = 32
+    let luma_n = 32 * luma_stride
+    let drawn = 42
+    let luma = []
+    let w_pads = []
+    let h_pads = []
+    let s = 0
+    while (s < sets) {
+        drawn = (drawn * 3877 + 29573) % 139968
+        w_pads = push(w_pads, drawn % 4)
+        drawn = (drawn * 3877 + 29573) % 139968
+        h_pads = push(h_pads, drawn % 4)
+        let i = 0
+        while (i < luma_n) {
+            drawn = (drawn * 3877 + 29573) % 139968
+            luma = push(luma, drawn % 256)
+            i = i + 1
+        }
+        s = s + 1
+    }
+    let acs = map(range(0, sets * n), |k| 0)
+    let c = 0
+    while (c < calls) {
+        let set = c % sets
+        acs = cfl_ac_c(acs, set * n, luma, set * luma_n, luma_stride, w_pads[set], h_pads[set], 16, 16)
+        c = c + 1
+    }
+    let folded = 0
+    let k = 0
+    while (k < sets * n) {
+        folded = ((folded * 31 + acs[k]) % 2147483648 + 2147483648) % 2147483648
+        k = k + 1
+    }
+    return folded
+}
+/= cfl_ac_420(64)

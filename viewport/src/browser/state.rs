@@ -16,6 +16,9 @@ pub struct BrowserState {
     pub scale: f32,
     pub renaming: Option<PathBuf>,
     pub rename_text: String,
+    pub focus_rename: bool,
+    pub moved: Vec<(PathBuf, PathBuf)>,
+    opens_once_named: Option<PathBuf>,
     /// next path the host shell should open, drained each frame.
     pub pending_open: Option<PathBuf>,
     pub context_menu: Option<ContextMenu>,
@@ -24,6 +27,7 @@ pub struct BrowserState {
     pub cursor_pos: Point,
     pub pending_copy: Vec<String>,
     pub scroll_y: f32,
+    cache: PathBuf,
     pending_scan: Option<Receiver<(PathBuf, Vec<BrowserItem>)>>,
 }
 
@@ -76,6 +80,7 @@ pub enum BrowserMessage {
     CancelRename,
     Duplicate(PathBuf),
     Trash(PathBuf),
+    NewDocument,
     NewFolder,
     NewFolderWithSelection,
     ScaleUp,
@@ -99,8 +104,12 @@ pub enum BrowserMessage {
 
 impl BrowserState {
     pub fn new(root: PathBuf) -> Self {
+        Self::with_cache(root, model::cache_file())
+    }
+
+    pub fn with_cache(root: PathBuf, cache: PathBuf) -> Self {
         let current = root.clone();
-        let items = model::load_cache_entry(&current);
+        let items = model::load_cache_entry(&cache, &current);
         let mut state = Self {
             root,
             current,
@@ -110,6 +119,9 @@ impl BrowserState {
             scale: 1.0,
             renaming: None,
             rename_text: String::new(),
+            focus_rename: false,
+            moved: Vec::new(),
+            opens_once_named: None,
             pending_open: None,
             context_menu: None,
             drag: None,
@@ -117,6 +129,7 @@ impl BrowserState {
             cursor_pos: Point::ORIGIN,
             pending_copy: Vec::new(),
             scroll_y: 0.0,
+            cache,
             pending_scan: None,
         };
         state.begin_scan();
@@ -127,7 +140,7 @@ impl BrowserState {
         self.pending_scan = None;
         self.items = model::scan_directory(&self.current, &self.items);
         self.prune_selection();
-        model::save_cache_entry(&self.current, &self.items);
+        model::save_cache_entry(&self.cache, &self.current, &self.items);
     }
 
     pub fn reload_async(&mut self) {
@@ -137,10 +150,11 @@ impl BrowserState {
     fn begin_scan(&mut self) {
         let dir = self.current.clone();
         let known = self.items.clone();
+        let cache = self.cache.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let items = model::scan_directory(&dir, &known);
-            model::save_cache_entry(&dir, &items);
+            model::save_cache_entry(&cache, &dir, &items);
             let _ = tx.send((dir, items));
         });
         self.pending_scan = Some(rx);
@@ -172,7 +186,7 @@ impl BrowserState {
 
     fn navigate_to(&mut self, dir: PathBuf) {
         self.current = dir;
-        self.items = model::load_cache_entry(&self.current);
+        self.items = model::load_cache_entry(&self.cache, &self.current);
         self.begin_scan();
     }
 
@@ -182,6 +196,7 @@ impl BrowserState {
                 self.selected.clear();
                 self.selection_anchor = None;
                 self.renaming = None;
+                self.opens_once_named = None;
                 self.context_menu = None;
                 self.navigate_to(path);
             }
@@ -210,29 +225,35 @@ impl BrowserState {
                 }
             }
             BrowserMessage::StartRename(path) => {
-                let stem = path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .map(str::to_string)
-                    .unwrap_or_default();
-                self.rename_text = stem;
-                self.renaming = Some(path);
                 self.context_menu = None;
+                self.start_renaming(path);
             }
             BrowserMessage::UpdateRename(text) => {
                 self.rename_text = text;
             }
             BrowserMessage::CommitRename => {
-                if let Some(path) = self.renaming.take() {
-                    let is_file = path.is_file();
-                    let _ = model::rename(&path, &self.rename_text, is_file);
-                    self.rename_text.clear();
-                    self.refresh();
+                let Some(path) = self.renaming.take() else { return };
+                let name = std::mem::take(&mut self.rename_text);
+                let renamed = if model::is_document(&path) {
+                    model::rename_document(&path, &name)
+                } else {
+                    model::rename(&path, &name, path.is_file())
+                };
+                let opens = self.opens_once_named.take().as_ref() == Some(&path);
+                if let Ok(dest) = renamed {
+                    if dest != path {
+                        self.moved.push((path, dest.clone()));
+                    }
+                    if opens {
+                        self.pending_open = Some(dest);
+                    }
                 }
+                self.refresh();
             }
             BrowserMessage::CancelRename => {
                 self.renaming = None;
                 self.rename_text.clear();
+                self.opens_once_named = None;
             }
             BrowserMessage::Duplicate(path) => {
                 let _ = model::duplicate(&path);
@@ -247,6 +268,14 @@ impl BrowserState {
                 }
                 self.context_menu = None;
                 self.refresh();
+            }
+            BrowserMessage::NewDocument => {
+                self.context_menu = None;
+                if let Ok(document) = model::create_document(&self.current) {
+                    self.refresh();
+                    self.opens_once_named = Some(document.clone());
+                    self.start_renaming(document);
+                }
             }
             BrowserMessage::NewFolder => {
                 self.context_menu = None;
@@ -358,7 +387,9 @@ impl BrowserState {
                 }
                 if hover.is_folder {
                     for path in &drag.items {
-                        let _ = model::move_into(path, &hover.path);
+                        if let Ok(dest) = model::move_into(path, &hover.path) {
+                            self.moved.push((path.clone(), dest));
+                        }
                     }
                     self.selected.clear();
                     self.selection_anchor = None;
@@ -518,6 +549,7 @@ impl BrowserState {
             .unwrap_or_default();
         self.rename_text = stem;
         self.renaming = Some(path);
+        self.focus_rename = true;
     }
 
     /// drops selection entries that no longer exist after a refresh.

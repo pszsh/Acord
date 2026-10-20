@@ -35,23 +35,30 @@ pub struct FrameSpec {
     pub before: Option<String>,
 }
 
+#[derive(Clone)]
+pub struct Called {
+    pub at: usize,
+    pub kind: Kind,
+    pub callee: String,
+}
+
 pub struct Site {
     pub owner: Rc<Owner>,
     pub path: Vec<usize>,
     pub locals: Vec<(String, Kind)>,
     pub frames: Vec<FrameSpec>,
-    pub call: Option<(usize, Kind)>,
+    pub call: Option<Called>,
     pub width: Width,
     pub target: Target,
+    pub expects: Kind,
+    pub learns: Option<usize>,
+    pub enters: bool,
 }
 
 pub const CARRIED: &str = "ret$";
 
-pub fn entry_site(sites: &RefCell<Vec<Rc<Site>>>, owner: &Rc<Owner>) -> usize {
-    let found = sites
-        .borrow()
-        .iter()
-        .position(|s| Rc::ptr_eq(&s.owner, owner) && s.target == Target::Wide && s.width == Width::Wide);
+pub fn entry_site(sites: &RefCell<Vec<Rc<Site>>>, owner: &Rc<Owner>, expects: Kind) -> usize {
+    let found = sites.borrow().iter().position(|s| Rc::ptr_eq(&s.owner, owner) && s.enters && s.expects == expects);
     if let Some(at) = found {
         return at;
     }
@@ -68,6 +75,9 @@ pub fn entry_site(sites: &RefCell<Vec<Rc<Site>>>, owner: &Rc<Owner>) -> usize {
         call: None,
         width: Width::Wide,
         target: Target::Wide,
+        expects,
+        learns: None,
+        enters: true,
     };
     let mut sites = sites.borrow_mut();
     sites.push(Rc::new(site));
@@ -85,7 +95,7 @@ pub fn cut(site: &Site, target: Target) -> Cut {
         params.push(CARRIED.to_string());
     }
     let mut frames = site.frames.iter();
-    let body = cut_block(&site.owner.body, &site.path, &mut frames, site.call.map(|(at, _)| at));
+    let body = cut_block(&site.owner.body, &site.path, &mut frames, site.call.as_ref().map(|c| c.at));
     let body = match target {
         Target::Wide => body,
         Target::Big => body.iter().map(unmark_stmt).collect(),

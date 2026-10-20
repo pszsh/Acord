@@ -1,7 +1,9 @@
 mod cell;
+mod consts;
 mod expr;
 mod stmt;
 
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use super::ast::Stmt;
@@ -18,6 +20,7 @@ pub struct Parser {
     pub(super) hooks: Vec<Rc<dyn InterpreterHook>>,
     pub(super) inline_docs: Vec<InlineDoc>,
     pub(super) body_docs: Vec<BodyDocs>,
+    consts: HashSet<String>,
 }
 
 #[derive(Default)]
@@ -28,15 +31,28 @@ pub(super) struct BodyDocs {
 
 impl Parser {
     pub fn new(tokens: Vec<Token>) -> Self {
-        Parser { tokens, pos: 0, group_depth: 0, hooks: Vec::new(), inline_docs: Vec::new(), body_docs: Vec::new() }
+        Parser::with_hooks(tokens, Vec::new())
     }
 
     pub fn with_hooks(tokens: Vec<Token>, hooks: Vec<Rc<dyn InterpreterHook>>) -> Self {
-        Parser { tokens, pos: 0, group_depth: 0, hooks, inline_docs: Vec::new(), body_docs: Vec::new() }
+        Parser {
+            tokens,
+            pos: 0,
+            group_depth: 0,
+            hooks,
+            inline_docs: Vec::new(),
+            body_docs: Vec::new(),
+            consts: HashSet::new(),
+        }
     }
 
     pub fn with_inline_docs(mut self, docs: Vec<InlineDoc>) -> Self {
         self.inline_docs = docs;
+        self
+    }
+
+    pub fn with_consts(mut self, consts: HashSet<String>) -> Self {
+        self.consts = consts;
         self
     }
 
@@ -238,6 +254,12 @@ impl Parser {
             let stmt = self.parse_stmt()?;
             stmts.push((stmt, self.source_span(from, self.pos)));
             self.end_stmt();
+        }
+        let mut scopes = consts::Scopes::starting_with(&self.consts);
+        for (stmt, span) in &stmts {
+            if let Some(refused) = scopes.refused(stmt) {
+                return Err(Diagnostic::spanned(refused, *span));
+            }
         }
         Ok(stmts)
     }

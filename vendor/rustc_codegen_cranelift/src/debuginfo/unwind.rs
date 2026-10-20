@@ -3,12 +3,11 @@
 use cranelift_codegen::FinalizedMachExceptionHandler;
 use cranelift_codegen::ir::Endianness;
 use cranelift_codegen::isa::unwind::UnwindInfo;
-use cranelift_module::DataId;
 use cranelift_object::ObjectProduct;
 use gimli::write::{Address, CieId, EhFrame, FrameTable, Section};
 use gimli::{Encoding, Format, RunTimeEndian};
 
-use super::emit::{DebugRelocName, address_for_data, address_for_func};
+use super::emit::{address_for_data, address_for_except_table, address_for_func};
 use super::gcc_except_table::{
     Action, ActionKind, ActionTable, CallSite, CallSiteTable, GccExceptTable, TypeInfoTable,
 };
@@ -22,6 +21,7 @@ pub(crate) struct UnwindContext {
     endian: RunTimeEndian,
     frame_table: FrameTable,
     cie_id: Option<CieId>,
+    except_tables: Vec<Vec<u8>>,
 }
 
 impl UnwindContext {
@@ -43,8 +43,9 @@ impl UnwindContext {
 
             // FIXME only add personality function and lsda when necessary: https://github.com/rust-lang/rust/blob/1f76d219c906f0112bb1872f33aa977164c53fa6/compiler/rustc_codegen_ssa/src/mir/mod.rs#L200-L204
             if cfg!(feature = "unwinding") {
+                let macho = module.isa().triple().binary_format == target_lexicon::BinaryFormat::Macho;
                 let code_ptr_encoding = if pic_eh_frame {
-                    if module.isa().triple().architecture == target_lexicon::Architecture::X86_64 {
+                    if macho || module.isa().triple().architecture == target_lexicon::Architecture::X86_64 {
                         gimli::DwEhPe(
                             gimli::DW_EH_PE_indirect.0
                                 | gimli::DW_EH_PE_pcrel.0
@@ -86,24 +87,29 @@ impl UnwindContext {
                     )
                     .unwrap();
 
-                // Use indirection here to support PIC the case where rust_eh_personality is defined in
-                // another DSO.
-                let personality_ref = module
-                    .declare_data("DW.ref.rust_eh_personality", Linkage::Local, false, false)
-                    .unwrap();
+                let personality_address = if macho {
+                    address_for_func(personality)
+                } else {
+                    // Use indirection here to support PIC the case where rust_eh_personality is defined in
+                    // another DSO.
+                    let personality_ref = module
+                        .declare_data("DW.ref.rust_eh_personality", Linkage::Local, false, false)
+                        .unwrap();
 
-                let mut personality_ref_data = DataDescription::new();
-                // Note: Must not use define_zeroinit. The unwinder can't handle this being in the .bss
-                // section.
-                let pointer_bytes = usize::from(module.target_config().pointer_bytes());
-                personality_ref_data.define(vec![0; pointer_bytes].into_boxed_slice());
-                let personality_func_ref =
-                    module.declare_func_in_data(personality, &mut personality_ref_data);
-                personality_ref_data.write_function_addr(0, personality_func_ref);
+                    let mut personality_ref_data = DataDescription::new();
+                    // Note: Must not use define_zeroinit. The unwinder can't handle this being in the .bss
+                    // section.
+                    let pointer_bytes = usize::from(module.target_config().pointer_bytes());
+                    personality_ref_data.define(vec![0; pointer_bytes].into_boxed_slice());
+                    let personality_func_ref =
+                        module.declare_func_in_data(personality, &mut personality_ref_data);
+                    personality_ref_data.write_function_addr(0, personality_func_ref);
 
-                module.define_data(personality_ref, &personality_ref_data).unwrap();
+                    module.define_data(personality_ref, &personality_ref_data).unwrap();
+                    address_for_data(personality_ref)
+                };
 
-                cie.personality = Some((code_ptr_encoding, address_for_data(personality_ref)));
+                cie.personality = Some((code_ptr_encoding, personality_address));
             }
 
             Some(frame_table.add_cie(cie))
@@ -111,7 +117,7 @@ impl UnwindContext {
             None
         };
 
-        UnwindContext { endian, frame_table, cie_id }
+        UnwindContext { endian, frame_table, cie_id, except_tables: Vec::new() }
     }
 
     pub(crate) fn add_function(
@@ -141,9 +147,6 @@ impl UnwindContext {
 
                 // FIXME only add personality function and lsda when necessary: https://github.com/rust-lang/rust/blob/1f76d219c906f0112bb1872f33aa977164c53fa6/compiler/rustc_codegen_ssa/src/mir/mod.rs#L200-L204
                 if cfg!(feature = "unwinding") {
-                    // FIXME use unique symbol name derived from function name
-                    let lsda = module.declare_anonymous_data(false, false).unwrap();
-
                     let encoding = Encoding {
                         format: Format::Dwarf32,
                         version: 1,
@@ -198,36 +201,11 @@ impl UnwindContext {
                         }
                     }
 
-                    let mut gcc_except_table = super::emit::WriterRelocate::new(self.endian);
-
-                    gcc_except_table_data.write(&mut gcc_except_table, encoding).unwrap();
-
-                    let mut data = DataDescription::new();
-                    data.define(gcc_except_table.writer.into_vec().into_boxed_slice());
-                    data.set_custom_section(".gcc_except_table");
-
-                    for reloc in &gcc_except_table.relocs {
-                        match reloc.name {
-                            DebugRelocName::Section(_id) => unreachable!(),
-                            DebugRelocName::Symbol(id) => {
-                                let id = id.try_into().unwrap();
-                                if id & 1 << 31 == 0 {
-                                    let func_ref = module
-                                        .declare_func_in_data(FuncId::from_u32(id), &mut data);
-                                    data.write_function_addr(reloc.offset, func_ref);
-                                } else {
-                                    let gv = module.declare_data_in_data(
-                                        DataId::from_u32(id & !(1 << 31)),
-                                        &mut data,
-                                    );
-                                    data.write_data_addr(reloc.offset, gv, 0);
-                                }
-                            }
-                        };
-                    }
-
-                    module.define_data(lsda, &data).unwrap();
-                    fde.lsda = Some(address_for_data(lsda));
+                    let mut table = super::emit::WriterRelocate::new(self.endian);
+                    gcc_except_table_data.write(&mut table, encoding).unwrap();
+                    assert!(table.relocs.is_empty(), "an exception table catches everything and names no symbol");
+                    fde.lsda = Some(address_for_except_table(self.except_tables.len()));
+                    self.except_tables.push(table.writer.into_vec());
                 }
 
                 self.frame_table.add_fde(self.cie_id.unwrap(), fde);
@@ -240,6 +218,7 @@ impl UnwindContext {
     }
 
     pub(crate) fn emit(self, product: &mut ObjectProduct) {
+        let except_tables = placed_except_tables(product, &self.except_tables);
         let mut eh_frame = EhFrame::from(super::emit::WriterRelocate::new(self.endian));
         self.frame_table.write_eh_frame(&mut eh_frame).unwrap();
 
@@ -251,7 +230,7 @@ impl UnwindContext {
 
             let use_section_symbol = product.object.format() != object::BinaryFormat::MachO;
             for reloc in &eh_frame.0.relocs {
-                product.add_debug_reloc(&section_map, &section_id, reloc, use_section_symbol);
+                product.add_debug_reloc(&section_map, &section_id, &reloc.placed(&except_tables), use_section_symbol);
             }
         }
     }
@@ -262,6 +241,8 @@ impl UnwindContext {
     #[cfg(all(feature = "jit", not(windows)))]
     pub(crate) unsafe fn register_jit(self, jit_module: &cranelift_jit::JITModule) {
         use std::mem::ManuallyDrop;
+
+        assert!(self.except_tables.is_empty(), "exception tables are written into objects, and the JIT loads none");
 
         let mut eh_frame = EhFrame::from(super::emit::WriterRelocate::new(self.endian));
         self.frame_table.write_eh_frame(&mut eh_frame).unwrap();
@@ -313,4 +294,32 @@ impl UnwindContext {
 unsafe extern "C" {
     // libunwind import
     fn __register_frame(fde: *const u8);
+}
+
+fn placed_except_tables(product: &mut ObjectProduct, tables: &[Vec<u8>]) -> Vec<object::write::SymbolId> {
+    if tables.is_empty() {
+        return Vec::new();
+    }
+    let (segment, name): (&[u8], &[u8]) = match product.object.format() {
+        object::BinaryFormat::MachO => (b"__TEXT", b"__gcc_except_tab"),
+        _ => (b"", b".gcc_except_table"),
+    };
+    let section = product.object.add_section(segment.to_vec(), name.to_vec(), object::SectionKind::ReadOnlyData);
+    tables
+        .iter()
+        .enumerate()
+        .map(|(index, table)| {
+            let at = product.object.append_section_data(section, table, 4);
+            product.object.add_symbol(object::write::Symbol {
+                name: format!("GCC_except_table{index}").into_bytes(),
+                value: at,
+                size: table.len() as u64,
+                kind: object::SymbolKind::Data,
+                scope: object::SymbolScope::Compilation,
+                weak: false,
+                section: object::write::SymbolSection::Section(section),
+                flags: object::SymbolFlags::None,
+            })
+        })
+        .collect()
 }

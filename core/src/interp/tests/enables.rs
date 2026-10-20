@@ -18,6 +18,16 @@ fn disabling_the_default_enables_its_pair() {
 }
 
 #[test]
+fn a_zero_has_no_sign_until_enable_f64_asks_for_ieee_floats() {
+    let read = |i: &mut Interpreter, e: &str| i.eval(e).map(|v| v.display()).expect("the expression runs");
+    let observed = |i: &mut Interpreter| (read(i, "copysign(1, -6 % 3)"), read(i, "atan2(0 * -1, -1) > 0"), read(i, "(0 * -1) ^ -1"));
+    let mut i = Interpreter::new();
+    assert_eq!(observed(&mut i), ("1".to_string(), "true".to_string(), "inf".to_string()));
+    i.exec("enable f64").expect("enable f64 runs");
+    assert_eq!(observed(&mut i), ("-1".to_string(), "false".to_string(), "-inf".to_string()));
+}
+
+#[test]
 fn an_enable_that_does_not_exist_is_refused_by_name() {
     let mut i = Interpreter::new();
     let refused = i.exec("enable warp").map_err(|d| d.message);

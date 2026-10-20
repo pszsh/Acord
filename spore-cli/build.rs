@@ -4,7 +4,16 @@ use std::path::{Path, PathBuf};
 use flate2::Compression;
 use flate2::write::GzEncoder;
 
-const CARRIED: [&str; 5] = ["vendor/rustc_codegen_cranelift", "vendor/cranelift-codegen", "clif-optimize", "clif-module", "LICENCE"];
+const CARRIED: [&str; 8] = [
+    "vendor/rustc_codegen_cranelift",
+    "vendor/cranelift-codegen",
+    "vendor/cranelift-codegen-meta",
+    "vendor/cranelift-assembler-x64",
+    "vendor/cranelift-assembler-x64-meta",
+    "clif-optimize",
+    "clif-module",
+    "LICENCE",
+];
 
 fn main() {
     let manifest = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo names the manifest directory"));

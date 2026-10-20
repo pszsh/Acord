@@ -109,6 +109,32 @@ mod tests {
             .expect("a glyph Readex Pro lacks comes from the bundled symbol font");
     }
 
+    fn soft_pixels(system: &mut FontSystem, text: &str, attrs: &Attrs, hinted: bool) -> usize {
+        let mut buffer = Buffer::new(system, Metrics::new(14.0, 18.0));
+        buffer.set_text(system, text, attrs, Shaping::Advanced, None);
+        buffer.shape_until_scroll(system, false);
+        let mut cache = cosmic_text::SwashCache::new();
+        let glyphs: Vec<_> = buffer.layout_runs().flat_map(|run| run.glyphs.iter().cloned()).collect();
+        glyphs
+            .into_iter()
+            .map(|mut glyph| {
+                if !hinted {
+                    glyph.cache_key_flags |= cosmic_text::CacheKeyFlags::DISABLE_HINTING;
+                }
+                let mask = cache.get_image_uncached(system, glyph.physical((0.4, 0.0), 1.0).cache_key).expect("the glyph rasterizes");
+                mask.data.iter().filter(|&&coverage| (48..=207).contains(&coverage)).count()
+            })
+            .sum()
+    }
+
+    #[test]
+    fn a_bold_stem_of_an_unhinted_bundled_font_lands_on_whole_pixels() {
+        let mut system = bundled_only();
+        let bold = Attrs::new().family(Family::Name(TEXT)).weight(Weight::BOLD);
+        is((soft_pixels(&mut system, "H", &bold, true), soft_pixels(&mut system, "H", &bold, false)), (4, 39), "a bold H between pixels, hinted and not")
+            .expect("hinting puts a bold H's stems on whole pixels");
+    }
+
     #[test]
     fn the_generic_families_are_the_bundled_ones() {
         let mut system = bundled_only();

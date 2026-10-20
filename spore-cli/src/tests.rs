@@ -146,8 +146,8 @@ mod from_spore_build_compiles_the_package_through_spores_own_code_generator {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    const GLUE_MAIN: &str = "fn checked(x: f64) -> f64 {\n    std::panic::catch_unwind(|| inner::root(x)).unwrap_or(-1.0)\n}\n\nfn main() {\n    std::panic::set_hook(Box::new(|_| {}));\n    println!(\"{} {}\", checked(9.0), checked(-9.0));\n}\n";
-    const INNER_LIB: &str = "pub fn root(x: f64) -> f64 {\n    if x < 0.0 {\n        panic!(\"no root of {x}\")\n    }\n    x.sqrt()\n}\n";
+    const GLUE_MAIN: &str = "fn checked(x: f64) -> f64 {\n    std::panic::catch_unwind(|| inner::root(x)).unwrap_or(-1.0)\n}\n\nfn main() {\n    std::panic::set_hook(Box::new(|_| {}));\n    println!(\"{} {} {}\", checked(9.0), checked(-9.0), inner::dropped());\n}\n";
+    const INNER_LIB: &str = "use std::sync::atomic::{AtomicUsize, Ordering};\n\nstatic DROPPED: AtomicUsize = AtomicUsize::new(0);\n\nstruct Kept;\n\nimpl Drop for Kept {\n    fn drop(&mut self) {\n        DROPPED.fetch_add(1, Ordering::SeqCst);\n    }\n}\n\npub fn dropped() -> usize {\n    DROPPED.load(Ordering::SeqCst)\n}\n\npub fn root(x: f64) -> f64 {\n    let _kept = Kept;\n    if x < 0.0 {\n        panic!(\"no root of {x}\")\n    }\n    x.sqrt()\n}\n";
 
     fn split(name: &str) -> PathBuf {
         let dir = scratch_dir(name);
@@ -172,19 +172,18 @@ mod from_spore_build_compiles_the_package_through_spores_own_code_generator {
     }
 
     #[test]
-    fn a_package_named_for_llvm_catches_a_panic_raised_in_code_the_fork_compiled() {
+    fn a_panic_raised_in_code_the_fork_compiled_drops_what_its_frames_held_and_is_caught_by_either_code_generator() {
         let compiler = spore_compiler(&terminal()).expect("spore provides its toolchain, its code generator and its standard library");
         let backend = staged_backend(&compiler);
         let dir = split("split");
         let glue = Compiler { llvm_for: Some("glue".to_string()), ..spore_compiler(&terminal()).expect("spore provides its compiler again") };
-        is(split_run(&dir, &glue), (Some(backend.clone()), None, true, "3 -1\n".to_string()), "the split build with glue on LLVM")
-            .expect("inner compiles through the fork and glue through LLVM, and glue's catch_unwind catches the panic inner raises");
+        is(split_run(&dir, &glue), (Some(backend.clone()), None, true, "3 -1 2\n".to_string()), "the split build with glue on LLVM")
+            .expect("inner compiles through the fork and glue through LLVM, inner drops what it held on the way out, and glue's catch_unwind catches the panic");
         std::fs::remove_dir_all(&dir).ok();
 
         let dir = split("whole");
-        let (inner, glue, succeeded, printed) = split_run(&dir, &compiler);
-        is((inner, glue.clone(), succeeded, printed), (Some(backend.clone()), Some(backend), true, "3 -1\n".to_string()), "the same program built wholly through the fork")
-            .expect_err("our fork cannot yet catch an unwind on this platform, which is why the glue stays on LLVM");
+        is(split_run(&dir, &compiler), (Some(backend.clone()), Some(backend), true, "3 -1 2\n".to_string()), "the same program built wholly through the fork")
+            .expect("the fork's own catch_unwind catches the panic, after inner drops what it held");
         std::fs::remove_dir_all(&dir).ok();
     }
 }

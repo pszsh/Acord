@@ -21,13 +21,20 @@ use crate::ViewportHandle;
 
 #[cfg(all(not(target_os = "ios"), feature = "native-shell"))]
 struct AcordClipboard {
-    board: std::cell::RefCell<arboard::Clipboard>,
+    board: Option<std::cell::RefCell<arboard::Clipboard>>,
+}
+
+#[cfg(all(not(target_os = "ios"), feature = "native-shell"))]
+impl AcordClipboard {
+    fn made(board: Result<arboard::Clipboard, arboard::Error>) -> AcordClipboard {
+        AcordClipboard { board: board.ok().map(std::cell::RefCell::new) }
+    }
 }
 
 #[cfg(all(not(target_os = "ios"), feature = "native-shell"))]
 impl clipboard::Clipboard for AcordClipboard {
     fn read(&self, _kind: clipboard::Kind) -> Option<String> {
-        let mut board = self.board.borrow_mut();
+        let mut board = self.board.as_ref()?.borrow_mut();
         // encode pasteboard bitmap to PNG and yield a markdown image reference
         if let Ok(img) = board.get_image()
             && let Some(path) = crate::editor::write_clipboard_image_to_cache(&img)
@@ -41,7 +48,9 @@ impl clipboard::Clipboard for AcordClipboard {
     }
 
     fn write(&mut self, _kind: clipboard::Kind, contents: String) {
-        let _ = self.board.borrow_mut().set_text(contents);
+        if let Some(board) = &self.board {
+            let _ = board.borrow_mut().set_text(contents);
+        }
     }
 }
 
@@ -56,7 +65,7 @@ impl clipboard::Clipboard for AcordClipboard {
 }
 
 /// synthesizes platform display+window handles from a single native pointer.
-pub fn create(
+pub unsafe fn create(
     native_handle: *mut c_void,
     width: f32,
     height: f32,
@@ -89,18 +98,18 @@ pub fn create(
     }
 
     #[cfg(any(target_os = "macos", target_os = "ios", target_os = "windows"))]
-    create_native(raw_display, raw_window, width, height, scale)
+    unsafe { create_native(raw_display, raw_window, width, height, scale) }
 }
 
 /// creates the wgpu surface, device, queue, renderer, and viewport from typed handles.
-pub fn create_native(
+pub unsafe fn create_native(
     raw_display: RawDisplayHandle,
     raw_window: RawWindowHandle,
     width: f32,
     height: f32,
     scale: f32,
 ) -> Option<ViewportHandle> {
-    let gpu = Gpu::create_native(raw_display, raw_window, width, height, scale)?;
+    let gpu = unsafe { Gpu::create_native(raw_display, raw_window, width, height, scale)? };
     let focus_point = Point::new(width / 2.0, height / 2.0);
     Some(ViewportHandle {
         gpu,
@@ -521,7 +530,7 @@ pub(crate) fn route_keys(state: &EditorState, events: &[Event]) -> Routed {
 
 #[cfg(all(not(target_os = "ios"), feature = "native-shell"))]
 pub(crate) fn clipboard() -> impl clipboard::Clipboard {
-    AcordClipboard { board: std::cell::RefCell::new(arboard::Clipboard::new().unwrap()) }
+    AcordClipboard::made(arboard::Clipboard::new())
 }
 
 #[cfg(any(target_os = "ios", not(feature = "native-shell")))]
@@ -727,4 +736,17 @@ pub fn render(handle: &mut ViewportHandle) {
 
 pub fn resize(handle: &mut ViewportHandle, width: f32, height: f32, scale: f32) {
     handle.gpu.resize(width, height, scale);
+}
+
+#[cfg(all(test, not(target_os = "ios"), feature = "native-shell"))]
+mod no_clipboard {
+    use super::{clipboard, AcordClipboard};
+    use clipboard::Clipboard;
+
+    #[test]
+    fn a_system_with_no_clipboard_copies_nowhere_and_pastes_nothing() {
+        let mut board = AcordClipboard::made(Err(arboard::Error::ClipboardNotSupported));
+        board.write(clipboard::Kind::Standard, "copied".to_string());
+        assert_eq!(board.read(clipboard::Kind::Standard), None);
+    }
 }

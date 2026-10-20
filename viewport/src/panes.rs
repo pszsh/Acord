@@ -262,6 +262,15 @@ pub fn steps(accumulated: &mut f32, dx: f32) -> i32 {
 }
 
 impl Layout {
+    fn names_panes_below(&self, count: usize) -> bool {
+        match self {
+            Layout::Pane(i) => *i < count,
+            Layout::Row { children, .. } | Layout::Column(children) => children.iter().all(|(child, _)| child.names_panes_below(count)),
+            Layout::Split { parts, .. } => parts.0.names_panes_below(count) && parts.1.names_panes_below(count),
+            Layout::Controls(_) | Layout::Label(_) => true,
+        }
+    }
+
     pub fn rects(&self, bounds: Rectangle) -> Vec<(Region, Rectangle)> {
         let mut out = Vec::new();
         self.place(bounds, &mut out, &mut Counted::default());
@@ -361,6 +370,7 @@ pub struct Panes {
 
 impl Panes {
     pub fn new(count: usize, layout: Layout) -> Self {
+        assert!(layout.names_panes_below(count), "a layout names only the panes there are");
         let editors: Vec<EditorState> =
             (0..count).map(|i| EditorState::new().with_ids(&format!("pane{i}/"))).collect();
         Self {
@@ -375,6 +385,11 @@ impl Panes {
             dragging: None,
             events: Vec::new(),
         }
+    }
+
+    pub fn set_layout(&mut self, layout: Layout) {
+        assert!(layout.names_panes_below(self.editors.len()), "a layout names only the panes there are");
+        self.layout = layout;
     }
 
     pub fn resize(&mut self, size: Size) {
@@ -433,6 +448,7 @@ impl Panes {
     }
 
     pub fn set_link(&mut self, panes: Vec<usize>) {
+        assert!(panes.iter().all(|&p| p < self.editors.len()), "a link names only the panes there are");
         if self.link.is_empty() && !panes.is_empty() {
             let from = match panes.contains(&self.focus) {
                 true => self.focus,
@@ -769,6 +785,19 @@ mod tests {
                 Share::Ratio(2.0),
             ),
         ])
+    }
+
+    fn refused(made: impl FnOnce() + std::panic::UnwindSafe) -> Option<String> {
+        let failed = std::panic::catch_unwind(made).err()?;
+        failed.downcast_ref::<&str>().map(|text| text.to_string()).or_else(|| failed.downcast_ref::<String>().cloned())
+    }
+
+    #[test]
+    fn a_layout_or_a_link_naming_a_pane_past_the_count_is_refused_when_it_is_handed_over() {
+        let made = [refused(|| drop(Panes::new(2, Layout::Pane(1)))), refused(|| drop(Panes::new(2, Layout::Pane(2))))];
+        let linked = [refused(|| Panes::new(2, Layout::Pane(0)).set_link(vec![1])), refused(|| Panes::new(2, Layout::Pane(0)).set_link(vec![2]))];
+        let past = Some("a layout names only the panes there are".to_string());
+        assert_eq!((made, linked), ([None, past.clone()], [None, Some("a link names only the panes there are".to_string())]));
     }
 
     fn sized(layout: Layout) -> Panes {

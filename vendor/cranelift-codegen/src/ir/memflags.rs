@@ -223,6 +223,7 @@ impl MemFlagsData {
                 self.with_endianness(Endianness::Big)
             }
             "can_move" => self.with_can_move(),
+            "checked" => self.with_checked(),
 
             other => match TrapCode::from_str(other) {
                 Ok(code) => self.with_trap_code(Some(code)),
@@ -360,6 +361,23 @@ impl MemFlagsData {
         self.flags = self.flags.with_readonly();
         self
     }
+
+    /// Test if the `checked` bit is set.
+    pub const fn checked(self) -> bool {
+        self.flags.checked()
+    }
+
+    /// Set the `checked` bit.
+    pub fn set_checked(&mut self) {
+        *self = self.with_checked();
+    }
+
+    /// Set the `checked` bit, returning new flags.
+    pub const fn with_checked(mut self) -> Self {
+        self.flags = self.flags.with_checked();
+        self
+    }
+
     /// Get the trap code to report if this memory access traps.
     ///
     /// A `None` trap code indicates that this memory access does not trap.

@@ -182,6 +182,7 @@ impl Interpreter {
         sub.hooks.hooks = self.hooks.hooks.clone();
         sub.shared = std::cell::RefCell::new(self.shared.borrow().clone());
         sub.custom_builtins = self.custom_builtins.clone();
+        sub.limits = self.limits;
         sub.exec(source).map_err(|d| d.to_string())?;
         Ok(sub.exports())
     }

@@ -108,7 +108,7 @@ fn finalize_unnamed(module: &mut Module, counter: &mut usize, infos: &[BlockInfo
                 module.name = name;
                 return;
             }
-            if let Some(rest) = trimmed.strip_prefix("let ")
+            if let Some(rest) = trimmed.strip_prefix("let ").or_else(|| trimmed.strip_prefix("const "))
                 && let Some(name) = extract_ident(rest)
             {
                 module.name = name;

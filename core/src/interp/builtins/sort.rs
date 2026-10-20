@@ -76,13 +76,12 @@ pub(crate) fn sort_values(items: &mut [Value]) -> Result<(), String> {
             }
         }
         items.sort_by(|a, b| {
-            crate::interp::value_tower::compare_values(a, b).unwrap_or(std::cmp::Ordering::Equal)
+            crate::interp::value_tower::compare_values(a, b).unwrap_or_else(|| scalar_of(a).is_nan().cmp(&scalar_of(b).is_nan()))
         });
     } else {
         items.sort_by(|a, b| {
-            let na = scalar_of(a);
-            let nb = scalar_of(b);
-            na.partial_cmp(&nb).unwrap_or(std::cmp::Ordering::Equal)
+            let (x, y) = (scalar_of(a), scalar_of(b));
+            x.is_nan().cmp(&y.is_nan()).then(x.total_cmp(&y))
         });
     }
     Ok(())

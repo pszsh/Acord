@@ -295,9 +295,9 @@ impl EditorState {
                     let editor_el: Element<'_, Message, Theme, iced_wgpu::Renderer> = editor
                         .highlight_with::<SyntaxHighlighter>(
                             settings,
-                            |highlight, _theme| Format {
+                            |highlight, _theme, font| Format {
                                 color: Some(syntax::highlight_color(highlight.kind)),
-                                font: syntax::highlight_font(highlight.kind),
+                                font: syntax::highlight_font(highlight.kind, font),
                             },
                         )
                         .into();
@@ -352,14 +352,14 @@ impl EditorState {
 
             if let Some(hb) = any.downcast_ref::<HeadingBlock>() {
                 let layered = <HeadingBlock as BlockTrait<Message>>::view(hb, &ctx);
-                block_elements.push(self.wrap_block_with_promote(layered.base, hb.id));
+                block_elements.push(self.wrap_block_with_promote(layered.base, hb.id, Some(Message::OpenHeading(hb.id))));
                 global_line += 1;
                 continue;
             }
 
             if let Some(hr) = any.downcast_ref::<HrBlock>() {
                 let layered = <HrBlock as BlockTrait<Message>>::view(hr, &ctx);
-                block_elements.push(self.wrap_block_with_promote(layered.base, hr.id));
+                block_elements.push(self.wrap_block_with_promote(layered.base, hr.id, None));
                 global_line += 1;
                 continue;
             }
@@ -603,7 +603,7 @@ impl EditorState {
                 rich.push(iced_widget::span(value[cursor..range.start].to_string()).color(value_color));
             }
             let mut s = iced_widget::span(value[range.start..range.end].to_string()).color(syntax::highlight_color(*kind));
-            if let Some(f) = syntax::highlight_font(*kind) {
+            if let Some(f) = syntax::highlight_font(*kind, crate::fonts::TEXT_FONT) {
                 s = s.font(f);
             }
             rich.push(s);
@@ -625,7 +625,7 @@ impl EditorState {
                 rich.push(iced_widget::span(line[cursor..range.start].to_string()).color(plain));
             }
             let mut s = iced_widget::span(line[range.start..range.end].to_string()).color(syntax::highlight_color(*kind));
-            if let Some(f) = syntax::highlight_font(*kind) {
+            if let Some(f) = syntax::highlight_font(*kind, crate::fonts::CODE_FONT) {
                 s = s.font(f);
             }
             rich.push(s);
@@ -885,9 +885,9 @@ impl EditorState {
         editor
             .highlight_with::<SyntaxHighlighter>(
                 settings,
-                |highlight, _theme| Format {
+                |highlight, _theme, font| Format {
                     color: Some(syntax::highlight_color(highlight.kind)),
-                    font: syntax::highlight_font(highlight.kind),
+                    font: syntax::highlight_font(highlight.kind, font),
                 },
             )
             .into()
@@ -1526,7 +1526,7 @@ impl EditorState {
             .style(find_input_style);
 
         let match_label = if let Some(ref err) = self.find.regex_error {
-            if err.len() > 20 { format!("{}...", &err[..20]) } else { err.clone() }
+            shortened(err)
         } else if self.find.matches.is_empty() {
             if self.find.query.is_empty() {
                 String::new()
@@ -2187,5 +2187,23 @@ mod extracting_a_result {
             caret(&long),
             "the caret is placed from the binding template, so a value eleven characters longer does not move it",
         );
+    }
+}
+
+fn shortened(err: &str) -> String {
+    match err.chars().nth(20) {
+        Some(_) => format!("{}...", err.chars().take(20).collect::<String>()),
+        None => err.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod find_label {
+    use super::shortened;
+
+    #[test]
+    fn an_error_label_keeps_its_first_twenty_characters_wherever_their_bytes_end() {
+        let long = "0123456789012345678\u{e9} and more";
+        assert_eq!([shortened(long), shortened("short error")], ["0123456789012345678\u{e9}...".to_string(), "short error".to_string()]);
     }
 }

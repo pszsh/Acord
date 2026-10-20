@@ -9,7 +9,7 @@ class DocumentBrowserController {
     /// forwards the picked note path to the caller.
     private let onOpenPath: (String) -> Void
 
-    init(onOpenPath: @escaping (String) -> Void) {
+    init(onOpenPath: @escaping (String) -> Void, onMoved: @escaping (String, String) -> Void) {
         self.onOpenPath = onOpenPath
         let dir = ConfigManager.shared.autoSaveDirectory
         let frame = NSRect(x: 0, y: 0, width: 900, height: 650)
@@ -35,6 +35,7 @@ class DocumentBrowserController {
                 self.window.orderOut(nil)
             }
         }
+        view.onMoved = onMoved
     }
 
     func toggle() {

@@ -119,7 +119,6 @@ class AppState: ObservableObject {
             }
         }
     }
-    @Published var evalResults: [Int: EvalEntry] = [:]
     @Published var noteList: [NoteInfo] = []
     @Published var currentNoteID: UUID
     @Published var selectedNoteIDs: Set<UUID> = []
@@ -140,7 +139,6 @@ class AppState: ObservableObject {
     var takeArchiveBytesFromViewport: (() -> Data?)?
     /// applies an archive zip's metadata back into the viewport.
     var applyArchiveBytesToViewport: ((Data) -> Void)?
-    /// per-note autosave file path, locked on the first write to prevent keystroke-driven renames.
     private var autoSavePaths: [UUID: URL] = [:]
 
     struct DiskCopy: Equatable {
@@ -186,7 +184,7 @@ class AppState: ObservableObject {
         let noteID = currentNoteID
         let bridge = self.bridge
 
-        autoSaveQueue.async {
+        autoSaveQueue.async { [weak self] in
             _ = bridge.recordAutosave(noteID, text: text)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
                 guard let self = self else { return }
@@ -241,47 +239,32 @@ class AppState: ObservableObject {
         return String(text[..<marker.lowerBound])
     }
 
-    private func extractTitle(from text: String) -> String {
-        let firstLine = text.components(separatedBy: "\n").first?
-            .trimmingCharacters(in: .whitespaces) ?? ""
-        let clean = firstLine.replacingOccurrences(
-            of: "^#+\\s*", with: "", options: .regularExpression
-        )
-        return clean.isEmpty ? "Untitled" : String(clean.prefix(60))
-    }
-
-    private func sanitizeFilename(_ name: String) -> String {
-        let illegal = CharacterSet(charactersIn: "/\\:*?\"<>|")
-        let parts = name.unicodeScalars.filter { !illegal.contains($0) }
-        let cleaned = String(String.UnicodeScalarView(parts))
-            .trimmingCharacters(in: .whitespaces)
-        return cleaned.isEmpty ? UUID().uuidString : cleaned
-    }
-
-    /// resolves the autosave file URL, locking the derived filename on first call per noteID.
-    private func resolveAutoSaveURL(noteID: UUID, text: String) -> URL {
-        if let url = autoSavePaths[noteID] {
-            return url
-        }
-        let dirURL = URL(fileURLWithPath: ConfigManager.shared.autoSaveDirectory)
-        try? FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
-        let title = extractTitle(from: text)
-        let filename: String
-        if title == "Untitled" {
-            filename = noteID.uuidString.lowercased()
-        } else {
-            filename = sanitizeFilename(title)
-        }
-        let url = dirURL.appendingPathComponent(filename + ".md")
-        autoSavePaths[noteID] = url
-        return url
-    }
-
     func bindAutoSaveURL() {
         if currentFileURL != nil { return }
-        let url = resolveAutoSaveURL(noteID: currentNoteID, text: documentText)
+        let dir = ConfigManager.shared.autoSaveDirectory
+        try? FileManager.default.createDirectory(at: URL(fileURLWithPath: dir), withIntermediateDirectories: true)
+        let url = bridge.newDocumentPath(in: dir, text: documentText)
+        autoSavePaths[currentNoteID] = url
         currentFileURL = url
         currentFileFormat = .markdown
+    }
+
+    private func followTitle(_ url: URL) -> Result<URL, RustBridge.Refusal> {
+        guard isAcordNote(url) else { return .success(url) }
+        let followed = bridge.followTitle(url, text: documentText)
+        if case .success(let moved) = followed, moved != url {
+            currentFileURL = moved
+            autoSavePaths[currentNoteID] = moved
+        }
+        return followed
+    }
+
+    func followMove(to url: URL) {
+        currentFileURL = url
+        autoSavePaths[currentNoteID] = url
+        baseline = diskCopy(of: url)
+        guard let disk = baseline, let adopted = bridge.adoptTitle(open: documentText, disk: disk.text) else { return }
+        documentText = adopted
     }
 
     /// byte sequence separating the markdown body from the appended raw zip.
@@ -397,7 +380,6 @@ class AppState: ObservableObject {
         selectedNoteIDs = [id]
         NotificationCenter.default.post(name: .newNoteSeeded, object: nil)
         documentText = "# "
-        evalResults = [:]
         modified = false
         currentFileURL = nil
         currentFileFormat = .markdown
@@ -435,7 +417,6 @@ class AppState: ObservableObject {
             selectedNoteIDs = [id]
             documentText = bridge.getText(id)
             modified = false
-            evaluate()
             onLoadedTextChanged?(documentText)
         }
     }
@@ -452,7 +433,14 @@ class AppState: ObservableObject {
                 onConflict?(conflict)
                 return false
             }
-            if let refusal = writeCurrent(to: url) {
+            let target: URL
+            switch followTitle(url) {
+            case .success(let followed): target = followed
+            case .failure(let refusal):
+                onRefused?(refusal.reason)
+                return false
+            }
+            if let refusal = writeCurrent(to: target) {
                 onRefused?(refusal)
                 return false
             }
@@ -635,18 +623,24 @@ class AppState: ObservableObject {
         return AppState.stripArchiveForExternalSave(documentText)
     }
 
-    func loadNoteFromFile(_ url: URL) {
+    enum Loaded {
+        case opened
+        case notText
+        case notRead
+    }
+
+    func loadNoteFromFile(_ url: URL) -> Loaded {
         let format = FileFormat.from(filename: url.lastPathComponent)
-        guard let bytes = try? Data(contentsOf: url) else { return }
+        guard let bytes = try? Data(contentsOf: url) else { return .notRead }
 
         let inLibrary = isAcordNote(url)
         let (textBytes, embeddedArchive): (Data, Data?) = inLibrary
             ? AppState.splitFileBytes(bytes)
             : (bytes, nil)
         let archive = embeddedArchive ?? (inLibrary ? nil : readExternalSidecar(for: url))
-        let text = String(data: textBytes, encoding: .utf8) ?? ""
+        guard let text = String(data: textBytes, encoding: .utf8), !text.contains("\u{0}") else { return .notText }
 
-        guard let id = bridge.installDocument(text: text) else { return }
+        guard let id = bridge.installDocument(text: text) else { return .notRead }
 
         // routes external files to a local shadow under .external/.
         if format.isMarkdown {
@@ -663,12 +657,12 @@ class AppState: ObservableObject {
         }
         modified = false
         let _ = bridge.cacheSave(id)
-        evaluate()
         refreshNoteList()
         onLoadedTextChanged?(documentText)
         if let archive = archive {
             applyArchiveBytesToViewport?(archive)
         }
+        return .opened
     }
 
     // MARK: - CSV conversion
@@ -805,14 +799,9 @@ class AppState: ObservableObject {
                 currentNoteID = id
                 documentText = ""
             }
-            evalResults = [:]
             modified = false
         }
         refreshNoteList()
-    }
-
-    func evaluate() {
-        evalResults = bridge.evaluate(currentNoteID)
     }
 
     /// writes a caller-provided text snapshot to disk, bypassing the documentText pipeline.

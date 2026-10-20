@@ -98,7 +98,7 @@ impl DocumentLayer {
             .map_err(|e| e.to_string())?;
         let (crate_layer, jit) = match &self.shim {
             Some(shim) => {
-                let loaded = LoadedShim::load(&shim.path, &shim.mangled)?;
+                let loaded = unsafe { LoadedShim::load(&shim.path, &shim.mangled)? };
                 let layer = loaded.layer();
                 let jit = Decomposer::build_with_shim(stmts, &loaded, limits);
                 (Some(layer), jit)
@@ -169,6 +169,42 @@ mod tests {
             let prepared = slot.as_ref().expect("a layer was prepared on this thread");
             prepared.compiled.as_ref().expect("the document's jit built").jit.clone()
         })
+    }
+
+    struct Swap(f64);
+
+    impl InterpreterHook for Swap {
+        fn name(&self) -> &str {
+            "swap"
+        }
+
+        fn rewrite_tokens(&self, toks: &mut Vec<Token>) {
+            for t in toks.iter_mut().filter(|t| matches!(t.kind, TokenKind::Number(n) if n == 1.0)) {
+                t.kind = TokenKind::Number(self.0);
+            }
+        }
+    }
+
+    const ADDS_ONE: &str = "fn f(x) {\n    return x + 1\n}\n";
+
+    fn swapped(by: f64) -> Interpreter {
+        let mut interp = Interpreter::new();
+        interp.register_hook(Rc::new(Swap(by))).expect("hook registers");
+        interp.exec(ADDS_ONE).expect("the document runs");
+        interp
+    }
+
+    #[test]
+    fn a_jit_kept_across_a_hook_of_the_same_name_that_reads_the_source_differently_answers_nothing() {
+        let answered = |first: f64, then: f64| {
+            let layer = DocumentLayer::new(ADDS_ONE, None);
+            layer.apply(&mut swapped(first)).expect("the layer applies");
+            let mut after = swapped(then);
+            layer.apply(&mut after).expect("the layer applies");
+            let served = count_dispatch(&mut after, prepared_jit());
+            (after.eval("f(3)").expect("f answers").display(), served.get())
+        };
+        assert_eq!([answered(2.0, 2.0), answered(2.0, 1.0)], [("5".to_string(), 1), ("4".to_string(), 0)]);
     }
 
     #[test]
@@ -331,7 +367,7 @@ mod tests {
         layer.apply(&mut interp).expect("layer applies");
 
         let jit = prepared_jit();
-        let native = jit.call(&mut Interpreter::new(), 0, "sq", &[Value::Number(9.0)]);
+        let native = jit.call(&mut interp, 0, "sq", &[Value::Number(9.0)]);
         assert!(
             matches!(native, Some(Ok(Value::Number(n))) if (n - 81.0).abs() < 1e-9),
             "the document's own jit declined sq(9): {native:?}"

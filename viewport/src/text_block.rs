@@ -99,9 +99,9 @@ impl<Message: Clone + 'static> Block<Message> for TextBlock {
         let editor_el: Element<'a, Message, Theme, iced_wgpu::Renderer> = editor
             .highlight_with::<SyntaxHighlighter>(
                 settings,
-                |highlight, _theme| Format {
+                |highlight, _theme, font| Format {
                     color: Some(syntax::highlight_color(highlight.kind)),
-                    font: syntax::highlight_font(highlight.kind),
+                    font: syntax::highlight_font(highlight.kind, font),
                 },
             )
             .into();

@@ -1,0 +1,94 @@
+fn inv_wht4_1d(c, at, stride) {
+    let in0 = c[at]
+    let in1 = c[at + stride]
+    let in2 = c[at + 2 * stride]
+    let in3 = c[at + 3 * stride]
+    let t0 = in0 + in1
+    let t2 = in2 - in3
+    let t4 = floor((t0 - t2) / 2)
+    let t3 = t4 - in3
+    let t1 = t4 - in1
+    c[at] = t0 - t3
+    c[at + stride] = t3
+    c[at + 2 * stride] = t1
+    c[at + 3 * stride] = t2 + t1
+    return c
+}
+
+fn inv_txfm_add_wht_wht_4x4(data, dst, stride, coeff) {
+    let tmp = map(range(0, 16), |k| 0)
+    let y = 0
+    while (y < 4) {
+        let x = 0
+        while (x < 4) {
+            tmp[y * 4 + x] = floor(data[coeff + y + x * 4] / 4)
+            x = x + 1
+        }
+        tmp = inv_wht4_1d(tmp, y * 4, 1)
+        y = y + 1
+    }
+    let i = 0
+    while (i < 16) {
+        data[coeff + i] = 0
+        i = i + 1
+    }
+    let x = 0
+    while (x < 4) {
+        tmp = inv_wht4_1d(tmp, x, 4)
+        x = x + 1
+    }
+    y = 0
+    while (y < 4) {
+        x = 0
+        while (x < 4) {
+            let v = data[dst + y * stride + x] + tmp[y * 4 + x]
+            if (v < 0) { v = 0 }
+            if (v > 255) { v = 255 }
+            data[dst + y * stride + x] = v
+            x = x + 1
+        }
+        y = y + 1
+    }
+    return data
+}
+
+fn itx_wht_wht_4x4(calls) {
+    let sets = 64
+    let n = 16
+    let drawn = 42
+    let data = map(range(0, sets * 32), |k| 0)
+    let s = 0
+    while (s < sets) {
+        let i = 0
+        while (i < n) {
+            drawn = (drawn * 3877 + 29573) % 139968
+            data[s * 32 + i] = drawn % 256
+            i = i + 1
+        }
+        i = 0
+        while (i < n) {
+            drawn = (drawn * 3877 + 29573) % 139968
+            data[s * 32 + 16 + i] = drawn % 128 - 64
+            i = i + 1
+        }
+        s = s + 1
+    }
+    let c = 0
+    while (c < calls) {
+        let set = c % sets
+        data = inv_txfm_add_wht_wht_4x4(data, set * 32, 4, set * 32 + 16)
+        c = c + 1
+    }
+    let folded = 0
+    s = 0
+    while (s < sets) {
+        let i = 0
+        while (i < n) {
+            folded = (folded * 31 + data[s * 32 + i]) % 2147483648
+            i = i + 1
+        }
+        s = s + 1
+    }
+    return folded
+}
+/= itx_wht_wht_4x4(64)

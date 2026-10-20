@@ -94,8 +94,10 @@ inv_txfm_add_##type1##_##type2##_##w##x##h##_c(pixel *dst, \
 
 typedef void (*itxfm_fn)(pixel *, ptrdiff_t, coef *, int);
 
-static pixel blocks[SETS][8 * 8];
-static coef coefficients[SETS][8 * 8];
+#define ITX_AREA (16 * 16)
+
+static pixel blocks[SETS][ITX_AREA];
+static coef coefficients[SETS][ITX_AREA];
 
 static uint32_t itx_run(const itxfm_fn kernel, const int w, const int h, const int calls) {
     begin();

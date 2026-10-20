@@ -3,142 +3,19 @@ use std::collections::{HashMap, HashSet};
 use acord_core::interp::{Expr, Op, Stmt};
 
 use super::{Kind, Lower, Width, EXACT_DIV};
-use crate::decomposer::integral::whole_literal;
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct Interval {
-    pub least: Option<i64>,
-    pub most: Option<i64>,
-}
+use crate::decomposer::integral::exponent_literal;
+use crate::decomposer::interval::{
+    blended, bound, combined, divided, flipped, literal, negated, negative, power, quotient, remainder, remainder_by_any, two_to,
+};
+pub(super) use crate::decomposer::interval::{range_ends, Interval};
 
 pub(super) type Bounds = HashMap<String, Interval>;
-
-impl Interval {
-    fn exactly(k: i64) -> Interval {
-        Interval { least: Some(k), most: Some(k) }
-    }
-
-    fn is_unknown(self) -> bool {
-        self.least.is_none() && self.most.is_none()
-    }
-
-    fn fits(self) -> bool {
-        self.least.is_some() && self.most.is_some()
-    }
-
-    fn tightened(self, fact: Interval) -> Interval {
-        Interval {
-            least: self.least.max(fact.least),
-            most: match (self.most, fact.most) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
-            },
-        }
-    }
-
-    pub(super) fn widened(self, other: Interval) -> Interval {
-        Interval {
-            least: self.least.zip(other.least).map(|(a, b)| a.min(b)),
-            most: self.most.zip(other.most).map(|(a, b)| a.max(b)),
-        }
-    }
-}
-
-fn literal(e: &Expr) -> Option<i64> {
-    match e {
-        Expr::Num(n) if whole_literal(*n) => Some(*n as i64),
-        Expr::UnaryOp(Op::Neg, a) => literal(a).and_then(i64::checked_neg),
-        _ => None,
-    }
-}
-
-fn both(a: Option<i64>, b: Option<i64>, f: impl Fn(i64, i64) -> Option<i64>) -> Option<i64> {
-    a.zip(b).and_then(|(a, b)| f(a, b))
-}
-
-fn combined(op: Op, a: Interval, b: Interval) -> Interval {
-    match op {
-        Op::Add => Interval { least: both(a.least, b.least, i64::checked_add), most: both(a.most, b.most, i64::checked_add) },
-        Op::Sub => Interval { least: both(a.least, b.most, i64::checked_sub), most: both(a.most, b.least, i64::checked_sub) },
-        Op::Mul => product(a, b),
-        _ => Interval::default(),
-    }
-}
-
-fn product(a: Interval, b: Interval) -> Interval {
-    let corners: Option<Vec<i64>> = [(a.least, b.least), (a.least, b.most), (a.most, b.least), (a.most, b.most)]
-        .into_iter()
-        .map(|(x, y)| both(x, y, i64::checked_mul))
-        .collect();
-    match corners {
-        Some(corners) => Interval { least: corners.iter().min().copied(), most: corners.iter().max().copied() },
-        None => Interval {
-            least: both(a.least, b.least, |x, y| if x >= 0 && y >= 0 { x.checked_mul(y) } else { None }),
-            most: None,
-        },
-    }
-}
-
-fn quotient(a: Interval, by: i64) -> Interval {
-    match by > 0 {
-        true => Interval { least: a.least.map(|k| k.div_euclid(by)), most: a.most.map(|k| k.div_euclid(by)) },
-        false => Interval::default(),
-    }
-}
-
-fn remainder(a: Interval, by: i64) -> Interval {
-    if by <= 0 || a.is_unknown() {
-        return Interval::default();
-    }
-    let least = match a.least.is_some_and(|k| k >= 0) {
-        true => 0,
-        false => 1 - by,
-    };
-    Interval { least: Some(least), most: Some(by - 1) }
-}
-
-fn remainder_by_any(a: Interval) -> Interval {
-    match a.least.is_some_and(|k| k >= 0) {
-        true => Interval { least: Some(0), most: a.most },
-        false => Interval::default(),
-    }
-}
-
-fn flipped(op: Op) -> Op {
-    match op {
-        Op::Lt => Op::Gt,
-        Op::Gt => Op::Lt,
-        Op::Lte => Op::Gte,
-        Op::Gte => Op::Lte,
-        other => other,
-    }
-}
-
-fn negated(op: Op) -> Option<Op> {
-    Some(match op {
-        Op::Lt => Op::Gte,
-        Op::Lte => Op::Gt,
-        Op::Gt => Op::Lte,
-        Op::Gte => Op::Lt,
-        Op::Eq => Op::Neq,
-        Op::Neq => Op::Eq,
-        _ => return None,
-    })
-}
 
 pub(super) fn meet(a: &Bounds, b: &Bounds) -> Bounds {
     a.iter()
         .filter_map(|(name, &x)| b.get(name).map(|&y| (name.clone(), x.widened(y))))
         .filter(|(_, range)| !range.is_unknown())
         .collect()
-}
-
-pub(super) fn range_ends(iter: &Expr) -> Option<(&Expr, &Expr)> {
-    match iter {
-        Expr::Range(a, b) => Some((&**a, &**b)),
-        Expr::Call(name, args) if name == "range" && args.len() == 2 => Some((&args[0], &args[1])),
-        _ => None,
-    }
 }
 
 enum Assigned<'e> {
@@ -171,10 +48,38 @@ fn assignments<'e>(body: &'e [Stmt], out: &mut Vec<(&'e str, Assigned<'e>)>) {
     }
 }
 
-pub(super) fn assigned_names(body: &[Stmt]) -> HashSet<&str> {
+pub(in crate::decomposer) fn assigned_names(body: &[Stmt]) -> HashSet<&str> {
     let mut found = Vec::new();
     assignments(body, &mut found);
     found.into_iter().map(|(name, _)| name).collect()
+}
+
+pub(in crate::decomposer) fn assignment_sites(body: &[Stmt]) -> HashMap<&str, usize> {
+    let mut found = Vec::new();
+    assignments(body, &mut found);
+    let mut sites = HashMap::new();
+    for (name, _) in found {
+        *sites.entry(name).or_insert(0) += 1;
+    }
+    sites
+}
+
+pub(super) fn lets_in(body: &[Stmt], once: &HashSet<&str>, out: &mut HashMap<String, Expr>) {
+    for s in body {
+        match s {
+            Stmt::Let(name, None, e) if once.contains(name.as_str()) => {
+                out.insert(name.clone(), e.clone());
+            }
+            Stmt::While(_, inner) | Stmt::ForLoop(_, _, inner) => lets_in(inner, once, out),
+            Stmt::IfElse(_, then, els) => {
+                lets_in(then, once, out);
+                if let Some(els) = els {
+                    lets_in(els, once, out);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 pub(super) fn assigned_once(body: &[Stmt]) -> HashSet<&str> {
@@ -192,7 +97,258 @@ fn rises(name: &str, e: &Expr) -> bool {
     }
 }
 
-pub(super) fn steps_every_pass(name: &str, body: &[Stmt]) -> bool {
+pub(super) fn powers_of_two(params: &[String], body: &[Stmt]) -> HashSet<String> {
+    let mut found = Vec::new();
+    assignments(body, &mut found);
+    let given = |name: &str| params.iter().any(|p| p == name);
+    let always = |name: &str| found.iter().filter(|(n, _)| *n == name).all(|(_, a)| matches!(a, Assigned::To(e) if doubled(e, name)));
+    found.iter().map(|(name, _)| *name).filter(|name| !given(name) && always(name)).map(String::from).collect()
+}
+
+fn doubled(e: &Expr, name: &str) -> bool {
+    let named = |e: &Expr| matches!(e, Expr::Ident(n) if n == name);
+    match e {
+        Expr::BinOp(Op::Mul, a, b) => (named(a) && power_of_two(b)) || (named(b) && power_of_two(a)),
+        other => power_of_two(other),
+    }
+}
+
+fn power_of_two(e: &Expr) -> bool {
+    match e {
+        Expr::BinOp(Op::Pow, base, _) => literal(base) == Some(2),
+        other => literal(other).is_some_and(|k| k >= 1 && k & (k - 1) == 0),
+    }
+}
+
+pub(in crate::decomposer) enum Growth {
+    Adds,
+    Multiplies(i128),
+}
+
+pub(in crate::decomposer) fn growth(name: &str, body: &[Stmt]) -> Option<Growth> {
+    if steps_every_pass(name, body) {
+        return Some(Growth::Adds);
+    }
+    let mut found = Vec::new();
+    assignments(body, &mut found);
+    if found.iter().filter(|(n, _)| *n == name).count() != 1 {
+        return None;
+    }
+    body.iter().find_map(|s| match s {
+        Stmt::Assign(n, Expr::BinOp(Op::Mul, a, b)) if n == name => match (&**a, &**b) {
+            (Expr::Ident(x), by) | (by, Expr::Ident(x)) if x == name => literal(by).filter(|&k| k >= 2).map(|k| Growth::Multiplies(k.into())),
+            _ => None,
+        },
+        _ => None,
+    })
+}
+
+pub(super) enum Repeats<'e> {
+    While(&'e Expr),
+    Over(&'e Expr),
+}
+
+pub(in crate::decomposer) fn moved(entry: Interval, passes: i128, least: i128, most: i128) -> Option<Interval> {
+    let low = i128::from(entry.least?).checked_add(passes.checked_mul(least)?)?;
+    let high = i128::from(entry.most?).checked_add(passes.checked_mul(most)?)?;
+    Some(Interval { least: Some(i64::try_from(low).ok()?), most: Some(i64::try_from(high).ok()?) })
+}
+
+pub(in crate::decomposer) fn multiplied(entry: Interval, passes: i128, by: i128) -> Option<Interval> {
+    let least = entry.least.filter(|&k| k >= 0)?;
+    let mut most = i128::from(entry.most?);
+    for _ in 0..passes {
+        most = most.checked_mul(by).filter(|&k| k <= i128::from(i64::MAX))?;
+    }
+    Some(Interval { least: Some(least), most: Some(i64::try_from(most).ok()?) })
+}
+
+pub(in crate::decomposer) fn reads(e: &Expr, name: &str) -> bool {
+    match e {
+        Expr::Ident(n) => n == name,
+        Expr::Num(_) | Expr::Bool(_) | Expr::Str(_) => false,
+        Expr::BinOp(_, a, b) | Expr::Index(a, b) | Expr::Range(a, b) => reads(a, name) || reads(b, name),
+        Expr::UnaryOp(_, a) => reads(a, name),
+        Expr::Call(_, args) | Expr::Array(args) => args.iter().any(|a| reads(a, name)),
+        _ => true,
+    }
+}
+
+fn infallible(e: &Expr) -> bool {
+    match e {
+        Expr::Ident(_) | Expr::Num(_) | Expr::Bool(_) => true,
+        Expr::UnaryOp(Op::Not | Op::Neg, a) => infallible(a),
+        Expr::BinOp(Op::Add | Op::Sub | Op::Mul | Op::Lt | Op::Lte | Op::Gt | Op::Gte | Op::Eq | Op::Neq | Op::And | Op::Or, a, b) => {
+            infallible(a) && infallible(b)
+        }
+        _ => false,
+    }
+}
+
+fn compared(op: Op, x: Interval, y: Interval) -> Option<bool> {
+    let (xl, xm, yl, ym) = (x.least?, x.most?, y.least?, y.most?);
+    match op {
+        Op::Lt if xm < yl => Some(true),
+        Op::Lt if xl >= ym => Some(false),
+        Op::Lte if xm <= yl => Some(true),
+        Op::Lte if xl > ym => Some(false),
+        Op::Gt => compared(Op::Lt, y, x),
+        Op::Gte => compared(Op::Lte, y, x),
+        Op::Eq if xl == xm && yl == ym && xl == yl => Some(true),
+        Op::Eq if xm < yl || ym < xl => Some(false),
+        Op::Neq => compared(Op::Eq, x, y).map(|equal| !equal),
+        _ => None,
+    }
+}
+
+pub(super) fn rising_step(name: &str, body: &[Stmt]) -> Option<i64> {
+    if !steps_every_pass(name, body) {
+        return None;
+    }
+    body.iter().find_map(|s| match s {
+        Stmt::Assign(n, Expr::BinOp(Op::Add, a, b)) if n == name => match (&**a, &**b) {
+            (Expr::Ident(c), step) | (step, Expr::Ident(c)) if c == name => literal(step),
+            _ => None,
+        },
+        _ => None,
+    })
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Rise {
+    By(i64),
+    Leaves,
+}
+
+impl Rise {
+    fn then(self, next: Rise) -> Rise {
+        match (self, next) {
+            (Rise::By(a), Rise::By(b)) => Rise::By(a.saturating_add(b)),
+            _ => Rise::Leaves,
+        }
+    }
+
+    fn least(self, other: Rise) -> Rise {
+        match (self, other) {
+            (Rise::Leaves, r) | (r, Rise::Leaves) => r,
+            (Rise::By(a), Rise::By(b)) => Rise::By(a.min(b)),
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct Path<'b> {
+    assigned: HashSet<&'b str>,
+    literals: HashMap<&'b str, i64>,
+}
+
+impl<'b> Path<'b> {
+    fn set(&mut self, name: &'b str, to: Option<&Expr>) {
+        self.assigned.insert(name);
+        match to.and_then(literal) {
+            Some(k) => self.literals.insert(name, k),
+            None => self.literals.remove(name),
+        };
+    }
+
+    fn changed_within(&mut self, body: &'b [Stmt]) {
+        let mut within = Vec::new();
+        assignments(body, &mut within);
+        for (name, _) in within {
+            self.set(name, None);
+        }
+    }
+}
+
+pub(super) fn least_rise(name: &str, cond: &Expr, body: &[Stmt]) -> Option<i64> {
+    match rise_through(name, cond, body, &mut Path::default())? {
+        Rise::By(k) => Some(k),
+        Rise::Leaves => Some(i64::MAX),
+    }
+}
+
+fn raised_by(name: &str, e: &Expr) -> Option<i64> {
+    let Expr::BinOp(Op::Add, a, b) = e else { return None };
+    match (&**a, &**b) {
+        (Expr::Ident(c), step) | (step, Expr::Ident(c)) if c == name => literal(step).filter(|&k| k >= 0),
+        _ => None,
+    }
+}
+
+fn set_to_what_it_tests(c: &Expr, path: &Path) -> bool {
+    let Expr::BinOp(Op::Eq, a, b) = c else { return false };
+    match (&**a, &**b) {
+        (Expr::Ident(flag), k) | (k, Expr::Ident(flag)) => literal(k).is_some_and(|k| path.literals.get(flag.as_str()) == Some(&k)),
+        _ => false,
+    }
+}
+
+fn holds_on_entry(c: &Expr, entered: &Expr, path: &Path) -> bool {
+    if set_to_what_it_tests(c, path) {
+        return true;
+    }
+    let counted = match entered {
+        Expr::BinOp(Op::And, left, _) => &**left,
+        _ => entered,
+    };
+    let shown = format!("{c:?}");
+    let mut read = Vec::new();
+    super::arrays::names_in(c, &mut read);
+    (shown == format!("{entered:?}") || shown == format!("{counted:?}")) && !read.iter().any(|n| path.assigned.contains(n.as_str()))
+}
+
+fn rise_through<'b>(name: &str, entered: &Expr, body: &'b [Stmt], path: &mut Path<'b>) -> Option<Rise> {
+    let mut total = Rise::By(0);
+    for s in body {
+        let rise = match s {
+            Stmt::Assign(n, e) if n == name => {
+                path.set(n, None);
+                Rise::By(raised_by(name, e)?)
+            }
+            Stmt::Let(n, ..) | Stmt::ForLoop(n, ..) if n == name => return None,
+            Stmt::Let(n, _, e) | Stmt::Assign(n, e) => {
+                path.set(n, Some(e));
+                Rise::By(0)
+            }
+            Stmt::IfElse(_, then, other) => {
+                let rise_then = rise_through(name, entered, then, &mut path.clone())?;
+                let rise_other = match other {
+                    Some(other) => rise_through(name, entered, other, &mut path.clone())?,
+                    None => Rise::By(0),
+                };
+                path.changed_within(then);
+                if let Some(other) = other {
+                    path.changed_within(other);
+                }
+                rise_then.least(rise_other)
+            }
+            Stmt::While(c, inner) => {
+                let pass = rise_through(name, c, inner, &mut Path::default())?;
+                let runs = holds_on_entry(c, entered, path);
+                path.changed_within(inner);
+                match runs {
+                    true => pass,
+                    false => Rise::By(0),
+                }
+            }
+            Stmt::ForLoop(v, _, inner) => {
+                rise_through(name, entered, inner, &mut Path::default())?;
+                path.set(v, None);
+                path.changed_within(inner);
+                Rise::By(0)
+            }
+            Stmt::Return(_) => Rise::Leaves,
+            _ => Rise::By(0),
+        };
+        total = total.then(rise);
+        if total == Rise::Leaves {
+            return Some(Rise::Leaves);
+        }
+    }
+    Some(total)
+}
+
+pub(in crate::decomposer) fn steps_every_pass(name: &str, body: &[Stmt]) -> bool {
     let mut found = Vec::new();
     assignments(body, &mut found);
     let once = found.iter().filter(|(n, _)| *n == name).count() == 1;
@@ -204,7 +360,15 @@ impl Lower<'_, '_> {
         self.interval_in(e, &self.bounds)
     }
 
-    fn interval_in(&self, e: &Expr, bounds: &Bounds) -> Interval {
+    pub(super) fn interval_in(&self, e: &Expr, bounds: &Bounds) -> Interval {
+        let found = self.interval_found(e, bounds);
+        match self.width {
+            Width::Float => found.exact_in_floats(),
+            Width::Narrow | Width::Wide => found,
+        }
+    }
+
+    fn interval_found(&self, e: &Expr, bounds: &Bounds) -> Interval {
         if let Some(k) = literal(e) {
             return Interval::exactly(k);
         }
@@ -217,24 +381,51 @@ impl Lower<'_, '_> {
                     false => known,
                 }
             }
-            Expr::UnaryOp(Op::Neg, a) => {
-                let a = of(a);
-                Interval { least: a.most.and_then(i64::checked_neg), most: a.least.and_then(i64::checked_neg) }
-            }
-            Expr::BinOp(op @ (Op::Add | Op::Sub | Op::Mul), a, b) => combined(*op, of(a), of(b)),
-            Expr::BinOp(Op::Mod, a, b) => match literal(b) {
-                Some(by) => remainder(of(a), by),
-                None => remainder_by_any(of(a)),
-            },
-            Expr::Call(name, args) => match (name.as_str(), args.as_slice()) {
-                ("floor", [Expr::BinOp(Op::Div, a, b)]) => {
-                    literal(b).map_or_else(Interval::default, |by| quotient(of(a), by))
+            Expr::UnaryOp(Op::Neg, a) => negative(of(a)),
+            Expr::BinOp(Op::Add, a, b) => {
+                let summed = combined(Op::Add, of(a), of(b));
+                match blended(e, &mut |term| self.interval_in(term, bounds)) {
+                    Some(blend) => summed.tightened(blend),
+                    None => summed,
                 }
-                (EXACT_DIV, [a, b]) => literal(b).map_or_else(Interval::default, |by| quotient(of(a), by)),
+            }
+            Expr::BinOp(op @ (Op::Sub | Op::Mul), a, b) => combined(*op, of(a), of(b)),
+            Expr::BinOp(Op::Pow, a, b) => match exponent_literal(b).filter(|&n| n <= 63) {
+                Some(n) => power(of(a), n),
+                None if literal(a) == Some(2) => two_to(of(b)),
+                None => Interval::default(),
+            },
+            Expr::BinOp(Op::Mod, a, b) => match (literal(b), of(a)) {
+                (Some(by), x) => remainder(x, by),
+                (None, x) if x.is_unknown() => x,
+                (None, x) => remainder_by_any(x, of(b), true),
+            },
+            Expr::Index(base, _) => match &**base {
+                Expr::Ident(array) if let Kind::IntArray(stored) = self.kind_of(array) => match self.width {
+                    Width::Narrow => Interval::held_by(stored).tightened(self.ranges.held(self.fn_name, array)),
+                    _ => Interval::held_by(stored),
+                },
+                _ => Interval::default(),
+            },
+            Expr::Call(name, args) if self.width != Width::Float && self.typed.contains(name) => {
+                let given: Vec<Interval> = args.iter().map(of).collect();
+                self.ranges.returns(self.integral, name, &given)
+            }
+            Expr::Call(name, args) => match (name.as_str(), args.as_slice()) {
+                ("floor", [Expr::BinOp(Op::Div, a, b)]) => self.floored(a, b, bounds),
+                (EXACT_DIV, [a, b]) => self.floored(a, b, bounds),
                 ("len", [_]) => Interval { least: Some(0), most: Some(i64::MAX) },
                 _ => Interval::default(),
             },
             _ => Interval::default(),
+        }
+    }
+
+    fn floored(&self, a: &Expr, b: &Expr, bounds: &Bounds) -> Interval {
+        let numerator = self.interval_in(a, bounds);
+        match literal(b) {
+            Some(by) => quotient(numerator, by),
+            None => divided(numerator, self.interval_in(b, bounds)),
         }
     }
 
@@ -246,6 +437,32 @@ impl Lower<'_, '_> {
         Interval {
             least: self.interval_in(from, bounds).least,
             most: self.interval_in(to, bounds).most.and_then(|k| k.checked_sub(1)),
+        }
+    }
+
+    pub(super) fn decided(&self, cond: &Expr) -> Option<bool> {
+        match infallible(cond) {
+            true => self.decided_in(cond),
+            false => None,
+        }
+    }
+
+    fn decided_in(&self, cond: &Expr) -> Option<bool> {
+        match cond {
+            Expr::Bool(b) => Some(*b),
+            Expr::UnaryOp(Op::Not, a) => self.decided_in(a).map(|held| !held),
+            Expr::BinOp(Op::And, a, b) => match (self.decided_in(a), self.decided_in(b)) {
+                (Some(false), _) | (_, Some(false)) => Some(false),
+                (Some(true), Some(true)) => Some(true),
+                _ => None,
+            },
+            Expr::BinOp(Op::Or, a, b) => match (self.decided_in(a), self.decided_in(b)) {
+                (Some(true), _) | (_, Some(true)) => Some(true),
+                (Some(false), Some(false)) => Some(false),
+                _ => None,
+            },
+            Expr::BinOp(op, a, b) => compared(*op, self.interval_of(a), self.interval_of(b)),
+            _ => None,
         }
     }
 
@@ -270,16 +487,7 @@ impl Lower<'_, '_> {
     }
 
     fn bound_by(&self, name: &str, op: Op, other: &Expr) -> Option<(String, Interval)> {
-        let o = self.interval_of(other);
-        let fact = match op {
-            Op::Lt => Interval { least: None, most: o.most.and_then(|k| k.checked_sub(1)) },
-            Op::Lte => Interval { least: None, most: o.most },
-            Op::Gt => Interval { least: o.least.and_then(|k| k.checked_add(1)), most: None },
-            Op::Gte => Interval { least: o.least, most: None },
-            Op::Eq => o,
-            _ => return None,
-        };
-        (!fact.is_unknown()).then(|| (name.to_string(), fact))
+        bound(op, self.interval_of(other), true).map(|fact| (name.to_string(), fact))
     }
 
     pub(super) fn assume(&mut self, facts: Vec<(String, Interval)>) {
@@ -333,6 +541,157 @@ impl Lower<'_, '_> {
                 return kept;
             }
         }
+    }
+
+    pub(super) fn carried_through(&self, repeats: Repeats, body: &[Stmt]) -> Bounds {
+        let mut kept = self.kept_through(body);
+        let passes = match repeats {
+            Repeats::While(cond) => self.while_passes(cond, body, &self.bounds, &kept),
+            Repeats::Over(iter) => self.range_passes(iter, &kept),
+        };
+        let Some(passes) = passes else { return kept };
+        let mut carried: Vec<&str> = assigned_names(body).into_iter().collect();
+        carried.sort_unstable();
+        loop {
+            let mut tightened = false;
+            for &name in &carried {
+                let Some(&entry) = self.bounds.get(name) else { continue };
+                let held = kept.get(name).copied();
+                if held == Some(entry) || self.kind_of(name) != Kind::Int {
+                    continue;
+                }
+                let over = match self.drift(name, body, &mut kept.clone()) {
+                    Some((least, most)) => moved(entry, passes, least.min(0), most.max(0)),
+                    None => match growth(name, body) {
+                        Some(Growth::Multiplies(by)) => multiplied(entry, passes, by),
+                        _ => None,
+                    },
+                };
+                let Some(over) = over else { continue };
+                let over = held.map_or(over, |held| held.tightened(over));
+                if held != Some(over) {
+                    kept.insert(name.to_string(), over);
+                    tightened = true;
+                }
+            }
+            if !tightened {
+                return kept;
+            }
+        }
+    }
+
+    pub(super) fn while_passes(&self, cond: &Expr, body: &[Stmt], start: &Bounds, within: &Bounds) -> Option<i128> {
+        let counted = match cond {
+            Expr::BinOp(Op::And, left, _) => &**left,
+            _ => cond,
+        };
+        let (counter, bound, inclusive) = match counted {
+            Expr::BinOp(Op::Lt, c, b) | Expr::BinOp(Op::Gt, b, c) => (c, b, 0),
+            Expr::BinOp(Op::Lte, c, b) | Expr::BinOp(Op::Gte, b, c) => (c, b, 1),
+            _ => return None,
+        };
+        let Expr::Ident(counter) = &**counter else { return None };
+        let first = i128::from(self.interval_in(&Expr::Ident(counter.clone()), start).least?);
+        let last = i128::from(self.interval_in(bound, within).most?) + inclusive;
+        match growth(counter, body)? {
+            Growth::Adds => Some((last - first).max(0)),
+            Growth::Multiplies(by) if first >= 1 => {
+                let (mut reached, mut passes) = (first, 0);
+                while reached < last {
+                    reached *= by;
+                    passes += 1;
+                }
+                Some(passes)
+            }
+            Growth::Multiplies(_) => None,
+        }
+    }
+
+    pub(super) fn range_passes(&self, iter: &Expr, within: &Bounds) -> Option<i128> {
+        let (from, to) = range_ends(iter)?;
+        let first = self.interval_in(from, within).least?;
+        let last = self.interval_in(to, within).most?;
+        Some((i128::from(last) - i128::from(first)).max(0))
+    }
+
+    fn drift(&self, name: &str, body: &[Stmt], at: &mut Bounds) -> Option<(i128, i128)> {
+        let mut total = (0i128, 0i128);
+        for s in body {
+            let (least, most) = match s {
+                Stmt::Let(bound, _, e) | Stmt::Assign(bound, e) if bound == name => self.step(name, e, at)?,
+                Stmt::Let(bound, _, e) | Stmt::Assign(bound, e) => {
+                    let found = self.interval_in(e, at);
+                    match self.kind_of(bound) == Kind::Int && !found.is_unknown() {
+                        true => at.insert(bound.clone(), found),
+                        false => at.remove(bound),
+                    };
+                    (0, 0)
+                }
+                Stmt::While(cond, inner) => {
+                    let inside = self.forgetting(at, inner);
+                    let changed = match assigned_names(inner).contains(name) {
+                        true => self.repeated(self.while_passes(cond, inner, at, &inside)?, name, inner, inside)?,
+                        false => (0, 0),
+                    };
+                    *at = self.forgetting(at, inner);
+                    changed
+                }
+                Stmt::ForLoop(var, iter, inner) => {
+                    let inside = self.forgetting(at, inner);
+                    let changed = match assigned_names(inner).contains(name) {
+                        true => self.repeated(self.range_passes(iter, at)?, name, inner, inside)?,
+                        false => (0, 0),
+                    };
+                    *at = self.forgetting(at, inner);
+                    at.remove(var);
+                    changed
+                }
+                Stmt::IfElse(_, then, other) => {
+                    let one = self.drift(name, then, &mut at.clone())?;
+                    let two = match other {
+                        Some(other) => self.drift(name, other, &mut at.clone())?,
+                        None => (0, 0),
+                    };
+                    *at = self.forgetting(at, then);
+                    if let Some(other) = other {
+                        *at = self.forgetting(at, other);
+                    }
+                    (one.0.min(two.0), one.1.max(two.1))
+                }
+                Stmt::PathAssign(..) | Stmt::ExprStmt(_) | Stmt::Return(_) => (0, 0),
+                _ => return None,
+            };
+            total = (total.0.checked_add(least)?, total.1.checked_add(most)?);
+        }
+        Some(total)
+    }
+
+    fn repeated(&self, passes: i128, name: &str, inner: &[Stmt], mut inside: Bounds) -> Option<(i128, i128)> {
+        let (least, most) = self.drift(name, inner, &mut inside)?;
+        Some((passes.checked_mul(least.min(0))?, passes.checked_mul(most.max(0))?))
+    }
+
+    fn step(&self, name: &str, e: &Expr, at: &Bounds) -> Option<(i128, i128)> {
+        let (by, sign) = match e {
+            Expr::BinOp(Op::Add, a, b) if matches!(&**a, Expr::Ident(n) if n == name) => (&**b, 1),
+            Expr::BinOp(Op::Add, a, b) if matches!(&**b, Expr::Ident(n) if n == name) => (&**a, 1),
+            Expr::BinOp(Op::Sub, a, b) if matches!(&**a, Expr::Ident(n) if n == name) => (&**b, -1),
+            _ => return None,
+        };
+        if reads(by, name) {
+            return None;
+        }
+        let k = self.interval_in(by, at);
+        let (least, most) = (i128::from(k.least?), i128::from(k.most?));
+        Some(match sign {
+            1 => (least, most),
+            _ => (-most, -least),
+        })
+    }
+
+    fn forgetting(&self, at: &Bounds, body: &[Stmt]) -> Bounds {
+        let changed = assigned_names(body);
+        at.iter().filter(|(name, _)| !changed.contains(name.as_str())).map(|(name, k)| (name.clone(), *k)).collect()
     }
 
     pub(super) fn nonnegative_through(&self, name: &str, body: &[Stmt]) -> bool {

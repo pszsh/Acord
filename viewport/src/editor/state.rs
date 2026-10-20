@@ -19,9 +19,6 @@ use super::types::{
 
 pub type InterpSetup = std::rc::Rc<dyn Fn(&mut acord_core::interp::Interpreter)>;
 
-pub const EDITOR_LIMITS: acord_core::interp::limits::Limits =
-    acord_core::interp::limits::Limits { call_depth: Some(1_000), iterations: Some(1_000_000) };
-
 pub struct EditorState {
     pub registry: HashMap<crate::selection::BlockId, BoxedBlock>,
     pub layout: Vec<crate::selection::BlockId>,
@@ -291,7 +288,7 @@ impl EditorState {
     /// bare interpreter with the project setup applied: enough to tokenize, classify and parse.
     pub(super) fn new_setup_interpreter(&self) -> acord_core::interp::Interpreter {
         let mut i = acord_core::interp::Interpreter::new();
-        i.set_limits(EDITOR_LIMITS);
+        i.set_limits(acord_core::interp::limits::Limits::EDITOR);
         if let Some(setup) = &self.interp_setup {
             setup(&mut i);
         }

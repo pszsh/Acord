@@ -1,10 +1,11 @@
-use std::hint::black_box;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-mod dav1d;
-mod euler;
-mod reference;
+use acord_natives as rust;
+use acord_natives_scalar as scalar;
+
+mod c;
+mod shape;
 
 pub type Native = fn(usize) -> Vec<u8>;
 
@@ -84,107 +85,69 @@ pub struct Program {
 }
 
 macro_rules! euler {
-    ($name:literal, $title:literal, $value:literal, $i64:expr, $f64:expr) => {
+    ($name:ident, $title:literal, $value:literal) => {
         Program {
-            name: $name,
+            name: stringify!($name),
             title: $title,
-            cord: include_str!(concat!("../programs/", $name, ".cord")),
+            cord: include_str!(concat!("../programs/", stringify!($name), ".cord")),
             size: 0,
             truth: Truth::Value($value),
             compare: Compare::Exact,
-            shape: shown,
-            natives: &[("rust i64", $i64), ("rust f64", $f64)],
+            shape: shape::shown,
+            natives: &[
+                ("rust i64", rust::euler::as_i64::$name),
+                ("rust f64", rust::euler::as_f64::$name),
+                ("rust i64 scalar", scalar::euler::as_i64::$name),
+                ("rust f64 scalar", scalar::euler::as_f64::$name),
+            ],
         }
     };
 }
 
 macro_rules! dav1d {
-    ($name:literal, $function:literal, $size:literal, $full:literal, $c:expr, $rust:expr, $c_ns:literal, $neon_ns:literal) => {
+    ($name:ident, $function:literal, $size:literal, $full:literal, $c_ns:literal, $neon_ns:literal) => {
         Program {
-            name: $name,
+            name: stringify!($name),
             title: $function,
-            cord: include_str!(concat!("../programs/", $name, ".cord")),
+            cord: include_str!(concat!("../programs/", stringify!($name), ".cord")),
             size: $size,
             truth: Truth::Dav1d(Dav1d { function: $function, full: $full, c_ns: $c_ns, neon_ns: $neon_ns }),
             compare: Compare::Exact,
-            shape: checksum,
-            natives: &[("c", $c), ("rust", $rust)],
+            shape: shape::checksum,
+            natives: &[("c", c::$name), ("rust", rust::dav1d::$name), ("rust scalar", scalar::dav1d::$name)],
         }
     };
 }
 
 macro_rules! reference {
-    ($name:literal, $title:literal, $size:literal, $shape:expr, $rust:expr, $compare:expr, $published:expr) => {
+    ($name:ident, $title:literal, $size:literal, $shape:expr, $compare:expr, $published:expr) => {
         Program {
-            name: $name,
+            name: stringify!($name),
             title: $title,
-            cord: include_str!(concat!("../programs/", $name, ".cord")),
+            cord: include_str!(concat!("../programs/", stringify!($name), ".cord")),
             size: $size,
             truth: Truth::Published($published),
             compare: $compare,
             shape: $shape,
-            natives: &[("rust", $rust)],
+            natives: &[("rust", rust::reference::$name), ("rust scalar", scalar::reference::$name)],
         }
     };
 }
 
-pub const PROGRAMS: [Program; 35] = [
-    euler!("fib", "fib(30)", "832040", |_| text(euler::fib_i64(black_box(30))), |_| text(euler::fib_f64(black_box(30.0)))),
-    euler!(
-        "primes",
-        "count_primes(<50k)",
-        "5133",
-        |_| text(euler::count_primes_i64(black_box(50000))),
-        |_| text(euler::count_primes_f64(black_box(50000.0)))
-    ),
-    euler!(
-        "euler3",
-        "euler 3: largest prime factor of 600851475143",
-        "6857",
-        |_| text(euler::largest_prime_factor_i64(black_box(600851475143))),
-        |_| text(euler::largest_prime_factor_f64(black_box(600851475143.0)))
-    ),
-    euler!(
-        "palindrome_arith",
-        "palindrome by digit arithmetic -- NOT euler 4's method",
-        "906609",
-        |_| text(euler::largest_palindrome_i64()),
-        |_| text(euler::largest_palindrome_f64())
-    ),
-    euler!(
-        "euler4",
-        "euler 4: largest HEX palindrome of two 3-digit numbers, by text",
-        "961198",
-        |_| text(euler::largest_hex_palindrome_i64()),
-        |_| text(euler::largest_hex_palindrome_f64())
-    ),
-    euler!(
-        "euler7",
-        "euler 7: the 10001st prime",
-        "104743",
-        |_| text(euler::nth_prime_i64(black_box(10001))),
-        |_| text(euler::nth_prime_f64(black_box(10001.0)))
-    ),
-    euler!(
-        "euler14",
-        "euler 14: longest collatz chain under 100000",
-        "77031",
-        |_| text(euler::longest_collatz_i64(black_box(100000))),
-        |_| text(euler::longest_collatz_f64(black_box(100000.0)))
-    ),
-    euler!(
-        "euler14_recursive",
-        "euler 14: longest collatz chain under 100000, the chain as recursion",
-        "77031",
-        |_| text(euler::longest_collatz_recursive_i64(black_box(100000))),
-        |_| text(euler::longest_collatz_recursive_f64(black_box(100000.0)))
-    ),
+pub const PROGRAMS: [Program; 55] = [
+    euler!(fib, "fib(30)", "832040"),
+    euler!(primes, "count_primes(<50k)", "5133"),
+    euler!(euler3, "euler 3: largest prime factor of 600851475143", "6857"),
+    euler!(palindrome_arith, "palindrome by digit arithmetic -- NOT euler 4's method", "906609"),
+    euler!(euler4, "euler 4: largest HEX palindrome of two 3-digit numbers, by text", "961198"),
+    euler!(euler7, "euler 7: the 10001st prime", "104743"),
+    euler!(euler14, "euler 14: longest collatz chain under 100000", "77031"),
+    euler!(euler14_recursive, "euler 14: longest collatz chain under 100000, the chain as recursion", "77031"),
     reference!(
-        "nbody",
+        nbody,
         "n-body",
         50000,
-        reference::nbody_output,
-        reference::nbody_rust,
+        shape::nbody_output,
         Compare::Exact,
         Published {
             suite: Suite::BenchmarksGame,
@@ -196,11 +159,10 @@ pub const PROGRAMS: [Program; 35] = [
         }
     ),
     reference!(
-        "spectralnorm",
+        spectralnorm,
         "spectral-norm",
         200,
-        reference::spectralnorm_output,
-        reference::spectralnorm_rust,
+        shape::spectralnorm_output,
         Compare::Exact,
         Published {
             suite: Suite::BenchmarksGame,
@@ -212,11 +174,10 @@ pub const PROGRAMS: [Program; 35] = [
         }
     ),
     reference!(
-        "fannkuchredux",
+        fannkuchredux,
         "fannkuch-redux",
         9,
-        reference::fannkuchredux_output,
-        reference::fannkuchredux_rust,
+        shape::fannkuchredux_output,
         Compare::Exact,
         Published {
             suite: Suite::BenchmarksGame,
@@ -228,11 +189,10 @@ pub const PROGRAMS: [Program; 35] = [
         }
     ),
     reference!(
-        "mandelbrot",
+        mandelbrot,
         "mandelbrot",
         400,
-        reference::mandelbrot_output,
-        reference::mandelbrot_rust,
+        shape::mandelbrot_output,
         Compare::Exact,
         Published {
             suite: Suite::BenchmarksGame,
@@ -244,11 +204,10 @@ pub const PROGRAMS: [Program; 35] = [
         }
     ),
     reference!(
-        "fasta",
+        fasta,
         "fasta",
         25000,
-        shown,
-        reference::fasta_rust,
+        shape::shown,
         Compare::Exact,
         Published {
             suite: Suite::BenchmarksGame,
@@ -260,11 +219,10 @@ pub const PROGRAMS: [Program; 35] = [
         }
     ),
     reference!(
-        "binarytrees",
+        binarytrees,
         "binary-trees",
         12,
-        reference::binarytrees_output,
-        reference::binarytrees_rust,
+        shape::binarytrees_output,
         Compare::Exact,
         Published {
             suite: Suite::BenchmarksGame,
@@ -276,11 +234,10 @@ pub const PROGRAMS: [Program; 35] = [
         }
     ),
     reference!(
-        "matmul",
+        matmul,
         "matmul",
         100,
-        reference::matmul_output,
-        reference::matmul_rust,
+        shape::matmul_output,
         Compare::Within(1.0e-6),
         Published {
             suite: Suite::Plb2,
@@ -291,26 +248,46 @@ pub const PROGRAMS: [Program; 35] = [
             seconds: &[(Lang::C, 0.54), (Lang::Rust, 0.56), (Lang::Node, 2.88), (Lang::PyPy, 4.89), (Lang::CPython, 117.81)],
         }
     ),
-    dav1d!("avg", "avg_w16_8bpc", 100000, 100000000, dav1d::avg_c, dav1d::avg::run, 23.1, 5.2),
-    dav1d!("w_avg", "w_avg_w16_8bpc", 100000, 100000000, dav1d::w_avg_c, dav1d::w_avg::run, 34.7, 7.8),
-    dav1d!("mask", "mask_w16_8bpc", 100000, 100000000, dav1d::mask_c, dav1d::mask::run, 43.4, 10.6),
-    dav1d!("mc_8tap", "mc_8tap_regular_w16_hv_8bpc", 20000, 20000000, dav1d::mc_8tap_c, dav1d::mc_8tap::run, 200.4, 51.9),
-    dav1d!("mc_bilinear", "mc_bilinear_w16_hv_8bpc", 100000, 100000000, dav1d::mc_bilinear_c, dav1d::mc_bilinear::run, 42.9, 9.8),
-    dav1d!("warp", "warp_8x8_8bpc", 20000, 20000000, dav1d::warp_c, dav1d::warp::run, 225.2, 44.8),
-    dav1d!("emu_edge", "emu_edge_w16_8bpc", 50000, 50000000, dav1d::emu_edge_c, dav1d::emu_edge::run, 103.5, 16.2),
-    dav1d!("ipred_dc", "intra_pred_dc_w8_8bpc", 100000, 200000000, dav1d::ipred_dc_c, dav1d::ipred_dc::run, 6.1, 2.5),
-    dav1d!("ipred_paeth", "intra_pred_paeth_w8_8bpc", 100000, 100000000, dav1d::ipred_paeth_c, dav1d::ipred_paeth::run, 22.7, 5.8),
-    dav1d!("ipred_smooth", "intra_pred_smooth_w8_8bpc", 100000, 50000000, dav1d::ipred_smooth_c, dav1d::ipred_smooth::run, 40.6, 3.2),
-    dav1d!("ipred_z1", "intra_pred_z1_w8_8bpc", 50000, 50000000, dav1d::ipred_z1_c, dav1d::ipred_z1::run, 56.7, 9.4),
-    dav1d!("ipred_filter", "intra_pred_filter_w8_8bpc", 50000, 50000000, dav1d::ipred_filter_c, dav1d::ipred_filter::run, 50.3, 11.7),
-    dav1d!("itx_dct_dct_8x8", "inv_txfm_add_8x8_dct_dct_1_8bpc", 20000, 10000000, dav1d::itx_dct_dct_8x8_c, dav1d::itx_dct_dct_8x8::run, 142.5, 13.6),
-    dav1d!("itx_adst_adst_4x4", "inv_txfm_add_4x4_adst_adst_1_8bpc", 100000, 50000000, dav1d::itx_adst_adst_4x4_c, dav1d::itx_adst_adst_4x4::run, 33.0, 3.4),
-    dav1d!("lpf_h_sb_y", "lpf_h_sb_y_w16_8bpc", 10000, 5000000, dav1d::lpf_h_sb_y_c, dav1d::lpf_h_sb_y::run, 257.9, 123.1),
-    dav1d!("cdef_dir", "cdef_dir_8bpc", 50000, 20000000, dav1d::cdef_dir_c, dav1d::cdef_dir::run, 84.1, 18.3),
-    dav1d!("cdef_filter_8x8", "cdef_filter_8x8_11_8bpc", 10000, 5000000, dav1d::cdef_filter_8x8_c, dav1d::cdef_filter_8x8::run, 426.7, 58.8),
-    dav1d!("wiener_7tap", "wiener_7tap_8bpc", 200, 100000, dav1d::wiener_7tap_c, dav1d::wiener_7tap::run, 11949.8, 4480.3),
-    dav1d!("msac_symbol_adapt16", "msac_decode_symbol_adapt16", 100000, 200000000, dav1d::msac_symbol_adapt16_c, dav1d::msac_symbol_adapt16::run, 8.0, 4.9),
-    dav1d!("gen_grain_y_ar3", "gen_grain_y_ar3_8bpc", 64, 20000, dav1d::gen_grain_y_ar3_c, dav1d::gen_grain_y_ar3::run, 55281.6, 13160.5),
+    dav1d!(avg, "avg_w16_8bpc", 100000, 100000000, 23.1, 5.2),
+    dav1d!(w_avg, "w_avg_w16_8bpc", 100000, 100000000, 34.7, 7.8),
+    dav1d!(mask, "mask_w16_8bpc", 100000, 100000000, 43.4, 10.6),
+    dav1d!(mc_8tap, "mc_8tap_regular_w16_hv_8bpc", 20000, 20000000, 200.4, 51.9),
+    dav1d!(mc_bilinear, "mc_bilinear_w16_hv_8bpc", 100000, 100000000, 42.9, 9.8),
+    dav1d!(warp, "warp_8x8_8bpc", 20000, 20000000, 225.2, 44.8),
+    dav1d!(emu_edge, "emu_edge_w16_8bpc", 50000, 50000000, 103.5, 16.2),
+    dav1d!(ipred_dc, "intra_pred_dc_w8_8bpc", 100000, 200000000, 6.1, 2.5),
+    dav1d!(ipred_paeth, "intra_pred_paeth_w8_8bpc", 100000, 100000000, 22.7, 5.8),
+    dav1d!(ipred_smooth, "intra_pred_smooth_w8_8bpc", 100000, 50000000, 40.6, 3.2),
+    dav1d!(ipred_z1, "intra_pred_z1_w8_8bpc", 50000, 50000000, 56.7, 9.4),
+    dav1d!(ipred_filter, "intra_pred_filter_w8_8bpc", 50000, 50000000, 50.3, 11.7),
+    dav1d!(itx_dct_dct_8x8, "inv_txfm_add_8x8_dct_dct_1_8bpc", 20000, 10000000, 142.5, 13.6),
+    dav1d!(itx_adst_adst_4x4, "inv_txfm_add_4x4_adst_adst_1_8bpc", 100000, 50000000, 33.0, 3.4),
+    dav1d!(lpf_h_sb_y, "lpf_h_sb_y_w16_8bpc", 10000, 5000000, 257.9, 123.1),
+    dav1d!(cdef_dir, "cdef_dir_8bpc", 50000, 20000000, 84.1, 18.3),
+    dav1d!(cdef_filter_8x8, "cdef_filter_8x8_11_8bpc", 10000, 5000000, 426.7, 58.8),
+    dav1d!(wiener_7tap, "wiener_7tap_8bpc", 200, 100000, 11949.8, 4480.3),
+    dav1d!(msac_symbol_adapt16, "msac_decode_symbol_adapt16", 100000, 200000000, 8.0, 4.9),
+    dav1d!(gen_grain_y_ar3, "gen_grain_y_ar3_8bpc", 64, 20000, 55281.6, 13160.5),
+    dav1d!(blend, "blend_w16_8bpc", 200000, 100000000, 10.1, 6.6),
+    dav1d!(blend_h, "blend_h_w16_8bpc", 300000, 150000000, 6.2, 3.8),
+    dav1d!(w_mask_420, "w_mask_420_w16_8bpc", 30000, 15000000, 84.3, 19.6),
+    dav1d!(ipred_z2, "intra_pred_z2_w8_8bpc", 30000, 15000000, 73.5, 13.3),
+    dav1d!(ipred_z3, "intra_pred_z3_w8_8bpc", 30000, 15000000, 68.6, 16.1),
+    dav1d!(ipred_cfl, "cfl_pred_cfl_w8_8bpc", 100000, 50000000, 20.5, 5.6),
+    dav1d!(cfl_ac_420, "cfl_ac_420_w16_8bpc", 20000, 10000000, 116.3, 7.6),
+    dav1d!(pal_pred, "pal_pred_w16_8bpc", 50000, 25000000, 46.1, 2.9),
+    dav1d!(itx_dct_dct_16x16, "inv_txfm_add_16x16_dct_dct_2_8bpc", 5000, 2000000, 621.8, 72.7),
+    dav1d!(itx_wht_wht_4x4, "inv_txfm_add_4x4_wht_wht_1_8bpc", 200000, 100000000, 10.0, 2.4),
+    dav1d!(lpf_v_sb_uv, "lpf_v_sb_uv_w6_8bpc", 20000, 10000000, 123.5, 23.2),
+    dav1d!(sgr_5x5, "sgr_5x5_8bpc", 128, 64000, 18780.4, 10345.0),
+    dav1d!(fgy_32x32xn, "fgy_32x32xn_8bpc", 2000, 1000000, 1313.8, 570.4),
+    dav1d!(fguv_32x32xn_420, "fguv_32x32xn_8bpc_420_csfl0", 4000, 2000000, 745.5, 165.9),
+    dav1d!(gen_grain_uv_ar3_420, "gen_grain_uv_ar3_8bpc_420", 128, 80000, 14418.5, 3066.7),
+    dav1d!(msac_bool_adapt, "msac_decode_bool_adapt", 1000000, 500000000, 2.2, 2.5),
+    dav1d!(msac_hi_tok, "msac_decode_hi_tok", 200000, 100000000, 14.9, 14.0),
+    dav1d!(splat_mv, "splat_mv_w16", 50000, 20000000, 55.7, 16.7),
+    dav1d!(save_tmvs, "save_tmvs", 500, 200000, 5219.9, 1549.2),
+    dav1d!(load_tmvs, "load_tmvs", 128, 25000, 14022.7, 12603.6),
 ];
 
 pub fn dir() -> &'static Path {
@@ -419,16 +396,4 @@ pub fn summary(output: &[u8]) -> String {
 pub fn load() -> String {
     let out = Command::new("sysctl").args(["-n", "vm.loadavg"]).output().expect("sysctl runs");
     String::from_utf8_lossy(&out.stdout).trim().to_string()
-}
-
-fn text(value: impl std::fmt::Display) -> Vec<u8> {
-    value.to_string().into_bytes()
-}
-
-fn shown(result: &str, _size: usize) -> Vec<u8> {
-    result.as_bytes().to_vec()
-}
-
-fn checksum(result: &str, _size: usize) -> Vec<u8> {
-    format!("{}\n", result.trim()).into_bytes()
 }

@@ -37,6 +37,12 @@ const PREFIXABLE: &[(&str, &str)] = &[
 ];
 
 const PREFIXES: &[(&str, f64)] = &[
+    ("Q", 1e30),
+    ("ronna", 1e27),
+    ("Y", 1e24),
+    ("Z", 1e21),
+    ("E", 1e18),
+    ("P", 1e15),
     ("T", 1e12),
     ("G", 1e9),
     ("M", 1e6),
@@ -51,6 +57,11 @@ const PREFIXES: &[(&str, f64)] = &[
     ("n", 1e-9),
     ("p", 1e-12),
     ("f", 1e-15),
+    ("a", 1e-18),
+    ("z", 1e-21),
+    ("y", 1e-24),
+    ("r", 1e-27),
+    ("q", 1e-30),
 ];
 
 const CONVERSIONS: &[(&str, f64, &str)] = &[

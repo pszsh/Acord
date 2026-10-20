@@ -431,6 +431,17 @@ impl TableBlock {
         self.focused_cell = Some((r0, c0));
     }
 
+    fn forget_line(&mut self, gone: Line) {
+        let follows = |(r, c): (usize, usize)| match gone {
+            Line::Row(row) if r == row => None,
+            Line::Row(row) => Some((if r > row { r - 1 } else { r }, c)),
+            Line::Col(col) if c == col => None,
+            Line::Col(col) => Some((r, if c > col { c - 1 } else { c })),
+        };
+        self.selection = self.selection.iter().copied().filter_map(follows).collect();
+        self.selection_anchor = self.selection_anchor.and_then(follows);
+    }
+
     fn normalize_row_widths(&mut self) {
         let cols = self.col_count();
         for row in &mut self.rows {
@@ -778,6 +789,7 @@ impl TableBlock {
                 if fr < self.row_heights.len() {
                     self.row_heights.remove(fr);
                 }
+                self.forget_line(Line::Row(fr));
                 let new_row_count = self.rows.len();
                 let new_row = if new_row_count == 1 {
                     0
@@ -819,6 +831,7 @@ impl TableBlock {
                 if fc < self.col_widths.len() {
                     self.col_widths.remove(fc);
                 }
+                self.forget_line(Line::Col(fc));
                 let new_col = fc.min(self.col_count().saturating_sub(1));
                 self.focused_cell = Some((fr, new_col));
             }
@@ -2074,6 +2087,29 @@ mod clipboard_tests {
         select_rect(&mut t, (0, 0), (1, 2));
         t.paste_grid(&grid(&[&["x", "y"]]));
         assert_eq!(t.rows, grid(&[&["x", "y", "c", "d"], &["e", "f", "g", "h"]]));
+    }
+
+    fn after_deleting(cells: &[&[&str]], selected: (usize, usize), message: TableMessage) -> Vec<Vec<String>> {
+        let mut t = table(cells);
+        select_rect(&mut t, selected, selected);
+        t.focused_cell = Some((1, 0));
+        t.handle(message);
+        t.paste_grid(&grid(&[&["x"]]));
+        t.rows
+    }
+
+    #[test]
+    fn a_selection_follows_its_cells_when_a_row_or_column_is_deleted() {
+        let three_rows: &[&[&str]] = &[&["h1", "h2"], &["a", "b"], &["c", "d"]];
+        let three_cols: &[&[&str]] = &[&["h1", "h2", "h3"], &["a", "b", "c"]];
+        assert_eq!(
+            [
+                after_deleting(three_rows, (2, 1), TableMessage::DeleteRow),
+                after_deleting(three_cols, (1, 2), TableMessage::DeleteCol),
+                after_deleting(three_rows, (1, 1), TableMessage::DeleteRow),
+            ],
+            [grid(&[&["h1", "h2"], &["c", "x"]]), grid(&[&["h2", "h3"], &["b", "x"]]), grid(&[&["h1", "h2"], &["x", "d"]])],
+        );
     }
 
     #[test]

@@ -2,7 +2,7 @@ use acord_core::interp::{Expr, Op};
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{types, InstBuilder, MemFlagsData, Value};
 
-use super::arrays::Borrowed;
+use super::arrays::{Borrowed, Indexed};
 use super::{Kind, Lower};
 use crate::decomposer::arrt::{ASCII, CAP, DATA, HOLDS, LEN, REFS};
 
@@ -175,7 +175,7 @@ impl Lower<'_, '_> {
         if let Expr::Ident(name) = base
             && let Some(text) = self.texts.get(name).filter(|text| text.is_ascii()).cloned()
         {
-            let place = self.index_within(at, text.len() as i64)?;
+            let place = self.index_within(at, text.len() as i64, Indexed::Text)?;
             let ascii = self.fb.ins().iconst(types::I64, 1);
             return Ok((s, handle, ascii, place));
         }
@@ -196,7 +196,7 @@ impl Lower<'_, '_> {
         self.fb.switch_to_block(counted);
         self.fb.seal_block(counted);
         let count = self.fb.block_params(counted)[0];
-        let place = self.index_into(at, count)?;
+        let place = self.index_into(at, count, Indexed::Text)?;
         Ok((s, handle, ascii, place))
     }
 
@@ -270,7 +270,7 @@ impl Lower<'_, '_> {
         };
         let handle = self.handle_of(&s);
         let count = self.call_rt("acord_str_chars", &[handle]);
-        let place = self.index_into(i, count)?;
+        let place = self.index_into(i, count, Indexed::Text)?;
         let letter = self.call_rt("acord_str_char", &[handle, place]);
         self.give_back(s);
         Ok((letter, Kind::Str))

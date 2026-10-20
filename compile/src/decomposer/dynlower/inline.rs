@@ -88,7 +88,7 @@ pub(super) fn lowers_in_place(body: &[Stmt], in_loop: bool) -> bool {
         Stmt::IfElse(_, then, els) => {
             lowers_in_place(then, in_loop) && els.as_deref().is_none_or(|els| lowers_in_place(els, in_loop))
         }
-        Stmt::Let(..) | Stmt::Assign(..) | Stmt::PathAssign(..) | Stmt::CellAssign { .. } | Stmt::ExprStmt(_) => true,
+        Stmt::Let(..) | Stmt::Const(..) | Stmt::Assign(..) | Stmt::PathAssign(..) | Stmt::CellAssign { .. } | Stmt::ExprStmt(_) => true,
     })
 }
 
@@ -115,7 +115,7 @@ fn each_block<'e>(body: &'e [Stmt], f: &mut dyn FnMut(&'e [Stmt])) {
 
 fn each_expr_of<'e>(s: &'e Stmt, f: &mut dyn FnMut(&'e Expr)) {
     match s {
-        Stmt::Let(_, _, e) | Stmt::Assign(_, e) | Stmt::Return(e) | Stmt::ExprStmt(e) | Stmt::CellAssign { value: e, .. } => {
+        Stmt::Let(_, _, e) | Stmt::Const(_, _, e) | Stmt::Assign(_, e) | Stmt::Return(e) | Stmt::ExprStmt(e) | Stmt::CellAssign { value: e, .. } => {
             each_subexpr(e, f)
         }
         Stmt::PathAssign(lhs, e) => {
@@ -155,7 +155,7 @@ fn bindings<'e>(params: &'e [String], body: &'e [Stmt]) -> HashMap<&'e str, usiz
     each_block(body, &mut |block| {
         for s in block {
             let bound = match s {
-                Stmt::Let(name, _, _) | Stmt::Assign(name, _) | Stmt::ForLoop(name, _, _) => Some(name.as_str()),
+                Stmt::Let(name, _, _) | Stmt::Const(name, _, _) | Stmt::Assign(name, _) | Stmt::ForLoop(name, _, _) => Some(name.as_str()),
                 Stmt::PathAssign(lhs, _) => assigned_root(lhs),
                 _ => None,
             };
@@ -241,7 +241,7 @@ impl<'e> Closures<'e> {
                 Stmt::While(c, b) => self.slots_in(c) + self.slots(b),
                 Stmt::IfElse(c, then, els) => self.slots_in(c) + self.slots(then) + els.as_deref().map_or(0, |els| self.slots(els)),
                 Stmt::Let(name, None, Expr::Lambda(_)) if self.known.contains_key(name.as_str()) => 0,
-                Stmt::Let(_, _, e) | Stmt::Assign(_, e) | Stmt::Return(e) | Stmt::ExprStmt(e) | Stmt::CellAssign { value: e, .. } => {
+                Stmt::Let(_, _, e) | Stmt::Const(_, _, e) | Stmt::Assign(_, e) | Stmt::Return(e) | Stmt::ExprStmt(e) | Stmt::CellAssign { value: e, .. } => {
                     self.slots_in(e)
                 }
                 Stmt::PathAssign(lhs, e) => self.slots_in(lhs) + self.slots_in(e),
@@ -317,9 +317,12 @@ impl<'e> Closures<'e> {
                         self.need_values(els, native, out);
                     }
                 }
-                Stmt::Let(_, _, e) | Stmt::Assign(_, e) | Stmt::Return(e) | Stmt::ExprStmt(e) | Stmt::CellAssign { value: e, .. } => {
-                    self.need_values_in(e, native, out)
-                }
+                Stmt::Let(_, _, e)
+                | Stmt::Const(_, _, e)
+                | Stmt::Assign(_, e)
+                | Stmt::Return(e)
+                | Stmt::ExprStmt(e)
+                | Stmt::CellAssign { value: e, .. } => self.need_values_in(e, native, out),
                 Stmt::PathAssign(lhs, e) => {
                     self.need_values_in(lhs, native, out);
                     self.need_values_in(e, native, out);
@@ -414,7 +417,7 @@ impl<'e> Closures<'e> {
                     }
                 }
                 Stmt::Let(name, None, Expr::Lambda(_)) if self.known.contains_key(name.as_str()) => {}
-                Stmt::Let(_, _, e) | Stmt::Assign(_, e) | Stmt::Return(e) | Stmt::ExprStmt(e) | Stmt::CellAssign { value: e, .. } => {
+                Stmt::Let(_, _, e) | Stmt::Const(_, _, e) | Stmt::Assign(_, e) | Stmt::Return(e) | Stmt::ExprStmt(e) | Stmt::CellAssign { value: e, .. } => {
                     self.visit_expr(e, f, seen)
                 }
                 Stmt::PathAssign(lhs, e) => {
@@ -482,7 +485,7 @@ pub(crate) fn own_names(def: &LambdaDef) -> Vec<String> {
     fn walk(stmts: &[Stmt], out: &mut Vec<String>) {
         for s in stmts {
             let bound = match s {
-                Stmt::Let(name, _, _) | Stmt::Assign(name, _) | Stmt::ForLoop(name, _, _) => Some(name.as_str()),
+                Stmt::Let(name, _, _) | Stmt::Const(name, _, _) | Stmt::Assign(name, _) | Stmt::ForLoop(name, _, _) => Some(name.as_str()),
                 Stmt::PathAssign(lhs, _) => assigned_root(lhs),
                 _ => None,
             };

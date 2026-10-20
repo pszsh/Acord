@@ -1,0 +1,123 @@
+fn ilog2(v) {
+    let n = 0
+    while (v >= 2) {
+        v = floor(v / 2)
+        n = n + 1
+    }
+    return n
+}
+
+fn ctx_refill(state, at, bufs, buf_at, buf_size) {
+    let buf_pos = state[at + 16]
+    let c = 64 - state[at + 19] - 24
+    let dif = state[at + 17]
+    let more = 1
+    while (more == 1) {
+        if (buf_pos >= buf_size) {
+            let low = 2^(c + 8)
+            dif = dif - dif % low + low - 1
+            more = 0
+        } else {
+            dif = dif + (255 - bufs[buf_at + buf_pos]) * 2^c
+            buf_pos = buf_pos + 1
+            c = c - 8
+            if (c < 0) { more = 0 }
+        }
+    }
+    state[at + 17] = dif
+    state[at + 19] = 64 - c - 24
+    state[at + 16] = buf_pos
+    return state
+}
+
+fn ctx_norm(state, at, bufs, buf_at, buf_size, dif, rng) {
+    let d = 15 - ilog2(rng)
+    let cnt = state[at + 19]
+    state[at + 17] = dif * 2^d
+    state[at + 18] = rng * 2^d
+    state[at + 19] = cnt - d
+    if (cnt >= 0 && cnt < d) {
+        state = ctx_refill(state, at, bufs, buf_at, buf_size)
+    }
+    return state
+}
+
+fn msac_decode_bool(state, at, bufs, buf_at, buf_size, f) {
+    let r = state[at + 18]
+    let dif = state[at + 17]
+    let v = floor(floor(r / 256) * floor(f / 64) / 2) + 4
+    let vw = v * 2^48
+    let ret = 0
+    if (dif >= vw) { ret = 1 }
+    dif = dif - ret * vw
+    v = v + ret * (r - 2 * v)
+    state = ctx_norm(state, at, bufs, buf_at, buf_size, dif, v)
+    state[at + 21] = 1 - ret
+    return state
+}
+
+fn msac_decode_bool_adapt(state, at, bufs, buf_at, buf_size) {
+    state = msac_decode_bool(state, at, bufs, buf_at, buf_size, state[at])
+    if (state[at + 20] == 1) {
+        let count = state[at + 1]
+        let rate = 4 + floor(count / 16)
+        if (state[at + 21] == 1) {
+            state[at] = state[at] + floor((32768 - state[at]) / 2^rate)
+        } else {
+            state[at] = state[at] - floor(state[at] / 2^rate)
+        }
+        if (count < 32) { count = count + 1 }
+        state[at + 1] = count
+    }
+    return state
+}
+
+fn msac_bool_adapt(calls) {
+    let sets = 64
+    let buf_size = 128
+    let width = 24
+    let drawn = 42
+    let bufs = map(range(0, sets * buf_size), |k| 0)
+    let state = map(range(0, sets * width), |k| 0)
+    let s = 0
+    while (s < sets) {
+        let i = 0
+        while (i < buf_size) {
+            drawn = (drawn * 3877 + 29573) % 139968
+            bufs[s * buf_size + i] = drawn % 256
+            i = i + 1
+        }
+        let at = s * width
+        state[at + 16] = 0
+        state[at + 17] = 0
+        state[at + 18] = 32768
+        state[at + 19] = -15
+        state[at + 20] = 1
+        state = ctx_refill(state, at, bufs, s * buf_size, buf_size)
+        drawn = (drawn * 3877 + 29573) % 139968
+        state[at] = drawn % 32767 + 1
+        state[at + 1] = 0
+        s = s + 1
+    }
+    let c = 0
+    while (c < calls) {
+        let set = c % sets
+        state = msac_decode_bool_adapt(state, set * width, bufs, set * buf_size, buf_size)
+        c = c + 1
+    }
+    let folded = 0
+    s = 0
+    while (s < sets) {
+        let at = s * width
+        let dif = state[at + 17]
+        let values = [state[at + 21], state[at + 16], floor(dif / 4294967296), dif % 4294967296, state[at + 18], state[at + 19], state[at], state[at + 1]]
+        let k = 0
+        while (k < 8) {
+            folded = ((folded * 31 + values[k]) % 2147483648 + 2147483648) % 2147483648
+            k = k + 1
+        }
+        s = s + 1
+    }
+    return folded
+}
+/= msac_bool_adapt(64)

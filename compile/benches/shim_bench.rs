@@ -101,7 +101,7 @@ fn arrsum(v) {\n    return crate::bench::sum(v)\n}";
         eprintln!("could not co-compile the probe shim (no rustc?); skipping");
         return;
     };
-    crate_shim::classify_arg_kinds_from_path(&probe_path, &mut calls);
+    unsafe { crate_shim::classify_arg_kinds_from_path(&probe_path, &mut calls) };
     let _ = std::fs::remove_dir_all(&probe_dir);
 
     let dir = std::env::temp_dir().join("acord-shim-bench");
@@ -124,7 +124,7 @@ fn arrsum(v) {\n    return crate::bench::sum(v)\n}";
     println!("  [flat wrappers emitted] {flat_count} of {}", calls.len());
     let ffi: libloading::Symbol<unsafe extern "C" fn(f64, f64) -> f64> =
         unsafe { lib.get(b"bench_op_ffi") }.unwrap();
-    let jit = Decomposer::build_with_crate(parse_program(src).expect("parse"), &symbols, Some(lib.clone()), acord_core::interp::limits::Limits::default()).expect("build jit");
+    let jit = unsafe { Decomposer::build_with_crate(parse_program(src).expect("parse"), &symbols, Some(lib.clone()), acord_core::interp::limits::Limits::default()) }.expect("build jit");
 
     for name in ["viashim", "inline", "drain", "arrsum"] {
         let arg = if name == "arrsum" {

@@ -1,7 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
-use super::arrt::{allocate, copy_into, header, never_freed, payload, release, resize, retain, ASCII, DATA, TEXT};
+use super::arrt::{allocate, copy_into, header, header_ref, never_freed, payload, payload_ref, release, resize, retain, ASCII, DATA, TEXT};
 
 thread_local! {
     static EMPTY: Cell<i64> = const { Cell::new(0) };
@@ -52,11 +52,11 @@ fn text(bytes: &[u8]) -> i64 {
 }
 
 fn bytes<'a>(h: i64) -> &'a [u8] {
-    payload(h)
+    payload_ref(h)
 }
 
 fn is_ascii(h: i64) -> bool {
-    header(h).holds & ASCII != 0
+    header_ref(h).holds & ASCII != 0
 }
 
 fn shown(h: i64) -> &'static str {
@@ -118,19 +118,8 @@ pub fn get(h: i64) -> Option<String> {
     (h != 0).then(|| shown(h).to_string())
 }
 
-fn format_number(n: f64) -> String {
-    if n == n.trunc() && n.abs() < 1e15 {
-        format!("{}", n as i64)
-    } else {
-        let s = format!("{:.10}", n);
-        let s = s.trim_end_matches('0');
-        let s = s.trim_end_matches('.');
-        s.to_string()
-    }
-}
-
 extern "C" fn str_num(n: f64) -> i64 {
-    text(format_number(n).as_bytes())
+    text(acord_core::interp::format_number(n).as_bytes())
 }
 
 extern "C" fn str_bool(b: f64) -> i64 {
@@ -211,7 +200,7 @@ extern "C" fn str_char(h: i64, i: i64) -> i64 {
 
 extern "C" fn str_chars(h: i64) -> i64 {
     match is_ascii(h) {
-        true => header(h).len as i64,
+        true => header_ref(h).len as i64,
         false => shown(h).chars().count() as i64,
     }
 }

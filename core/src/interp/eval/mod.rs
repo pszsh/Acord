@@ -13,6 +13,8 @@ use crate::interp::hooks::InterpreterHook;
 use crate::interp::value::Value;
 use crate::interp::Interpreter;
 
+pub(crate) const RETURNED: &str = "\x00return";
+
 impl Interpreter {
     pub(crate) fn eval_call(&mut self, name: &str, args: &[Expr], depth: u32) -> Result<Value, String> {
         // grow the native stack on demand so deep recursion hits the depth guard, not a segfault.

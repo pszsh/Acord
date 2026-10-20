@@ -4,16 +4,27 @@ use std::sync::Arc;
 use acord_core::interp::{ExternHandle, Interpreter, InterpreterHook, Value};
 
 #[repr(C)]
-struct HookAbi {
-    tag: u8,
-    num: f64,
-    ptr: *const u8,
-    len: usize,
-    handle: u64,
+pub(crate) struct HookAbi {
+    pub(crate) tag: u8,
+    pub(crate) num: f64,
+    pub(crate) ptr: *const u8,
+    pub(crate) len: usize,
+    pub(crate) handle: u64,
 }
 
+const _: () = {
+    use super::crate_shim::{ABI_OFF_HANDLE, ABI_OFF_LEN, ABI_OFF_NUM, ABI_OFF_PTR, ABI_OFF_TAG, ABI_SIZE};
+    use std::mem::{offset_of, size_of};
+    assert!(size_of::<HookAbi>() == ABI_SIZE as usize);
+    assert!(offset_of!(HookAbi, tag) == ABI_OFF_TAG as usize);
+    assert!(offset_of!(HookAbi, num) == ABI_OFF_NUM as usize);
+    assert!(offset_of!(HookAbi, ptr) == ABI_OFF_PTR as usize);
+    assert!(offset_of!(HookAbi, len) == ABI_OFF_LEN as usize);
+    assert!(offset_of!(HookAbi, handle) == ABI_OFF_HANDLE as usize);
+};
+
 impl HookAbi {
-    fn empty() -> HookAbi {
+    pub(crate) fn empty() -> HookAbi {
         HookAbi { tag: 0, num: 0.0, ptr: std::ptr::null(), len: 0, handle: 0 }
     }
     fn scalar(n: f64) -> HookAbi {
@@ -25,11 +36,12 @@ pub const FOREIGN_HOOK_NAME: &str = "acord_foreign";
 
 pub struct ForeignHook {
     lib: Arc<libloading::Library>,
+    wrappers: Arc<[String]>,
 }
 
 impl ForeignHook {
-    pub fn new(lib: Arc<libloading::Library>) -> Self {
-        ForeignHook { lib }
+    pub fn new(lib: Arc<libloading::Library>, wrappers: Arc<[String]>) -> Self {
+        ForeignHook { lib, wrappers }
     }
 
     fn symbol(kind: &str, member: &str) -> String {
@@ -103,6 +115,9 @@ impl ForeignHook {
     }
 
     fn invoke(&self, symbol: &str, recv: Option<u64>, args: &[Value]) -> Option<Result<Value, String>> {
+        if !self.wrappers.iter().any(|wrapper| wrapper == symbol) {
+            return None;
+        }
         let f = unsafe {
             self.lib
                 .get::<unsafe extern "C" fn(*mut HookAbi, *const HookAbi, usize)>(symbol.as_bytes())
@@ -200,23 +215,24 @@ impl InterpreterHook for ForeignHook {
 #[derive(Clone)]
 pub struct CrateLayer {
     lib: Arc<libloading::Library>,
+    wrappers: Arc<[String]>,
 }
 
 impl CrateLayer {
-    pub fn new(lib: Arc<libloading::Library>) -> Self {
-        CrateLayer { lib }
+    pub fn new(lib: Arc<libloading::Library>, wrappers: Arc<[String]>) -> Self {
+        CrateLayer { lib, wrappers }
     }
 
     /// each thread keeps its own foreign object table.
     pub fn apply(&self, interp: &mut Interpreter) {
-        let _ = interp.register_hook(Rc::new(ForeignHook::new(self.lib.clone())));
+        let _ = interp.register_hook(Rc::new(ForeignHook::new(self.lib.clone(), self.wrappers.clone())));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::decomposer::crate_shim::{emit_shim, ArgKind, CrateCall, Member};
+    use crate::decomposer::crate_shim::{emit_shim, wrapper_names, ArgKind, CrateCall, Member};
 
     #[test]
     fn symbol_is_derived_from_kind_and_member() {
@@ -268,7 +284,8 @@ mod tests {
             ret_tag: 0,
             member: Member::Path,
         };
-        let shim = emit_shim(&[double, shout]);
+        let calls = [double, shout];
+        let shim = emit_shim(&calls);
         let lib_src = format!(
             "{shim}\npub fn double(n: f64) -> f64 {{ n * 2.0 }}\npub fn shout(s: String) -> String {{ s.to_uppercase() }}\n"
         );
@@ -302,7 +319,7 @@ mod tests {
 
         let lib = Arc::new(unsafe { libloading::Library::new(&out_lib) }.expect("load"));
         let mut i = Interpreter::new();
-        i.register_hook(Rc::new(ForeignHook::new(lib.clone()))).unwrap();
+        i.register_hook(Rc::new(ForeignHook::new(lib.clone(), wrapper_names(&calls)))).unwrap();
 
         let v = i.eval("crate::shimlib::double(21)").unwrap();
         assert!(matches!(v, Value::Number(n) if (n - 42.0).abs() < 1e-9), "full path: {v:?}");
@@ -334,7 +351,8 @@ mod tests {
             ret_tag: 0,
             member: Member::Path,
         };
-        let shim = emit_shim(&[path_call("checked"), path_call("strict"), path_call("total"), path_call("halves")]);
+        let calls = [path_call("checked"), path_call("strict"), path_call("total"), path_call("halves")];
+        let shim = emit_shim(&calls);
         let lib_src = format!(
             "{shim}\npub fn checked(x: f64) -> Result<f64, String> {{\n    if x < 0.0 {{ Err(format!(\"negative {{x}}\")) }} else {{ Ok(x / 2.0) }}\n}}\npub fn strict(x: f64) -> f64 {{\n    if x < 0.0 {{ panic!(\"no root of {{x}}\") }}\n    x.sqrt()\n}}\npub fn total(xs: Vec<f64>) -> f64 {{ xs.iter().sum() }}\npub fn halves(x: f64) -> Vec<f64> {{ vec![x / 2.0, x / 2.0] }}\n"
         );
@@ -362,8 +380,8 @@ mod tests {
 
         let lib = Arc::new(unsafe { libloading::Library::new(&out_lib) }.expect("load"));
         let mut i = Interpreter::new();
-        i.register_hook(Rc::new(ForeignHook::new(lib.clone()))).unwrap();
-        let shown = |i: &mut Interpreter, src: &str| i.eval(src).map(|v| v.display()).map_err(|d| d.to_string());
+        i.register_hook(Rc::new(ForeignHook::new(lib.clone(), wrapper_names(&calls)))).unwrap();
+        let shown =|i: &mut Interpreter, src: &str| i.eval(src).map(|v| v.display()).map_err(|d| d.to_string());
 
         assert_eq!(shown(&mut i, "crate::shimlib::checked(5)"), Ok("2.5".to_string()), "Ok is the value");
         assert_eq!(
@@ -414,7 +432,8 @@ mod tests {
             ret_tag: 0,
             member: Member::Method,
         };
-        let shim = emit_shim(&[make, measure]);
+        let calls = [make, measure];
+        let shim = emit_shim(&calls);
         let lib_src = format!(
             "{shim}\n#[derive(Clone)]\npub struct Thing {{ n: u64 }}\nimpl Thing {{\n    pub fn new(n: f64) -> Thing {{ Thing {{ n: n as u64 }} }}\n    pub fn measure(&self) -> f64 {{ self.n as f64 * 2.0 }}\n}}\n"
         );
@@ -458,7 +477,7 @@ mod tests {
             out.handle
         };
 
-        let hook = ForeignHook::new(lib.clone());
+        let hook = ForeignHook::new(lib.clone(), wrapper_names(&calls));
         let kind = hook.typename(id).expect("typename");
         assert_eq!(kind, "shimlib::Thing", "type_name of a crate-root type under --crate-name");
 
@@ -467,6 +486,130 @@ mod tests {
         i.set_var("obj", Value::Extern(ExternHandle { kind, id }));
         let r = i.eval("obj.measure()").unwrap();
         assert!(matches!(r, Value::Number(n) if (n - 10.0).abs() < 1e-9), "obj.measure() = {r:?}");
+
+        drop(lib);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    #[ignore = "rustc-compiles a cdylib and checks objects keep their values across by-value calls and methods; run with --ignored"]
+    fn an_object_passed_by_value_keeps_its_value_and_a_method_returns_an_object_of_its_own() {
+        let path = |mangled: &str, rust_path: &str, arg_kinds: Vec<ArgKind>| CrateCall {
+            mangled: mangled.into(),
+            rust_path: rust_path.into(),
+            arity: arg_kinds.len(),
+            arg_kinds,
+            arg_tags: Vec::new(),
+            ret_tag: 0,
+            member: Member::Path,
+        };
+        let method = |name: &str| CrateCall {
+            member: Member::Method,
+            ..path(&format!("acord__shimlib__Thing__{name}"), &format!("Thing::{name}"), vec![ArgKind::HandleRef])
+        };
+        let calls = [
+            path("acord__shimlib__Thing__new", "Thing::new", vec![ArgKind::Scalar]),
+            path("acord__shimlib__consume", "consume", vec![ArgKind::Handle]),
+            method("measure"),
+            method("doubled"),
+        ];
+        let shim = emit_shim(&calls);
+        let lib_src = format!(
+            "{shim}\n#[derive(Clone)]\npub struct Thing {{ n: u64 }}\nimpl Thing {{\n    pub fn new(n: f64) -> Thing {{ Thing {{ n: n as u64 }} }}\n    pub fn measure(&self) -> f64 {{ self.n as f64 * 2.0 }}\n    pub fn doubled(&self) -> Thing {{ Thing {{ n: self.n * 2 }} }}\n}}\npub fn consume(t: Thing) -> f64 {{ t.n as f64 }}\n"
+        );
+
+        let dir = std::env::temp_dir().join(format!("acord-values-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("lib.rs");
+        std::fs::write(&src, lib_src).unwrap();
+        let out_lib = dir.join(if cfg!(target_os = "macos") {
+            "libshimlib.dylib"
+        } else if cfg!(target_os = "windows") {
+            "shimlib.dll"
+        } else {
+            "libshimlib.so"
+        });
+        let build = crate::decomposer::crate_shim::shim_rustc()
+            .args(["--crate-name", "shimlib", "--crate-type", "cdylib", "--edition", "2021", "-O"])
+            .arg(&src)
+            .arg("-o")
+            .arg(&out_lib)
+            .output()
+            .expect("rustc runs");
+        assert!(build.status.success(), "cdylib build failed:\n{}", String::from_utf8_lossy(&build.stderr));
+
+        let lib = Arc::new(unsafe { libloading::Library::new(&out_lib) }.expect("load"));
+        let mut i = Interpreter::new();
+        i.register_hook(Rc::new(ForeignHook::new(lib.clone(), wrapper_names(&calls)))).unwrap();
+        i.exec("let a = crate::shimlib::Thing::new(1)").unwrap();
+        let shown = |i: &mut Interpreter, src: &str| i.eval(src).map(|v| v.display()).map_err(|d| d.to_string());
+        assert_eq!(shown(&mut i, "crate::shimlib::consume(a)"), Ok("1".to_string()));
+        i.exec("let b = crate::shimlib::Thing::new(5)").unwrap();
+        let answers = ["a.measure()", "b.measure()", "a.doubled().measure()"].map(|src| shown(&mut i, src));
+        assert_eq!(answers, [Ok("2".to_string()), Ok("10".to_string()), Ok("4".to_string())]);
+
+        drop(lib);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    #[ignore = "rustc-compiles a cdylib and checks the hook calls only the wrappers it was given; run with --ignored"]
+    fn a_shim_export_that_is_not_a_wrapper_is_never_called_through_the_hook() {
+        let make = CrateCall {
+            mangled: "acord__shimlib__Thing__new".into(),
+            rust_path: "Thing::new".into(),
+            arity: 1,
+            arg_kinds: vec![ArgKind::Scalar],
+            arg_tags: Vec::new(),
+            ret_tag: 0,
+            member: Member::Path,
+        };
+        let measure = CrateCall {
+            mangled: "acord__shimlib__Thing__measure".into(),
+            rust_path: "Thing::measure".into(),
+            arity: 1,
+            arg_kinds: vec![ArgKind::HandleRef],
+            arg_tags: Vec::new(),
+            ret_tag: 0,
+            member: Member::Method,
+        };
+        let calls = [make, measure];
+        let shim = emit_shim(&calls);
+        let lib_src = format!(
+            "{shim}\n#[derive(Clone)]\npub struct Thing {{ n: u64 }}\nimpl Thing {{\n    pub fn new(n: f64) -> Thing {{ Thing {{ n: n as u64 }} }}\n    pub fn measure(&self) -> f64 {{ self.n as f64 * 2.0 }}\n}}\n"
+        );
+
+        let dir = std::env::temp_dir().join(format!("acord-wrappers-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("lib.rs");
+        std::fs::write(&src, lib_src).unwrap();
+        let out_lib = dir.join(if cfg!(target_os = "macos") {
+            "libshimlib.dylib"
+        } else if cfg!(target_os = "windows") {
+            "shimlib.dll"
+        } else {
+            "libshimlib.so"
+        });
+        let build = crate::decomposer::crate_shim::shim_rustc()
+            .args(["--crate-name", "shimlib", "--crate-type", "cdylib", "--edition", "2021", "-O"])
+            .arg(&src)
+            .arg("-o")
+            .arg(&out_lib)
+            .output()
+            .expect("rustc runs");
+        assert!(build.status.success(), "cdylib build failed:\n{}", String::from_utf8_lossy(&build.stderr));
+
+        let lib = Arc::new(unsafe { libloading::Library::new(&out_lib) }.expect("load"));
+        let mut i = Interpreter::new();
+        i.register_hook(Rc::new(ForeignHook::new(lib.clone(), wrapper_names(&calls)))).unwrap();
+        let shown = |i: &mut Interpreter, src: &str| i.eval(src).map(|v| v.display()).map_err(|d| d.to_string());
+        i.exec("let thing = crate::shimlib::Thing::new(5)").unwrap();
+        assert_eq!(shown(&mut i, "thing.measure()"), Ok("10".to_string()));
+        i.exec("use crate::obj_reset").unwrap();
+        assert_eq!(shown(&mut i, "obj_reset()"), Err("call-on-path 'crate::obj_reset(...)' is not supported".to_string()));
+        assert_eq!(shown(&mut i, "thing.measure()"), Ok("10".to_string()));
 
         drop(lib);
         std::fs::remove_dir_all(&dir).ok();
@@ -490,7 +633,8 @@ mod tests {
             ret_tag: 0,
             member: Member::Path,
         };
-        let shim = emit_shim(&[double]);
+        let calls = [double];
+        let shim = emit_shim(&calls);
         let lib_src = format!("{shim}\npub fn double(n: f64) -> f64 {{ n * 2.0 }}\n");
 
         let dir = std::env::temp_dir().join(format!("acord-layer-{}", std::process::id()));
@@ -520,9 +664,7 @@ mod tests {
         };
         assert!(build.status.success(), "cdylib build failed:\n{}", String::from_utf8_lossy(&build.stderr));
 
-        let layer = CrateLayer::new(Arc::new(
-            unsafe { libloading::Library::new(&out_lib) }.expect("load"),
-        ));
+        let layer = CrateLayer::new(Arc::new(unsafe { libloading::Library::new(&out_lib) }.expect("load")), wrapper_names(&calls));
         let worker = layer.clone();
         // Value holds Rc and cannot leave the thread.
         let doubled = std::thread::spawn(move || {

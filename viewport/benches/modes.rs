@@ -106,10 +106,14 @@ fn evaluated(editor: &EditorState, document: &str) -> String {
     done.results.last().expect("the document evaluates its eval line").result.clone()
 }
 
+fn definitions(cord: &str) -> &str {
+    cord.trim_end().rsplit_once('\n').expect("a program ends in its eval line").0
+}
+
 fn jit(program: &Program, mode: &str, prefix: &str, truth: &[u8]) {
     let once = format!("{prefix}{}", program.at_size());
     let twice = twice_over(&once);
-    let editor = editor_for(&twice);
+    let editor = editor_for(&format!("{prefix}{}\n", definitions(program.cord)));
     for _ in 0..WARM_CALLS {
         evaluated(&editor, &once);
     }

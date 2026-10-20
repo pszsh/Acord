@@ -1,0 +1,422 @@
+fn sgr_box5_row_h(box, row, lefts, left_at, use_left, src, at, w, edges) {
+    let sq = row * 400
+    let sm = 2000 + row * 400
+    let a = src[at]
+    let b = src[at]
+    let c = src[at]
+    if (edges % 2 == 1) {
+        if (use_left == 1) {
+            a = lefts[left_at + 1]
+            b = lefts[left_at + 2]
+            c = lefts[left_at + 3]
+        } else {
+            a = src[at - 3]
+            b = src[at - 2]
+            c = src[at - 1]
+        }
+    }
+    let d = src[at]
+    let has_right = floor(edges / 2) % 2
+    let x = -1
+    while (x < w + 1) {
+        let e = src[at + w - 1]
+        if (x + 2 < w || has_right == 1) { e = src[at + x + 2] }
+        box[sm + x + 1] = a + b + c + d + e
+        box[sq + x + 1] = a * a + b * b + c * c + d * d + e * e
+        a = b
+        b = c
+        c = d
+        d = e
+        x = x + 1
+    }
+    return box
+}
+
+fn sgr_box5_vert(abuf, box, arow, r0, r1, r2, r3, r4, w, s, sgr_x_by_x) {
+    let aa = arow * 400
+    let bb = 800 + arow * 400
+    let x = 0
+    while (x < w + 2) {
+        abuf[aa + x] = box[r0 * 400 + x] + box[r1 * 400 + x] + box[r2 * 400 + x] + box[r3 * 400 + x] + box[r4 * 400 + x]
+        abuf[bb + x] = box[2000 + r0 * 400 + x] + box[2000 + r1 * 400 + x] + box[2000 + r2 * 400 + x] + box[2000 + r3 * 400 + x] + box[2000 + r4 * 400 + x]
+        x = x + 1
+    }
+    x = 0
+    while (x < w + 2) {
+        let a = abuf[aa + x]
+        let b = abuf[bb + x]
+        let p = a * 25 - b * b
+        if (p < 0) { p = 0 }
+        let z = floor((p * s + 524288) / 1048576)
+        if (z > 255) { z = 255 }
+        let xv = sgr_x_by_x[z]
+        abuf[aa + x] = floor((xv * b * 164 + 2048) / 4096)
+        abuf[bb + x] = xv
+        x = x + 1
+    }
+    return abuf
+}
+
+fn sgr_finish_filter2(abuf, src, at, stride, a0, a1, w, h) {
+    let p0 = a0 * 400
+    let p1 = a1 * 400
+    let q0 = 800 + a0 * 400
+    let q1 = 800 + a1 * 400
+    let i = 0
+    while (i < w) {
+        let k = i + 1
+        let from_b = (abuf[q0 + k] + abuf[q1 + k]) * 6 + (abuf[q0 + k - 1] + abuf[q1 + k - 1] + abuf[q0 + k + 1] + abuf[q1 + k + 1]) * 5
+        let from_a = (abuf[p0 + k] + abuf[p1 + k]) * 6 + (abuf[p0 + k - 1] + abuf[p1 + k - 1] + abuf[p0 + k + 1] + abuf[p1 + k + 1]) * 5
+        abuf[1600 + i] = floor((from_a - from_b * src[at + i] + 256) / 512)
+        i = i + 1
+    }
+    if (h > 1) {
+        i = 0
+        while (i < w) {
+            let k = i + 1
+            let from_b = abuf[q1 + k] * 6 + (abuf[q1 + k - 1] + abuf[q1 + k + 1]) * 5
+            let from_a = abuf[p1 + k] * 6 + (abuf[p1 + k - 1] + abuf[p1 + k + 1]) * 5
+            abuf[1984 + i] = floor((from_a - from_b * src[at + stride + i] + 128) / 256)
+            i = i + 1
+        }
+    }
+    return abuf
+}
+
+fn sgr_weighted_row1(dst, at, abuf, t_at, w, w1) {
+    let i = 0
+    while (i < w) {
+        let v = w1 * abuf[t_at + i]
+        let r = dst[at + i] + floor((v + 1024) / 2048)
+        if (r < 0) { r = 0 }
+        if (r > 255) { r = 255 }
+        dst[at + i] = r
+        i = i + 1
+    }
+    return dst
+}
+
+fn sgr_5x5_c(dst, at, stride, lefts, left_at, lpf, lpf_at, w, h, s0, w0, edges, sgr_x_by_x) {
+    let box = map(range(0, 4000), |k| 0)
+    let abuf = map(range(0, 2368), |k| 0)
+    let r0 = 0
+    let r1 = 0
+    let r2 = 0
+    let r3 = 0
+    let r4 = 0
+    let t0 = 0
+    let t1 = 0
+    let ab0 = 0
+    let ab1 = 1
+    let src = at
+    let dst_at = at
+    let l = left_at
+    let lpf_bottom = lpf_at + 6 * stride
+    let end = 0
+    if (floor(edges / 4) % 2 == 1) {
+        r0 = 0
+        r1 = 0
+        r2 = 1
+        r3 = 2
+        r4 = 3
+        box = sgr_box5_row_h(box, 0, lefts, l, 0, lpf, lpf_at, w, edges)
+        box = sgr_box5_row_h(box, 1, lefts, l, 0, lpf, lpf_at + stride, w, edges)
+        box = sgr_box5_row_h(box, 2, lefts, l, 1, dst, src, w, edges)
+        l = l + 4
+        src = src + stride
+        h = h - 1
+        if (h <= 0) { end = 1 }
+        if (end == 0) {
+            box = sgr_box5_row_h(box, 3, lefts, l, 1, dst, src, w, edges)
+            l = l + 4
+            src = src + stride
+            abuf = sgr_box5_vert(abuf, box, ab1, r0, r1, r2, r3, r4, w, s0, sgr_x_by_x)
+            t0 = r0
+            t1 = r1
+            r0 = r2
+            r1 = r3
+            r2 = r4
+            r3 = t0
+            r4 = t1
+            t0 = ab0
+            ab0 = ab1
+            ab1 = t0
+            h = h - 1
+            if (h <= 0) { end = 2 }
+            if (end == 0) { r3 = 4 }
+        }
+    } else {
+        box = sgr_box5_row_h(box, 0, lefts, l, 1, dst, src, w, edges)
+        l = l + 4
+        src = src + stride
+        h = h - 1
+        if (h <= 0) { end = 1 }
+        if (end == 0) {
+            r4 = 1
+            box = sgr_box5_row_h(box, 1, lefts, l, 1, dst, src, w, edges)
+            l = l + 4
+            src = src + stride
+            abuf = sgr_box5_vert(abuf, box, ab1, r0, r1, r2, r3, r4, w, s0, sgr_x_by_x)
+            t0 = r0
+            t1 = r1
+            r0 = r2
+            r1 = r3
+            r2 = r4
+            r3 = t0
+            r4 = t1
+            t0 = ab0
+            ab0 = ab1
+            ab1 = t0
+            h = h - 1
+            if (h <= 0) { end = 2 }
+        }
+        if (end == 0) {
+            r3 = 2
+            r4 = 3
+            box = sgr_box5_row_h(box, 2, lefts, l, 1, dst, src, w, edges)
+            l = l + 4
+            src = src + stride
+            h = h - 1
+            if (h <= 0) { end = 3 }
+        }
+        if (end == 0) {
+            box = sgr_box5_row_h(box, 3, lefts, l, 1, dst, src, w, edges)
+            l = l + 4
+            src = src + stride
+            abuf = sgr_box5_vert(abuf, box, ab1, r0, r1, r2, r3, r4, w, s0, sgr_x_by_x)
+            t0 = r0
+            t1 = r1
+            r0 = r2
+            r1 = r3
+            r2 = r4
+            r3 = t0
+            r4 = t1
+            abuf = sgr_finish_filter2(abuf, dst, dst_at, stride, ab0, ab1, w, 2)
+            dst = sgr_weighted_row1(dst, dst_at, abuf, 1600, w, w0)
+            dst = sgr_weighted_row1(dst, dst_at + stride, abuf, 1984, w, w0)
+            dst_at = dst_at + 2 * stride
+            t0 = ab0
+            ab0 = ab1
+            ab1 = t0
+            h = h - 1
+            if (h <= 0) { end = 2 }
+            if (end == 0) { r3 = 4 }
+        }
+    }
+    while (end == 0) {
+        box = sgr_box5_row_h(box, r3, lefts, l, 1, dst, src, w, edges)
+        l = l + 4
+        src = src + stride
+        h = h - 1
+        if (h <= 0) { end = 3 }
+        if (end == 0) {
+            box = sgr_box5_row_h(box, r4, lefts, l, 1, dst, src, w, edges)
+            l = l + 4
+            src = src + stride
+            abuf = sgr_box5_vert(abuf, box, ab1, r0, r1, r2, r3, r4, w, s0, sgr_x_by_x)
+            t0 = r0
+            t1 = r1
+            r0 = r2
+            r1 = r3
+            r2 = r4
+            r3 = t0
+            r4 = t1
+            abuf = sgr_finish_filter2(abuf, dst, dst_at, stride, ab0, ab1, w, 2)
+            dst = sgr_weighted_row1(dst, dst_at, abuf, 1600, w, w0)
+            dst = sgr_weighted_row1(dst, dst_at + stride, abuf, 1984, w, w0)
+            dst_at = dst_at + 2 * stride
+            t0 = ab0
+            ab0 = ab1
+            ab1 = t0
+            h = h - 1
+            if (h <= 0) { end = 4 }
+        }
+    }
+    if (end == 4) {
+        if (floor(edges / 8) % 2 == 0) {
+            end = 2
+        } else {
+            box = sgr_box5_row_h(box, r3, lefts, l, 0, lpf, lpf_bottom, w, edges)
+            box = sgr_box5_row_h(box, r4, lefts, l, 0, lpf, lpf_bottom + stride, w, edges)
+            end = 5
+        }
+    }
+    if (end == 2) {
+        r3 = r2
+        r4 = r2
+        end = 5
+    }
+    if (end == 5) {
+        abuf = sgr_box5_vert(abuf, box, ab1, r0, r1, r2, r3, r4, w, s0, sgr_x_by_x)
+        abuf = sgr_finish_filter2(abuf, dst, dst_at, stride, ab0, ab1, w, 2)
+        dst = sgr_weighted_row1(dst, dst_at, abuf, 1600, w, w0)
+        dst = sgr_weighted_row1(dst, dst_at + stride, abuf, 1984, w, w0)
+        return dst
+    }
+    if (end == 3) {
+        r4 = r3
+        abuf = sgr_box5_vert(abuf, box, ab1, r0, r1, r2, r3, r4, w, s0, sgr_x_by_x)
+        t0 = r0
+        t1 = r1
+        r0 = r2
+        r1 = r3
+        r2 = r4
+        r3 = t0
+        r4 = t1
+        abuf = sgr_finish_filter2(abuf, dst, dst_at, stride, ab0, ab1, w, 2)
+        dst = sgr_weighted_row1(dst, dst_at, abuf, 1600, w, w0)
+        dst = sgr_weighted_row1(dst, dst_at + stride, abuf, 1984, w, w0)
+        dst_at = dst_at + 2 * stride
+        t0 = ab0
+        ab0 = ab1
+        ab1 = t0
+    }
+    if (end == 1) {
+        r4 = r3
+        abuf = sgr_box5_vert(abuf, box, ab1, r0, r1, r2, r3, r4, w, s0, sgr_x_by_x)
+        t0 = r0
+        t1 = r1
+        r0 = r2
+        r1 = r3
+        r2 = r4
+        r3 = t0
+        r4 = t1
+        t0 = ab0
+        ab0 = ab1
+        ab1 = t0
+    }
+    r3 = r2
+    r4 = r2
+    abuf = sgr_box5_vert(abuf, box, ab1, r0, r1, r2, r3, r4, w, s0, sgr_x_by_x)
+    abuf = sgr_finish_filter2(abuf, dst, dst_at, stride, ab0, ab1, w, 1)
+    dst = sgr_weighted_row1(dst, dst_at, abuf, 1600, w, w0)
+    return dst
+}
+
+fn sgr_5x5(calls) {
+    let sgr_x_by_x = [
+        255, 128, 85, 64, 51, 43, 37, 32, 28, 26, 23, 21, 20, 18, 17,
+        16, 15, 14, 13, 13, 12, 12, 11, 11, 10, 10, 9, 9, 9, 9,
+        8, 8, 8, 8, 7, 7, 7, 7, 7, 6, 6, 6, 6, 6, 6,
+        6, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 4, 4, 4, 4,
+        4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 3, 3,
+        3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+        3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 2, 2, 2,
+        2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+        2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+        2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+        2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+        2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+        0
+    ]
+    let sgr_params = [
+        140, 3236,
+        112, 2158,
+        93, 1618,
+        80, 1438,
+        70, 1295,
+        58, 1177,
+        47, 1079,
+        37, 996,
+        30, 925,
+        25, 863,
+        0, 2589,
+        0, 1618,
+        0, 1177,
+        0, 925,
+        56, 0,
+        22, 0
+    ]
+    let s0 = sgr_params[14 * 2]
+    let sets = 64
+    let w = 256
+    let h = 64
+    let stride = w + 8
+    let n = h * stride
+    let edge_n = 8 * stride
+    let drawn = 42
+    let blocks = []
+    let edges_above_below = map(range(0, sets * edge_n), |k| 0)
+    let lefts = map(range(0, sets * h * 4), |k| 0)
+    let w0s = []
+    let s = 0
+    while (s < sets) {
+        drawn = (drawn * 3877 + 29573) % 139968
+        w0s = push(w0s, drawn % 128 - 96)
+        drawn = (drawn * 3877 + 29573) % 139968
+        let x_off = drawn % 8
+        drawn = (drawn * 3877 + 29573) % 139968
+        let y_off = drawn % 8
+        let y = 0
+        while (y < h) {
+            let x = 0
+            while (x < stride) {
+                drawn = (drawn * 3877 + 29573) % 139968
+                let noise = drawn % 16
+                let v = noise
+                if (floor((x + x_off) / 8) % 2 != floor((y + y_off) / 8) % 2) { v = 255 - noise }
+                blocks = push(blocks, v)
+                x = x + 1
+            }
+            y = y + 1
+        }
+        drawn = (drawn * 3877 + 29573) % 139968
+        x_off = drawn % 8
+        drawn = (drawn * 3877 + 29573) % 139968
+        y_off = drawn % 8
+        y = 0
+        while (y < 8) {
+            let x = 0
+            while (x < stride) {
+                drawn = (drawn * 3877 + 29573) % 139968
+                let noise = drawn % 16
+                let v = noise
+                if (floor((x + x_off) / 8) % 2 != floor((y + y_off) / 8) % 2) { v = 255 - noise }
+                edges_above_below[s * edge_n + y * stride + x] = v
+                x = x + 1
+            }
+            y = y + 1
+        }
+        drawn = (drawn * 3877 + 29573) % 139968
+        x_off = drawn % 8
+        drawn = (drawn * 3877 + 29573) % 139968
+        y_off = drawn % 8
+        y = 0
+        while (y < h) {
+            let x = 0
+            while (x < 4) {
+                drawn = (drawn * 3877 + 29573) % 139968
+                let noise = drawn % 16
+                let v = noise
+                if (floor((x + x_off) / 8) % 2 != floor((y + y_off) / 8) % 2) { v = 255 - noise }
+                lefts[s * h * 4 + y * 4 + x] = v
+                x = x + 1
+            }
+            y = y + 1
+        }
+        s = s + 1
+    }
+    let c = 0
+    while (c < calls) {
+        let set = c % sets
+        blocks = sgr_5x5_c(blocks, set * n + 4, stride, lefts, set * h * 4, edges_above_below, set * edge_n + 4, w, h, s0, w0s[set], 15, sgr_x_by_x)
+        c = c + 1
+    }
+    let folded = 0
+    s = 0
+    while (s < sets) {
+        let k = 0
+        while (k < n) {
+            folded = (folded * 31 + blocks[s * n + k]) % 2147483648
+            k = k + 1
+        }
+        s = s + 1
+    }
+    return folded
+}
+/= sgr_5x5(64)

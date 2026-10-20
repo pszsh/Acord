@@ -336,9 +336,10 @@ pub(crate) fn builtin_doc(term: &str) -> Option<&'static str> {
         "struct" => "Record type. Named fields: `let p = {x: 1, y: 2}`",
         "void" => "Void type. No value; what a function hands back when it returns nothing",
 
-        "spice" => "Directive. Turns on unit literals such as `10k` and `1nF`: `enable spice`",
+        "spice" => "Directive. Turns on unit literals such as `10k` and `1nF`, and shows numbers with metric prefixes: `enable spice`",
         "dashu" | "bignum" => "Directive. Turns on exact numbers: rationals, reals and complex: `enable bignum`",
         "SI" | "si" | "metric" => "Directive. Turns on SI unit names such as `mm` and `kg`: `enable SI`",
+        "scinote" | "enote" => "Directive. Shows every number in scientific notation: `enable scinote`",
 
         "ring" => "Ring buffer. A fixed-size queue that drops its oldest item when full; needs `enable ring`: `ring(8)`",
         "peek" => "Ring contents oldest to newest, or the newest n: `peek(r)`, `peek(r, n)`",

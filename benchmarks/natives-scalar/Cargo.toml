@@ -1,0 +1,13 @@
+[package]
+name = "acord-natives-scalar"
+version = "0.1.0"
+edition = "2024"
+description = "The Rust version of every benchmark program, built without LLVM's vectorizers"
+repository = "https://git.else-if.org/jess/Acord"
+license-file = "../../LICENCE"
+publish = false
+build = "../natives/build.rs"
+
+[lib]
+path = "../natives/src/lib.rs"
+crate-type = ["rlib"]

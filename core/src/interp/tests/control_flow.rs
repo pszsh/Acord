@@ -214,3 +214,13 @@ fn fib(n) {
         let err = i.eval("loop_rec(0)").unwrap_err().to_string();
         assert_eq!(err, "maximum call depth exceeded");
     }
+
+#[test]
+fn an_expression_nested_two_thousand_deep_parses_and_evaluates_on_a_test_threads_stack() {
+    let answer = |src: String| Interpreter::new().eval(&src).map(|v| v.display()).map_err(|e| e.to_string());
+    let deep = 2000;
+    assert_eq!(
+        [answer(format!("{}1{}", "(".repeat(deep), ")".repeat(deep))), answer(format!("1{}", "+1".repeat(deep)))],
+        [Ok("1".to_string()), Ok("2001".to_string())],
+    );
+}

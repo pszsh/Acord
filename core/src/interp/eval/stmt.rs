@@ -120,6 +120,32 @@ impl Interpreter {
         }
     }
 
+    fn bind(&mut self, name: &str, type_ann: Option<&String>, expr: &Expr, depth: u32) -> Result<Value, String> {
+        let unit = match is_complex_annotation(type_ann.map(String::as_str)) {
+            true => self.imaginary_unit(),
+            false => None,
+        };
+        let val = if let Some(unit) = unit {
+            let saved = self.vars.insert("i".to_string(), unit?);
+            let result = self.eval_expr(expr, depth);
+            match saved {
+                Some(v) => { self.vars.insert("i".to_string(), v); }
+                None => { self.vars.remove("i"); }
+            }
+            result?
+        } else {
+            self.eval_expr(expr, depth)?
+        };
+        let val = self.bound_value(name, type_ann.map(String::as_str), val)?;
+        if let Some(t) = type_ann {
+            self.var_types.insert(name.to_string(), t.clone());
+        } else {
+            self.var_types.remove(name);
+        }
+        self.vars.insert(name.to_string(), val);
+        Ok(Value::Void)
+    }
+
     pub fn exec_stmt(&mut self, stmt: &Stmt, depth: u32) -> Result<Value, String> {
         match stmt {
             Stmt::Let(name, _type_ann, Expr::SolveMacro { var, source_fn }) => {
@@ -148,29 +174,12 @@ impl Interpreter {
                 self.solved_fns.insert(name.clone(), def);
                 Ok(Value::Void)
             }
-            Stmt::Let(name, type_ann, expr) => {
-                let unit = match is_complex_annotation(type_ann.as_deref()) {
-                    true => self.imaginary_unit(),
-                    false => None,
-                };
-                let val = if let Some(unit) = unit {
-                    let saved = self.vars.insert("i".to_string(), unit?);
-                    let result = self.eval_expr(expr, depth);
-                    match saved {
-                        Some(v) => { self.vars.insert("i".to_string(), v); }
-                        None => { self.vars.remove("i"); }
-                    }
-                    result?
-                } else {
-                    self.eval_expr(expr, depth)?
-                };
-                let val = self.bound_value(name, type_ann.as_deref(), val)?;
-                if let Some(t) = type_ann {
-                    self.var_types.insert(name.clone(), t.clone());
-                } else {
-                    self.var_types.remove(name);
+            Stmt::Let(name, type_ann, expr) => self.bind(name, type_ann.as_ref(), expr, depth),
+            Stmt::Const(name, type_ann, expr) => {
+                self.bind(name, type_ann.as_ref(), expr, depth)?;
+                if depth == 0 {
+                    self.consts.insert(name.clone());
                 }
-                self.vars.insert(name.clone(), val);
                 Ok(Value::Void)
             }
             Stmt::Assign(name, expr) => {
@@ -251,7 +260,7 @@ impl Interpreter {
             Stmt::Return(expr) => {
                 let val = self.eval_expr(expr, depth)?;
                 self.return_slot = Some(val);
-                Err("\x00return".to_string())
+                Err(super::RETURNED.to_string())
             }
             Stmt::Enable(name, on) => {
                 self.set_enabled(name, *on)?;

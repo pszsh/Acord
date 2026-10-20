@@ -63,9 +63,9 @@ impl Interpreter {
         arg_vals: Vec<Value>,
         depth: u32,
     ) -> Result<Value, String> {
-        let placeholder = format!("__method_recv_{}", depth);
+        let placeholder = format!("method recv {}", depth);
         let arg_placeholders: Vec<String> = (0..arg_vals.len())
-            .map(|i| format!("__method_arg_{}_{}", depth, i))
+            .map(|i| format!("method arg {} {}", depth, i))
             .collect();
         let saved_recv = self.vars.insert(placeholder.clone(), recv);
         let saved_args: Vec<Option<Value>> = arg_placeholders.iter().zip(arg_vals)

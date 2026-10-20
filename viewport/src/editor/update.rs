@@ -1095,6 +1095,11 @@ impl super::EditorState {
             Message::BlockPromotePress(block_id) => {
                 self.begin_promote_block(block_id);
             }
+            Message::OpenHeading(block_id) => {
+                self.promote_drag = None;
+                self.active_free = None;
+                self.open_heading(block_id);
+            }
             Message::ImagePromotePress { block_id, after_line, src } => {
                 self.begin_promote_image(block_id, after_line, src);
             }

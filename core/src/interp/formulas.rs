@@ -7,7 +7,18 @@ use crate::interp::token::{tokenize, Lexicon};
 pub struct FormulaRef {
     pub block: Option<String>,
     pub table: String,
-    pub cell: (u32, u32),
+    pub from: (u32, u32),
+    pub to: (u32, u32),
+}
+
+impl FormulaRef {
+    fn cell(block: Option<String>, table: String, cell: (u32, u32)) -> FormulaRef {
+        FormulaRef { block, table, from: cell, to: cell }
+    }
+
+    pub fn covers(&self, (c, r): (u32, u32)) -> bool {
+        (self.from.0..=self.to.0).contains(&c) && (self.from.1..=self.to.1).contains(&r)
+    }
 }
 
 pub struct ParsedFormula {
@@ -45,34 +56,19 @@ fn collect_formula_refs(expr: &Expr, current_table: &str, out: &mut Vec<FormulaR
                 None => current_table.to_string(),
             };
             match target {
-                CellRefTarget::Cell(c, r) => {
-                    out.push(FormulaRef { block: block.clone(), table: tname, cell: (*c, *r) });
-                }
-                CellRefTarget::Range(c0, r0, c1, r1) => {
-                    let (cmin, cmax) = if c0 <= c1 { (*c0, *c1) } else { (*c1, *c0) };
-                    let (rmin, rmax) = if r0 <= r1 { (*r0, *r1) } else { (*r1, *r0) };
-                    for r in rmin..=rmax {
-                        for c in cmin..=cmax {
-                            out.push(FormulaRef {
-                                block: block.clone(),
-                                table: tname.clone(),
-                                cell: (c, r),
-                            });
-                        }
-                    }
-                }
-                CellRefTarget::Whole => {
-                    out.push(FormulaRef { block: block.clone(), table: tname, cell: (0, 0) });
-                }
+                CellRefTarget::Cell(c, r) => out.push(FormulaRef::cell(block.clone(), tname, (*c, *r))),
+                CellRefTarget::Range(c0, r0, c1, r1) => out.push(FormulaRef {
+                    block: block.clone(),
+                    table: tname,
+                    from: (*c0.min(c1), *r0.min(r1)),
+                    to: (*c0.max(c1), *r0.max(r1)),
+                }),
+                CellRefTarget::Whole => out.push(FormulaRef { block: block.clone(), table: tname, from: (0, 0), to: (u32::MAX, u32::MAX) }),
             }
         }
         Expr::Ident(name) => {
             if !current_table.is_empty() && let Some((c, r)) = parse_cell_address(name) {
-                out.push(FormulaRef {
-                    block: None,
-                    table: current_table.to_string(),
-                    cell: (c, r),
-                });
+                out.push(FormulaRef::cell(None, current_table.to_string(), (c, r)));
             }
         }
         Expr::BinOp(_, l, r) => {
@@ -145,7 +141,7 @@ fn collect_stmt_formula_refs(stmt: &Stmt, current_table: &str, out: &mut Vec<For
         }
     };
     match stmt {
-        Stmt::Let(_, _, e) | Stmt::Assign(_, e) | Stmt::Return(e) | Stmt::ExprStmt(e) => {
+        Stmt::Let(_, _, e) | Stmt::Const(_, _, e) | Stmt::Assign(_, e) | Stmt::Return(e) | Stmt::ExprStmt(e) => {
             collect_formula_refs(e, current_table, out);
         }
         Stmt::PathAssign(target, e) => {

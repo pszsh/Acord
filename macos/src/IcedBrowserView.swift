@@ -2,10 +2,11 @@ import AppKit
 
 class IcedBrowserView: NSView {
     private(set) var browserHandle: OpaquePointer?
-    private var displayLink: CVDisplayLink?
+    private var frameLink: CADisplayLink?
     private var isTornDown = false
     private let notesDir: String
     var onOpenPath: ((String) -> Void)?
+    var onMoved: ((String, String) -> Void)?
 
     init(frame: NSRect, notesDir: String) {
         self.notesDir = notesDir
@@ -53,31 +54,32 @@ class IcedBrowserView: NSView {
     deinit { teardown() }
 
     private func startDisplayLink() {
-        guard displayLink == nil else { return }
-        var link: CVDisplayLink?
-        CVDisplayLinkCreateWithActiveCGDisplays(&link)
-        guard let link = link else { return }
-        let selfPtr = UnsafeMutableRawPointer(Unmanaged.passUnretained(self).toOpaque())
-        CVDisplayLinkSetOutputCallback(link, { _, _, _, _, _, userInfo -> CVReturn in
-            guard let userInfo = userInfo else { return kCVReturnSuccess }
-            let view = Unmanaged<IcedBrowserView>.fromOpaque(userInfo).takeUnretainedValue()
-            DispatchQueue.main.async { view.renderFrame() }
-            return kCVReturnSuccess
-        }, selfPtr)
-        CVDisplayLinkStart(link)
-        displayLink = link
+        guard frameLink == nil else { return }
+        let link = displayLink(target: self, selector: #selector(renderFrame))
+        link.add(to: .main, forMode: .common)
+        frameLink = link
     }
 
     private func stopDisplayLink() {
-        guard let link = displayLink else { return }
-        CVDisplayLinkStop(link)
-        displayLink = nil
+        frameLink?.invalidate()
+        frameLink = nil
     }
 
-    private func renderFrame() {
+    @objc private func renderFrame() {
         if isTornDown { return }
         guard let h = browserHandle else { return }
         browser_render(h)
+        let movedCount = browser_moved_count(h)
+        if movedCount > 0 {
+            for i in 0..<movedCount {
+                let from = IcedBrowserView.takeString(browser_moved_item(h, i, false))
+                let to = IcedBrowserView.takeString(browser_moved_item(h, i, true))
+                if let from, let to {
+                    onMoved?(from, to)
+                }
+            }
+            browser_clear_moved(h)
+        }
         if let cstr = browser_take_pending_open(h) {
             let path = String(cString: cstr)
             viewport_free_string(cstr)
@@ -113,6 +115,17 @@ class IcedBrowserView: NSView {
         }
     }
 
+    private static func takeString(_ cstr: UnsafeMutablePointer<CChar>?) -> String? {
+        guard let cstr else { return nil }
+        let string = String(cString: cstr)
+        viewport_free_string(cstr)
+        return string
+    }
+
+    static func followedPath(_ path: String, from: String, to: String) -> String? {
+        takeString(path.withCString { p in from.withCString { f in to.withCString { t in browser_followed_path(p, f, t) } } })
+    }
+
     func refresh() {
         guard let h = browserHandle else { return }
         browser_refresh(h)
@@ -126,6 +139,15 @@ class IcedBrowserView: NSView {
 
     override func setFrameSize(_ newSize: NSSize) {
         super.setFrameSize(newSize)
+        resizeBrowser()
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        resizeBrowser()
+    }
+
+    private func resizeBrowser() {
         guard let h = browserHandle else { return }
         let scale = Float(window?.backingScaleFactor ?? 2.0)
         browser_resize(h, Float(bounds.width), Float(bounds.height), scale)
@@ -174,11 +196,11 @@ class IcedBrowserView: NSView {
         browser_scroll_event(h, Float(event.scrollingDeltaX), Float(event.scrollingDeltaY))
     }
 
-    /// claims command+c before the menu's copy item so the browser handles multi-copy.
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         guard let h = browserHandle else { return super.performKeyEquivalent(with: event) }
         let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        if mods == .command, event.charactersIgnoringModifiers?.lowercased() == "c" {
+        let editing = ["a", "c", "v", "x"]
+        if mods == .command, let key = event.charactersIgnoringModifiers?.lowercased(), editing.contains(key) {
             let text = event.characters ?? "c"
             text.withCString { cstr in
                 browser_key_event(h, UInt32(event.keyCode), UInt32(event.modifierFlags.rawValue), true, cstr)

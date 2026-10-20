@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 use acord_core::interp::enables;
@@ -15,14 +15,16 @@ use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{default_libcall_names, FuncId, Linkage, Module};
 
 use super::batch::{Batch, Optimizer};
+use super::inline;
 use super::integral::Integrality;
+use super::ranges::{escaping, FnBody, Ranges};
 use super::callrt::{take_failure, CallState};
 use super::cut::{Owner, Site, Target};
 use super::dynlower::{assumed_calls, lower_dyn_function, lower_dyn_into, Annotations, DynPlan, Pool};
 use super::specialize::{Source, Specializer};
 use super::lower::{
-    cl_type, declare_libm, declare_runtime, define_entry, entry_signature, lent_params, lower_function, signature_with,
-    FnPlan, Lent, LowerCtx, Width,
+    cl_type, declare_libm, declare_runtime, define_entry, entry_signature, lending, lent_params, lower_function, signature_with,
+    FnPlan, Lending, Lent, LowerCtx, Width,
 };
 use super::resolve::{self, variant_name, Call, Kind, LayoutRegistry};
 
@@ -63,6 +65,21 @@ struct Reached {
     callees: Vec<String>,
 }
 
+fn assumed_natively(params: &[String], body: &[Stmt], fns: &HashSet<String>) -> Vec<String> {
+    let mut assumed = assumed_calls(params, body, &[]);
+    for s in body {
+        s.visit_exprs(&mut |e| {
+            if let Expr::Call(name, _) = e
+                && !fns.contains(name)
+                && !assumed.contains(name)
+            {
+                assumed.push(name.clone());
+            }
+        });
+    }
+    assumed
+}
+
 fn reached(specializer: &Specializer, name: &str, params: &[String], body: &[Stmt]) -> Reached {
     let mut assumed = assumed_calls(params, body, &[]);
     let mut callees: Vec<String> = Vec::new();
@@ -87,6 +104,13 @@ struct Definition<'a> {
     method: bool,
 }
 
+fn source_enables_f64(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(|s| match s {
+        Stmt::Enable(name, on) => enables::index_of(name) == Some(if *on { enables::F64 } else { enables::I64 }),
+        _ => false,
+    })
+}
+
 fn source_enables_bignum(stmts: &[Stmt]) -> bool {
     stmts.iter().any(|s| {
         matches!(s, Stmt::Enable(name, true) if enables::index_of(name) == Some(enables::BIGNUM))
@@ -95,7 +119,7 @@ fn source_enables_bignum(stmts: &[Stmt]) -> bool {
 
 fn stmt_has_pair(s: &Stmt) -> bool {
     match s {
-        Stmt::Let(_, _, e) | Stmt::Assign(_, e) | Stmt::Return(e) | Stmt::ExprStmt(e) => expr_has_pair(e),
+        Stmt::Let(_, _, e) | Stmt::Const(_, _, e) | Stmt::Assign(_, e) | Stmt::Return(e) | Stmt::ExprStmt(e) => expr_has_pair(e),
         Stmt::CellAssign { value, .. } => expr_has_pair(value),
         Stmt::PathAssign(target, value) => expr_has_pair(target) || expr_has_pair(value),
         Stmt::While(c, body) | Stmt::ForLoop(_, c, body) => expr_has_pair(c) || body.iter().any(stmt_has_pair),
@@ -130,6 +154,7 @@ fn closures_in(stmts: &[Stmt]) -> Vec<Rc<LambdaDef>> {
         for s in body {
             match s {
                 Stmt::Let(_, _, e)
+                | Stmt::Const(_, _, e)
                 | Stmt::Assign(_, e)
                 | Stmt::Return(e)
                 | Stmt::ExprStmt(e)
@@ -195,6 +220,23 @@ fn closures_in(stmts: &[Stmt]) -> Vec<Rc<LambdaDef>> {
     out
 }
 
+fn constants_as_lets(stmts: &mut [Stmt]) {
+    for s in stmts {
+        match s {
+            Stmt::Const(name, ann, e) => *s = Stmt::Let(std::mem::take(name), ann.take(), e.clone()),
+            Stmt::FnDef { body, .. } | Stmt::While(_, body) | Stmt::ForLoop(_, _, body) => constants_as_lets(body),
+            Stmt::IfElse(_, then, other) => {
+                constants_as_lets(then);
+                if let Some(other) = other {
+                    constants_as_lets(other);
+                }
+            }
+            Stmt::ImplBlock { methods, .. } => constants_as_lets(methods),
+            _ => {}
+        }
+    }
+}
+
 fn definitions(stmts: &[Stmt]) -> Vec<Definition<'_>> {
     let mut out = Vec::new();
     for s in stmts {
@@ -241,6 +283,7 @@ pub struct Decomposer {
     candidates: HashMap<String, CandInfo>,
     typed: HashSet<String>,
     lent: HashMap<String, Vec<bool>>,
+    lending: Lending,
     fn_ret: HashMap<String, Kind>,
     base_fn_ids: HashMap<String, FuncId>,
     libm: HashMap<&'static str, FuncId>,
@@ -256,24 +299,27 @@ pub struct Decomposer {
     closures: HashMap<u64, Closure>,
     layouts: RefCell<LayoutRegistry>,
     integral: Integrality,
+    ranges: Ranges,
     compiled: HashMap<String, u64>,
     limits: Limits,
     whole: Whole,
     sites: RefCell<Vec<Rc<Site>>>,
-    conts: RefCell<HashMap<(usize, Target), Option<*const u8>>>,
+    conts: RefCell<HashMap<(usize, Target), Option<whole::Continued>>>,
     trials: RefCell<HashMap<String, Trial>>,
     made_whole: RefCell<HashMap<String, (WholeEntry, Rc<Owner>)>>,
     spill: RefCell<Vec<u128>>,
     optimizer: RefCell<Optimizer>,
+    noted_floats: bool,
+    wide: RefCell<Option<Rc<HashMap<String, FuncId>>>>,
 }
 
 impl Decomposer {
     pub fn build(stmts: Vec<Stmt>, limits: Limits) -> Result<Self, String> {
-        Self::build_with_crate(stmts, &[], None, limits)
+        unsafe { Self::build_with_crate(stmts, &[], None, limits) }
     }
 
     pub fn build_with_shim(stmts: Vec<Stmt>, shim: &LoadedShim, limits: Limits) -> Result<Self, String> {
-        Self::build_with_crate(stmts, &shim.symbols, Some(shim.lib.clone()), limits)
+        unsafe { Self::build_with_crate(stmts, &shim.symbols, Some(shim.lib.clone()), limits) }
     }
 
     pub fn disassemble(stmts: Vec<Stmt>, limits: Limits) -> Result<String, String> {
@@ -286,7 +332,7 @@ impl Decomposer {
         Ok(out)
     }
 
-    pub fn build_with_crate(
+    pub unsafe fn build_with_crate(
         stmts: Vec<Stmt>,
         crate_symbols: &[(String, *const u8)],
         lib: Option<std::sync::Arc<libloading::Library>>,
@@ -306,6 +352,7 @@ impl Decomposer {
             .into_iter()
             .map(|d| (d.key, fn_identity(d.params, d.return_type, d.body)))
             .collect();
+        constants_as_lets(&mut stmts);
         super::crate_shim::resolve_crate_aliases(&mut stmts);
         let crate_symbols = with_flat_wrappers(crate_symbols, &lib);
         let (module, optimizer) = make_module(&crate_symbols)?;
@@ -317,6 +364,7 @@ impl Decomposer {
             candidates: HashMap::new(),
             typed: HashSet::new(),
             lent: HashMap::new(),
+            lending: Lending::new(),
             fn_ret: HashMap::new(),
             base_fn_ids: HashMap::new(),
             libm: HashMap::new(),
@@ -332,6 +380,7 @@ impl Decomposer {
             closures: HashMap::new(),
             layouts: RefCell::new(LayoutRegistry::default()),
             integral: Integrality::default(),
+            ranges: Ranges::default(),
             compiled: HashMap::new(),
             limits,
             whole: Whole::default(),
@@ -341,6 +390,8 @@ impl Decomposer {
             made_whole: RefCell::new(HashMap::new()),
             spill: RefCell::new(Vec::new()),
             optimizer: RefCell::new(optimizer),
+            noted_floats: !source_enables_f64(&stmts),
+            wide: RefCell::new(None),
         };
 
         let exact_numbers = source_enables_bignum(&stmts);
@@ -388,18 +439,34 @@ impl Decomposer {
                 && c.annotations.is_empty()
                 && is_pure_numeric_body(&c.body, &c.name, &is_user_fn)
         });
+        let leaf_view: Vec<(&str, &[String], &[Stmt])> =
+            candidates.iter().map(|c| (c.name.as_str(), c.params.as_slice(), c.body.as_slice())).collect();
+        let inline::Inlined { bodies, leaves } = inline::inline_leaves(&leaf_view, &all_fns, limits.call_depth.is_some());
+        let inlined: HashMap<String, Rc<Vec<Stmt>>> = bodies.into_iter().map(|(name, body)| (name, Rc::new(body))).collect();
+        let mut reaches = reachable_from(candidates.iter().chain(&untyped), |_| true);
+        let mut embeds = reachable_from(candidates.iter().chain(&untyped), |g| leaves.contains(g));
+        let body_of = |c: &Candidate| inlined.get(&c.name).cloned().unwrap_or_else(|| Rc::clone(&c.body));
 
         let crate_calls = super::crate_shim::collect_crate_calls(&stmts);
         let crate_kinds = query_crate_kinds(&crate_calls, &jit._lib);
 
+        let bodies: Vec<Rc<Vec<Stmt>>> = candidates.iter().map(body_of).collect();
         let integral_view: Vec<(&str, &[String], &[Stmt])> = candidates
             .iter()
-            .map(|c| (c.name.as_str(), c.params.as_slice(), c.body.as_slice()))
+            .zip(&bodies)
+            .map(|(c, body)| (c.name.as_str(), c.params.as_slice(), body.as_slice()))
             .collect();
         jit.integral = Integrality::analyze(&integral_view);
+        jit.lending = lending(&integral_view);
+        let ranges_view: Vec<FnBody> =
+            candidates.iter().zip(&bodies).map(|(c, body)| (c.name.as_str(), c.params.as_slice(), body)).collect();
+        jit.ranges = Ranges::analyze(&ranges_view, &jit.integral, &escaping(&stmts));
         jit.typed = candidates.iter().map(|c| c.name.clone()).collect();
-        let (fn_ret, candidates) = resolve_variants(&candidates, &crate_kinds, &jit.layouts);
-        jit.lent = candidates.iter().map(|c| (c.name.clone(), lent_params(&c.params, &c.kinds, &c.body))).collect();
+        let (fn_ret, mut candidates) = resolve_variants(&candidates, &crate_kinds, &jit.layouts);
+        for (c, body) in candidates.iter_mut().filter_map(|c| inlined.get(&c.of).cloned().map(|body| (c, body))) {
+            c.body = body;
+        }
+        jit.lent = candidates.iter().map(|c| (c.name.clone(), lent_params(&c.params, &c.kinds, &c.body, &jit.lending))).collect();
 
         {
             let mut module = jit.module.borrow_mut();
@@ -455,14 +522,18 @@ impl Decomposer {
                 fn_ret: &fn_ret,
                 typed: &jit.typed,
                 lent: &jit.lent,
+                lending: &jit.lending,
                 layouts: &jit.layouts,
                 integral: &jit.integral,
+                ranges: &jit.ranges,
                 disasm,
                 limits: jit.limits,
                 fn_params: None,
                 owners: None,
                 sites: None,
                 spill_room: None,
+                notes: jit.noted_floats,
+                wide_ids: None,
             };
             let mut succeeded: HashMap<String, HashMap<String, Kind>> = HashMap::new();
             let mut pool = jit.pool.borrow_mut();
@@ -620,9 +691,24 @@ impl Decomposer {
             if let Some(&identity) = identities.get(&c.name) {
                 jit.compiled.insert(c.name.clone(), identity);
             }
-            let Reached { assumed, callees } = reach
+            let Reached { assumed, mut callees } = reach
                 .remove(&c.name)
-                .unwrap_or_else(|| Reached { assumed: assumed_calls(&c.params, &c.body, &[]), callees: Vec::new() });
+                .unwrap_or_else(|| {
+                    let assumed = match typed {
+                        true => assumed_natively(&c.params, &c.body, &all_fns),
+                        false => assumed_calls(&c.params, &c.body, &[]),
+                    };
+                    Reached { assumed, callees: Vec::new() }
+                });
+            let relied_on = match clean.contains(&c.name) {
+                true => reaches.remove(&c.name),
+                false => embeds.remove(&c.name),
+            };
+            for g in relied_on.unwrap_or_default() {
+                if !callees.contains(&g) {
+                    callees.push(g);
+                }
+            }
             jit.candidates.insert(
                 c.name.clone(),
                 CandInfo {
@@ -687,14 +773,18 @@ impl Decomposer {
             fn_ret: &self.fn_ret,
             typed: &self.typed,
             lent: &self.lent,
+            lending: &self.lending,
             layouts: &self.layouts,
             integral: &self.integral,
+            ranges: &self.ranges,
             disasm: None,
             limits: self.limits,
             fn_params: None,
             owners: None,
             sites: None,
             spill_room: None,
+            notes: self.noted_floats,
+            wide_ids: None,
         };
         let plan = FnPlan {
             name,
@@ -719,7 +809,7 @@ impl Decomposer {
         let entry = declare_entry(&mut module, &symbol).ok()?;
         let params: Vec<types::Type> = arg_kinds.iter().map(|&k| cl_type(k)).collect();
         let depth = self.limits.call_depth.is_some();
-        let lends = lent_params(&cand.params, arg_kinds, &cand.body);
+        let lends = lent_params(&cand.params, arg_kinds, &cand.body, &self.lending);
         let lent = Lent { params: &lends, release: self.rt["acord_arr_release"] };
         define_entry(&mut module, id, entry, &params, cl_type(resolved.ret_kind), depth, Some(lent), &mut batch).ok()?;
         let whole = self.plan_variant_whole(&mut module, name, arg_kinds, &resolved, &mut batch);
@@ -924,7 +1014,7 @@ pub struct LoadedShim {
 
 impl LoadedShim {
     pub fn layer(&self) -> super::foreign_hook::CrateLayer {
-        super::foreign_hook::CrateLayer::new(self.lib.clone())
+        super::foreign_hook::CrateLayer::new(self.lib.clone(), self.mangled().into())
     }
 
     /// the staged artifact this was loaded from, reloadable on any thread.
@@ -936,7 +1026,7 @@ impl LoadedShim {
         self.symbols.iter().map(|(m, _)| m.clone()).collect()
     }
 
-    pub fn load(path: &std::path::Path, mangled: &[String]) -> Result<Self, String> {
+    pub unsafe fn load(path: &std::path::Path, mangled: &[String]) -> Result<Self, String> {
         let lib = unsafe { libloading::Library::new(path) }.map_err(|e| e.to_string())?;
         let mut symbols = Vec::new();
         for m in mangled {
@@ -999,11 +1089,24 @@ fn declare_entry(module: &mut JITModule, name: &str) -> Result<FuncId, String> {
         .map_err(|e| e.to_string())
 }
 
-fn make_module(crate_symbols: &[(String, *const u8)]) -> Result<(JITModule, Optimizer), String> {
+static CHECKS_FACTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(cfg!(test));
+
+pub fn check_facts(on: bool) {
+    CHECKS_FACTS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(super) fn checks_facts() -> bool {
+    CHECKS_FACTS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(super) fn make_module(crate_symbols: &[(String, *const u8)]) -> Result<(JITModule, Optimizer), String> {
     let mut flags = settings::builder();
+    flags.set("enable_pcc", if checks_facts() { "true" } else { "false" }).map_err(|e| e.to_string())?;
     flags.set("use_colocated_libcalls", "false").map_err(|e| e.to_string())?;
     flags.set("is_pic", "false").map_err(|e| e.to_string())?;
     flags.set("enable_verifier", if cfg!(debug_assertions) { "true" } else { "false" }).map_err(|e| e.to_string())?;
+    flags.enable("enable_probestack").map_err(|e| e.to_string())?;
+    flags.set("probestack_strategy", "inline").map_err(|e| e.to_string())?;
     let optimizing = isa_at(flags.clone(), "speed")?;
     let compiling = isa_at(flags, "none")?;
     let mut jb = JITBuilder::with_isa(compiling, default_libcall_names());
@@ -1033,6 +1136,23 @@ fn isa_at(mut flags: settings::Builder, opt_level: &str) -> Result<OwnedTargetIs
         .map_err(|e| e.to_string())
 }
 
+fn reachable_from<'c>(candidates: impl Iterator<Item = &'c Candidate>, through: impl Fn(&str) -> bool) -> HashMap<String, Vec<String>> {
+    let calls: HashMap<&str, &HashSet<String>> = candidates.map(|c| (c.name.as_str(), &c.callees)).collect();
+    let reached = |from: &str| {
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        let mut next: Vec<&str> = vec![from];
+        while let Some(at) = next.pop() {
+            for callee in calls[at].iter().map(String::as_str).filter(|g| calls.contains_key(g) && through(g)) {
+                if seen.insert(callee) {
+                    next.push(callee);
+                }
+            }
+        }
+        seen.into_iter().map(str::to_string).collect()
+    };
+    calls.keys().map(|&name| (name.to_string(), reached(name))).collect()
+}
+
 fn clean_set(candidates: &[Candidate], succeeded: HashSet<String>) -> HashSet<String> {
     let mut clean = succeeded;
     loop {
@@ -1057,46 +1177,16 @@ fn clean_set(candidates: &[Candidate], succeeded: HashSet<String>) -> HashSet<St
 }
 
 pub(super) fn collect_calls_stmt(s: &Stmt, fns: &HashSet<String>, out: &mut HashSet<String>) {
-    match s {
-        Stmt::Let(_, _, e) | Stmt::Assign(_, e) | Stmt::Return(e) | Stmt::ExprStmt(e) => {
-            collect_calls_expr(e, fns, out)
+    s.visit_exprs(&mut |e| {
+        let named = match e {
+            Expr::Call(name, _) | Expr::Ident(name) | Expr::MethodCall(_, name, _) => Some(name.clone()),
+            Expr::StaticCall(type_name, method, _) => Some(format!("{type_name}::{method}")),
+            _ => None,
+        };
+        if let Some(name) = named.filter(|name| fns.contains(name)) {
+            out.insert(name);
         }
-        Stmt::While(c, b) => {
-            collect_calls_expr(c, fns, out);
-            b.iter().for_each(|s| collect_calls_stmt(s, fns, out));
-        }
-        Stmt::IfElse(c, t, e) => {
-            collect_calls_expr(c, fns, out);
-            t.iter().for_each(|s| collect_calls_stmt(s, fns, out));
-            if let Some(e) = e {
-                e.iter().for_each(|s| collect_calls_stmt(s, fns, out));
-            }
-        }
-        Stmt::ForLoop(_, it, b) => {
-            collect_calls_expr(it, fns, out);
-            b.iter().for_each(|s| collect_calls_stmt(s, fns, out));
-        }
-        _ => {}
-    }
-}
-
-fn collect_calls_expr(e: &Expr, fns: &HashSet<String>, out: &mut HashSet<String>) {
-    match e {
-        Expr::Call(name, args) => {
-            if fns.contains(name) {
-                out.insert(name.clone());
-            }
-            args.iter().for_each(|a| collect_calls_expr(a, fns, out));
-        }
-        Expr::BinOp(_, a, b) | Expr::Index(a, b) | Expr::Range(a, b) | Expr::ComplexPair(a, b) => {
-            collect_calls_expr(a, fns, out);
-            collect_calls_expr(b, fns, out);
-        }
-        Expr::UnaryOp(_, a) | Expr::Field(a, _) | Expr::IsCheck(a, _) => collect_calls_expr(a, fns, out),
-        Expr::Array(xs) => xs.iter().for_each(|x| collect_calls_expr(x, fns, out)),
-        Expr::Struct(fields) => fields.iter().for_each(|(_, v)| collect_calls_expr(v, fns, out)),
-        _ => {}
-    }
+    });
 }
 
 impl CompiledDispatch for Decomposer {
@@ -1138,7 +1228,11 @@ impl CompiledDispatch for Decomposer {
             .filter(|((owner, _), _)| owner == name)
             .filter_map(|(key, &(_, ret))| {
                 let kinds = var_kinds.get(key)?;
-                let vars = kinds.iter().map(|(var, kind)| (var.clone(), kind.word().to_string())).collect();
+                let vars = kinds
+                    .iter()
+                    .filter(|(var, _)| !inline::is_inlined_local(var))
+                    .map(|(var, kind)| (var.clone(), kind.word().to_string()))
+                    .collect();
                 let order = cand.params.iter().filter_map(|p| kinds.get(p).map(|k| k.word())).collect();
                 Some((order, CompiledTypes { vars, returns: ret.word().to_string() }))
             })
@@ -1169,7 +1263,7 @@ impl Decomposer {
         let Some(&baked) = self.compiled.get(name) else {
             return false;
         };
-        interp.definition_identity(name).is_none_or(|live| live == baked)
+        !interp.has_custom_builtin(name) && interp.definition_identity(name) == Some(baked)
     }
 
     fn serves(&self, interp: &Interpreter, assumed: &[String], callees: &[String]) -> bool {
@@ -1203,7 +1297,11 @@ impl Decomposer {
             _ => Err(take_failure()),
         };
         super::callrt::leave();
-        Some(FloatRun { ran, past_exact: state.past_exact != 0 })
+        let past_exact = state.past_exact != 0;
+        Some(match past_exact && state.called_crate != 0 {
+            true => FloatRun { ran: Err(super::callrt::crate_before_past_exact()), past_exact: false },
+            false => FloatRun { ran, past_exact },
+        })
     }
 
     fn call_dynamic(&self, interp: &mut Interpreter, depth: u32, name: &str, args: &[Value]) -> Option<Result<Value, String>> {
@@ -1337,7 +1435,7 @@ impl Decomposer {
             Kind::Unit => Value::Void,
             Kind::Str => Value::Str(super::strrt::get(bits).expect("a compiled string result is still in the arena")),
             Kind::NumArray => Value::Array(array().into_iter().map(|b| Value::Number(f64::from_bits(b))).collect()),
-            Kind::IntArray => Value::Array(array().into_iter().map(|b| whole_number(b as i64 as i128)).collect()),
+            Kind::IntArray(_) => Value::Array(super::arrt::wholes(bits).into_iter().map(whole_number).collect()),
             Kind::StrArray => Value::Array(
                 array()
                     .into_iter()
@@ -1367,7 +1465,7 @@ fn only_arrays_down(v: &Value) -> bool {
 }
 
 fn is_buffer(kind: Kind) -> bool {
-    matches!(kind, Kind::NumArray | Kind::IntArray | Kind::StrArray | Kind::BoolArray | Kind::Array(_) | Kind::Tuple(_) | Kind::Str)
+    matches!(kind, Kind::NumArray | Kind::IntArray(_) | Kind::StrArray | Kind::BoolArray | Kind::Array(_) | Kind::Tuple(_) | Kind::Str)
 }
 
 impl Decomposer {
@@ -1383,15 +1481,6 @@ impl Decomposer {
         out
     }
 
-    #[cfg(test)]
-    fn call_num(&self, name: &str, args: &[f64]) -> Option<f64> {
-        let vs: Vec<Value> = args.iter().map(|&n| Value::Number(n)).collect();
-        match self.call(&mut Interpreter::new(), 0, name, &vs)? {
-            Ok(Value::Number(n)) => Some(n),
-            Ok(Value::Bool(b)) => Some(if b { 1.0 } else { 0.0 }),
-            _ => None,
-        }
-    }
 }
 
 fn resolve_as_compiled(interp: &Interpreter, assumed: &[String]) -> bool {
@@ -1585,17 +1674,46 @@ mod tests {
         Decomposer::build(parse_program(src).map_err(|e| e.to_string())?, Limits::default())
     }
 
+    struct Held {
+        jit: Rc<Decomposer>,
+        interp: Interpreter,
+    }
+
+    impl Held {
+        fn call(&mut self, name: &str, args: &[Value]) -> Option<Result<Value, String>> {
+            self.jit.call(&mut self.interp, 0, name, args)
+        }
+
+        fn call_num(&mut self, name: &str, args: &[f64]) -> Option<f64> {
+            let vs: Vec<Value> = args.iter().map(|&n| Value::Number(n)).collect();
+            match self.call(name, &vs)? {
+                Ok(Value::Number(n)) => Some(n),
+                Ok(Value::Bool(b)) => Some(if b { 1.0 } else { 0.0 }),
+                _ => None,
+            }
+        }
+
+        fn eval(&mut self, call: &str) -> Result<String, String> {
+            self.interp.eval(call).map(|v| v.display()).map_err(|e| e.to_string())
+        }
+    }
+
+    fn hold(src: &str, jit: Decomposer) -> Held {
+        let mut interp = Interpreter::new();
+        interp.exec(src).expect("the program runs");
+        Held { jit: Rc::new(jit), interp }
+    }
+
+    fn held(src: &str) -> Held {
+        hold(src, build(src).expect("the program builds"))
+    }
+
     fn build_with_crate(
         src: &str,
         crate_symbols: &[(String, *const u8)],
         lib: Option<std::sync::Arc<libloading::Library>>,
     ) -> Result<Decomposer, String> {
-        Decomposer::build_with_crate(
-            parse_program(src).map_err(|e| e.to_string())?,
-            crate_symbols,
-            lib,
-            Limits::default(),
-        )
+        unsafe { Decomposer::build_with_crate(parse_program(src).map_err(|e| e.to_string())?, crate_symbols, lib, Limits::default()) }
     }
 
     const FIB: &str = "fn fib(n) {\n    if (n < 2) { return n }\n    return fib(n - 1) + fib(n - 2)\n}";
@@ -1603,7 +1721,7 @@ mod tests {
 
     #[test]
     fn fib_compiles_and_is_correct() {
-        let jit = build(FIB).unwrap();
+        let mut jit = held(FIB);
         assert_eq!(jit.call_num("fib", &[10.0]), Some(55.0));
         assert_eq!(jit.call_num("fib", &[20.0]), Some(6765.0));
         assert_eq!(jit.call_num("fib", &[30.0]), Some(832040.0));
@@ -1611,7 +1729,7 @@ mod tests {
 
     #[test]
     fn is_prime_while_and_mod_are_correct() {
-        let jit = build(IS_PRIME).unwrap();
+        let mut jit = held(IS_PRIME);
         assert_eq!(jit.call_num("is_prime", &[7.0]), Some(1.0));
         assert_eq!(jit.call_num("is_prime", &[9.0]), Some(0.0));
         assert_eq!(jit.call_num("is_prime", &[97.0]), Some(1.0));
@@ -1620,7 +1738,7 @@ mod tests {
 
     #[test]
     fn round_is_half_away_from_zero_not_half_even() {
-        let jit = build("fn r(x) {\n    return round(x)\n}").unwrap();
+        let mut jit = held("fn r(x) {\n    return round(x)\n}");
         assert_eq!(jit.call_num("r", &[2.5]), Some(3.0));
         assert_eq!(jit.call_num("r", &[3.5]), Some(4.0));
         assert_eq!(jit.call_num("r", &[-2.5]), Some(-3.0));
@@ -1628,10 +1746,7 @@ mod tests {
 
     #[test]
     fn scalar_builtins_match_std() {
-        let jit = build(
-            "fn f(x) {\n    return sqrt(x) + floor(x / 2) + ceil(x) + abs(0 - x) + pow(x, 3)\n}",
-        )
-        .unwrap();
+        let mut jit = held("fn f(x) {\n    return sqrt(x) + floor(x / 2) + ceil(x) + abs(0 - x) + pow(x, 3)\n}");
         let x = 9.3f64;
         let want = x.sqrt() + (x / 2.0).floor() + x.ceil() + (-x).abs() + x.powf(3.0);
         let got = jit.call_num("f", &[x]).unwrap();
@@ -1640,10 +1755,7 @@ mod tests {
 
     #[test]
     fn log_and_ln_match_interpreter_bases() {
-        let jit = build(
-            "fn g(x) {\n    return ln(x) + log(x) + log(x, 2)\n}",
-        )
-        .unwrap();
+        let mut jit = held("fn g(x) {\n    return ln(x) + log(x) + log(x, 2)\n}");
         let x = 12.0f64;
         let want = x.ln() + x.log10() + x.log(2.0);
         let got = jit.call_num("g", &[x]).unwrap();
@@ -1652,9 +1764,9 @@ mod tests {
 
     #[test]
     fn unlowerable_body_declines_to_none() {
-        let jit = build("fn s(x) {\n    return \"hi\"\n}").unwrap();
+        let mut jit = held("fn s(x) {\n    return \"hi\"\n}");
         assert_eq!(jit.call_num("s", &[1.0]), None);
-        let jit2 = build("fn viahelper(x) {\n    return other(x)\n}").unwrap();
+        let mut jit2 = held("fn viahelper(x) {\n    return other(x)\n}");
         assert_eq!(jit2.call_num("viahelper", &[1.0]), None);
     }
 
@@ -1826,7 +1938,7 @@ mod tests {
     #[test]
     fn cross_function_calls_compile() {
         let src = "fn dbl(x) {\n    return x * 2\n}\nfn quad(x) {\n    return dbl(dbl(x))\n}";
-        let jit = build(src).unwrap();
+        let mut jit = held(src);
         assert_eq!(jit.call_num("dbl", &[5.0]), Some(10.0));
         assert_eq!(jit.call_num("quad", &[5.0]), Some(20.0));
     }
@@ -1834,7 +1946,7 @@ mod tests {
     #[test]
     fn mutual_recursion_compiles() {
         let src = "fn is_even(n) {\n    if (n == 0) { return 1 }\n    return is_odd(n - 1)\n}\nfn is_odd(n) {\n    if (n == 0) { return 0 }\n    return is_even(n - 1)\n}";
-        let jit = build(src).unwrap();
+        let mut jit = held(src);
         assert_eq!(jit.call_num("is_even", &[10.0]), Some(1.0));
         assert_eq!(jit.call_num("is_even", &[7.0]), Some(0.0));
         assert_eq!(jit.call_num("is_odd", &[3.0]), Some(1.0));
@@ -1842,7 +1954,7 @@ mod tests {
 
     #[test]
     fn a_caller_of_a_dynamic_callee_is_served_with_it() {
-        let src = "fn bad(x) {\n    return sum(x)\n}\nfn caller(x) {\n    return bad(x) + 1\n}";
+        let src = "fn bad(x) {\n    if (x < 0) { return none() }\n    return sum(x)\n}\nfn caller(x) {\n    return bad(x) + 1\n}\nfn none() {\n    for k in range(0, 1) {\n        return k\n    }\n    return 0\n}";
         assert_eq!(served(src, "caller(3)"), (interpreted(src, "caller(3)"), 2));
         let unlowered = "fn bad(x) {\n    fn inner() {\n        return x\n    }\n    return inner()\n}\nfn caller(x) {\n    return len(bad(x)) + 1\n}";
         assert_eq!(served(unlowered, "caller([3])"), (interpreted(unlowered, "caller([3])"), 1));
@@ -1851,15 +1963,222 @@ mod tests {
     #[test]
     fn count_primes_is_fully_native_via_cross_fn() {
         let src = "fn is_prime(n) {\n    if (n < 2) { return 0 }\n    let d = 2\n    while (d * d <= n) {\n        if (n % d == 0) { return 0 }\n        d = d + 1\n    }\n    return 1\n}\nfn count_primes(limit) {\n    let count = 0\n    let i = 0\n    while (i < limit) {\n        count = count + is_prime(i)\n        i = i + 1\n    }\n    return count\n}";
-        let jit = build(src).unwrap();
+        let mut jit = held(src);
         assert_eq!(jit.call_num("is_prime", &[97.0]), Some(1.0));
         assert_eq!(jit.call_num("count_primes", &[50000.0]), Some(5133.0));
     }
 
     #[test]
     fn user_fn_shadows_builtin_name() {
-        let jit = build("fn sin(x) {\n    return x + 1\n}").unwrap();
+        let mut jit = held("fn sin(x) {\n    return x + 1\n}");
         assert_eq!(jit.call_num("sin", &[3.0]), Some(4.0));
+    }
+
+    const SHADOWED: &str = "fn root(x) {\n    return sqrt(x)\n}\nfn inner(x) {\n    return x + 1\n}\nfn outer(x) {\n    return inner(x) * 2\n}";
+
+    #[test]
+    fn a_host_builtin_over_a_builtin_or_a_function_a_typed_body_calls_is_answered_by_the_host() {
+        let answered = |shadowed: Option<&str>| {
+            let mut interp = Interpreter::new();
+            interp.exec(SHADOWED).unwrap();
+            if let Some(name) = shadowed {
+                interp.register_builtin(name, |_, _| Ok(Value::Number(-1.0)));
+            }
+            let count = counting::count_dispatch(&mut interp, Rc::new(build(SHADOWED).unwrap()));
+            let answers = ["root(4)", "outer(3)"].map(|call| interp.eval(call).unwrap().display());
+            (answers, count.get())
+        };
+        let shown = |answers: [&str; 2]| answers.map(str::to_string);
+        let cases = [answered(None), answered(Some("sqrt")), answered(Some("inner"))];
+        assert_eq!(cases, [(shown(["2", "8"]), 2), (shown(["-1", "8"]), 1), (shown(["2", "-2"]), 1)]);
+    }
+
+    fn typed_after(src: &str, call: &str) -> (Result<String, String>, bool) {
+        let jit = Rc::new(build(src).expect("the program builds"));
+        let mut interp = Interpreter::new();
+        interp.exec(src).expect("the program runs");
+        interp.set_compiled_dispatch(jit.clone());
+        let answer = interp.eval(call).map(|v| v.display()).map_err(|e| e.to_string());
+        (answer, !jit.compiled_types(&interp, "f").is_empty())
+    }
+
+    const PLUS: &str = "fn f(x) {\n    return x + K\n}";
+
+    #[test]
+    fn a_number_too_wide_to_print_whole_and_every_function_under_bignum_stay_off_the_typed_tiers() {
+        let wide = ["1", "340282366920938463463374607431768211457"].map(|k| typed_after(&PLUS.replace("K", k), "f(2)"));
+        assert_eq!(wide, [(arrays::ok("3"), true), (arrays::ok("340282366920938463463374607431768211459"), false)]);
+        let exact = ["fn f(x) {\n    return x * x\n}", "enable bignum\nfn f(x) {\n    return x * x\n}"].map(|src| typed_after(src, "f(2)"));
+        assert_eq!(exact, [(arrays::ok("4"), true), (arrays::ok("4"), false)]);
+    }
+
+    const CONSTANT: &str = "fn area(r) {\n    const K = 3\n    return K * r * r\n}";
+
+    #[test]
+    fn a_function_holding_a_constant_is_compiled_with_types() {
+        assert_eq!(arrays::answered(CONSTANT, "area", "area(2)"), arrays::ok("12"));
+    }
+
+    const GROWN: &str = "fn grow(x) {\n    if (x == 0) { return none() }\n    return x * x * x * x\n}\nfn none() {\n    for k in range(0, 1) {\n        return k\n    }\n    return 0\n}\nfn small(n) {\n    return grow(n % 100)\n}";
+
+    fn exits(src: &str, function: &str) -> usize {
+        integer_clif(src, function).matches(" cold:").count()
+    }
+
+    #[test]
+    fn a_parameter_proved_from_its_callers_needs_no_overflow_exit_and_one_with_no_caller_does() {
+        let alone = GROWN.split("\nfn small").next().expect("grow comes first");
+        assert_eq!([exits(GROWN, "grow"), exits(alone, "grow")], [0, 3]);
+    }
+
+    #[test]
+    fn a_call_from_the_interpreter_outside_what_compiled_callers_pass_still_answers_exactly() {
+        assert_eq!(served(GROWN, "grow(7)"), (arrays::ok("2401"), 1));
+        assert_eq!(interpreted(GROWN, "grow(1000000)"), arrays::ok("1000000000000000000000000"));
+        assert_eq!(served(GROWN, "grow(1000000)"), (arrays::ok("1000000000000000000000000"), 1));
+    }
+
+    const SHIFTED: &str = "fn scaled(x, s) {\n    if (s < 0) { return none() }\n    return floor(x / 2^s) * 10 + ceil(x / 2^s)\n}\nfn none() {\n    for k in range(0, 1) {\n        return k\n    }\n    return 0\n}\nfn caller(x, n) {\n    return scaled(x, n % 4 + 4)\n}";
+
+    #[test]
+    fn a_division_by_a_proved_power_of_two_is_a_shift_and_one_by_an_unproved_power_is_not() {
+        let answers = ["caller(0 - 37, 0)", "caller(37, 1)", "caller(0 - 64, 2)"].map(|call| arrays::answered(SHIFTED, "caller", call));
+        assert_eq!(answers, [arrays::ok("-32"), arrays::ok("12"), arrays::ok("-11")]);
+        let alone = SHIFTED.split("\nfn caller").next().expect("scaled comes first");
+        let divisions = |src: &str| integer_clif(src, "scaled").matches(" sdiv").count();
+        assert_eq!([divisions(SHIFTED), divisions(alone)], [0, 1]);
+    }
+
+    const SHIFTED_BY_ELEMENT: &str = "fn none() {\n    for k in range(0, 1) {\n        return k\n    }\n    return 0\n}\nfn built(x, n) {\n    let shifts = map(range(0, 4), |k| k % 4)\n    let s = 4 + shifts[n % 4]\n    return floor(x / 2^s)\n}\nfn given(x, shifts, n) {\n    if (n < 0) { return none() }\n    let s = 4 + shifts[n % 4]\n    return floor(x / 2^s)\n}\nfn caller(x, n) {\n    return given(x, map(range(0, 4), |k| k % 4), n)\n}";
+
+    #[test]
+    fn a_power_raised_by_an_element_of_an_array_made_here_is_a_shift_and_one_raised_by_an_element_passed_in_is_not() {
+        let answers = ["built(0 - 37, 1)", "caller(0 - 37, 1)", "given(0 - 37, [60], 0)"]
+            .map(|call| arrays::answered(SHIFTED_BY_ELEMENT, call.split('(').next().expect("a call names its function"), call));
+        assert_eq!(answers, [arrays::ok("-2"), arrays::ok("-2"), arrays::ok("-1")]);
+        let divisions = |function: &str| integer_clif(SHIFTED_BY_ELEMENT, function).matches(" sdiv").count();
+        assert_eq!([divisions("built"), divisions("given<Num,NumArray,Num>")], [0, 1]);
+    }
+
+    const BLEND: &str = "enable f64\nenable i64\nfn blend(n, big) {\n    let masks = [0, 19, 25, LAST]\n    let dst = map(range(0, 4), |k| k * 70 + big)\n    let tmp = map(range(0, 4), |k| k * 80)\n    let i = 0\n    while (i < n) {\n        let m = masks[i % 4]\n        dst[i % 4] = floor((dst[i % 4] * (64 - m) + tmp[i % 4] * m + 32) / 64)\n        i = i + 1\n    }\n    return dst[0] + dst[1] * 1000 + dst[2] * 1000000 + dst[3] * 1000000000\n}\nfn caller(n) {\n    return blend(n, 0)\n}";
+
+    #[test]
+    fn a_blend_by_a_weight_within_its_whole_runs_unchecked_and_answers_exactly_and_one_whose_weight_passes_it_is_checked() {
+        let within = BLEND.replace("LAST", "64");
+        let past = BLEND.replace("LAST", "90");
+        let answers = [arrays::answered(&within, "caller", "caller(9)"), arrays::answered(&past, "caller", "caller(9)")];
+        assert_eq!(answers, [arrays::ok("240153075000"), arrays::ok("235153075000")]);
+        let checks = |src: &str| integer_clif(src, "blend").matches("smulhi").count() + integer_clif(src, "blend").matches("sadd_overflow").count();
+        assert_eq!([checks(&within), checks(&past)], [1, 7]);
+    }
+
+    const QUOTIENT_BY_POWER: &str = "fn none() {\n    for k in range(0, 1) {\n        return k\n    }\n    return 0\n}\nfn scaled(x, s) {\n    if (x < 0) { return none() }\n    return floor(x / 2^s) + 7\n}\nfn caller(n) {\n    return scaled(n % 1000, n % 3 + 4)\n}";
+
+    #[test]
+    fn a_sum_on_a_quotient_by_a_divisor_proved_at_least_one_is_unchecked_and_one_by_a_divisor_of_unknown_reach_is_checked() {
+        let unknown = QUOTIENT_BY_POWER.replace("n % 3 + 4)", "n)");
+        let checks = |src: &str| integer_clif(src, "scaled").matches("sadd_overflow").count();
+        assert_eq!([checks(QUOTIENT_BY_POWER), checks(&unknown)], [0, 1]);
+        let answers = [arrays::answered(QUOTIENT_BY_POWER, "caller", "caller(998)"), arrays::answered(&unknown, "caller", "caller(9)")];
+        assert_eq!(answers, [arrays::ok("22"), arrays::ok("7")]);
+    }
+
+    const ONE_VALUE: &str = "fn none() {\n    for k in range(0, 1) {\n        return k\n    }\n    return 0\n}\nfn scaled(x, k) {\n    if (x < 0) { return none() }\n    return x * k + 1\n}\nfn caller(n) {\n    return scaled(n % 1000, 13)\n}";
+
+    #[test]
+    fn a_parameter_every_caller_passes_one_value_is_that_constant_and_one_given_two_values_is_not() {
+        let two = format!("{ONE_VALUE}\nfn other(n) {{\n    return scaled(n % 1000, 14)\n}}");
+        let constants = |src: &str| integer_clif(src, "scaled").matches(" = iconst.i64 13\n").count();
+        assert_eq!([constants(ONE_VALUE), constants(&two)], [1, 0]);
+        let answers = ["caller(5)", "scaled(5, 99)"].map(|call| arrays::answered(ONE_VALUE, call.split('(').next().expect("a call names its function"), call));
+        assert_eq!(answers, [arrays::ok("66"), arrays::ok("496")]);
+    }
+
+    const POWERED: &str = "fn powered(x, s) {\n    if (s < 0) { return none() }\n    return x * 3^5 + 2^s\n}\nfn none() {\n    for k in range(0, 1) {\n        return k\n    }\n    return 0\n}\nfn caller(n) {\n    return powered(n % 100, n % 4 + 4)\n}";
+
+    #[test]
+    fn a_power_proved_to_fit_needs_no_overflow_exit_and_one_of_unknown_reach_does() {
+        let unbounded = POWERED.replace("powered(n % 100, n % 4 + 4)", "powered(n, n)");
+        let answers = [arrays::answered(POWERED, "caller", "caller(7)"), arrays::answered(&unbounded, "caller", "caller(7)")];
+        assert_eq!(answers, [arrays::ok("1829"), arrays::ok("1829")]);
+        assert_eq!([exits(POWERED, "powered"), exits(&unbounded, "powered")], [0, 3]);
+    }
+
+    const HALVED: &str = "fn ilog2(v) {\n    let n = 0\n    while (v >= 2) {\n        v = floor(v / 2)\n        n = n + 1\n    }\n    return n\n}\nfn ctz(v) {\n    let n = 0\n    while (v % 2 == 0) {\n        v = v / 2\n        n = n + 1\n    }\n    return n\n}\nfn logged(x) {\n    return ilog2(x)\n}\nfn zeros(x) {\n    return ctz((x % 64 + 64) % 64 + 1)\n}";
+
+    fn instructions_named(src: &str, function: &str, op: &str) -> usize {
+        let named = |token: &str| token.split('.').next() == Some(op);
+        integer_clif(src, function).lines().filter(|line| line.split_whitespace().nth(2).is_some_and(named)).count()
+    }
+
+    #[test]
+    fn a_halving_loop_is_a_count_of_zero_bits_and_one_dividing_by_three_or_on_a_value_that_may_be_zero_is_a_loop() {
+        let logs = ["0 - 5", "0", "1", "2", "3", "1024", "4503599627370496"].map(|x| arrays::answered(HALVED, "logged", &format!("logged({x})")));
+        assert_eq!(logs, ["0", "0", "0", "1", "1", "10", "52"].map(arrays::ok));
+        let zeros = ["47", "63", "0"].map(|x| arrays::answered(HALVED, "zeros", &format!("zeros({x})")));
+        assert_eq!(zeros, ["4", "6", "0"].map(arrays::ok));
+        assert_eq!([instructions_named(HALVED, "logged", "clz"), instructions_named(HALVED, "zeros", "ctz")], [1, 1]);
+        let thirds = HALVED.replace("floor(v / 2)", "floor(v / 3)");
+        assert_eq!(arrays::answered(&thirds, "logged", "logged(1024)"), arrays::ok("6"));
+        let unproved = HALVED.replace("(x % 64 + 64) % 64 + 1", "x");
+        assert_eq!([instructions_named(&thirds, "logged", "clz"), instructions_named(&unproved, "zeros", "ctz")], [0, 0]);
+    }
+
+    const DOUBLED: &str = "fn none() {\n    for k in range(0, 1) {\n        return k\n    }\n    return 0\n}\nfn walk(v, vm) {\n    if (vm < 0) { return none() }\n    let x = 1\n    let at = 0\n    let s = 0\n    while (vm >= x) {\n        s = s + v[at % 8] * 3\n        x = x * 2\n        at = at + 4\n    }\n    return s + at\n}\nfn caller(n) {\n    return walk(map(range(0, 8), |k| k % 256), n % 256)\n}";
+
+    #[test]
+    fn a_loop_whose_counter_doubles_counts_its_passes_and_one_whose_bound_is_unknown_does_not() {
+        let unbounded = DOUBLED.replace("n % 256)", "n)");
+        let answers = [arrays::answered(DOUBLED, "caller", "caller(255)"), arrays::answered(&unbounded, "caller", "caller(255)")];
+        assert_eq!(answers, [arrays::ok("80"), arrays::ok("80")]);
+        assert_eq!([exits(DOUBLED, "walk<NumArray,Num>"), exits(&unbounded, "walk<NumArray,Num>")], [2, 3]);
+    }
+
+    const BITS: &str = "fn none() {\n    for k in range(0, 1) {\n        return k\n    }\n    return 0\n}\nfn bits(vm) {\n    if (vm < 0) { return none() }\n    let y = 1\n    let c = 0\n    while (vm >= y) {\n        if (floor(vm / y) % 2 == 1) { c = c + 1 }\n        y = y * 2\n    }\n    return c\n}\nfn caller(n) {\n    return bits(n % 65536)\n}";
+
+    #[test]
+    fn a_division_by_a_variable_that_is_always_a_power_of_two_is_a_shift_and_one_by_powers_of_three_is_not() {
+        let threes = BITS.replace("y = y * 2", "y = y * 3");
+        let answers = ["255", "1000"].map(|n| [arrays::answered(BITS, "caller", &format!("caller({n})")), arrays::answered(&threes, "caller", &format!("caller({n})"))]);
+        assert_eq!(answers, [[arrays::ok("8"), arrays::ok("5")], [arrays::ok("6"), arrays::ok("4")]]);
+        assert_eq!([instructions_named(BITS, "bits", "sdiv"), instructions_named(&threes, "bits", "sdiv")], [0, 1]);
+    }
+
+    const TRIPLED: &str = "fn none() {\n    for k in range(0, 1) {\n        return k\n    }\n    return 0\n}\nfn tripled(m) {\n    if (m < 0) { return none() }\n    let p = 1\n    let i = 0\n    while (i < m) {\n        p = p * 3\n        i = i + 1\n    }\n    return p + 1\n}\nfn caller(n) {\n    return tripled(n % 8)\n}";
+
+    #[test]
+    fn a_value_multiplied_each_counted_pass_is_bounded_by_its_start_times_the_factor_to_the_passes() {
+        let unbounded = TRIPLED.replace("n % 8)", "n)");
+        let answers = [arrays::answered(TRIPLED, "caller", "caller(7)"), arrays::answered(&unbounded, "caller", "caller(7)")];
+        assert_eq!(answers, [arrays::ok("2188"), arrays::ok("2188")]);
+        assert_eq!([exits(TRIPLED, "tripled"), exits(&unbounded, "tripled")], [0, 2]);
+    }
+
+    const CARRIED_SUM: &str = "fn none() {\n    for k in range(0, 1) {\n        return k\n    }\n    return 0\n}\nfn acc(v, m) {\n    if (m < 0) { return none() }\n    let s = 0\n    let i = 0\n    while (i < 4) {\n        let j = 0\n        while (j < m) {\n            s = s + v[j] * 3\n            j = j + 1\n        }\n        i = i + 1\n    }\n    return s\n}\nfn caller(n) {\n    return acc(map(range(0, 8), |k| k % 256), n % 8)\n}";
+
+    #[test]
+    fn a_sum_over_loops_with_counted_passes_needs_no_overflow_exit_and_one_with_uncounted_passes_does() {
+        let unbounded = CARRIED_SUM.replace("n % 8)", "n)");
+        let answers = [arrays::answered(CARRIED_SUM, "caller", "caller(7)"), arrays::answered(&unbounded, "caller", "caller(7)")];
+        assert_eq!(answers, [arrays::ok("252"), arrays::ok("252")]);
+        assert_eq!([exits(CARRIED_SUM, "acc<NumArray,Num>"), exits(&unbounded, "acc<NumArray,Num>")], [2, 4]);
+    }
+
+    #[test]
+    fn a_sum_that_its_passes_can_carry_past_two_to_the_sixty_three_keeps_its_check_and_answers_exactly() {
+        let full = CARRIED_SUM.replace("|k| k % 256", "|k| 255");
+        let [fits, past] = ["1099511627776", "2251799813685248"].map(|by| full.replace("v[j] * 3", &format!("v[j] * {by}")));
+        let answers = [arrays::answered(&fits, "caller", "caller(7)"), arrays::answered(&past, "caller", "caller(7)")];
+        assert_eq!(answers, [arrays::ok("7850513022320640"), arrays::ok("16077850669712670720")]);
+        assert_eq!([exits(&fits, "acc<NumArray,Num>"), exits(&past, "acc<NumArray,Num>")], [2, 4]);
+    }
+
+    const CLOSED_CONSTANT: &str = "fn f(xs) {\n    return map(xs, |v| {\n        const k = 2\n        v * k\n    })\n}";
+
+    #[test]
+    fn a_closure_holding_a_constant_is_served_as_the_interpreter_answers() {
+        assert_eq!(interpreted(CLOSED_CONSTANT, "f([1, 2])"), arrays::ok("[2, 4]"));
+        assert_eq!(served(CLOSED_CONSTANT, "f([1, 2])"), (arrays::ok("[2, 4]"), 1));
     }
 
     fn jit_matches_interp(src: &str, call: &str) {
@@ -2110,7 +2429,6 @@ mod tests {
     #[ignore = "co-compiles a shim against libm and dispatches a crate call with no V; run with --ignored"]
     fn crate_call_dispatches_through_shim_no_v() {
         use acord_core::interp::Interpreter;
-        use std::rc::Rc;
 
         let src = "use crate::libm\nfn s(x) {\n    return crate::libm::sin(x)\n}\nfn c(x) {\n    return crate::libm::cos(x)\n}";
         let stmts = parse_program(src).unwrap();
@@ -2155,7 +2473,7 @@ mod tests {
             symbols.push((cc.mangled.clone(), ptr));
         }
 
-        let jit = Rc::new(build_with_crate(src, &symbols, Some(std::sync::Arc::new(lib))).unwrap());
+        let mut jit = hold(src, build_with_crate(src, &symbols, Some(std::sync::Arc::new(lib))).unwrap());
         let round6 = |v: f64| (v * 1e6).round() / 1e6;
         assert_eq!(jit.call_num("s", &[std::f64::consts::FRAC_PI_2]).map(round6), Some(1.0));
         assert_eq!(jit.call_num("c", &[0.0]).map(round6), Some(1.0));
@@ -2163,7 +2481,7 @@ mod tests {
 
         let mut i = Interpreter::new();
         i.exec(src).unwrap();
-        i.set_compiled_dispatch(jit);
+        i.set_compiled_dispatch(jit.jit);
         let via_interp = i.eval("s(0)").unwrap().display();
         assert_eq!(via_interp, "0", "interpreter-routed crate call: {via_interp}");
 
@@ -2216,8 +2534,8 @@ mod tests {
             symbols.push((cc.mangled.clone(), ptr));
         }
 
-        let jit = build_with_crate(src, &symbols, Some(std::sync::Arc::new(lib))).unwrap();
-        match jit.call(&mut Interpreter::new(), 0, "v", &[Value::Number(2.0)]) {
+        let mut jit = hold(src, build_with_crate(src, &symbols, Some(std::sync::Arc::new(lib))).unwrap());
+        match jit.call("v", &[Value::Number(2.0)]) {
             Some(Ok(Value::Extern(h))) => {
                 assert!(h.kind.contains("Vec3"), "expected the real Rust type name, got {:?}", h.kind)
             }
@@ -2277,12 +2595,12 @@ mod tests {
             symbols.push((cc.mangled.clone(), ptr));
         }
 
-        let jit = build_with_crate(src, &symbols, Some(std::sync::Arc::new(lib))).unwrap();
-        let handle = match jit.call(&mut Interpreter::new(), 0, "mk", &[Value::Number(2.0)]) {
+        let mut jit = hold(src, build_with_crate(src, &symbols, Some(std::sync::Arc::new(lib))).unwrap());
+        let handle = match jit.call("mk", &[Value::Number(2.0)]) {
             Some(Ok(v @ Value::Extern(_))) => v,
             other => panic!("mk should return a foreign handle, got {other:?}"),
         };
-        match jit.call(&mut Interpreter::new(), 0, "lensq", &[handle]) {
+        match jit.call("lensq", &[handle]) {
             Some(Ok(Value::Number(n))) => {
                 assert!((n - 12.0).abs() < 1e-4, "lensq(splat(2)) = {n} (want 12)")
             }
@@ -2292,52 +2610,61 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    #[test]
-    #[ignore = "rustc-compiles a cdylib and crosses Vec<f64> both ways through the JIT (R2 array parity); run with --ignored"]
-    fn crate_call_returning_array_drains_through_jit() {
-        let src = "fn drain() {\n    return crate::provider::take()\n}\nfn sum(p) {\n    return crate::provider::total(p)\n}";
-        let stmts = parse_program(src).unwrap();
+    struct Gone(std::path::PathBuf);
+
+    impl Drop for Gone {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).ok();
+        }
+    }
+
+    struct Built {
+        _lib: std::sync::Arc<libloading::Library>,
+        _dir: Gone,
+    }
+
+    fn prov(tag: &str, src: &str, module: &str) -> (Held, Built) {
+        let stmts = parse_program(src).expect("the program parses");
         let calls = crate::decomposer::crate_shim::collect_crate_calls(&stmts);
         let shim = crate::decomposer::crate_shim::emit_shim(&calls);
-        let lib_src = format!(
-            "{shim}\npub mod provider {{\n    pub fn take() -> Vec<f64> {{ vec![1.0, 2.0, 3.0] }}\n    pub fn total(v: Vec<f64>) -> f64 {{ v.iter().sum() }}\n}}\n"
-        );
-
-        let dir = std::env::temp_dir().join(format!("acord-arrret-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let srcfile = dir.join("lib.rs");
-        std::fs::write(&srcfile, lib_src).unwrap();
-        let out_lib = dir.join(if cfg!(target_os = "macos") {
-            "libprov.dylib"
-        } else if cfg!(target_os = "windows") {
-            "prov.dll"
-        } else {
-            "libprov.so"
-        });
+        let dir = Gone(std::env::temp_dir().join(format!("acord-{tag}-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        std::fs::create_dir_all(&dir.0).expect("the crate's folder is made");
+        let srcfile = dir.0.join("lib.rs");
+        std::fs::write(&srcfile, format!("{shim}\n{module}\n")).expect("the crate's source is written");
+        let out_lib = dir.0.join(libloading::library_filename("prov"));
         let build = crate::decomposer::crate_shim::shim_rustc()
             .args(["--crate-name", "prov", "--crate-type", "cdylib", "--edition", "2021", "-O"])
             .arg(&srcfile)
             .arg("-o")
             .arg(&out_lib)
-            .output();
-        let build = match build {
-            Ok(o) => o,
-            Err(_) => { std::fs::remove_dir_all(&dir).ok(); return; }
-        };
+            .output()
+            .expect("rustc runs");
         assert!(build.status.success(), "cdylib build failed:\n{}", String::from_utf8_lossy(&build.stderr));
+        let lib = std::sync::Arc::new(unsafe { libloading::Library::new(&out_lib) }.expect("the built crate loads"));
+        let symbols: Vec<(String, *const u8)> = calls
+            .iter()
+            .map(|cc| {
+                let sym: libloading::Symbol<unsafe extern "C" fn()> = unsafe { lib.get(cc.mangled.as_bytes()) }.expect("the shim exports every call");
+                (cc.mangled.clone(), *sym as *const u8)
+            })
+            .collect();
+        let jit = Rc::new(build_with_crate(src, &symbols, Some(lib.clone())).expect("the program builds"));
+        let mut interp = Interpreter::new();
+        crate::decomposer::foreign_hook::CrateLayer::new(lib.clone(), crate::decomposer::crate_shim::wrapper_names(&calls)).apply(&mut interp);
+        interp.exec(src).expect("the program runs");
+        interp.set_compiled_dispatch(jit.clone());
+        (Held { jit, interp }, Built { _lib: lib, _dir: dir })
+    }
 
-        let lib = std::sync::Arc::new(unsafe { libloading::Library::new(&out_lib) }.expect("load"));
-        let mut symbols: Vec<(String, *const u8)> = Vec::new();
-        for cc in &calls {
-            let sym: libloading::Symbol<unsafe extern "C" fn()> =
-                unsafe { lib.get(cc.mangled.as_bytes()).unwrap() };
-            let ptr: *const u8 = *sym as *const u8;
-            symbols.push((cc.mangled.clone(), ptr));
-        }
+    const TICKS: &str = "pub mod prov {\n    use std::cell::Cell;\n    thread_local! { static TICKS: Cell<u64> = const { Cell::new(0) }; }\n    pub fn tick() -> f64 {\n        TICKS.with(|t| t.set(t.get() + 1));\n        1.0\n    }\n    pub fn ticks() -> f64 { TICKS.with(|t| t.get()) as f64 }\n}";
 
-        let jit = build_with_crate(src, &symbols, Some(lib.clone())).unwrap();
-        match jit.call(&mut Interpreter::new(), 0, "drain", &[]) {
+    #[test]
+    #[ignore = "rustc-compiles a cdylib and crosses Vec<f64> both ways through the JIT (R2 array parity); run with --ignored"]
+    fn crate_call_returning_array_drains_through_jit() {
+        let src = "fn drain() {\n    return crate::provider::take()\n}\nfn sum(p) {\n    return crate::provider::total(p)\n}";
+        let (mut prov, _built) = prov("arrret", src, "pub mod provider {\n    pub fn take() -> Vec<f64> { vec![1.0, 2.0, 3.0] }\n    pub fn total(v: Vec<f64>) -> f64 { v.iter().sum() }\n}");
+        match prov.call("drain", &[]) {
             Some(Ok(Value::Array(a))) => {
                 assert_eq!(a.len(), 3, "drain should return 3 elements, got {a:?}");
                 assert!(matches!(a[0], Value::Number(n) if n == 1.0), "{a:?}");
@@ -2347,211 +2674,102 @@ mod tests {
             other => panic!("bulk array should drain through the JIT to [1,2,3], got {other:?}"),
         }
         let arr = Value::Array(vec![Value::Number(10.0), Value::Number(20.0), Value::Number(30.0)]);
-        match jit.call(&mut Interpreter::new(), 0, "sum", &[arr]) {
+        match prov.call("sum", &[arr]) {
             Some(Ok(Value::Number(n))) => assert!((n - 60.0).abs() < 1e-9, "sum = {n}"),
             other => panic!("array arg should cross to the shim and sum to 60, got {other:?}"),
         }
-
-        drop(jit);
-        drop(lib);
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     #[ignore = "rustc-compiles a cdylib whose calls fail and confirms compiled code raises the crate's error once; run with --ignored"]
     fn a_failing_crate_call_raises_its_error_and_runs_once() {
         let src = "fn half(x) {\n    return crate::prov::checked(x)\n}\nfn root(x) {\n    return crate::prov::strict(x)\n}\nfn once(x) {\n    return crate::prov::tick_then_fail(x)\n}\nfn seen(x) {\n    return crate::prov::ticks()\n}";
-        let stmts = parse_program(src).unwrap();
-        let calls = crate::decomposer::crate_shim::collect_crate_calls(&stmts);
-        let shim = crate::decomposer::crate_shim::emit_shim(&calls);
-        let lib_src = format!(
-            "{shim}\npub mod prov {{\n    use std::cell::Cell;\n    thread_local! {{ static TICKS: Cell<u64> = const {{ Cell::new(0) }}; }}\n    pub fn checked(x: f64) -> Result<f64, String> {{\n        if x < 0.0 {{ Err(format!(\"negative {{x}}\")) }} else {{ Ok(x / 2.0) }}\n    }}\n    pub fn strict(x: f64) -> f64 {{\n        if x < 0.0 {{ panic!(\"no root of {{x}}\") }}\n        x.sqrt()\n    }}\n    pub fn tick_then_fail(x: f64) -> Result<f64, String> {{\n        TICKS.with(|t| t.set(t.get() + 1));\n        Err(format!(\"failed at {{x}}\"))\n    }}\n    pub fn ticks() -> f64 {{ TICKS.with(|t| t.get()) as f64 }}\n}}\n"
+        let (mut prov, _built) = prov(
+            "fault",
+            src,
+            "pub mod prov {\n    use std::cell::Cell;\n    thread_local! { static TICKS: Cell<u64> = const { Cell::new(0) }; }\n    pub fn checked(x: f64) -> Result<f64, String> {\n        if x < 0.0 { Err(format!(\"negative {x}\")) } else { Ok(x / 2.0) }\n    }\n    pub fn strict(x: f64) -> f64 {\n        if x < 0.0 { panic!(\"no root of {x}\") }\n        x.sqrt()\n    }\n    pub fn tick_then_fail(x: f64) -> Result<f64, String> {\n        TICKS.with(|t| t.set(t.get() + 1));\n        Err(format!(\"failed at {x}\"))\n    }\n    pub fn ticks() -> f64 { TICKS.with(|t| t.get()) as f64 }\n}",
         );
-
-        let dir = std::env::temp_dir().join(format!("acord-fault-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let srcfile = dir.join("lib.rs");
-        std::fs::write(&srcfile, lib_src).unwrap();
-        let out_lib = dir.join(if cfg!(target_os = "macos") {
-            "libprov.dylib"
-        } else if cfg!(target_os = "windows") {
-            "prov.dll"
-        } else {
-            "libprov.so"
-        });
-        let build = crate::decomposer::crate_shim::shim_rustc()
-            .args(["--crate-name", "prov", "--crate-type", "cdylib", "--edition", "2021", "-O"])
-            .arg(&srcfile)
-            .arg("-o")
-            .arg(&out_lib)
-            .output()
-            .expect("rustc runs");
-        assert!(build.status.success(), "cdylib build failed:\n{}", String::from_utf8_lossy(&build.stderr));
-
-        let lib = std::sync::Arc::new(unsafe { libloading::Library::new(&out_lib) }.expect("load"));
-        let symbols: Vec<(String, *const u8)> = calls
-            .iter()
-            .map(|cc| {
-                let sym: libloading::Symbol<unsafe extern "C" fn()> =
-                    unsafe { lib.get(cc.mangled.as_bytes()).unwrap() };
-                (cc.mangled.clone(), *sym as *const u8)
-            })
-            .collect();
-        let jit = Rc::new(build_with_crate(src, &symbols, Some(lib.clone())).unwrap());
-
-        let answers = |name: &str, x: f64| match jit.call(&mut Interpreter::new(), 0, name, &[Value::Number(x)]) {
+        let answers = |prov: &mut Held, name: &str, x: f64| match prov.call(name, &[Value::Number(x)]) {
             Some(Ok(Value::Number(n))) => Ok(n),
             Some(Err(e)) => Err(e),
             other => panic!("{name}({x}) gave {other:?}"),
         };
-        assert_eq!(answers("half", 4.0), Ok(2.0), "an Ok result is the answer");
-        assert_eq!(answers("half", -4.0), Err("\"negative -4\"".to_string()), "an Err raises the crate's message");
-        assert_eq!(answers("root", 9.0), Ok(3.0), "a call that returns is the answer");
-        assert_eq!(answers("root", -9.0), Err("no root of -9".to_string()), "a panic raises its message");
-        assert_eq!(answers("half", 4.0), Ok(2.0), "an error does not outlive the call that raised it");
+        assert_eq!(answers(&mut prov, "half", 4.0), Ok(2.0), "an Ok result is the answer");
+        assert_eq!(answers(&mut prov, "half", -4.0), Err("\"negative -4\"".to_string()), "an Err raises the crate's message");
+        assert_eq!(answers(&mut prov, "root", 9.0), Ok(3.0), "a call that returns is the answer");
+        assert_eq!(answers(&mut prov, "root", -9.0), Err("no root of -9".to_string()), "a panic raises its message");
+        assert_eq!(answers(&mut prov, "half", 4.0), Ok(2.0), "an error does not outlive the call that raised it");
 
-        let mut interp = Interpreter::new();
-        crate::decomposer::foreign_hook::CrateLayer::new(lib.clone()).apply(&mut interp);
-        interp.exec(src).unwrap();
-        interp.set_compiled_dispatch(jit.clone());
-        let failed = interp.eval("once(1)").map(|v| v.display()).map_err(|e| e.to_string());
-        assert_eq!(failed, Err("\"failed at 1\"".to_string()), "the compiled failure is the call's error");
-        assert_eq!(answers("seen", 0.0), Ok(1.0), "the failing call ran the crate once, with no rerun");
-        let _ = interp.eval("once(2)");
-        assert_eq!(answers("seen", 0.0), Ok(2.0), "a second failing call counts too, so one means once");
+        assert_eq!(prov.eval("once(1)"), Err("\"failed at 1\"".to_string()), "the compiled failure is the call's error");
+        assert_eq!(answers(&mut prov, "seen", 0.0), Ok(1.0), "the failing call ran the crate once, with no rerun");
+        let _ = prov.eval("once(2)");
+        assert_eq!(answers(&mut prov, "seen", 0.0), Ok(2.0), "a second failing call counts too, so one means once");
+    }
 
-        drop(interp);
-        drop(jit);
-        drop(lib);
-        std::fs::remove_dir_all(&dir).ok();
+    #[test]
+    #[ignore = "rustc-compiles a cdylib and confirms a crate call in an element write or a closure runs once per call; run with --ignored"]
+    fn a_crate_call_in_an_element_write_or_a_closure_runs_once_per_call() {
+        let src = "fn stored(x) {\n    let a = [0]\n    a[0] = crate::prov::tick()\n    return x + 1\n}\nfn mapped(xs) {\n    let ticked = map(xs, |k| crate::prov::tick())\n    return len(xs)\n}\nfn seen(x) {\n    return crate::prov::ticks()\n}";
+        let (mut prov, _built) = prov("once", src, TICKS);
+        let answers = ["stored(4)", "seen(0)", "mapped([1, 2])", "seen(0)"].map(|call| prov.eval(call));
+        let ok = |shown: &str| Ok::<String, String>(shown.to_string());
+        assert_eq!(answers, [ok("5"), ok("1"), ok("2"), ok("3")]);
+    }
+
+    const TICKED_PAST_EXACT: &str = "fn after(n) {\n    let big = n * n * n * n\n    let d = (big + n) - big\n    return d + crate::prov::tick()\n}\nfn before(n) {\n    let t = crate::prov::tick()\n    let big = n * n * n * n\n    let d = (big + n) - big\n    return d + t\n}\nfn inner(x) {\n    return crate::prov::tick() + x + none()\n}\nfn none() {\n    for k in range(0, 1) {\n        return k\n    }\n    return 0\n}\nfn outer(n) {\n    let t = inner(0)\n    let big = n * n * n * n\n    let d = (big + n) - big\n    return d + t\n}\nfn seen(x) {\n    return crate::prov::ticks()\n}";
+
+    #[test]
+    #[ignore = "rustc-compiles a cdylib and confirms a float run past 2^53 calls a crate once or refuses to call it twice; run with --ignored"]
+    fn a_crate_call_past_two_to_the_fifty_three_runs_once_and_a_redo_that_would_repeat_one_is_refused() {
+        let (mut prov, _built) = prov("past-exact", TICKED_PAST_EXACT, TICKS);
+        let refused = Err(crate::decomposer::callrt::crate_before_past_exact());
+        let calls = ["after(3)", "seen(0)", "after(300000)", "seen(0)", "before(3)", "seen(0)", "before(300000)", "seen(0)", "outer(3)", "seen(0)", "outer(300000)", "seen(0)"];
+        let answers = calls.map(|call| prov.eval(call));
+        let ok = |shown: &str| Ok::<String, String>(shown.to_string());
+        assert_eq!(answers, [ok("4"), ok("1"), ok("300001"), ok("2"), ok("4"), ok("3"), refused.clone(), ok("4"), ok("4"), ok("5"), refused, ok("6")]);
     }
 
     #[test]
     #[ignore = "rustc-compiles a cdylib whose verb returns () and confirms a unit crate call runs once and yields Value::Void, not a leaked handle; run with --ignored"]
     fn unit_returning_crate_call_runs_once_and_yields_void() {
         let src = "fn redraw(n) {\n    crate::prov::tick()\n    crate::prov::tick()\n    crate::prov::tick()\n}\nfn ticks(n) {\n    return crate::prov::count()\n}";
-        let stmts = parse_program(src).unwrap();
-        let calls = crate::decomposer::crate_shim::collect_crate_calls(&stmts);
-        let shim = crate::decomposer::crate_shim::emit_shim(&calls);
-        let lib_src = format!(
-            "{shim}\npub mod prov {{\n    use std::cell::Cell;\n    thread_local! {{ static TICKS: Cell<u64> = const {{ Cell::new(0) }}; }}\n    pub fn tick() {{ TICKS.with(|t| t.set(t.get() + 1)); }}\n    pub fn count() -> f64 {{ TICKS.with(|t| t.get()) as f64 }}\n}}\n"
+        let (mut prov, _built) = prov(
+            "unitret",
+            src,
+            "pub mod prov {\n    use std::cell::Cell;\n    thread_local! { static TICKS: Cell<u64> = const { Cell::new(0) }; }\n    pub fn tick() { TICKS.with(|t| t.set(t.get() + 1)); }\n    pub fn count() -> f64 { TICKS.with(|t| t.get()) as f64 }\n}",
         );
-
-        let dir = std::env::temp_dir().join(format!("acord-unitret-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let srcfile = dir.join("lib.rs");
-        std::fs::write(&srcfile, lib_src).unwrap();
-        let out_lib = dir.join(if cfg!(target_os = "macos") {
-            "libprov.dylib"
-        } else if cfg!(target_os = "windows") {
-            "prov.dll"
-        } else {
-            "libprov.so"
-        });
-        let build = crate::decomposer::crate_shim::shim_rustc()
-            .args(["--crate-name", "prov", "--crate-type", "cdylib", "--edition", "2021", "-O"])
-            .arg(&srcfile)
-            .arg("-o")
-            .arg(&out_lib)
-            .output();
-        let build = match build {
-            Ok(o) => o,
-            Err(_) => { std::fs::remove_dir_all(&dir).ok(); return; }
-        };
-        assert!(build.status.success(), "cdylib build failed:\n{}", String::from_utf8_lossy(&build.stderr));
-
-        let lib = std::sync::Arc::new(unsafe { libloading::Library::new(&out_lib) }.expect("load"));
-        let mut symbols: Vec<(String, *const u8)> = Vec::new();
-        for cc in &calls {
-            let sym: libloading::Symbol<unsafe extern "C" fn()> =
-                unsafe { lib.get(cc.mangled.as_bytes()).unwrap() };
-            let ptr: *const u8 = *sym as *const u8;
-            symbols.push((cc.mangled.clone(), ptr));
-        }
-
-        let jit = build_with_crate(src, &symbols, Some(lib.clone())).unwrap();
-        match jit.call(&mut Interpreter::new(), 0, "redraw", &[Value::Number(0.0)]) {
+        match prov.call("redraw", &[Value::Number(0.0)]) {
             Some(Ok(Value::Void)) => {}
             other => panic!("a unit-returning side-effecting verb must yield Value::Void, got {other:?}"),
         }
-        match jit.call(&mut Interpreter::new(), 0, "ticks", &[Value::Number(0.0)]) {
+        match prov.call("ticks", &[Value::Number(0.0)]) {
             Some(Ok(Value::Number(n))) => assert_eq!(n, 3.0, "redraw ran its three verbs exactly once"),
             other => panic!("count() should read back 3 ticks, got {other:?}"),
         }
-
-        drop(jit);
-        drop(lib);
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     #[ignore = "rustc-compiles a cdylib and crosses String both ways through the JIT (R2 string parity); run with --ignored"]
     fn crate_call_crosses_strings_both_ways() {
         let src = "fn greet() {\n    return crate::prov::hello()\n}\nfn shout(s) {\n    return crate::prov::upper(s)\n}";
-        let stmts = parse_program(src).unwrap();
-        let calls = crate::decomposer::crate_shim::collect_crate_calls(&stmts);
-        let shim = crate::decomposer::crate_shim::emit_shim(&calls);
-        let lib_src = format!(
-            "{shim}\npub mod prov {{\n    pub fn hello() -> String {{ \"hi\".to_string() }}\n    pub fn upper(s: String) -> String {{ s.to_uppercase() }}\n}}\n"
-        );
-
-        let dir = std::env::temp_dir().join(format!("acord-strboth-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let srcfile = dir.join("lib.rs");
-        std::fs::write(&srcfile, lib_src).unwrap();
-        let out_lib = dir.join(if cfg!(target_os = "macos") {
-            "libprov.dylib"
-        } else if cfg!(target_os = "windows") {
-            "prov.dll"
-        } else {
-            "libprov.so"
-        });
-        let build = crate::decomposer::crate_shim::shim_rustc()
-            .args(["--crate-name", "prov", "--crate-type", "cdylib", "--edition", "2021", "-O"])
-            .arg(&srcfile)
-            .arg("-o")
-            .arg(&out_lib)
-            .output();
-        let build = match build {
-            Ok(o) => o,
-            Err(_) => { std::fs::remove_dir_all(&dir).ok(); return; }
-        };
-        assert!(build.status.success(), "cdylib build failed:\n{}", String::from_utf8_lossy(&build.stderr));
-
-        let lib = std::sync::Arc::new(unsafe { libloading::Library::new(&out_lib) }.expect("load"));
-        let mut symbols: Vec<(String, *const u8)> = Vec::new();
-        for cc in &calls {
-            let sym: libloading::Symbol<unsafe extern "C" fn()> =
-                unsafe { lib.get(cc.mangled.as_bytes()).unwrap() };
-            let ptr: *const u8 = *sym as *const u8;
-            symbols.push((cc.mangled.clone(), ptr));
-        }
-
-        let jit = build_with_crate(src, &symbols, Some(lib.clone())).unwrap();
-        match jit.call(&mut Interpreter::new(), 0, "greet", &[]) {
+        let (mut prov, _built) = prov("strboth", src, "pub mod prov {\n    pub fn hello() -> String { \"hi\".to_string() }\n    pub fn upper(s: String) -> String { s.to_uppercase() }\n}");
+        match prov.call("greet", &[]) {
             Some(Ok(Value::Str(s))) => assert_eq!(s, "hi", "String return should cross to Value::Str"),
             other => panic!("String return should cross the shim to Value::Str(\"hi\"), got {other:?}"),
         }
-        match jit.call(&mut Interpreter::new(), 0, "shout", &[Value::Str("abc".to_string())]) {
+        match prov.call("shout", &[Value::Str("abc".to_string())]) {
             Some(Ok(Value::Str(s))) => assert_eq!(s, "ABC", "String arg should cross in and upcase"),
             other => panic!("String arg should cross to the shim and upcase to ABC, got {other:?}"),
         }
-
-        drop(jit);
-        drop(lib);
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn bool_returning_fn_dispatches_as_bool() {
-        let jit = build("fn positive(x) {\n    return x > 0\n}").unwrap();
+        let mut jit = held("fn positive(x) {\n    return x > 0\n}");
         assert_eq!(jit.call_num("positive", &[5.0]), Some(1.0));
         assert_eq!(jit.call_num("positive", &[-3.0]), Some(0.0));
-        assert!(matches!(jit.call(&mut Interpreter::new(), 0, "positive", &[Value::Number(5.0)]), Some(Ok(Value::Bool(true)))));
-        assert!(matches!(jit.call(&mut Interpreter::new(), 0, "positive", &[Value::Number(-3.0)]), Some(Ok(Value::Bool(false)))));
+        assert!(matches!(jit.call("positive", &[Value::Number(5.0)]), Some(Ok(Value::Bool(true)))));
+        assert!(matches!(jit.call("positive", &[Value::Number(-3.0)]), Some(Ok(Value::Bool(false)))));
         jit_matches_interp("fn positive(x) {\n    return x > 0\n}", "positive(5)");
     }
 
@@ -2565,7 +2783,7 @@ mod tests {
     #[test]
     fn division_by_zero_declines_so_interpreter_errors() {
         let src = "fn recip(x) {\n    return 1 / x\n}";
-        let jit = Rc::new(build(src).unwrap());
+        let mut jit = held(src);
         assert_eq!(jit.call_num("recip", &[4.0]), Some(0.25));
         assert_eq!(jit.call_num("recip", &[0.0]), None);
 
@@ -2574,21 +2792,14 @@ mod tests {
         let interp_errs = a.eval("recip(0)").is_err();
         let mut b = Interpreter::new();
         b.exec(src).unwrap();
-        b.set_compiled_dispatch(jit);
+        b.set_compiled_dispatch(jit.jit);
         let jit_errs = b.eval("recip(0)").is_err();
         assert!(interp_errs && jit_errs, "interp={interp_errs} jit={jit_errs}");
     }
 
-    #[repr(C)]
-    struct AbiProbe {
-        tag: u8,
-        num: f64,
-        ptr: *const u8,
-        len: usize,
-        handle: u64,
-    }
+    use crate::decomposer::foreign_hook::HookAbi;
 
-    extern "C" fn probe_shim(out: *mut AbiProbe, args: *const AbiProbe, n: usize) {
+    extern "C" fn probe_shim(out: *mut HookAbi, args: *const HookAbi, n: usize) {
         assert_eq!(n, 1);
         let a = unsafe { &*args };
         let r = a.num * 2.0;
@@ -2609,10 +2820,7 @@ mod tests {
         use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
         use cranelift_module::{Linkage, Module};
 
-        const OFF_TAG: i32 = 0;
-        const OFF_NUM: i32 = 8;
-        const OFF_HANDLE: i32 = 32;
-        const ABI_SIZE: u32 = 40;
+        use crate::decomposer::crate_shim::{ABI_OFF_HANDLE as OFF_HANDLE, ABI_OFF_NUM as OFF_NUM, ABI_OFF_TAG as OFF_TAG, ABI_SIZE};
 
         let ptr = probe_shim as *const u8;
 
@@ -2718,20 +2926,20 @@ mod tests {
 
     #[test]
     fn string_fn_returns_str_value() {
-        let jit = build("fn label(n) {\n    return \"row \" + n\n}").unwrap();
+        let mut jit = held("fn label(n) {\n    return \"row \" + n\n}");
         assert!(
-            matches!(jit.call(&mut Interpreter::new(), 0, "label", &[Value::Number(5.0)]), Some(Ok(Value::Str(ref s))) if s == "row 5")
+            matches!(jit.call("label", &[Value::Number(5.0)]), Some(Ok(Value::Str(ref s))) if s == "row 5")
         );
     }
 
     #[test]
     fn string_param_dispatches_via_monomorphization() {
-        let jit = build("fn f(n) {\n    return \"x\" + n\n}").unwrap();
+        let mut jit = held("fn f(n) {\n    return \"x\" + n\n}");
         assert!(
-            matches!(jit.call(&mut Interpreter::new(), 0, "f", &[Value::Str("hi".to_string())]), Some(Ok(Value::Str(ref s))) if s == "xhi")
+            matches!(jit.call("f", &[Value::Str("hi".to_string())]), Some(Ok(Value::Str(ref s))) if s == "xhi")
         );
         assert!(
-            matches!(jit.call(&mut Interpreter::new(), 0, "f", &[Value::Number(5.0)]), Some(Ok(Value::Str(ref s))) if s == "x5")
+            matches!(jit.call("f", &[Value::Number(5.0)]), Some(Ok(Value::Str(ref s))) if s == "x5")
         );
     }
 
@@ -2758,7 +2966,7 @@ mod tests {
     #[test]
     fn a_string_given_to_a_numeric_function_is_served_on_dynamic_values() {
         let src = "fn f(n) {\n    return n * 2\n}";
-        assert_eq!(build(src).unwrap().call_num("f", &[4.0]), Some(8.0));
+        assert_eq!(held(src).call_num("f", &[4.0]), Some(8.0));
         assert_eq!(served(src, "f(\"x\")"), (interpreted(src, "f(\"x\")"), 1));
     }
 
@@ -2791,8 +2999,8 @@ mod tests {
 
     #[test]
     fn array_return_produces_array_value() {
-        let jit = build("fn make() {\n    return [1, 2, 3]\n}").unwrap();
-        match jit.call(&mut Interpreter::new(), 0, "make", &[]) {
+        let mut jit = held("fn make() {\n    return [1, 2, 3]\n}");
+        match jit.call("make", &[]) {
             Some(Ok(Value::Array(a))) => {
                 assert_eq!(a.len(), 3);
                 assert!(matches!(a[1], Value::Number(n) if n == 2.0));
@@ -2940,6 +3148,20 @@ mod tests {
         assert_eq!(compiled(DEEP, "deep", &[Value::Number(5000.0)]), Some(Ok("5000".to_string())));
     }
 
+    fn holding_arrays(count: usize) -> String {
+        let made: String = (0..count).map(|k| format!("    let a{k} = range(0, n)\n")).collect();
+        format!("fn f(n) {{\n{made}    return len(a0)\n}}")
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn a_frame_past_a_guard_page_touches_each_page_it_steps_over_and_one_inside_a_page_touches_none() {
+        let (wide, narrow) = (holding_arrays(300), holding_arrays(100));
+        assert_eq!([compiled(&wide, "f", &[Value::Number(3.0)]), compiled(&narrow, "f", &[Value::Number(3.0)])], [Some(Ok("3".to_string())), Some(Ok("3".to_string()))]);
+        let probes = |src: &str| integer_machine_code(src, "f").matches("str wzr, [sp]").count();
+        assert_eq!([probes(&wide), probes(&narrow)], [1, 0]);
+    }
+
     const TIGHT: Limits = Limits { call_depth: Some(50), iterations: Some(10) };
 
     fn interpreted_with(src: &str, call: &str, limits: Limits) -> Result<String, String> {
@@ -2967,17 +3189,52 @@ mod tests {
     const NEAR_THE_LIMIT: &str = "fn twice(x) {\n    return x * 2\n}\nfn total(v, n) {\n    let s = 0\n    let i = 0\n    while (i < n) {\n        s = s + twice(v[i])\n        i = i + 1\n    }\n    return s\n}\nfn deep(k, n) {\n    if (k == 0) {\n        return total([1, 2, 3], n)\n    }\n    return deep(k - 1, n)\n}";
     const DEPTH_ONLY: Limits = Limits { call_depth: Some(50), iterations: None };
 
-    fn depth_branches(clif: &str, limit: u32) -> usize {
-        let tests: Vec<&str> = clif
-            .lines()
+    fn depth_tests(clif: &str, limit: u32) -> Vec<&str> {
+        clif.lines()
             .filter(|line| line.contains(" = icmp sle ") && line.trim_end().ends_with(&format!(" = {limit}")))
             .filter_map(|line| line.split_whitespace().next())
-            .collect();
-        clif.lines()
+            .collect()
+    }
+
+    fn branches_on(text: &str, tests: &[&str]) -> usize {
+        text.lines()
             .filter_map(|line| line.trim_start().strip_prefix("brif"))
             .filter_map(|rest| rest.split_whitespace().find(|word| word.starts_with('v')))
             .filter(|cond| tests.contains(&cond.trim_end_matches(',')))
             .count()
+    }
+
+    fn depth_branches(clif: &str, limit: u32) -> usize {
+        branches_on(clif, &depth_tests(clif, limit))
+    }
+
+    fn blocks_of(clif: &str) -> Vec<&str> {
+        clif.split("\nblock").skip(1).collect()
+    }
+
+    pub(super) fn back_edges(clif: &str) -> Vec<(usize, usize)> {
+        let blocks = blocks_of(clif);
+        let name = |text: &str| format!("block{}", text.split(|c: char| !c.is_ascii_digit()).next().unwrap_or(""));
+        let names: Vec<String> = blocks.iter().map(|text| name(text)).collect();
+        let mut edges = Vec::new();
+        for (at, text) in blocks.iter().enumerate() {
+            for target in text.lines().skip(1).flat_map(|line| line.split(|c: char| !c.is_ascii_alphanumeric())) {
+                if let Some(head) = names.iter().position(|n| n == target).filter(|&head| head <= at) {
+                    edges.push((head, at));
+                }
+            }
+        }
+        edges
+    }
+
+    fn depth_branches_in_loops(clif: &str, limit: u32) -> usize {
+        let blocks = blocks_of(clif);
+        let mut looped = vec![false; blocks.len()];
+        for (head, at) in back_edges(clif) {
+            looped[head..=at].iter_mut().for_each(|inside| *inside = true);
+        }
+        let tests = depth_tests(clif, limit);
+        blocks.iter().zip(looped).filter(|(_, inside)| *inside).map(|(text, _)| branches_on(text, &tests)).sum()
     }
 
     #[test]
@@ -2989,6 +3246,34 @@ mod tests {
         assert_eq!(interpreted_with(NEAR_THE_LIMIT, "deep(48, 3)", DEPTH_ONLY), past);
         assert_eq!(compiled_with(NEAR_THE_LIMIT, "deep", &[Value::Number(48.0), Value::Number(3.0)], DEPTH_ONLY), Some(past));
         assert_eq!(depth_branches(&integer_clif_under(NEAR_THE_LIMIT, "total<NumArray,Num>", DEPTH_ONLY), 50), 2);
+    }
+
+    const LEAF_IN_A_PLAIN_LOOP: &str = "fn twice(x) {\n    return x * 2\n}\nfn many(n) {\n    let s = 0\n    let i = 0\n    while (i < n) {\n        s = s + twice(i)\n        i = i + 1\n    }\n    return s\n}\nfn deep(k) {\n    if (k == 0) {\n        return many(8)\n    }\n    return deep(k - 1)\n}";
+
+    #[test]
+    fn a_loop_with_nothing_else_to_check_still_answers_its_callees_depth_once_before_it() {
+        let within = Ok("56".to_string());
+        assert_eq!(interpreted_with(LEAF_IN_A_PLAIN_LOOP, "deep(47)", DEPTH_ONLY), within);
+        assert_eq!(compiled_with(LEAF_IN_A_PLAIN_LOOP, "deep", &[Value::Number(47.0)], DEPTH_ONLY), Some(within));
+        let past = Err("maximum call depth exceeded".to_string());
+        assert_eq!(interpreted_with(LEAF_IN_A_PLAIN_LOOP, "deep(48)", DEPTH_ONLY), past);
+        assert_eq!(compiled_with(LEAF_IN_A_PLAIN_LOOP, "deep", &[Value::Number(48.0)], DEPTH_ONLY), Some(past));
+        let clif = integer_clif_under(LEAF_IN_A_PLAIN_LOOP, "many", DEPTH_ONLY);
+        assert_eq!((depth_branches(&clif, 50), depth_branches_in_loops(&clif, 50)), (2, 0));
+        let unversioned = integer_clif_under(&LEAF_IN_A_PLAIN_LOOP.replace("i < n", "i <= n - 1"), "many", DEPTH_ONLY);
+        assert_eq!(depth_branches_in_loops(&unversioned, 50), 1);
+    }
+
+    const ZEROS_NEAR_THE_LIMIT: &str = "fn deep(k, n) {\n    if (k == 0) {\n        return len(map(range(0, n), |j| 0))\n    }\n    return deep(k - 1, n)\n}";
+
+    #[test]
+    fn a_map_to_zero_meets_the_depth_limit_where_the_interpreter_does() {
+        for (k, n) in [(48.0, 3.0), (49.0, 3.0), (48.0, 0.0)] {
+            let call = format!("deep({k}, {n})");
+            let want = interpreted_with(ZEROS_NEAR_THE_LIMIT, &call, DEPTH_ONLY);
+            let got = compiled_with(ZEROS_NEAR_THE_LIMIT, "deep", &[Value::Number(k), Value::Number(n)], DEPTH_ONLY);
+            assert_eq!(got, Some(want), "{call} answers as the interpreter does");
+        }
     }
 
     #[test]
@@ -3215,6 +3500,15 @@ mod tests {
         integer_clif_under(src, function, Limits::default())
     }
 
+    #[cfg(target_arch = "aarch64")]
+    fn integer_machine_code(src: &str, function: &str) -> String {
+        let text = Decomposer::disassemble(parse_program(src).unwrap(), Limits::default()).unwrap();
+        let heading = format!("== {function} as i64 ==");
+        let start = text.find(&heading).expect("the integer lowering's machine code is shown");
+        let section = &text[start + heading.len()..];
+        section[..section.find("\n== ").unwrap_or(section.len())].to_string()
+    }
+
     fn integer_clif_under(src: &str, function: &str, limits: Limits) -> String {
         let text = Decomposer::disassemble(parse_program(src).unwrap(), limits).unwrap();
         let heading = format!("== {function} as i64 clif ==");
@@ -3328,9 +3622,43 @@ mod tests {
         assert_eq!(high_multiplies(DIGITS_WHILE_POSITIVE, "digits"), (1, 0));
     }
 
+    const SIZED: &str = "fn sized(n) {\n    let x = VALUE\n    return abs(x)\n}\nfn turned(n) {\n    let x = VALUE\n    return -x\n}";
+
+    fn subtractions_checked(src: &str) -> [usize; 2] {
+        ["sized", "turned"].map(|f| integer_clif(src, f).matches("ssub_overflow").count())
+    }
+
+    #[test]
+    fn a_size_or_negation_of_a_value_above_the_lowest_whole_is_unchecked_and_of_one_that_may_be_it_is_checked() {
+        let bounded = SIZED.replace("VALUE", "n % 1000");
+        let minus = [Value::Number(-7.0)];
+        let answers = |src: &str, args: &[Value]| ["sized", "turned"].map(|f| compiled_with(src, f, args, Limits::default()));
+        assert_eq!(answers(&bounded, &minus), [Some(Ok("7".to_string())), Some(Ok("7".to_string()))]);
+        assert_eq!(subtractions_checked(&bounded), [0, 0]);
+        let open = SIZED.replace("VALUE", "n");
+        let lowest = [Value::Number(-9223372036854775808.0)];
+        let past = Some(Ok("9223372036854775808".to_string()));
+        assert_eq!(answers(&open, &lowest), [past.clone(), past]);
+        assert_eq!(subtractions_checked(&open), [1, 1]);
+    }
+
     #[test]
     fn a_digit_loop_over_a_number_of_either_sign_divides_with_one() {
         assert_eq!(high_multiplies(DIGITS_WHILE_NONZERO, "digits"), (0, 1));
+    }
+
+    const COUNTED_ON: &str = "fn f(at, k) {\n    if (k > 0) { return f(at, k - 1) }\n    return at % 300\n}\nfn g(n) {\n    let t = 0\n    let c = START\n    while (c < n) {\n        t = t + f(c, 1)\n        c = c + 1\n    }\n    return t\n}";
+
+    #[test]
+    fn a_remainder_of_a_counter_its_caller_passes_from_zero_divides_without_a_sign_and_from_below_zero_with_one() {
+        let ten = [Value::Number(10.0)];
+        let from_zero = COUNTED_ON.replace("START", "0");
+        assert_eq!(high_multiplies(&from_zero, "f"), (1, 0));
+        assert_eq!(compiled_with(&from_zero, "g", &ten, Limits::default()), Some(Ok("45".to_string())));
+        let from_below = COUNTED_ON.replace("START", "0 - 1");
+        assert_eq!(high_multiplies(&from_below, "f"), (0, 1));
+        assert_eq!(compiled_with(&from_below, "g", &ten, Limits::default()), Some(Ok("44".to_string())));
+        assert_eq!(interpreted(&from_below, "g(10)"), Ok("44".to_string()));
     }
 
     const SPIN: &str = "fn spin(n) {\n    let i = 0\n    while (i < n) {\n        i = i + 1\n    }\n    i\n}";
@@ -3356,7 +3684,7 @@ mod tests {
         through
     }
 
-    fn pass_counters_and_prechecks(src: &str, function: &str) -> (usize, usize) {
+    fn counters_and_at_most(src: &str, function: &str) -> (usize, usize) {
         let clif = integer_clif_under(src, function, PASSES);
         let counters = clif.lines().filter(|line| line.contains(" = iadd.i64 ") && line.ends_with(" = -1")).count();
         (counters, clif.matches(" sle ").count())
@@ -3369,16 +3697,83 @@ mod tests {
     const TEN: &str = "fn ten(n) {\n    let s = 0\n    let i = 0\n    while (i < 10) {\n        s = s + n\n        i = i + 1\n    }\n    s\n}";
     const ELEVEN: &str = "fn eleven(n) {\n    let s = 0\n    let i = 0\n    while (i < 11) {\n        s = s + n\n        i = i + 1\n    }\n    s\n}";
 
+    const HALVED_PAST: &str = "fn ilog2(v) {\n    let n = 0\n    while (v >= 2) {\n        v = floor(v / 2)\n        n = n + 1\n    }\n    return n\n}\nfn ctz(v) {\n    let n = 0\n    while (v % 2 == 0) {\n        v = v / 2\n        n = n + 1\n    }\n    return n\n}\nfn logged(x) {\n    return ilog2(x)\n}\nfn zeros(x) {\n    return ctz(x % 4096 + 4096)\n}";
+
+    #[test]
+    fn a_halving_loop_counted_at_once_fails_past_the_iteration_limit_as_the_loop_would() {
+        let past = Err("loop exceeded 10 iterations".to_string());
+        let counted = [limited(HALVED_PAST, "logged", 1024), limited(HALVED_PAST, "logged", 2048), limited(HALVED_PAST, "zeros", 1024), limited(HALVED_PAST, "zeros", 0)];
+        assert_eq!(counted, [Ok("10".to_string()), past.clone(), Ok("10".to_string()), past]);
+    }
+
     #[test]
     fn a_loop_whose_counter_rises_every_pass_checks_its_pass_count_once_before_it() {
         let past = Err("loop exceeded 10 iterations".to_string());
         assert_eq!(limited(STEPPING, "rising", 10), Ok("45".to_string()));
         assert_eq!(limited(STEPPING, "rising", 11), past);
-        assert_eq!(pass_counters_and_prechecks(STEPPING, "rising"), (1, 1));
+        assert_eq!(counters_and_at_most(STEPPING, "rising"), (0, 1));
         assert_eq!(limited(TEN, "ten", 2), Ok("20".to_string()));
-        assert_eq!(pass_counters_and_prechecks(TEN, "ten"), (0, 0));
+        assert_eq!(counters_and_at_most(TEN, "ten"), (0, 0));
         assert_eq!(limited(ELEVEN, "eleven", 2), past);
-        assert_eq!(pass_counters_and_prechecks(ELEVEN, "eleven"), (1, 0));
+        assert_eq!(counters_and_at_most(ELEVEN, "eleven"), (0, 0));
+    }
+
+    const UPTO: &str = "fn upto(n) {\n    let s = 0\n    let i = 0\n    while (i <= n) {\n        s = s + i\n        i = i + 1\n    }\n    s\n}";
+    const GUARDED: &str = "fn guarded(n) {\n    let a = map(range(0, 10), |k| k)\n    let s = 0\n    let i = 0\n    while (i < n && a[i] >= 0) {\n        s = s + a[i]\n        i = i + 1\n    }\n    s\n}";
+    const NEAR_TOP: &str = "fn near(n) {\n    let top = 2147483648 * 2147483648 - 1 + 2147483648 * 2147483648\n    let i = top - 20 + n % 20\n    let s = 0\n    while (i <= top - 1) {\n        s = s + 1\n        i = i + 1\n    }\n    s\n}";
+    const FROM_BELOW_ZERO: &str = "fn window(n) {\n    let s = 0\n    let x = 0 - 1\n    while (x < n) {\n        s = s + x\n        x = x + 1\n    }\n    s\n}";
+
+    #[test]
+    fn a_loop_its_counter_steps_through_caps_its_bound_at_the_limit_and_stops_at_the_pass_past_it() {
+        let past = Err("loop exceeded 10 iterations".to_string());
+        assert_eq!([limited(UPTO, "upto", 9), limited(UPTO, "upto", 10)], [Ok("45".to_string()), past.clone()]);
+        assert_eq!(counters_and_at_most(UPTO, "upto"), (0, 2));
+        assert_eq!([limited(NEAR_TOP, "near", 15), limited(NEAR_TOP, "near", 10), limited(NEAR_TOP, "near", 9)], [Ok("5".to_string()), Ok("10".to_string()), past]);
+    }
+
+    #[test]
+    fn a_capped_loop_evaluates_the_rest_of_its_condition_on_the_pass_past_the_limit_as_the_interpreter_does() {
+        assert_eq!(limited(GUARDED, "guarded", 10), Ok("45".to_string()));
+        assert_eq!(limited(GUARDED, "guarded", 20), Err("index 10 out of bounds (len 10)".to_string()));
+    }
+
+    const UNEVEN: &str = "fn uneven(n) {\n    let s = 0\n    let y = 0\n    while (y < TOP) {\n        if (s % 3 == 0) {\n            y = y + 2\n        } else {\n            y = y + 1\n        }\n        s = s + 1\n    }\n    s + n\n}";
+    const FILLED_REST: &str = "fn rest(n) {\n    let s = 0\n    let y = 0\n    while (y < 8) {\n        if (y < n) {\n            s = s + y\n            y = y + 1\n        } else {\n            while (INNER) {\n                s = s + 100\n                y = y + 1\n            }\n        }\n    }\n    s\n}";
+
+    #[test]
+    fn a_loop_whose_counter_rises_on_every_path_counts_no_pass_where_its_bound_keeps_it_within_the_limit() {
+        let (within, past) = (UNEVEN.replace("TOP", "8"), UNEVEN.replace("TOP", "11"));
+        assert_eq!([counters_and_at_most(&within, "uneven").0, counters_and_at_most(&past, "uneven").0], [0, 1]);
+        assert_eq!([limited(&within, "uneven", 0), limited(&past, "uneven", 0)], [Ok("6".to_string()), Ok("8".to_string())]);
+        let (same, other) = (FILLED_REST.replace("INNER", "y < 8"), FILLED_REST.replace("INNER", "y < 7"));
+        assert_eq!([counters_and_at_most(&same, "rest").0, counters_and_at_most(&other, "rest").0], [0, 1]);
+        assert_eq!([limited(&same, "rest", 3), limited(&other, "rest", 3)], [Ok("503".to_string()), Err("loop exceeded 10 iterations".to_string())]);
+    }
+
+    const FLAGGED: &str = "fn flagged(n) {\n    let s = 0\n    let x = 0\n    while (x < 8) {\n        if (x < n) {\n            x = x + 1\n        } else {\n            let going = FLAG\n            while (going == 1) {\n                s = s + 1\n                x = x + 1\n                if (x >= 8) { going = 0 }\n            }\n        }\n    }\n    s\n}";
+
+    #[test]
+    fn a_flag_loop_entered_with_its_flag_just_set_raises_the_counter_of_the_loop_around_it() {
+        let (set, unset) = (FLAGGED.replace("FLAG", "1"), FLAGGED.replace("FLAG", "n - 3"));
+        assert_eq!([counters_and_at_most(&set, "flagged").0, counters_and_at_most(&unset, "flagged").0], [1, 2]);
+        assert_eq!([limited(&set, "flagged", 3), limited(&unset, "flagged", 3)], [Ok("5".to_string()), Err("loop exceeded 10 iterations".to_string())]);
+    }
+
+    #[test]
+    fn a_loop_counted_from_below_zero_keeps_its_unchecked_copy_when_its_passes_fit_the_limit() {
+        assert_eq!([limited(FROM_BELOW_ZERO, "window", 9), limited(FROM_BELOW_ZERO, "window", 10)], [Ok("35".to_string()), Err("loop exceeded 10 iterations".to_string())]);
+        assert_eq!(counters_and_at_most(FROM_BELOW_ZERO, "window"), (0, 1));
+    }
+
+    const PROVED_BOUND: &str = "fn proved(n) {\n    let m = n % SPAN + 5\n    let s = 0\n    let i = 0\n    while (i <= m) {\n        s = s + i\n        i = i + 1\n    }\n    s\n}";
+
+    #[test]
+    fn a_loop_its_proved_bound_keeps_within_the_limit_checks_nothing_and_one_that_may_pass_it_can_stop() {
+        let within = PROVED_BOUND.replace("SPAN", "5");
+        let past = PROVED_BOUND.replace("SPAN", "6");
+        assert_eq!([limited(&within, "proved", 4), limited(&past, "proved", 4)], [Ok("45".to_string()), Ok("45".to_string())]);
+        assert_eq!(limited(&past, "proved", 5), Err("loop exceeded 10 iterations".to_string()));
+        assert_eq!([counters_and_at_most(&within, "proved"), counters_and_at_most(&past, "proved")], [(0, 1), (0, 2)]);
     }
 
     #[test]
@@ -3386,7 +3781,7 @@ mod tests {
         let past = Err("loop exceeded 10 iterations".to_string());
         assert_eq!(limited(HALTING, "halting", 5), Ok("10".to_string()));
         assert_eq!(limited(HALTING, "halting", 6), past);
-        assert_eq!(pass_counters_and_prechecks(HALTING, "halting"), (1, 0));
+        assert_eq!(counters_and_at_most(HALTING, "halting"), (1, 0));
         assert_eq!(limited(RETURNING, "returning", 2), Ok("0".to_string()));
         assert_eq!(limited(RETURNING, "returning", 5), past);
         assert_eq!(limited(STALLED, "stalled", 5), Ok("5".to_string()));
@@ -3486,9 +3881,9 @@ mod tests {
 
     #[test]
     fn array_argument_reduces() {
-        let jit = build("fn total(a) {\n    return sum(a)\n}").unwrap();
+        let mut jit = held("fn total(a) {\n    return sum(a)\n}");
         let arr = Value::Array(vec![Value::Number(1.0), Value::Number(2.0), Value::Number(3.0)]);
-        assert!(matches!(jit.call(&mut Interpreter::new(), 0, "total", &[arr]), Some(Ok(Value::Number(n))) if n == 6.0));
+        assert!(matches!(jit.call("total", &[arr]), Some(Ok(Value::Number(n))) if n == 6.0));
         let src = "fn total(a) {\n    return sum(a)\n}";
         assert_eq!(served(src, "total(5)"), (interpreted(src, "total(5)"), 1));
     }
@@ -3633,8 +4028,8 @@ mod tests {
 
     #[test]
     fn struct_return_produces_struct_value() {
-        let jit = build("fn mk(x) {\n    return {x: x, y: x * 2}\n}").unwrap();
-        match jit.call(&mut Interpreter::new(), 0, "mk", &[Value::Number(3.0)]) {
+        let mut jit = held("fn mk(x) {\n    return {x: x, y: x * 2}\n}");
+        match jit.call("mk", &[Value::Number(3.0)]) {
             Some(Ok(Value::Struct(m))) => {
                 let m = m.borrow();
                 assert!(matches!(m.get("x"), Some(Value::Number(n)) if *n == 3.0));
@@ -3737,7 +4132,7 @@ mod tests {
             .expect("no dylib");
 
         let lib = unsafe { libloading::Library::new(&lib_path) }.expect("load");
-        crate::decomposer::crate_shim::classify_arg_kinds(&mut calls, &lib);
+        unsafe { crate::decomposer::crate_shim::classify_arg_kinds(&mut calls, &lib) };
 
         let dot = calls.iter().find(|c| c.mangled == "acord__glam__Vec3__dot").unwrap();
         assert_eq!(dot.arg_kinds, vec![ArgKind::Handle, ArgKind::Handle], "dot(Vec3, Vec3) params are foreign");
@@ -3763,7 +4158,7 @@ mod tests {
         }
         let deps = crate::decomposer::crate_shim::crate_deps(&stmts);
         let shim_src = crate::decomposer::crate_shim::emit_shim(&calls);
-        assert!(shim_src.contains("acord_obj_take(s[0].handle)"), "{shim_src}");
+        assert!(shim_src.contains("acord_obj_cloned(&s[0])"), "{shim_src}");
 
         let dir = std::env::temp_dir().join(format!("acord-argjit-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -3802,8 +4197,8 @@ mod tests {
             symbols.push((cc.mangled.clone(), ptr));
         }
 
-        let jit = build_with_crate(src, &symbols, Some(std::sync::Arc::new(lib))).unwrap();
-        match jit.call(&mut Interpreter::new(), 0, "f", &[Value::Number(2.0)]) {
+        let mut jit = hold(src, build_with_crate(src, &symbols, Some(std::sync::Arc::new(lib))).unwrap());
+        match jit.call("f", &[Value::Number(2.0)]) {
             Some(Ok(Value::Number(n))) => {
                 assert!((n - 12.0).abs() < 1e-4, "dot(splat(2), splat(2)) = {n} (want 12)")
             }
@@ -3865,18 +4260,18 @@ mod tests {
         });
 
         std::fs::copy(&probe, &shared).unwrap();
-        let first = LoadedShim::load(&shared, &["acord__probe_only".to_string()]);
+        let first = unsafe { LoadedShim::load(&shared, &["acord__probe_only".to_string()]) };
         assert!(first.is_ok(), "probe build should load: {:?}", first.err());
 
         std::fs::remove_file(&shared).unwrap();
         std::fs::copy(&real, &shared).unwrap();
-        let reused = LoadedShim::load(&shared, &["acord__wrapper_sym".to_string()]);
+        let reused = unsafe { LoadedShim::load(&shared, &["acord__wrapper_sym".to_string()]) };
         assert!(
             reused.is_ok(),
             "unlinking before rewriting gives the path a new inode, so the new image loads: {:?}",
             reused.err()
         );
-        let stale_symbol = LoadedShim::load(&shared, &["acord__probe_only".to_string()]);
+        let stale_symbol = unsafe { LoadedShim::load(&shared, &["acord__probe_only".to_string()]) };
         assert!(
             stale_symbol.is_err(),
             "the reused path must serve the image written last, not the one it first loaded"
@@ -3884,7 +4279,7 @@ mod tests {
 
         let staged = dir.join(format!("acord_shim_{:016x}.dylib", 0xabcdu64));
         std::fs::copy(&real, &staged).unwrap();
-        let fresh = LoadedShim::load(&staged, &["acord__wrapper_sym".to_string()]);
+        let fresh = unsafe { LoadedShim::load(&staged, &["acord__wrapper_sym".to_string()]) };
         assert!(fresh.is_ok(), "a path of its own must load: {:?}", fresh.err());
 
         drop(first);
@@ -3892,9 +4287,185 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    mod inlining {
+        use super::arrays::{allocated, ok};
+        use super::*;
+
+        fn calls(src: &str, caller: &str, callee: &str) -> bool {
+            let text = Decomposer::disassemble(parse_program(src).unwrap(), Limits::default()).unwrap();
+            let heading = format!("== {callee} as i64 clif ==\nfunction ");
+            let at = text.find(&heading).expect("the callee's integer lowering is shown") + heading.len();
+            let id = text[at..].split('(').next().expect("the callee names its id");
+            integer_clif(src, caller).lines().any(|line| line.trim_start().starts_with("fn") && line.contains(&format!("{id} ")))
+        }
+
+        const LEAF_SITES: &str = "fn twice(x) {\n    return x * 2\n}\nfn whole(n) {\n    let s = twice(n)\n    return s + 1\n}\nfn nested(n) {\n    let s = twice(n) + 1\n    return s\n}\nfn after_a_read(n) {\n    let v = [3, 4]\n    let s = v[n] + twice(n)\n    return s\n}";
+
+        #[test]
+        fn a_leaf_is_inlined_unless_something_that_can_fail_is_evaluated_before_it() {
+            let sites = ["whole", "nested", "after_a_read"].map(|caller| calls(LEAF_SITES, caller, "twice"));
+            assert_eq!(sites, [false, false, true]);
+            let at = |n: f64| [Value::Number(n)];
+            let answered = |name: &str, n: f64| compiled(LEAF_SITES, name, &at(n));
+            let shown = |s: &str| Some(Ok(s.to_string()));
+            assert_eq!([answered("whole", 5.0), answered("nested", 5.0), answered("after_a_read", 1.0)], [shown("11"), shown("11"), shown("6")]);
+            assert_eq!(answered("after_a_read", 2.0), Some(interpreted(LEAF_SITES, "after_a_read(2)")));
+        }
+
+        const IN_CONDITIONS: &str = "fn lim(a, b) {\n    if (a < b) { return a }\n    return b\n}\nfn walk(n, m) {\n    let s = 0\n    let i = 0\n    while (i < lim(n, m)) {\n        s = s + i\n        i = i + 1\n        n = n - 1\n    }\n    return s\n}\nfn counted(n, m) {\n    let s = 0\n    for k in range(0, lim(n, m)) {\n        s = s + k\n    }\n    return s\n}\nfn after_a_read(n, m) {\n    let v = [3, 4, 5, 6, 7, 8, 9]\n    let s = 0\n    let i = 0\n    while (v[i] < lim(n, m)) {\n        s = s + i\n        i = i + 1\n    }\n    return s\n}";
+
+        #[test]
+        fn a_leaf_in_a_loop_condition_is_inlined_and_evaluated_again_each_pass_unless_something_that_can_fail_comes_first() {
+            let sites = ["walk", "counted", "after_a_read"].map(|caller| calls(IN_CONDITIONS, caller, "lim"));
+            assert_eq!(sites, [false, false, true]);
+            let at = |n: f64, m: f64| [Value::Number(n), Value::Number(m)];
+            let shown = |s: &str| Some(Ok(s.to_string()));
+            let answered = [("walk", 10.0, 8.0), ("counted", 10.0, 8.0), ("after_a_read", 7.0, 9.0)].map(|(name, n, m)| compiled(IN_CONDITIONS, name, &at(n, m)));
+            assert_eq!(answered, [shown("10"), shown("28"), shown("6")]);
+            assert_eq!(compiled(IN_CONDITIONS, "after_a_read", &at(20.0, 20.0)), Some(interpreted(IN_CONDITIONS, "after_a_read(20, 20)")));
+        }
+
+        const CLAMPED: &str = "fn iclip(v, lo, hi) {\n    if (v < lo) { return lo }\n    if (v > hi) { return hi }\n    return v\n}\nfn larger(a, b) {\n    if (a > b) {\n        a\n    } else {\n        b\n    }\n}\nfn first_past(xs, k) {\n    let i = 0\n    while (i < len(xs)) {\n        if (xs[i] > k) { return i }\n        i = i + 1\n    }\n    return 0 - 1\n}\nfn clamped(n) {\n    return iclip(n, 0, 255) + larger(n, 3)\n}\nfn searched(n) {\n    return first_past([1, 5, 9], n)\n}";
+
+        #[test]
+        fn a_leaf_that_returns_early_is_inlined_and_one_returning_from_a_loop_is_called() {
+            let sites = [calls(CLAMPED, "clamped", "iclip"), calls(CLAMPED, "clamped", "larger"), calls(CLAMPED, "searched", "first_past<NumArray,Num>")];
+            assert_eq!(sites, [false, false, true]);
+            let shown = |s: &str| Some(Ok(s.to_string()));
+            let answered = [-5.0, 100.0, 300.0].map(|n| compiled(CLAMPED, "clamped", &[Value::Number(n)]));
+            assert_eq!(answered, [shown("3"), shown("200"), shown("555")]);
+            assert_eq!(answered[2], Some(interpreted(CLAMPED, "clamped(300)")));
+        }
+
+        const LEAF_AT_DEPTH: &str = "fn twice(x) {\n    return x * 2\n}\nfn top(n) {\n    let s = twice(n)\n    return s\n}\nfn deep(k, n) {\n    if (k == 0) {\n        return top(n)\n    }\n    return deep(k - 1, n)\n}";
+
+        #[test]
+        fn an_inlined_leaf_meets_the_depth_limit_where_its_call_would() {
+            let at = |k: f64| [Value::Number(k), Value::Number(4.0)];
+            assert_eq!(interpreted_with(LEAF_AT_DEPTH, "deep(47, 4)", DEPTH_ONLY), Ok("8".to_string()));
+            assert_eq!(compiled_with(LEAF_AT_DEPTH, "deep", &at(47.0), DEPTH_ONLY), Some(Ok("8".to_string())));
+            let over = Err("maximum call depth exceeded".to_string());
+            assert_eq!(interpreted_with(LEAF_AT_DEPTH, "deep(48, 4)", DEPTH_ONLY), over);
+            assert_eq!(compiled_with(LEAF_AT_DEPTH, "deep", &at(48.0), DEPTH_ONLY), Some(over));
+        }
+
+        const NESTED_AT_DEPTH: &str = "fn twice(x) {\n    return x * 2\n}\nfn passed(x) {\n    return twice(x)\n}\nfn top(n) {\n    let s = passed(n)\n    return s\n}\nfn deep(k, n) {\n    if (k == 0) {\n        return top(n)\n    }\n    return deep(k - 1, n)\n}";
+
+        #[test]
+        fn a_leaf_inlined_inside_an_inlined_leaf_meets_the_depth_limit_where_the_innermost_call_would() {
+            let at = |k: f64| [Value::Number(k), Value::Number(4.0)];
+            assert_eq!(interpreted_with(NESTED_AT_DEPTH, "deep(46, 4)", DEPTH_ONLY), Ok("8".to_string()));
+            assert_eq!(compiled_with(NESTED_AT_DEPTH, "deep", &at(46.0), DEPTH_ONLY), Some(Ok("8".to_string())));
+            let over = Err("maximum call depth exceeded".to_string());
+            assert_eq!(interpreted_with(NESTED_AT_DEPTH, "deep(47, 4)", DEPTH_ONLY), over);
+            assert_eq!(compiled_with(NESTED_AT_DEPTH, "deep", &at(47.0), DEPTH_ONLY), Some(over));
+        }
+
+        const PAST_EXACT: &str = "fn ilog2(v) {\n    let n = 0\n    while (v >= 2) {\n        v = floor(v / 2)\n        n = n + 1\n    }\n    return n\n}\nfn scaled(x) {\n    let d = 15 - ilog2(x)\n    return x * 2^(40 + d) + 1\n}";
+
+        #[test]
+        fn an_inlined_call_under_a_depth_limit_keeps_its_callers_whole_numbers_exact() {
+            let want = interpreted_with(PAST_EXACT, "scaled(3)", DEPTH_ONLY);
+            assert_eq!(want, Ok("54043195528445953".to_string()));
+            assert_eq!(compiled_with(PAST_EXACT, "scaled", &[Value::Number(3.0)], DEPTH_ONLY), Some(want));
+        }
+
+        const BUMPED: &str = "fn bump(c, at) {\n    c[at] = c[at] + 1\n    return c\n}\nfn in_place(n) {\n    let a = [1, 2, n + 2]\n    a = bump(a, n)\n    return a[n]\n}\nfn copied(n) {\n    let a = [1, 2, n + 2]\n    let b = bump(a, n)\n    return a[n] * 10 + b[n]\n}\nfn by_hand(n) {\n    let a = [1, 2, n + 2]\n    a[n] = a[n] + 1\n    return a[n]\n}\nfn copied_by_hand(n) {\n    let a = [1, 2, n + 2]\n    let b = a\n    b[n] = b[n] + 1\n    return a[n] * 10 + b[n]\n}";
+
+        #[test]
+        fn a_leaf_writing_its_array_writes_the_callers_in_place_only_when_the_caller_takes_the_result_back() {
+            assert_eq!(["in_place", "copied"].map(|caller| calls(BUMPED, caller, "bump<NumArray,Num>")), [false, false]);
+            assert_eq!(allocated(BUMPED, "by_hand", "by_hand(1)"), (ok("3"), 2));
+            assert_eq!(allocated(BUMPED, "in_place", "in_place(1)"), (ok("3"), 2));
+            assert_eq!(allocated(BUMPED, "copied_by_hand", "copied_by_hand(1)"), (ok("23"), 4));
+            assert_eq!(allocated(BUMPED, "copied", "copied(1)"), (ok("23"), 4));
+        }
+
+        const RETURNED: &str = "fn fill(c, at) {\n    c[at] = 9\n    return c\n}\nfn through(a, n) {\n    return fill(a, n)\n}\nfn top(n) {\n    let a = through([1, 2, 3], n)\n    return a[n]\n}\nfn by_hand(a, n) {\n    a[n] = 9\n    return a\n}\nfn top_by_hand(n) {\n    let a = by_hand([1, 2, 3], n)\n    return a[n]\n}";
+
+        #[test]
+        fn a_leaf_writing_its_array_writes_the_callers_in_place_when_the_caller_returns_the_result() {
+            assert!(!calls(RETURNED, "through<NumArray,Num>", "fill<NumArray,Num>"), "fill is written into through");
+            let answers = [allocated(RETURNED, "top_by_hand", "top_by_hand(1)"), allocated(RETURNED, "top", "top(1)")];
+            assert_eq!(answers, [(ok("9"), 2), (ok("9"), 2)]);
+        }
+
+        const PASSED: &str = "fn twice(x) {\n    return x * 2\n}\nfn passed(x) {\n    return twice(x)\n}\nfn top(n) {\n    let s = passed(n)\n    return s + 1\n}\nfn first_over(k) {\n    let i = 0\n    while (i < 100) {\n        if (i * i > k) { return i }\n        i = i + 1\n    }\n    return 0\n}\nfn passed_over(k) {\n    return first_over(k)\n}\nfn top_over(n) {\n    let s = passed_over(n)\n    return s + 1\n}";
+
+        #[test]
+        fn a_function_that_only_calls_a_leaf_is_inlined_as_one_and_one_calling_what_is_not_a_leaf_is_called() {
+            assert_eq!([calls(PASSED, "top", "passed"), calls(PASSED, "top_over", "passed_over")], [false, true]);
+            let answered = [("top", 5.0), ("top_over", 10.0)].map(|(name, n)| compiled(PASSED, name, &[Value::Number(n)]));
+            assert_eq!(answered, [Some(interpreted(PASSED, "top(5)")), Some(interpreted(PASSED, "top_over(10)"))]);
+            assert_eq!(answered, [Some(Ok("11".to_string())), Some(Ok("5".to_string()))]);
+        }
+
+        const REDEFINED_UNDER: &str = "fn f(n) {\n    return n * 2\n}\nfn g(n) {\n    return f(n)\n}\nfn h(n) {\n    let s = g(n)\n    return s + 1\n}\nfn first_over(k) {\n    let i = 0\n    while (i < 100) {\n        if (i * i > k) { return i }\n        i = i + 1\n    }\n    return 0\n}\nfn mid(k) {\n    let s = first_over(k)\n    return s * 2\n}\nfn top(n) {\n    let s = mid(n)\n    return s + 1\n}\nfn unrelated(n) {\n    return n\n}";
+
+        #[test]
+        fn redefining_what_a_caller_reaches_two_calls_down_sends_the_caller_back_and_redefining_anything_else_does_not() {
+            let served_after = |redefined: &str| {
+                let mut interp = Interpreter::new();
+                interp.exec(REDEFINED_UNDER).unwrap();
+                let count = counting::count_dispatch(&mut interp, Rc::new(build(REDEFINED_UNDER).unwrap()));
+                interp.exec(&format!("fn {redefined}(n) {{\n    return n * 3\n}}")).unwrap();
+                (interp.eval("h(5) * 1000 + top(10)").unwrap().display(), count.get())
+            };
+            let answers = ["unrelated", "f", "first_over"].map(served_after);
+            assert_eq!(answers, [("11009".to_string(), 2), ("16009".to_string(), 1), ("11061".to_string(), 1)]);
+        }
+
+        const REDEFINED_UNDER_DYNAMIC: &str = "fn f(n) {\n    return n * 2\n}\nfn k(n: int) {\n    return n\n}\nfn g(n) {\n    let a = f(n)\n    return a + k(n)\n}";
+
+        #[test]
+        fn redefining_a_leaf_inlined_into_a_dynamic_caller_sends_the_caller_back_and_redefining_anything_else_does_not() {
+            let served_after = |redefined: &str| {
+                let mut interp = Interpreter::new();
+                interp.exec(REDEFINED_UNDER_DYNAMIC).unwrap();
+                let jit = Rc::new(build(REDEFINED_UNDER_DYNAMIC).unwrap());
+                assert_eq!(jit.compiled_types(&interp, "g"), Vec::<CompiledTypes>::new(), "g is lowered without types");
+                let count = counting::count_dispatch(&mut interp, jit);
+                interp.exec(&format!("fn {redefined}(n) {{\n    return n * 3\n}}")).unwrap();
+                (interp.eval("g(5)").unwrap().display(), count.get())
+            };
+            assert_eq!([served_after("unrelated"), served_after("f")], [("15".to_string(), 1), ("20".to_string(), 1)]);
+        }
+
+        const REDEFINED_INSIDE: &str = "fn g(x) {\n    return x * 2\n}\nfn stored(n) {\n    let a = [0]\n    a[0] = g(n)\n    return a[0]\n}\nfn mapped(xs) {\n    return map(xs, |k| g(k))\n}\nfn unrelated(n) {\n    return n\n}";
+
+        #[test]
+        fn redefining_a_callee_named_only_in_an_element_write_or_a_closure_sends_its_caller_back() {
+            let answered_after = |redefined: &str| {
+                let mut interp = Interpreter::new();
+                interp.exec(REDEFINED_INSIDE).unwrap();
+                let count = counting::count_dispatch(&mut interp, Rc::new(build(REDEFINED_INSIDE).unwrap()));
+                interp.exec(&format!("fn {redefined}(x) {{\n    return x * 3\n}}")).unwrap();
+                let answers = ["stored(5)", "mapped([1, 2])"].map(|call| interp.eval(call).unwrap().display());
+                (answers, count.get())
+            };
+            let shown = |answers: [&str; 2]| answers.map(str::to_string);
+            let (unrelated, (redefined, _)) = (answered_after("unrelated"), answered_after("g"));
+            assert_eq!((unrelated, redefined), ((shown(["10", "[2, 4]"]), 2), shown(["15", "[3, 6]"])));
+        }
+
+        const CALLS_ON: &str = "fn f(x) {\n    return g(x) + 1\n}\nfn g(x) {\n    return x * 2 + none()\n}\nfn none() {\n    for k in range(0, 1) {\n        return k\n    }\n    return 0\n}";
+
+        #[test]
+        fn a_caller_whose_callee_the_interpreter_never_defined_is_answered_by_the_interpreter() {
+            let answered = |defined: &str| {
+                let mut interp = Interpreter::new();
+                interp.exec(defined).unwrap();
+                interp.set_compiled_dispatch(Rc::new(build(CALLS_ON).unwrap()));
+                interp.eval("f(1)").map(|v| v.display()).map_err(|e| e.to_string())
+            };
+            let without_g = CALLS_ON.replace("fn g(x) {\n    return x * 2 + none()\n}\n", "");
+            assert_eq!([answered(CALLS_ON), answered(&without_g)], [Ok("3".to_string()), Err("undefined function 'g'".to_string())]);
+        }
+    }
+
     mod arrays {
         use super::*;
-        use crate::decomposer::arrt::live;
+        use crate::decomposer::arrt::{live, made};
 
         pub(super) fn answered(src: &str, name: &str, call: &str) -> Result<String, String> {
             let jit = Rc::new(build(src).expect("the program builds"));
@@ -3907,6 +4478,29 @@ mod tests {
             assert_ne!(jit.compiled_types(&interp, name), Vec::<CompiledTypes>::new(), "{name} is compiled with types");
             assert_eq!(through, interpreted(src, call), "{call} answers as the interpreter does");
             through
+        }
+
+        pub(super) fn allocated(src: &str, name: &str, call: &str) -> (Result<String, String>, i64) {
+            let jit = Rc::new(build(src).expect("the program builds"));
+            let mut interp = Interpreter::new();
+            interp.exec(src).expect("the program runs");
+            interp.set_compiled_dispatch(jit.clone());
+            let (before, made_before) = (live(), made());
+            let through = interp.eval(call).map(|v| v.display()).map_err(|e| e.to_string());
+            let allocations = made() - made_before;
+            assert_eq!(live(), before, "{call} leaves no array behind");
+            assert_ne!(jit.compiled_types(&interp, name), Vec::<CompiledTypes>::new(), "{name} is compiled with types");
+            assert_eq!(through, interpreted(src, call), "{call} answers as the interpreter does");
+            (through, allocations)
+        }
+
+        const HANDED: &str = "fn bump(a, i, v) {\n    a[i] = v + 1 + none()\n    return a\n}\nfn none() {\n    for k in range(0, 1) {\n        return k\n    }\n    return 0\n}\nfn total(a) {\n    return a[0] + a[7]\n}\nfn moved(n) {\n    let a = map(range(0, 8), |k| k)\n    let c = 0\n    while (c < n) {\n        a = bump(a, c % 8, a[c % 8])\n        c = c + 1\n    }\n    return a[0] + a[7]\n}\nfn copied(n) {\n    let a = map(range(0, 8), |k| k)\n    let c = 0\n    while (c < n) {\n        a = bump(a, c % 8, total(a))\n        c = c + 1\n    }\n    return a[0] + a[7]\n}\nfn kept(n) {\n    let a = map(range(0, 8), |k| k)\n    let b = bump(a, 0, a[0] + n)\n    return a[0] * 100 + b[0]\n}";
+
+        #[test]
+        fn an_array_reassigned_from_a_call_that_reads_its_elements_is_handed_over_and_not_copied() {
+            assert_eq!(allocated(HANDED, "moved", "moved(100)"), (ok("32"), 2));
+            assert_eq!(allocated(HANDED, "copied", "copied(100)").1, 202);
+            assert_eq!(allocated(HANDED, "kept", "kept(5)"), (ok("6"), 4));
         }
 
         pub(super) fn ok(s: &str) -> Result<String, String> {
@@ -4032,6 +4626,18 @@ mod tests {
             assert_eq!(answered(kept, "poke", "poke(4)"), ok("6"));
         }
 
+        const PASSED_ON: &str = "fn total(xs, at) {\n    if (at >= len(xs)) { return 0 }\n    TOUCHED\n    return xs[at] + total(xs, at + 1)\n}\nfn relay(xs, n) {\n    return total(xs, 0) * n\n}\nfn f(n) {\n    let v = [n, n + 1, n + 2]\n    return relay(v, 2) + v[0]\n}";
+
+        #[test]
+        fn an_array_passed_on_to_a_function_that_only_reads_it_is_lent_through_both_and_one_passed_to_a_writer_is_held() {
+            let read = PASSED_ON.replace("TOUCHED", "let k = 0");
+            assert_eq!(answered(&read, "f", "f(1)"), ok("13"));
+            assert_eq!(super::released_by(&read, "relay<NumArray,Num>"), Vec::<String>::new());
+            let written = PASSED_ON.replace("TOUCHED", "xs[at] = xs[at] * 1");
+            assert_eq!(answered(&written, "f", "f(1)"), ok("13"));
+            assert_eq!(super::released_by(&written, "relay<NumArray,Num>"), ["acord_arr_release", "acord_arr_release"]);
+        }
+
         #[test]
         fn an_empty_array_is_the_shared_one_and_a_filled_one_is_allocated() {
             let tree = super::integer_clif(TREES, "tree");
@@ -4070,6 +4676,567 @@ mod tests {
             let nested = "fn pairs(v, n) {\n    let s = 0\n    let i = 0\n    while (i < n) {\n        let j = 0\n        while (j < n) {\n            s = s + v[i] * v[j]\n            j = j + 1\n        }\n        i = i + 1\n    }\n    return s\n}\nfn caller(n) {\n    return pairs([1, 2, 3], n)\n}";
             assert_eq!(answered(nested, "pairs", "pairs([1, 2, 3], 3)"), ok("36"));
             assert_eq!(checks_and_loops(nested, "pairs<NumArray,Num>"), (2, 1));
+        }
+
+        fn marked_for_the_checker(src: &str, function: &str) -> usize {
+            super::integer_clif(src, function).matches(" checked ").count()
+        }
+
+        #[test]
+        fn a_read_the_fast_copy_leaves_unchecked_is_marked_for_the_fact_checker_and_a_read_past_its_counter_is_not() {
+            assert_eq!(marked_for_the_checker(SUMMED, "total<NumArray,Num>"), 2, "the length and the read at the counter");
+            assert_eq!(marked_for_the_checker(STEPPED_FIRST, "ahead<NumArray,Num>"), 1, "the length alone");
+        }
+
+        fn allocations(src: &str, function: &str) -> usize {
+            let clif = super::integer_clif(src, function);
+            let declared = clif
+                .lines()
+                .find(|line| line.ends_with("; acord_arr_alloc"))
+                .and_then(|line| line.split_whitespace().next())
+                .expect("the function allocates")
+                .to_string();
+            clif.matches(&format!("call {declared}(")).count()
+        }
+
+        #[test]
+        fn a_closure_over_a_range_reads_the_count_without_building_the_range() {
+            let doubled = "fn doubled(a, b) {\n    return map(range(a, b), |k| k * 2)\n}\nfn caller(n) {\n    return doubled(1, n)\n}";
+            assert_eq!(answered(doubled, "doubled", "doubled(1, 4)"), ok("[2, 4, 6]"));
+            assert_eq!(answered(doubled, "doubled", "doubled(4, 1)"), ok("[]"));
+            assert_eq!(answered(doubled, "doubled", "doubled(0.5, 3.7)"), ok("[0, 2, 4]"));
+            let summed = "fn summed(n) {\n    return reduce(range(1, n), |a, b| a + b)\n}";
+            assert_eq!(answered(summed, "summed", "summed(5)"), ok("10"));
+            let odd = "fn odd(n) {\n    return filter(range(0, n), |k| k % 2 == 1)\n}";
+            assert_eq!(answered(odd, "odd", "odd(6)"), ok("[1, 3, 5]"));
+            assert_eq!(allocations(doubled, "doubled"), 1);
+            let held = "fn doubled(a, b) {\n    let r = range(a, b)\n    return map(r, |k| k * 2)\n}\nfn caller(n) {\n    return doubled(1, n)\n}";
+            assert_eq!(answered(held, "doubled", "doubled(1, 4)"), ok("[2, 4, 6]"));
+            assert_eq!(allocations(held, "doubled"), 2);
+        }
+
+        #[test]
+        fn a_map_to_zero_is_the_zeroed_array_it_allocates() {
+            let zeros = "fn zeros(n) {\n    return map(range(0, n), |k| 0)\n}\nfn caller(n) {\n    return zeros(n)\n}";
+            assert_eq!(answered(zeros, "zeros", "zeros(3)"), ok("[0, 0, 0]"));
+            assert_eq!(answered(zeros, "zeros", "zeros(0)"), ok("[]"));
+            assert_eq!(super::integer_clif(zeros, "zeros").matches("istore8").count(), 0);
+            let ones = zeros.replace("|k| 0", "|k| 1");
+            assert_eq!(answered(&ones, "zeros", "zeros(3)"), ok("[1, 1, 1]"));
+            assert_eq!(super::integer_clif(&ones, "zeros").matches("istore8").count(), 1);
+        }
+
+        const BRIGHTENED: &str = "fn brighten(dst, n) {\n    let i = 0\n    while (i < n) {\n        let v = dst[i] + 40\n        if (v > TOP) { v = TOP }\n        dst[i] = v\n        i = i + 1\n    }\n    return dst\n}\nfn caller(n) {\n    let dst = map(range(0, n), |k| k % 256)\n    return brighten(dst, n)\n}";
+
+        fn accesses(src: &str, function: &str) -> [usize; 3] {
+            let clif = super::integer_clif(src, function);
+            ["uload8", "istore8", "sadd_overflow"].map(|marker| clif.matches(marker).count())
+        }
+
+        #[test]
+        fn pixels_clamped_to_a_byte_are_read_and_written_a_byte_at_a_time_and_add_with_no_overflow_check() {
+            let bytes = BRIGHTENED.replace("TOP", "255");
+            assert_eq!(answered(&bytes, "brighten", "brighten([10, 250, 0], 3)"), ok("[50, 255, 40]"));
+            assert_eq!(accesses(&bytes, "brighten<NumArray,Num>"), [2, 2, 0]);
+            let wide = BRIGHTENED.replace("TOP", "5000000000000");
+            assert_eq!(answered(&wide, "brighten", "brighten([10, 250, 0], 3)"), ok("[50, 290, 40]"));
+            assert_eq!(accesses(&wide, "brighten<NumArray,Num>"), [0, 0, 2]);
+        }
+
+        #[test]
+        fn an_array_from_an_eval_line_runs_in_bytes_when_every_element_fits_and_as_floats_when_one_does_not() {
+            let bytes = BRIGHTENED.replace("TOP", "255");
+            let given = |items: &[f64]| Value::Array(items.iter().map(|&n| Value::Number(n)).collect());
+            assert_eq!(whole_answer(&bytes, "brighten", &[given(&[10.0, 250.0]), Value::Number(2.0)]), (ok("[50, 255]"), 1));
+            assert_eq!(whole_answer(&bytes, "brighten", &[given(&[10.0, 256.0]), Value::Number(2.0)]), (ok("[50, 255]"), 0));
+        }
+
+        const PUSHED: &str = "fn pushed(n) {\n    let a = []\n    let i = 0\n    while (i < n) {\n        a = push(a, i % TOP)\n        i = i + 1\n    }\n    return a\n}";
+
+        #[test]
+        fn a_push_onto_an_empty_array_grows_it_at_the_width_its_values_need() {
+            let bytes = PUSHED.replace("TOP", "200");
+            assert_eq!(answered(&bytes, "pushed", "pushed(5)"), ok("[0, 1, 2, 3, 4]"));
+            let clif = super::integer_clif(&bytes, "pushed");
+            assert_eq!((clif.matches("istore8").count(), clif.matches("istore16").count()), (1, 0));
+            let halves = PUSHED.replace("TOP", "300");
+            assert_eq!(answered(&halves, "pushed", "pushed(5)"), ok("[0, 1, 2, 3, 4]"));
+            let clif = super::integer_clif(&halves, "pushed");
+            assert_eq!((clif.matches("istore8").count(), clif.matches("istore16").count()), (0, 1));
+        }
+
+        const CARRIED: &str = "fn carried(n) {\n    let a = map(range(0, 4), |k| k + 250)\n    let big = 1\n    let i = 0\n    while (i < n) {\n        big = big * 1000\n        let v = a[(i + 1) % 4] - 1\n        if (v < 0) { v = 0 }\n        a[i % 4] = v\n        i = i + 1\n    }\n    return big + a[0] + a[3]\n}";
+
+        #[test]
+        fn a_byte_array_carried_past_an_overflow_reads_the_same_bytes_in_the_wider_continuation() {
+            assert_eq!(answered(CARRIED, "carried", "carried(3)"), ok("1000000503"));
+            assert_eq!(answered(CARRIED, "carried", "carried(20)"), ok("1000000000000000000000000000000000000000000000000000000000491"));
+            assert_eq!(super::integer_clif(CARRIED, "carried").matches("uload8").count(), 3);
+        }
+
+        const OFFSET: &str = "fn spread(n) {\n    let d = map(range(0, n), |k| k % 5 - SHIFT)\n    let s = 0\n    let i = 0\n    while (i < n) {\n        s = s + d[i]\n        i = i + 1\n    }\n    return s\n}";
+
+        #[test]
+        fn a_byte_that_can_be_negative_is_read_sign_extended_and_one_that_cannot_is_not() {
+            let signed = OFFSET.replace("SHIFT", "3");
+            assert_eq!(answered(&signed, "spread", "spread(5)"), ok("-5"));
+            assert_eq!(super::integer_clif(&signed, "spread").matches("sload8").count(), 2);
+            let unsigned = OFFSET.replace("SHIFT", "0");
+            assert_eq!(answered(&unsigned, "spread", "spread(5)"), ok("10"));
+            assert_eq!(super::integer_clif(&unsigned, "spread").matches("sload8").count(), 0);
+        }
+
+        const WINDOW: &str = "fn window(v, b, n) {\n    let s = 0\n    let i = 0\n    while (i < n) {\n        s = s + v[b + i]\n        i = i + 1\n    }\n    return s\n}\nfn caller(b, n) {\n    return window([1, 2, 3, 4], b, n)\n}";
+
+        fn copies_and_checks(src: &str, function: &str) -> (usize, usize) {
+            let clif = super::integer_clif(src, function);
+            (clif.matches("uload8").count(), clif.matches(" ult ").count())
+        }
+
+        #[test]
+        fn a_counted_loop_reading_past_a_steady_base_checks_its_reach_once() {
+            assert_eq!(answered(WINDOW, "caller", "caller(1, 3)"), ok("9"));
+            assert_eq!(answered(WINDOW, "caller", "caller(2, 3)"), Err("index 4 out of bounds (len 4)".to_string()));
+            assert_eq!(answered(WINDOW, "caller", "caller(0 - 1, 2)"), ok("5"));
+            assert_eq!(copies_and_checks(WINDOW, "caller"), (2, 1));
+            let moving = WINDOW.replace("        i = i + 1\n", "        b = b + 0\n        i = i + 1\n");
+            assert_eq!(answered(&moving, "caller", "caller(1, 3)"), ok("9"));
+            assert_eq!(copies_and_checks(&moving, "caller"), (1, 1));
+            let inside = WINDOW.replace("v[b + i]", "v[b + i + 1]");
+            assert_eq!(answered(&inside, "caller", "caller(0, 3)"), ok("9"));
+            assert_eq!(answered(&inside, "caller", "caller(1, 3)"), Err("index 4 out of bounds (len 4)".to_string()));
+            assert_eq!(copies_and_checks(&inside, "caller"), (2, 1));
+            let falling = WINDOW.replace("v[b + i]", "v[b - i]");
+            assert_eq!(answered(&falling, "caller", "caller(3, 3)"), ok("9"));
+            assert_eq!(copies_and_checks(&falling, "caller"), (1, 1));
+            let named = WINDOW.replace("        s = s + v[b + i]\n", "        let at = b + i\n        s = s + v[at]\n");
+            assert_eq!(answered(&named, "caller", "caller(1, 3)"), ok("9"));
+            assert_eq!(answered(&named, "caller", "caller(2, 3)"), Err("index 4 out of bounds (len 4)".to_string()));
+            assert_eq!(copies_and_checks(&named, "caller"), (2, 1));
+            let renamed = named.replace("        s = s + v[at]\n", "        at = at + 0\n        s = s + v[at]\n");
+            assert_eq!(answered(&renamed, "caller", "caller(1, 3)"), ok("9"));
+            assert_eq!(copies_and_checks(&renamed, "caller"), (1, 1));
+            let respelled = WINDOW.replace("v[b + i]", "v[b + i] + v[i + b]");
+            assert_eq!(answered(&respelled, "caller", "caller(1, 3)"), ok("18"));
+            assert_eq!(copies_and_checks(&respelled, "caller"), (4, 2));
+        }
+
+        const FROM_BELOW: &str = "fn around(v, b, k, n) {\n    let s = 0\n    let i = k\n    while (i < n) {\n        s = s + v[b + i]\n        i = i + 1\n    }\n    return s\n}\nfn caller(b, k, n) {\n    return around([1, 2, 3, 4], b, k, n)\n}";
+
+        #[test]
+        fn a_counter_that_rises_from_below_zero_checks_where_it_starts_once() {
+            assert_eq!(answered(FROM_BELOW, "caller", "caller(2, 0 - 2, 1)"), ok("6"));
+            assert_eq!(answered(FROM_BELOW, "caller", "caller(2, 0 - 2, 3)"), Err("index 4 out of bounds (len 4)".to_string()));
+            assert_eq!(answered(FROM_BELOW, "caller", "caller(1, 0 - 2, 1)"), ok("7"));
+            assert_eq!(copies_and_checks(FROM_BELOW, "caller"), (2, 1));
+            let stepped = FROM_BELOW.replace("        i = i + 1\n", "        i = i + 1\n        i = i + 0\n");
+            assert_eq!(answered(&stepped, "caller", "caller(2, 0 - 2, 1)"), ok("6"));
+            assert_eq!(copies_and_checks(&stepped, "caller"), (1, 1));
+        }
+
+        const STRIDED: &str = "fn strided(v, b, k, s, n) {\n    let t = 0\n    let i = k\n    while (i < n) {\n        t = t + v[b + i * s]\n        i = i + 1\n    }\n    return t\n}\nfn caller(b, k, s, n) {\n    return strided([1, 2, 3, 4, 5, 6], b, k, s, n)\n}";
+
+        #[test]
+        fn a_counted_loop_reading_at_a_steady_stride_checks_its_first_and_last_reach_once() {
+            assert_eq!(answered(STRIDED, "caller", "caller(1, 0, 2, 3)"), ok("12"));
+            assert_eq!(answered(STRIDED, "caller", "caller(1, 0, 2, 4)"), Err("index 7 out of bounds (len 6)".to_string()));
+            assert_eq!(answered(STRIDED, "caller", "caller(0, 0, 0, 3)"), ok("3"));
+            assert_eq!(answered(STRIDED, "caller", "caller(4, 0 - 2, 2, 1)"), ok("9"));
+            assert_eq!(answered(STRIDED, "caller", "caller(4, 0 - 2, 2, 2)"), Err("index 6 out of bounds (len 6)".to_string()));
+            assert_eq!(answered(STRIDED, "caller", "caller(5, 0, 0 - 2, 3)"), ok("12"));
+            assert_eq!(answered(STRIDED, "caller", "caller(5, 0, 0 - 2, 4)"), ok("18"));
+            assert_eq!(answered(STRIDED, "caller", "caller(5, 0, 0 - 2, 7)"), Err("index -7 out of bounds (len 6)".to_string()));
+            assert_eq!(answered(STRIDED, "caller", "caller(0, 0, 2^52, 2049)"), Err("index 4503599627370496 out of bounds (len 6)".to_string()));
+            assert_eq!(copies_and_checks(STRIDED, "caller"), (2, 1));
+            let moving = STRIDED.replace("        i = i + 1\n", "        s = s + 0\n        i = i + 1\n");
+            assert_eq!(answered(&moving, "caller", "caller(1, 0, 2, 3)"), ok("12"));
+            assert_eq!(copies_and_checks(&moving, "caller"), (1, 1));
+        }
+
+        const DISTRIBUTED: &str = "enable f64\nfn f(a, x, y) {\n    let s = 0\n    let i = 0\n    while (i < 2) {\n        s = s + a[3 * (x - y) + i]\n        i = i + 1\n    }\n    return s\n}";
+
+        const DISTRIBUTED_BOX: &str = "enable f64\nfn g(a, p, q, w, h) {\n    let s = 0\n    let y = 0\n    while (y < h) {\n        let x = 0\n        while (x < w) {\n            s = s + a[3 * (p - q) + y * w + x]\n            x = x + 1\n        }\n        y = y + 1\n    }\n    return s\n}";
+
+        #[test]
+        fn a_steady_base_whose_distributed_terms_pass_two_to_the_fifty_three_reads_where_the_program_reads() {
+            let reads = |x: &str, y: &str| answered(DISTRIBUTED, "f", &format!("f([10, 20, 30, 40, 50, 60, 70, 80], {x}, {y})"));
+            assert_eq!([reads("5", "4"), reads("4503599627370497", "4503599627370496")], [ok("90"), ok("90")]);
+            let boxed = |p: &str, q: &str| answered(DISTRIBUTED_BOX, "g", &format!("g([10, 20, 30, 40, 50, 60, 70, 80], {p}, {q}, 2, 2)"));
+            assert_eq!([boxed("5", "4"), boxed("4503599627370497", "4503599627370496")], [ok("220"), ok("220")]);
+        }
+
+        const ROUNDED: &str = "enable f64\nfn f(a, x, y) {\n    let s = 0\n    let i = 0\n    while (i < 2) {\n        s = s + a[3 * x - 3 * y + i]\n        i = i + 1\n    }\n    return s\n}";
+
+        const ROUNDED_AT_THE_END: &str = "enable f64\nfn f(a, x) {\n    let s = 0\n    let i = 0\n    while (i < 3) {\n        s = s + a[x + i - x]\n        i = i + 1\n    }\n    return s\n}";
+
+        const ROUNDED_BOX: &str = "enable f64\nfn g(a, p, q, w, h) {\n    let s = 0\n    let y = 0\n    while (y < h) {\n        let x = 0\n        while (x < w) {\n            s = s + a[3 * p - 3 * q + y * w + x]\n            x = x + 1\n        }\n        y = y + 1\n    }\n    return s\n}";
+
+        #[test]
+        fn an_index_the_program_rounds_past_two_to_the_fifty_three_in_floats_reads_where_the_program_reads() {
+            let reads = |x: &str, y: &str| answered(ROUNDED, "f", &format!("f([10, 20, 30, 40, 50, 60, 70, 80], {x}, {y})"));
+            assert_eq!([reads("5", "4"), reads("4503599627370497", "4503599627370496")], [ok("90"), ok("110")]);
+            let ending = |x: &str| answered(ROUNDED_AT_THE_END, "f", &format!("f([10, 20, 30, 40], {x})"));
+            assert_eq!([ending("5"), ending("9007199254740991")], [ok("60"), ok("50")]);
+            let boxed = |p: &str, q: &str| answered(ROUNDED_BOX, "g", &format!("g([10, 20, 30, 40, 50, 60, 70, 80], {p}, {q}, 2, 2)"));
+            assert_eq!([boxed("5", "4"), boxed("4503599627370497", "4503599627370496")], [ok("220"), ok("260")]);
+            let held = ROUNDED.replace("        s = s + a[3 * x - 3 * y + i]\n", "        let p = {at: a[3 * x - 3 * y + i]}\n        s = s + a[3 * (x - y) + i] * 1000 + p.at\n");
+            let read = |x: &str, y: &str| answered(&held, "f", &format!("f([10, 20, 30, 40, 50, 60, 70, 80], {x}, {y})"));
+            assert_eq!([read("5", "4"), read("4503599627370497", "4503599627370496")], [ok("90090"), ok("90110")]);
+        }
+
+        const PAIRED: &str = "fn pair(v, b, c, s, n) {\n    let t = 0\n    let i = 0\n    while (i < n) {\n        t = t + v[b + i * s] + v[b + c + i * s]\n        i = i + 1\n    }\n    return t\n}\nfn caller(b, c, s, n) {\n    return pair([1, 2, 4, 8, 16, 32], b, c, s, n)\n}";
+
+        #[test]
+        fn reaches_into_one_array_at_one_stride_are_checked_once_between_the_lowest_and_highest() {
+            assert_eq!(answered(PAIRED, "caller", "caller(0, 3, 2, 2)"), ok("45"));
+            assert_eq!(answered(PAIRED, "caller", "caller(0, 4, 2, 2)"), Err("index 6 out of bounds (len 6)".to_string()));
+            assert_eq!(answered(PAIRED, "caller", "caller(0, 0 - 1, 2, 2)"), ok("39"));
+            assert_eq!(answered(PAIRED, "caller", "caller(4, 0 - 4, 2, 1)"), ok("17"));
+            let clif = super::integer_clif(PAIRED, "caller");
+            assert_eq!((clif.matches("= smin").count(), clif.matches("= smax").count()), (1, 1));
+            let apart = PAIRED.replace("v[b + c + i * s]", "v[b + c + i * (s + 1)]");
+            assert_eq!(answered(&apart, "caller", "caller(0, 3, 2, 1)"), ok("9"));
+            let clif = super::integer_clif(&apart, "caller");
+            assert_eq!((clif.matches("= smin").count(), clif.matches("= smax").count()), (0, 0));
+        }
+
+        const WRAPPED: &str = "fn spread(v, b, c, n) {\n    let t = 0\n    let i = 0\n    while (i < n) {\n        t = t + v[b + i] + v[b + K * c + i]\n        i = i + 1\n    }\n    return t\n}\nfn caller(b, n) {\n    let c = 858993459 * 4294967297\n    return spread([1, 2, 4, 8, 16, 32], b, c, n)\n}";
+
+        #[test]
+        fn a_reach_whose_multiple_passes_64_bits_is_refused_as_a_bigint_index_and_not_wrapped_back_inside() {
+            let wrapping = WRAPPED.replace("K", "5");
+            assert_eq!(answered(&wrapping, "caller", "caller(1, 1)"), Err("cannot index array with bigint".to_string()));
+            let fitting = WRAPPED.replace("K", "0");
+            assert_eq!(answered(&fitting, "caller", "caller(1, 1)"), ok("4"));
+            let summed = WRAPPED.replace("K * c", "c").replace("858993459 * 4294967297", "2147483647 * 4294967298");
+            assert_eq!(answered(&summed, "caller", "caller(3, 1)"), Err("cannot index array with bigint".to_string()));
+        }
+
+        const BOXED: &str = "fn copy(dst, src, at, stride, w, h) {\n    let y = 0\n    while (y < h) {\n        let x = 0\n        while (x < w) {\n            dst[at + y * stride + x] = src[y * w + x] + 1\n            x = x + 1\n        }\n        y = y + 1\n    }\n    return dst\n}\nfn caller(at, stride, w, h) {\n    return copy(map(range(0, 12), |k| 0), [1, 2, 3, 4, 5, 6], at, stride, w, h)\n}";
+
+        #[test]
+        fn a_nested_loops_reads_are_checked_at_its_corners_where_the_outer_loop_begins() {
+            assert_eq!(answered(BOXED, "caller", "caller(0, 3, 3, 2)"), ok("[2, 3, 4, 5, 6, 7, 0, 0, 0, 0, 0, 0]"));
+            assert_eq!(answered(BOXED, "caller", "caller(6, 4, 2, 3)"), Err("index 14 out of bounds (len 12)".to_string()));
+            assert_eq!(answered(BOXED, "caller", "caller(0, 2, 3, 3)"), Err("index 6 out of bounds (len 6)".to_string()));
+            assert_eq!(answered(BOXED, "caller", "caller(10, 0 - 4, 2, 3)"), ok("[0, 0, 6, 7, 0, 0, 4, 5, 0, 0, 2, 3]"));
+            assert_eq!(answered(BOXED, "caller", "caller(10, 0 - 4, 1, 4)"), ok("[0, 0, 4, 0, 0, 0, 3, 0, 0, 0, 5, 0]"));
+            let corners = |src: &str| {
+                let clif = super::integer_clif(src, "caller");
+                (clif.matches("uload8").count(), clif.matches("= smulhi").count())
+            };
+            assert_eq!(corners(BOXED), (2, 8));
+            let moving = BOXED.replace("let x = 0", "let x = y - y");
+            assert_eq!(answered(&moving, "caller", "caller(0, 3, 3, 2)"), ok("[2, 3, 4, 5, 6, 7, 0, 0, 0, 0, 0, 0]"));
+            assert_eq!(corners(&moving), (2, 2));
+            let far = BOXED.replace("fn caller(at, stride, w, h) {\n", "fn caller(at, w, h) {\n    let stride = 2^62\n");
+            assert_eq!(answered(&far, "caller", "caller(0, 2, 3)"), Err("index 4611686018427387904 out of bounds (len 12)".to_string()));
+        }
+
+        const SUMMED_DC: &str = "fn dc(e, n) {\n    let a = map(range(0, 2), |k| 0)\n    let s = 0\n    let i = 0\n    while (i < n) {\n        s = s + e[i]\n        i = i + 1\n    }\n    a[0] = s\n    return a\n}\nfn caller(m) {\n    return dc(map(range(0, 8), |k| 255), PASSES)\n}";
+
+        #[test]
+        fn a_sum_over_counted_passes_is_stored_at_the_width_it_reaches() {
+            let counted = SUMMED_DC.replace("PASSES", "8");
+            assert_eq!(answered(&counted, "caller", "caller(0)"), ok("[2040, 0]"));
+            assert_eq!(super::integer_clif(&counted, "caller").matches("istore16").count(), 1);
+            let open = SUMMED_DC.replace("PASSES", "m");
+            assert_eq!(answered(&open, "caller", "caller(8)"), ok("[2040, 0]"));
+            assert_eq!(super::integer_clif(&open, "caller").matches("istore16").count(), 0);
+        }
+
+        const COPIED: &str ="fn copy(dst, src, d, s, a, n) {\n    let k = a\n    while (k < n) {\n        dst[d + k] = src[s + k]\n        k = k + 1\n    }\n    return dst[0] * 1000 + dst[7] * 100 + dst[2] * 10 + k\n}\nfn caller(d, s, a, n) {\n    return copy(map(range(0, 8), |i| 0), [1, 2, 3, 4, 5, 6, 7, 8], d, s, a, n)\n}\nfn twice(d, s, n) {\n    let v = [1, 2, 3, 4, 5, 6, 7, 8]\n    return copy(v, v, d, s, 0, n) * 10 + v[1]\n}\nfn mixed(d, s, n) {\n    return copy(map(range(0, 8), |i| i * 0.5), [1, 2, 3, 4, 5, 6, 7, 8], d, s, 0, n)\n}";
+
+        #[test]
+        fn a_loop_copying_one_array_into_another_is_one_copy_of_its_passes() {
+            assert_eq!(answered(COPIED, "caller", "caller(2, 1, 0, 4)"), ok("24"));
+            assert_eq!(answered(COPIED, "caller", "caller(4, 2, 1, 4)"), ok("604"));
+            assert_eq!(answered(COPIED, "caller", "caller(1, 0, 0, 0)"), ok("0"));
+            assert_eq!(answered(COPIED, "caller", "caller(0 - 1, 0, 0, 2)"), ok("2102"));
+            assert_eq!(answered(COPIED, "caller", "caller(5, 0, 0, 4)"), Err("index 8 out of bounds (len 8)".to_string()));
+            assert_eq!(answered(COPIED, "caller", "caller(0, 6, 0, 3)"), Err("index 8 out of bounds (len 8)".to_string()));
+            assert_eq!(answered(COPIED, "twice", "twice(1, 0, 3)"), ok("18232"));
+            assert_eq!(answered(COPIED, "mixed", "mixed(2, 1, 4)"), ok("374"));
+            assert_eq!(super::integer_clif(COPIED, "caller").matches("acord_arr_copy").count(), 1);
+            let added = COPIED.replace("= src[s + k]", "= src[s + k] + 0");
+            assert_eq!(answered(&added, "caller", "caller(2, 1, 0, 4)"), ok("24"));
+            assert_eq!(super::integer_clif(&added, "caller").matches("acord_arr_copy").count(), 0);
+        }
+
+        const TABLE: &str = "fn pick(i) {\n    let t = [5, 7, 11, 13]\n    return t[i % 4]\n}\nfn bump(i) {\n    let t = [5, 7, 11, 13]\n    t[i % 4] = t[i % 4] + 100\n    return t[0] + t[1] + t[2] + t[3]\n}\nfn made(i) {\n    let t = [5, 7, 11, i]\n    return t[i % 4]\n}";
+
+        #[test]
+        fn an_array_literal_of_constants_is_made_once_and_a_write_to_it_copies_it_first() {
+            assert_eq!([allocated(TABLE, "pick", "pick(2)"), allocated(TABLE, "made", "made(2)")], [(ok("11"), 0), (ok("11"), 2)]);
+            let jit = Rc::new(build(TABLE).expect("the program builds"));
+            let mut interp = Interpreter::new();
+            interp.exec(TABLE).expect("the program runs");
+            interp.set_compiled_dispatch(jit);
+            let answers = ["bump(1)", "bump(1)", "pick(1)"].map(|call| interp.eval(call).map(|v| v.display()).map_err(|e| e.to_string()));
+            assert_eq!(answers, [ok("136"), ok("136"), ok("7")]);
+        }
+
+        const COPIED_TWENTY: &str ="fn copy(dst, src) {\n    let k = 0\n    while (k < 20) {\n        dst[k] = src[k]\n        k = k + 1\n    }\n    return dst[0] * 1000 + dst[19] * 100 + k\n}\nfn caller(n) {\n    let zeros = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]\n    let src = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]\n    src[0] = n\n    return copy(zeros, src)\n}";
+
+        #[test]
+        fn a_copying_loop_its_passes_fit_the_limit_is_one_copy_and_one_past_the_limit_stops_where_the_interpreter_does() {
+            let roomy = Limits { call_depth: None, iterations: Some(1000) };
+            let tight = Limits { call_depth: None, iterations: Some(10) };
+            let one = [Value::Number(1.0)];
+            let answers = [roomy, tight].map(|limits| (super::compiled_with(COPIED_TWENTY, "caller", &one, limits), super::interpreted_with(COPIED_TWENTY, "caller(1)", limits)));
+            let (fits, past) = (Ok("3020".to_string()), Err("loop exceeded 10 iterations".to_string()));
+            assert_eq!(answers, [(Some(fits.clone()), fits), (Some(past.clone()), past)]);
+            let copies = |limits: Limits| {
+                let clif = super::integer_clif_under(COPIED_TWENTY, "copy<NumArray,NumArray>", limits);
+                let callee = clif.lines().find(|line| line.trim_end().ends_with("; acord_arr_copy")).and_then(|line| line.split_whitespace().next()).map(String::from);
+                callee.map_or(0, |callee| clif.matches(&format!("call {callee}(")).count())
+            };
+            assert_eq!([copies(roomy), copies(tight)], [1, 0]);
+        }
+
+        const FILLED: &str = "fn fill(dst, d, a, n, x) {\n    let k = a\n    while (k < n) {\n        dst[d + k] = STORED\n        k = k + 1\n    }\n    return dst\n}\nfn caller(d, a, n, x) {\n    return fill(map(range(0, 20), |i| START), d, a, n, VALUE)\n}";
+
+        fn filled(stored: &str, start: &str, value: &str) -> String {
+            FILLED.replace("STORED", stored).replace("START", start).replace("VALUE", value)
+        }
+
+        fn repeated(src: &str) -> [usize; 3] {
+            let clif = super::integer_clif(src, "caller");
+            ["0x0101_0101_0101_0101", "0x0001_0001_0001_0001", "0x0001_0000_0001"].map(|pattern| clif.matches(&format!("iconst.i64 {pattern}")).count())
+        }
+
+        #[test]
+        fn a_loop_storing_one_value_at_each_place_fills_them_eight_bytes_at_a_time_and_the_rest_one_by_one() {
+            let bytes = filled("x", "i % 7", "abs(x) % 256");
+            assert_eq!(answered(&bytes, "caller", "caller(3, 0, 13, 300)"), ok("[0, 1, 2, 44, 44, 44, 44, 44, 44, 44, 44, 44, 44, 44, 44, 44, 2, 3, 4, 5]"));
+            assert_eq!(answered(&bytes, "caller", "caller(3, 2, 2, 300)"), ok("[0, 1, 2, 3, 4, 5, 6, 0, 1, 2, 3, 4, 5, 6, 0, 1, 2, 3, 4, 5]"));
+            assert_eq!(answered(&bytes, "caller", "caller(5, 1, 4, 7)"), ok("[0, 1, 2, 3, 4, 5, 7, 7, 7, 2, 3, 4, 5, 6, 0, 1, 2, 3, 4, 5]"));
+            assert_eq!(answered(&bytes, "caller", "caller(10, 0, 11, 1)"), Err("index 20 out of bounds (len 20)".to_string()));
+            assert_eq!(repeated(&bytes), [1, 0, 0]);
+            let halves = filled("x", "i % 7", "abs(x) % 60000");
+            assert_eq!(answered(&halves, "caller", "caller(3, 0, 13, 70000)"), ok("[0, 1, 2, 10000, 10000, 10000, 10000, 10000, 10000, 10000, 10000, 10000, 10000, 10000, 10000, 10000, 2, 3, 4, 5]"));
+            assert_eq!(repeated(&halves), [0, 1, 0]);
+            let quarters = filled("x", "i % 7", "abs(x) % 4000000000");
+            let far = "3000000000, ".repeat(13);
+            assert_eq!(answered(&quarters, "caller", "caller(3, 0, 13, 7000000000)"), Ok(format!("[0, 1, 2, {far}2, 3, 4, 5]")));
+            assert_eq!(repeated(&quarters), [0, 0, 1]);
+            let words = filled("x", "i % 7", "x");
+            assert_eq!(answered(&words, "caller", "caller(3, 0, 13, 0 - 5)"), ok("[0, 1, 2, -5, -5, -5, -5, -5, -5, -5, -5, -5, -5, -5, -5, -5, 2, 3, 4, 5]"));
+            let floats = filled("x", "i * 0.5", "x * 0.5");
+            assert_eq!(answered(&floats, "caller", "caller(3, 0, 13, 3)"), ok("[0, 0.5, 1, 1.5, 1.5, 1.5, 1.5, 1.5, 1.5, 1.5, 1.5, 1.5, 1.5, 1.5, 1.5, 1.5, 8, 8.5, 9, 9.5]"));
+            let varying = filled("x + k", "i % 7", "abs(x) % 256");
+            assert_eq!(answered(&varying, "caller", "caller(3, 0, 13, 300)"), ok("[0, 1, 2, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 2, 3, 4, 5]"));
+            assert_eq!(repeated(&varying), [0, 0, 0]);
+        }
+
+        const TAPPED: &str = "fn taps(src, t, n, w) {\n    let out = map(range(0, 20), |k| 0)\n    let x = 0\n    while (x < n) {\n        let s = 0\n        let i = 0\n        while (i < TAPS) {\n            s = s + t[i] * src[x + i]\n            i = i + 1\n        }\n        out[x] = s + t[w]\n        x = x + 1\n    }\n    return out\n}\nfn caller(n, w) {\n    return taps(map(range(0, 40), |k| k % 7), [3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5, 8, 9, 7, 9, 3, 2, 3, 8, 4], n, w)\n}";
+
+        fn most_loads_in_a_block(src: &str) -> usize {
+            super::integer_clif(src, "caller").split("\nblock").map(|block| block.matches("uload8").count()).max().unwrap_or(0)
+        }
+
+        #[test]
+        fn a_read_the_loop_does_not_change_is_loaded_once_where_the_loop_begins_and_fails_only_where_the_loop_reads_it() {
+            let three = TAPPED.replace("TAPS", "3");
+            assert_eq!(answered(&three, "caller", "caller(5, 4)"), ok("[14, 22, 30, 38, 46, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]"));
+            assert_eq!(answered(&three, "caller", "caller(5, 30)"), Err("index 30 out of bounds (len 20)".to_string()));
+            assert_eq!(answered(&three, "caller", "caller(0, 30)"), ok("[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]"));
+            let twenty = TAPPED.replace("TAPS", "20");
+            assert_eq!(answered(&twenty, "caller", "caller(5, 4)"), ok("[307, 341, 284, 234, 268, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]"));
+            assert_eq!((most_loads_in_a_block(&three), most_loads_in_a_block(&twenty)), (4, 2));
+            let reused = TAPPED.replace("TAPS", "3").replace("        out[x] = s + t[w]", "        i = 0\n        while (i < 18) {\n            s = s + t[i]\n            i = i + 1\n        }\n        out[x] = s + t[w]");
+            assert_eq!(answered(&reused, "caller", "caller(2, 4)"), ok("[99, 107, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]"));
+        }
+
+        const PLACES_KEPT: &str = "fn f(n, m) {\n    let a = map(range(0, 4), |k| 0)\n    let b = map(range(0, 2), |k| 0)\n    let y = 0\n    while (y < 4) {\n        a[y] = a[y] + n % 7\n        y = y + 1\n    }\n    STORE\n    b[0] = a[0] * 1000000\n    return b\n}";
+
+        #[test]
+        fn elements_at_known_places_are_stored_narrow_and_a_store_at_an_unknown_place_widens_what_it_may_reach() {
+            let kept = PLACES_KEPT.replace("STORE", "let k = 0");
+            assert_eq!(answered(&kept, "f", "f(3, 0)"), ok("[3000000, 0]"));
+            assert_eq!(super::integer_clif(&kept, "f").matches("istore32").count(), 1);
+            let unknown = PLACES_KEPT.replace("STORE", "a[m % 4] = 1000000");
+            assert_eq!(answered(&unknown, "f", "f(3, 0)"), ok("[1000000000000, 0]"));
+            assert_eq!(answered(&unknown, "f", "f(3, 1)"), ok("[3000000, 0]"));
+        }
+
+        const STORED_THEN_READ: &str = "fn f(n, m) {\n    let a = map(range(0, 8), |k| 0)\n    a[2] = n % 16\n    BETWEEN\n    a[3] = 0 - a[2] * 1000\n    return a\n}";
+
+        #[test]
+        fn an_element_read_where_it_was_just_stored_is_stored_narrow_and_one_a_store_between_may_change_is_not() {
+            let forwarded = STORED_THEN_READ.replace("BETWEEN", "let k = m");
+            assert_eq!(answered(&forwarded, "f", "f(7, 0)"), ok("[0, 0, 7, -7000, 0, 0, 0, 0]"));
+            assert_eq!(answered(&forwarded, "f", "f(0 - 15, 0)"), ok("[0, 0, -15, 15000, 0, 0, 0, 0]"));
+            assert_eq!(super::integer_clif(&forwarded, "f").matches("istore16").count(), 2);
+            let between = STORED_THEN_READ.replace("BETWEEN", "a[m] = 1000");
+            assert_eq!(answered(&between, "f", "f(5, 2)"), ok("[0, 0, 1000, -1000000, 0, 0, 0, 0]"));
+            assert_eq!(answered(&between, "f", "f(5, 0)"), ok("[1000, 0, 5, -5000, 0, 0, 0, 0]"));
+            assert_eq!(super::integer_clif(&between, "f").matches("istore16").count(), 0);
+        }
+
+        const COUNTED: &str = "fn copy(dst, src, d, s, x) {\n    let k = 0\n    while (k < COUNT) {\n        dst[d + k] = STORED\n        k = k + 1\n    }\n    return dst\n}\nfn caller(d, s, x) {\n    let src = map(range(0, 100), |i| (i * 37 + abs(x)) % WIDTH)\n    let v = copy(map(range(0, 100), |i| i % 7), src, d, s, abs(x) % WIDTH)\n    let sum = 0\n    let i = 0\n    while (i < 100) {\n        sum = (sum * 7 + v[i]) % 1000000007\n        i = i + 1\n    }\n    return sum\n}";
+
+        fn counted(count: &str, stored: &str, width: &str) -> String {
+            COUNTED.replace("COUNT", count).replace("STORED", stored).replace("WIDTH", width)
+        }
+
+        #[test]
+        fn a_copy_or_fill_of_a_few_known_bytes_is_written_out_word_by_word_and_a_longer_one_is_not() {
+            let bytes = counted("13", "src[s + k]", "256");
+            assert_eq!(answered(&bytes, "caller", "caller(3, 50, 9)"), ok("216069189"));
+            assert_eq!(super::integer_clif(&bytes, "caller").matches("acord_arr_copy").count(), 0);
+            let halves = counted("7", "src[s + k]", "60000");
+            assert_eq!(answered(&halves, "caller", "caller(90, 1, 70000)"), ok("86805627"));
+            let long = counted("70", "src[s + k]", "256");
+            assert_eq!(answered(&long, "caller", "caller(20, 5, 9)"), ok("539587923"));
+            assert_eq!(super::integer_clif(&long, "caller").matches("acord_arr_copy").count(), 1);
+            let placed = |src: &str| super::integer_clif(src, "caller").lines().filter(|l| l.contains("istore8") && l.contains('+')).count();
+            let fill = counted("13", "x", "256");
+            assert_eq!(answered(&fill, "caller", "caller(3, 50, 300)"), ok("426908065"));
+            assert_eq!(placed(&fill), 5);
+            let fill_halves = counted("7", "x", "60000");
+            assert_eq!(answered(&fill_halves, "caller", "caller(93, 1, 70000)"), ok("878578609"));
+            let fill_long = counted("70", "x", "256");
+            assert_eq!(answered(&fill_long, "caller", "caller(20, 5, 300)"), ok("682363525"));
+            assert_eq!(placed(&fill_long), 0);
+            assert_eq!(answered(&bytes, "caller", "caller(88, 50, 9)"), Err("index 100 out of bounds (len 100)".to_string()));
+        }
+
+        const SHORT: &str ="fn total(v, a, n) {\n    let s = 0\n    let k = START\n    while (k < 4) {\n        s = s + v[k + n]\n        k = k + 1\n    }\n    return s\n}\nfn caller(a, n) {\n    return total([1, 2, 4, 8, 16], a, n)\n}";
+
+        #[test]
+        fn a_loop_of_a_few_literal_passes_is_lowered_pass_by_pass_with_its_reads_checked_once() {
+            let unrolled = SHORT.replace("START", "0");
+            assert_eq!(answered(&unrolled, "caller", "caller(0, 0)"), ok("15"));
+            assert_eq!(answered(&unrolled, "caller", "caller(0, 1)"), ok("30"));
+            assert_eq!(answered(&unrolled, "caller", "caller(0, 2)"), Err("index 5 out of bounds (len 5)".to_string()));
+            assert_eq!(copies_and_checks(&unrolled, "caller"), (5, 1));
+            let counted = SHORT.replace("START", "a");
+            assert_eq!(answered(&counted, "caller", "caller(2, 1)"), ok("24"));
+            assert_eq!(copies_and_checks(&counted, "caller"), (2, 1));
+        }
+
+        const PROVED_PASSES: &str = "fn none() {\n    for k in range(0, 1) {\n        return k\n    }\n    return 0\n}\nfn total(v, from, to, n) {\n    if (n < 0) { return none() }\n    let s = 0\n    let k = from\n    while (k < to) {\n        s = s + v[k + n]\n        CHANGE\n        k = k + 1\n    }\n    return s\n}\nfn caller(n) {\n    return total([1, 2, 4, 8, 16], 0, 4, n % 2)\n}";
+
+        #[test]
+        fn a_loop_whose_start_and_bound_are_proved_to_one_value_is_lowered_pass_by_pass_and_one_whose_bound_may_change_is_not() {
+            let total = "total<NumArray,Num,Num,Num>";
+            let proved = PROVED_PASSES.replace("CHANGE", "");
+            assert_eq!(["caller(0)", "caller(1)"].map(|call| answered(&proved, "caller", call)), [ok("15"), ok("30")]);
+            let moved = PROVED_PASSES.replace("CHANGE", "if (k == 1) { to = 2 }");
+            assert_eq!(answered(&moved, "caller", "caller(0)"), ok("3"));
+            let two = format!("{proved}\nfn other(n) {{\n    return total([1, 2, 4, 8, 16], 0, 3, n % 2)\n}}");
+            assert_eq!([copies_and_checks(&proved, total), copies_and_checks(&moved, total), copies_and_checks(&two, total)], [(5, 1), (1, 1), (2, 1)]);
+        }
+
+        const MEASURED: &str = "enable f64\nenable i64\nfn picked(w, i, j) {\n    let v = map(range(0, 4), |k| k + 1)\n    let at = (i % 4 + 4) % 4\n    let past = (j % 5 + 5) % 5\n    return v[at] * 100 + w[at] * 10 + v[past]\n}\nfn caller(i, j) {\n    return picked(map(range(0, 4), |k| k + 1), i, j)\n}";
+
+        #[test]
+        fn a_read_inside_an_array_of_proved_length_is_unchecked_and_one_that_may_reach_its_length_or_of_one_passed_in_is_checked() {
+            let answers = ["caller(6, 3)", "caller(6, 4)"].map(|call| answered(MEASURED, "caller", call));
+            assert_eq!(answers, [ok("334"), Err("index 4 out of bounds (len 4)".to_string())]);
+            assert_eq!(answered(MEASURED, "picked", "picked([1, 2, 3], 7, 0)"), Err("index 3 out of bounds (len 3)".to_string()));
+            assert_eq!(copies_and_checks(MEASURED, "picked<NumArray,Num,Num>").1, 2);
+        }
+
+        const PARAMETER_LENGTH: &str = "fn g(n) {\n    let a = range(0, n)\n    return a[3] + none()\n}\nfn none() {\n    for k in range(0, 1) {\n        return k\n    }\n    return 0\n}\nfn f() {\n    return g(5)\n}";
+
+        #[test]
+        fn a_length_proved_from_what_compiled_callers_pass_is_trusted_where_the_arguments_are_checked_and_not_in_floats() {
+            let answers = ["f()", "g(2)"].map(|call| answered(PARAMETER_LENGTH, "g", call));
+            assert_eq!(answers, [ok("3"), Err("index 3 out of bounds (len 2)".to_string())]);
+            assert_eq!(super::integer_clif(PARAMETER_LENGTH, "g").matches(" ult ").count(), 0);
+        }
+
+        const PAST_EXACT_INDEX: &str = "enable f64\nfn f() {\n    let a = range(0, 64)\n    return a[(2^TOP + 100) - 2^TOP - 50]\n}";
+
+        #[test]
+        fn an_index_proved_not_negative_by_floats_that_stay_exact_never_counts_from_the_end_and_one_whose_sum_passes_two_to_the_fifty_three_does() {
+            let [exact, rounded] = ["40", "60"].map(|top| PAST_EXACT_INDEX.replace("TOP", top));
+            assert_eq!([answered(&exact, "f", "f()"), answered(&rounded, "f", "f()")], [ok("50"), ok("14")]);
+            let from_end = |src: &str| super::strings::float_clif(src, "f").matches(" sge ").count();
+            assert_eq!([from_end(&exact), from_end(&rounded)], [0, 1]);
+        }
+
+        const STORED_TERM: &str = "enable f64\nenable i64\nfn none() {\n    for k in range(0, 1) {\n        return k\n    }\n    return 0\n}\nfn pick(pals, at, n) {\n    if (n < 0) { return none() }\n    let v = map(range(0, 16), |k| k * 7 % 100)\n    let s = 0\n    let x = 0\n    while (x < n) {\n        s = s + pals[at + v[x] % 8]\n        x = x + 1\n    }\n    return s\n}\nfn given(v, pals, at, n) {\n    if (n < 0) { return none() }\n    let s = 0\n    let x = 0\n    while (x < n) {\n        s = s + pals[at + v[x] % 8]\n        x = x + 1\n    }\n    return s\n}\nfn picked(at, n) {\n    return pick(map(range(0, 24), |k| k + 1), at, n)\n}\nfn passed(at, n) {\n    return given(map(range(0, 16), |k| k * 7 % 100), map(range(0, 24), |k| k + 1), at, n)\n}";
+
+        #[test]
+        fn a_read_past_a_steady_base_by_a_term_proved_from_what_the_program_stores_is_checked_once_and_one_from_an_array_passed_in_is_not() {
+            let past = Err("index 24 out of bounds (len 24)".to_string());
+            let answers = ["picked", "passed"].map(|caller| ["16", "17", "0 - 1"].map(|at| answered(STORED_TERM, caller, &format!("{caller}({at}, 16)"))));
+            assert_eq!(answers, [[ok("332"), past.clone(), ok("108")], [ok("332"), past, ok("108")]]);
+            let checks = |function: &str| copies_and_checks(STORED_TERM, function).1;
+            assert_eq!([checks("pick<NumArray,Num,Num>"), checks("given<NumArray,NumArray,Num,Num>")], [2, 3]);
+        }
+
+        const SPLIT_BASE: &str = "fn none() {\n    for k in range(0, 1) {\n        return k\n    }\n    return 0\n}\nfn window(v, b, d, n) {\n    if (n < 0) { return none() }\n    let s = 0\n    let k = 0\n    while (k < n) {\n        s = s + v[floor(b / 16) + b % BY + k]\n        k = k + 1\n    }\n    return s\n}\nfn caller(b, d, n) {\n    return window(map(range(0, 40), |k| k + 1), b, d, n)\n}";
+
+        #[test]
+        fn a_loop_reading_past_a_base_of_remainders_and_quotients_by_literals_checks_its_reach_once_and_one_by_a_variable_does_not() {
+            let window = "window<NumArray,Num,Num,Num>";
+            let literal = SPLIT_BASE.replace("BY", "16");
+            let calls = ["caller(37, 3, 5)", "caller(37, 3, 34)", "caller(0 - 37, 3, 2)"];
+            let answers = calls.map(|call| answered(&literal, "caller", call));
+            assert_eq!(answers, [ok("50"), Err("index 40 out of bounds (len 40)".to_string()), ok("67")]);
+            let variable = SPLIT_BASE.replace("BY", "d");
+            assert_eq!(answered(&variable, "caller", "caller(37, 3, 5)"), ok("30"));
+            assert_eq!([copies_and_checks(&literal, window), copies_and_checks(&variable, window)], [(2, 1), (1, 1)]);
+        }
+
+        const ONLY_SPREAD: &str = "fn pick(pals, at, n) {\n    let s = 0\n    let x = 0\n    while (x < n) {\n        s = s + pals[at + x % 8]\n        x = x + 1\n    }\n    return s\n}\nfn caller(at, n) {\n    return pick(map(range(0, 24), |k| k + 1), at, n)\n}";
+        const ONLY_HOIST: &str = "fn steady(v, k, n) {\n    let s = 0\n    let x = 0\n    while (x < n) {\n        s = s + v[k]\n        x = x + 1\n    }\n    return s\n}\nfn caller(k, n) {\n    return steady(map(range(0, 24), |j| j + 1), k, n)\n}";
+
+        #[test]
+        fn a_loop_with_only_a_spread_or_a_steady_read_to_check_still_gets_its_unchecked_copy() {
+            let spread = ["caller(16, 16)", "caller(17, 16)", "caller(0, 3)"].map(|call| answered(ONLY_SPREAD, "caller", call));
+            assert_eq!(spread, [ok("328"), Err("index 24 out of bounds (len 24)".to_string()), ok("6")]);
+            let hoist = ["caller(3, 5)", "caller(24, 5)", "caller(24, 0)"].map(|call| answered(ONLY_HOIST, "caller", call));
+            assert_eq!(hoist, [ok("20"), Err("index 24 out of bounds (len 24)".to_string()), ok("0")]);
+            let loops = |src: &str, function: &str| super::back_edges(&super::integer_clif(src, function)).len();
+            assert_eq!([loops(ONLY_SPREAD, "pick<NumArray,Num,Num>"), loops(ONLY_HOIST, "steady<NumArray,Num,Num>")], [2, 2]);
+            let unknown_reach = ONLY_SPREAD.replace("x % 8", "x % n");
+            assert_eq!(answered(&unknown_reach, "caller", "caller(16, 8)"), ok("164"));
+            assert_eq!(loops(&unknown_reach, "pick<NumArray,Num,Num>"), 1);
+        }
+
+        const DECIDED: &str = "fn none() {\n    for k in range(0, 1) {\n        return k\n    }\n    return 0\n}\nfn summed(v, mode, n) {\n    if (n < 0) { return none() }\n    let m = 2\n    if (CONDITION) { m = 4 }\n    let s = 0\n    let k = 0\n    while (k < m) {\n        s = s + v[k + n]\n        k = k + 1\n    }\n    return s\n}\nfn caller(n) {\n    return summed([1, 2, 4, 8, 16], 1, n % 2)\n}";
+
+        #[test]
+        fn an_if_decided_by_proved_values_lowers_the_side_it_takes_and_one_that_reads_an_element_is_not_decided() {
+            let summed = "summed<NumArray,Num,Num>";
+            let decided = DECIDED.replace("CONDITION", "mode == 1");
+            assert_eq!(["caller(0)", "caller(1)"].map(|call| answered(&decided, "caller", call)), [ok("15"), ok("30")]);
+            let undecided = format!("{decided}\nfn other(n) {{\n    return summed([1, 2, 4, 8, 16], 0, n % 2)\n}}");
+            assert_eq!([copies_and_checks(&decided, summed), copies_and_checks(&undecided, summed)], [(5, 1), (2, 1)]);
+            let read = DECIDED.replace("CONDITION", "v[n + 5] >= 0");
+            assert_eq!(answered(&read, "caller", "caller(0)"), Err("index 5 out of bounds (len 5)".to_string()));
+        }
+
+        const STEPPED_PASSES: &str = "fn odd(v, m) {\n    let s = 0\n    let k = 1\n    while (k < 8) {\n        if (v[k] == 0) { return 0 - k }\n        s = s * m + v[k]\n        k = k + 2\n    }\n    return s\n}\nfn caller(z, m) {\n    let v = map(range(0, 8), |i| i + 1)\n    if (z < 8) { v[z] = 0 }\n    return odd(v, m)\n}";
+
+        #[test]
+        fn a_few_literal_passes_lowered_one_by_one_return_early_and_carry_past_64_bits_as_the_loop_does() {
+            assert_eq!(answered(STEPPED_PASSES, "caller", "caller(9, 1000)"), ok("2004006008"));
+            assert_eq!(answered(STEPPED_PASSES, "caller", "caller(5, 1000)"), ok("-5"));
+            assert_eq!(answered(STEPPED_PASSES, "caller", "caller(9, 10000000000)"), ok("2000000000400000000060000000008"));
+        }
+
+        const STALE: &str ="fn walk(v, h, w) {\n    let t = 0\n    let b = 0\n    let y = 0\n    while (y < h) {\n        let x = 0\n        while (x < w) {\n            t = t * 10 + v[b + x]\n            x = x + 1\n        }\n        let b = y * 4 + 4\n        y = y + 1\n    }\n    return t\n}\nfn caller(h, w) {\n    return walk([1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 1, 2], h, w)\n}";
+
+        #[test]
+        fn a_nested_read_through_a_name_set_after_it_keeps_its_own_check() {
+            assert_eq!(answered(STALE, "caller", "caller(2, 2)"), ok("1256"));
+            assert_eq!(answered(STALE, "caller", "caller(3, 2)"), ok("125690"));
+        }
+
+        const PICKED: &str = "fn pick(s, k) {\n    let c = 858993459 * 4294967297\n    return s[c * K + k]\n}\nfn caller(k) {\n    return pick(\"abc\", k)\n}";
+
+        #[test]
+        fn text_indexed_past_64_bits_is_refused_as_a_bigint_index() {
+            let wide = PICKED.replace("K", "5");
+            assert_eq!(answered(&wide, "caller", "caller(1)"), Err("cannot index str with bigint".to_string()));
+            let fitting = PICKED.replace("K", "0");
+            assert_eq!(answered(&fitting, "caller", "caller(1)"), ok("b"));
         }
 
         const MOVED_WHILE: &str = "fn skip(v, n) {\n    let s = 0\n    let i = 0\n    while (i < n) {\n        let k = 0\n        while (k < 2) {\n            s = s + v[i]\n            i = i + 1\n            k = k + 1\n        }\n    }\n    return s\n}\nfn caller(n) {\n    return skip([1, 2, 3], n)\n}";
@@ -4183,6 +5350,47 @@ mod tests {
             assert_eq!(runs, 1);
         }
 
+        const FAILED_PAST_EXACT: &str = "fn f(n) {\n    let big = n * n * n * n\n    let d = (big + n) - big\n    return n / d + none()\n}\nfn none() {\n    for k in range(0, 1) {\n        return k\n    }\n    return 0\n}\nfn caller() {\n    return f(5)\n}";
+
+        #[test]
+        fn a_float_run_that_fails_after_passing_two_to_the_fifty_three_is_answered_exactly_and_one_that_fails_below_it_keeps_its_error() {
+            let answers = ["f(300000)", "f(0)"].map(|call| answered(FAILED_PAST_EXACT, "f", call));
+            assert_eq!(answers, [ok("1"), Err("division by zero".to_string())]);
+        }
+
+        const PAST_EXACT_FRACTION: &str = "fn f(x, n) {\n    let big = n * n * n * n\n    let d = (big + n) - big\n    return d + x\n}";
+
+        #[test]
+        fn a_float_run_given_a_fraction_that_passes_two_to_the_fifty_three_is_answered_exactly_and_one_below_it_as_it_ran() {
+            let answers = ["f(0.5, 3)", "f(0.5, 300000)"].map(|call| answered(PAST_EXACT_FRACTION, "f", call));
+            assert_eq!(answers, [ok("3.5"), ok("300000.5")]);
+        }
+
+
+        #[test]
+        fn a_call_before_the_line_that_enables_f64_answers_exactly_and_one_after_it_rounds() {
+            let answered = |enabled: bool| {
+                let mut interp = Interpreter::new();
+                interp.exec(PAST_EXACT_FRACTION).expect("the program runs");
+                if enabled {
+                    interp.exec("enable f64").expect("f64 is enabled");
+                }
+                interp.set_compiled_dispatch(Rc::new(build(&format!("{PAST_EXACT_FRACTION}\nenable f64")).expect("the program builds")));
+                interp.eval("f(0.5, 300000)").map(|v| v.display()).map_err(|e| e.to_string())
+            };
+            assert_eq!([answered(false), answered(true)], [ok("300000.5"), ok("0.5")]);
+        }
+
+        const PAST_NUMBERS: &str ="fn spanned(n) {\n    let b = n * 1099511627776\n    return len(range(b, b + 3))\n}\nfn counted(n) {\n    let b = n * 1099511627776\n    let s = 0\n    for i in b..b + 3 {\n        s = s + 1\n    }\n    return s\n}\nfn dotted(n) {\n    let m = n * n\n    for i in 0..m {\n        return i\n    }\n    return 0\n}\nfn squared(n) {\n    let m = n * n\n    return len(range(0, m))\n}";
+
+        #[test]
+        fn a_range_is_refused_where_the_interpreter_refuses_its_bounds_as_bignums_and_answered_where_it_takes_them() {
+            let expects = Err("range() expects numbers".to_string());
+            let calls = [("spanned", "spanned(5)"), ("spanned", "spanned(1048576)"), ("counted", "counted(1048576)"), ("dotted", "dotted(4294967296)"), ("squared", "squared(4294967296)")];
+            let answers = calls.map(|(name, call)| answered(PAST_NUMBERS, name, call));
+            assert_eq!(answers, [ok("3"), expects.clone(), ok("3"), Err("range requires two numbers".to_string()), expects]);
+        }
+
         #[test]
         fn a_write_lands_in_the_array_written_and_a_copy_keeps_its_own() {
             let copy = "fn f(n) {\n    let a = [1, 2, 3]\n    let b = a\n    b[0] = n\n    return a[0] * 10 + b[0]\n}";
@@ -4283,6 +5491,14 @@ mod tests {
             assert_eq!(appended(SHARED, "caller", "caller(10)"), (ok("abcabcabc|abcabcabca"), 11));
         }
 
+        const TINY: &str = "fn tiny(n) {\n    return \"eps \" + n / 1000000000000\n}";
+
+        #[test]
+        fn a_small_number_joined_to_text_reads_as_the_interpreter_shows_it() {
+            assert_eq!(answered(TINY, "tiny", "tiny(8.854187812)"), ok("eps 0.000000000008854187812"));
+            assert_eq!(answered(TINY, "tiny", "tiny(3000000000000)"), ok("eps 3"));
+        }
+
         #[test]
         fn text_that_turns_wider_is_read_and_extended_by_its_characters() {
             assert_eq!(answered(WIDENED, "widened", "widened(2)"), ok("é"));
@@ -4350,6 +5566,17 @@ mod tests {
             assert_eq!(marks_and_checks(&integer_clif(HEX_PAST, "to_hex")), (0, 1));
         }
 
+        const PAST_EXACT_LETTER: &str =
+            "enable f64\nfn f() {\n    let letters = \"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.,\"\n    let out = \"!\"\n    out = letters[(2^TOP + 100) - 2^TOP - 50] + out\n    return out\n}";
+
+        #[test]
+        fn a_letter_at_a_place_proved_by_floats_that_stay_exact_is_read_unchecked_and_one_whose_sum_passes_two_to_the_fifty_three_is_checked() {
+            let [exact, rounded] = ["40", "60"].map(|top| PAST_EXACT_LETTER.replace("TOP", top));
+            assert_eq!([answered(&exact, "f", "f()"), answered(&rounded, "f", "f()")], [ok("O!"), ok("e!")]);
+            let checks = |src: &str| float_clif(src, "f").matches(" ult ").count();
+            assert_eq!([checks(&exact), checks(&rounded)], [0, 1]);
+        }
+
         const HEX_HELD: &str = "fn to_hex(n) {\n    let digits = \"0123456789abcdef\"\n    let x = n\n    let out = \"\"\n    while (x > 0) {\n        let c = digits[x % 16]\n        out = c + out\n        x = floor(x / 16)\n    }\n    return out\n}";
 
         fn letters_read() -> i64 {
@@ -4365,7 +5592,7 @@ mod tests {
         const STEADY: &str = "fn pick(seq, n) {\n    let out = \"\"\n    let i = 0\n    while (i < n) {\n        out = out + seq[i % 2]\n        i = i + 1\n    }\n    return out\n}\nfn moving(seq, n) {\n    let out = \"\"\n    let i = 0\n    while (i < n) {\n        out = out + seq[i % 2]\n        seq = seq + \"\"\n        i = i + 1\n    }\n    return out\n}\nfn wide(n) {\n    return pick(\"aé\", n) + moving(\"ab\", n)\n}";
         const REMAINDERS: &str = "fn build(seq, n) {\n    let out = \"\"\n    let i = 0\n    while (i < n) {\n        out = out + seq[i % len(seq)]\n        i = i + 1\n    }\n    return out\n}\nfn back(seq, n) {\n    let out = \"\"\n    let i = 0\n    while (i < n) {\n        out = out + seq[(i - 3) % len(seq)]\n        i = i + 1\n    }\n    return out\n}\nfn caller(n) {\n    return build(\"abc\", n) + back(\"abc\", n)\n}";
 
-        fn float_clif(src: &str, function: &str) -> String {
+        pub(super) fn float_clif(src: &str, function: &str) -> String {
             let text = Decomposer::disassemble(parse_program(src).unwrap(), Limits::default()).unwrap();
             let heading = format!("== {function} clif ==");
             let start = text.find(&heading).expect("the float lowering's CLIF is shown");
@@ -4389,8 +5616,8 @@ mod tests {
         #[test]
         fn a_remainder_of_a_count_that_is_not_negative_is_read_without_counting_from_the_end() {
             assert_eq!(answered(REMAINDERS, "caller", "caller(7)"), ok("abcabcaabcabca"));
-            assert_eq!(integer_clif(REMAINDERS, "build<Str,Num>").matches(" select").count(), 2);
-            assert_eq!(integer_clif(REMAINDERS, "back<Str,Num>").matches(" select").count(), 3);
+            assert_eq!(integer_clif(REMAINDERS, "build<Str,Num>").matches(" sge ").count(), 0);
+            assert_eq!(integer_clif(REMAINDERS, "back<Str,Num>").matches(" sge ").count(), 1);
         }
 
         #[test]
@@ -4438,6 +5665,9 @@ mod tests {
 
     mod whole_numbers {
         use super::*;
+        use super::arrays::{answered, ok};
+        use super::strings::float_clif;
+        use crate::decomposer::arrt::live;
 
         const POWER: &str = "fn power(n) {\n    let x = 1\n    let i = 0\n    while (i < n) {\n        x = x * 3\n        i = i + 1\n    }\n    return x\n}";
 
@@ -4456,6 +5686,17 @@ mod tests {
 
         fn floats(src: &str) -> String {
             format!("enable f64\n{src}")
+        }
+
+        #[cfg(target_arch = "aarch64")]
+        #[test]
+        fn a_clamp_at_zero_selects_the_zero_register_and_a_clamp_at_one_holds_its_bound_in_a_register() {
+            let clamp = |at: &str| format!("fn clamped(v) {{\n    if (v < {at}) {{ v = {at} }}\n    return v\n}}\nfn caller(v) {{\n    return clamped(v)\n}}");
+            let (at_zero, at_one) = (clamp("0"), clamp("1"));
+            let answers = ["0 - 5", "5"].map(|v| [answered(&at_zero, "caller", &format!("caller({v})")), answered(&at_one, "caller", &format!("caller({v})"))]);
+            assert_eq!(answers, [[ok("0"), ok("1")], [ok("5"), ok("5")]]);
+            let zero_selects = |src: &str| integer_machine_code(src, "clamped").lines().filter(|line| line.trim_end().ends_with(", xzr, gt")).count();
+            assert_eq!([zero_selects(&at_zero), zero_selects(&at_one)], [1, 0]);
         }
 
         fn float_power(n: u32) -> f64 {
@@ -4479,6 +5720,21 @@ mod tests {
             let (shown, jit, _) = through_jit(POWER, "power(36)");
             assert_eq!(jit.whole_runs("power"), 1);
             assert_eq!(shown, 3u128.pow(36).to_string());
+        }
+
+        #[test]
+        fn a_document_that_enables_f64_compiles_its_float_lowering_without_noting_two_to_the_fifty_third() {
+            let notes = |src: &str| float_clif(src, "power").matches("= fabs ").count();
+            assert_eq!((notes(POWER), notes(&floats(POWER))), (2, 0));
+        }
+
+        #[test]
+        fn a_document_that_enables_f64_runs_a_default_mode_call_on_its_integer_lowering_without_a_trial() {
+            let mixed = format!("enable f64\nenable i64\n{POWER}");
+            let (shown, jit, _) = through_jit(&mixed, "power(36)");
+            assert_eq!((shown, jit.whole_runs("power")), (3u128.pow(36).to_string(), 0));
+            let (shown, jit, _) = through_jit(POWER, "power(36)");
+            assert_eq!((shown, jit.whole_runs("power")), (3u128.pow(36).to_string(), 1));
         }
 
         #[test]
@@ -4526,6 +5782,132 @@ mod tests {
             assert_eq!(interp.eval("0.1 + 0.2").expect("the sum runs").display(), "0.3");
             let (_, _, mut interp) = through_jit(&format!("enable bignum\n{POWER}"), "power(100)");
             assert_eq!(interp.eval("0.1 + 0.2").expect("the sum runs").display(), "3/10");
+        }
+
+        const REMAINDER: &str = "fn scaled(a, b) {\n    let r = a % b\n    return r * 1000000007 * 1000000007\n}";
+
+        #[test]
+        fn a_remainder_by_a_variable_is_whole_past_two_to_the_fifty_third_and_a_zero_divisor_leaves_for_nan() {
+            assert_eq!(answered(REMAINDER, "scaled", "scaled(5, 3)"), ok("2000000028000000098"));
+            assert_eq!(answered(REMAINDER, "scaled", "scaled(0 - 5, 3)"), ok("-2000000028000000098"));
+            assert_eq!(answered(REMAINDER, "scaled", "scaled(5, 0)"), ok("NaN"));
+        }
+
+        const POWERED: &str = "fn powered(b, e) {\n    return b ^ e\n}\nfn doubled(e) {\n    return 2 ^ e\n}";
+
+        #[test]
+        fn a_power_by_a_variable_is_whole_past_each_width_and_a_negative_exponent_leaves_for_a_fraction() {
+            assert_eq!(answered(POWERED, "powered", "powered(3, 39)"), ok("4052555153018976267"));
+            assert_eq!(answered(POWERED, "powered", "powered(3, 40)"), ok("12157665459056928801"));
+            assert_eq!(answered(POWERED, "powered", "powered(0 - 3, 41)"), ok("-36472996377170786403"));
+            assert_eq!(answered(POWERED, "powered", "powered(3, 81)"), ok("443426488243037769948249630619149892803"));
+            assert_eq!(answered(POWERED, "powered", "powered(0, 0)"), ok("1"));
+            assert_eq!(answered(POWERED, "powered", "powered(2, 0 - 3)"), ok("0.125"));
+            assert_eq!(answered(POWERED, "doubled", "doubled(62)"), ok("4611686018427387904"));
+            assert_eq!(answered(POWERED, "doubled", "doubled(63)"), ok("9223372036854775808"));
+            assert_eq!(answered(POWERED, "doubled", "doubled(0 - 1)"), ok("0.5"));
+        }
+
+        const SIGNED: &str = "fn sign_of(a, b) {\n    return copysign(1, a % b)\n}";
+
+        #[test]
+        fn a_zero_remainder_has_no_sign_in_either_lowering_until_enable_f64() {
+            assert_eq!(answered(SIGNED, "sign_of", "sign_of(0 - 6, 3)"), ok("1"));
+            assert_eq!(answered(&format!("enable f64\n{SIGNED}"), "sign_of", "sign_of(0 - 6, 3)"), ok("-1"));
+        }
+
+        const AFTER_OVERFLOW: &str = "fn after(a, z) {\n    let x = a * a * a * a * a\n    let r = 7 % z\n    if (x > 0) { return r }\n    return 0\n}";
+
+        #[test]
+        fn a_whole_local_carried_past_two_slots_is_the_number_the_interpreter_holds() {
+            assert_eq!(answered(AFTER_OVERFLOW, "after", "after(1073741824, 5)"), ok("2"));
+            assert_eq!(answered(AFTER_OVERFLOW, "after", "after(1073741824, 0)"), ok("NaN"));
+        }
+
+        const CLAMPED: &str = "fn clamped(n) {\n    let big = 1\n    let i = 0\n    let v = 5\n    while (i < n) {\n        big = big * 1000\n        v = v - 1\n        if (v < 0) { v = 0 }\n        i = i + 1\n    }\n    return big + v\n}";
+
+        #[test]
+        fn a_clamp_chosen_without_a_branch_carries_into_two_slots() {
+            assert_eq!(shown(CLAMPED, "clamped(3)"), "1000000002");
+            assert_eq!(shown(CLAMPED, "clamped(9)"), 10u128.pow(27).to_string());
+        }
+
+        const DIVIDED: &str = "fn divided(a, b, n) {\n    let big = 1\n    let i = 0\n    while (i < n) {\n        big = big * 1000\n        i = i + 1\n    }\n    return [floor(a / b), ceil(a / b), a % b, floor(big / b) % 1000, big % b, a * b, 2^(n * 18)]\n}";
+
+        #[test]
+        fn a_division_a_product_and_a_power_of_two_in_two_slots_agree_with_one_slot_and_past_two_slots() {
+            assert_eq!(answered(DIVIDED, "divided", "divided(0 - 7, 0 - 3, 0)"), ok("[2, 3, -1, -1, 1, 21, 1]"));
+            let power = (1u128 << 126).to_string();
+            assert_eq!(answered(DIVIDED, "divided", "divided(0 - 7, 0 - 3, 7)"), Ok(format!("[2, 3, -1, -334, 1, 21, {power}]")));
+            let past = DIVIDED.replace("2^(n * 18)", "2^(n * 19)");
+            assert_eq!(answered(&past, "divided", "divided(0 - 7, 0 - 3, 7)"), Ok(format!("[2, 3, -1, -334, 1, 21, {}]", "10889035741470030830827987437816582766592")));
+        }
+
+        const WINDOW: &str = "fn step(state, at) {\n    state[at] = state[at] % 2^62 * 5 + at + 1\n    return state\n}\nfn run(n) {\n    let state = map(range(0, 2), |k| 5)\n    let c = 0\n    while (c < n) {\n        state = step(state, c % 2)\n        c = c + 1\n    }\n    return state[0] % 1000 + state[1]\n}";
+
+        fn compiled_on(src: &str, call: &str) -> (Result<String, String>, usize) {
+            let jit = Rc::new(build(src).expect("the program builds"));
+            let mut interp = Interpreter::new();
+            interp.exec(src).expect("the program runs");
+            interp.set_compiled_dispatch(jit.clone());
+            let before = live();
+            let through = interp.eval(call).map(|v| v.display()).map_err(|e| e.to_string());
+            let again = interp.eval(call).map(|v| v.display()).map_err(|e| e.to_string());
+            assert_eq!(live(), before, "{call} leaves no array behind");
+            assert_eq!(through, interpreted(src, call), "{call} answers as the interpreter does");
+            assert_eq!(again, through, "{call} answers the same once its arrays have learned two slots");
+            (through, jit.continued_on_dynamic_values())
+        }
+
+        #[test]
+        fn a_value_past_two_to_the_sixty_third_stored_in_an_array_keeps_the_call_in_two_slots() {
+            let mut state = [5u128, 5];
+            for c in 0..100 {
+                state[c % 2] = state[c % 2] % (1 << 62) * 5 + c as u128 % 2 + 1;
+            }
+            assert_eq!(compiled_on(WINDOW, "run(100)"), (Ok((state[0] % 1000 + state[1]).to_string()), 0));
+            let past = WINDOW.replace("% 2^62 * 5", "* 5");
+            assert_eq!(compiled_on(&past, "run(140)").1, 2);
+        }
+
+        #[test]
+        fn a_call_made_in_two_slots_goes_straight_to_the_callees_two_slot_variant() {
+            let (_, jit, _) = through_jit(WINDOW, "run(100)");
+            assert_eq!(jit.entered_through_rust(), 0);
+            let half = "fn half(n) {\n    return floor(n / 2)\n}";
+            let (shown, jit, _) = through_jit(half, "half(1e19)");
+            assert_eq!((shown, jit.entered_through_rust()), ("5000000000000000000".to_string(), 1));
+        }
+
+        const LITERAL: &str = "fn step(state, at) {\n    let next = state[at] % 2^62 * 5 + at + 1\n    if (at == 0) { return [next, state[1]] }\n    return [state[0], next]\n}";
+        const MAPPED: &str = "fn step(state, at) {\n    return map(range(0, 2), |k| state[k] % 2^62 * 5 + k + 1)\n}";
+
+        fn stepping(step: &str) -> String {
+            let (_, run) = WINDOW.split_once("\nfn run").expect("the window program has a run");
+            format!("{step}\nfn run{run}")
+        }
+
+        #[test]
+        fn a_value_past_two_to_the_sixty_third_made_into_a_literal_or_a_map_keeps_the_call_in_two_slots() {
+            let mut paired = [5u128, 5];
+            let mut both = [5u128, 5];
+            for c in 0..100 {
+                paired[c % 2] = paired[c % 2] % (1 << 62) * 5 + c as u128 % 2 + 1;
+                both = [both[0] % (1 << 62) * 5 + 1, both[1] % (1 << 62) * 5 + 2];
+            }
+            assert_eq!(compiled_on(&stepping(LITERAL), "run(100)"), (Ok((paired[0] % 1000 + paired[1]).to_string()), 0));
+            assert_eq!(compiled_on(&stepping(MAPPED), "run(100)"), (Ok((both[0] % 1000 + both[1]).to_string()), 0));
+            let past = |step: &str| stepping(&step.replace("% 2^62 * 5", "* 5"));
+            assert_eq!((compiled_on(&past(LITERAL), "run(140)").1, compiled_on(&past(MAPPED), "run(70)").1), (2, 2));
+        }
+
+        const PUSHED: &str = "fn f(n) {\n    let a = [1]\n    let x = n * n\n    a = push(a, x)\n    return len(a)\n}";
+        const PUSHED_BACK: &str = "fn f(n) {\n    let a = [1]\n    return push(a, n * n)\n}";
+
+        #[test]
+        fn a_push_of_a_value_past_one_slot_hands_over_the_array_it_moves() {
+            let answers = [compiled_on(PUSHED, "f(5)").0, compiled_on(PUSHED, "f(4294967296)").0, compiled_on(PUSHED_BACK, "f(4294967296)").0];
+            assert_eq!(answers, [Ok("2".to_string()), Ok("2".to_string()), Ok("[1, 18446744073709551616]".to_string())]);
         }
 
         #[test]
@@ -4614,6 +5996,8 @@ mod tests {
             let src = "fn quarter(a) {\n    return floor(a / 4)\n}";
             assert_eq!(shown(src, "quarter(-7)"), "-2");
             assert_eq!(shown(src, "quarter(7)"), "1");
+            assert_eq!(shown(src, "quarter(-8)"), "-2");
+            assert_eq!(shown(src, "quarter(8)"), "2");
             let against = "fn against(a) {\n    return floor(a / -4)\n}";
             assert_eq!(shown(against, "against(7)"), "-2");
             assert_eq!(shown(against, "against(-7)"), "1");
@@ -4624,6 +6008,8 @@ mod tests {
             let src = "fn quarter(a) {\n    return ceil(a / 4)\n}";
             assert_eq!(shown(src, "quarter(-7)"), "-1");
             assert_eq!(shown(src, "quarter(7)"), "2");
+            assert_eq!(shown(src, "quarter(-8)"), "-2");
+            assert_eq!(shown(src, "quarter(8)"), "2");
             let against = "fn against(a) {\n    return ceil(a / -4)\n}";
             assert_eq!(shown(against, "against(7)"), "-1");
             assert_eq!(shown(against, "against(-7)"), "2");
@@ -4870,6 +6256,18 @@ mod tests {
                 assert_eq!(served, 1);
                 let before = "fn square(x) {\n    return x * x\n}\nfn f(xs) {\n    let r = inv(xs.len())\n    let inv = solve!(x, square)\n    return r\n}";
                 assert_eq!(session(before, &["f([1])"]), (vec![err("undefined function 'inv'")], 1));
+            }
+
+            #[test]
+            fn a_name_a_loop_solves_for_is_read_through_the_interpreter_inside_and_after_the_loop() {
+                let after = "fn square(x) {\n    return x * x\n}\nfn f(xs) {\n    let inv = xs.len()\n    for k in xs {\n        let inv = solve!(x, square)\n    }\n    return inv\n}";
+                let inside = "fn square(x) {\n    return x * x\n}\nfn f(xs) {\n    let inv = xs.len()\n    let seen = 0\n    for k in xs {\n        seen = inv\n        let inv = solve!(x, square)\n    }\n    return seen\n}";
+                let looped = "fn square(x) {\n    return x * x\n}\nfn f(xs) {\n    let inv = xs.len()\n    let seen = 0\n    let k = 0\n    while (k < xs.len()) {\n        seen = inv\n        let inv = solve!(x, square)\n        k = k + 1\n    }\n    return seen\n}";
+                let calls = ["f([])", "f([1, 2])"];
+                let unbound = vec![ok("0"), ok("fn inv")];
+                let programs = [after, inside, looped];
+                assert_eq!(programs.map(|src| session(src, &calls)), [(unbound.clone(), 2), (unbound.clone(), 2), (unbound.clone(), 2)]);
+                assert_eq!(programs.map(|src| reference(src, &calls)), [unbound.clone(), unbound.clone(), unbound]);
             }
 
             #[test]
@@ -5467,7 +6865,7 @@ mod tests {
                 let src = "fn f(x) {\n    return x.name_of()\n}";
                 let reference = outcome(&mut hooked(src), "f(1)");
                 assert_eq!(served_hooked(src, "f(1)"), (reference.clone(), 1));
-                assert_eq!(reference, Ok("__method_recv_1".to_string()));
+                assert_eq!(reference, Ok("method recv 1".to_string()));
             }
         }
     }

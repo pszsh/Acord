@@ -150,7 +150,7 @@ pub fn is_pure_numeric_body(body: &[Stmt], self_name: &str, is_user_fn: &dyn Fn(
 
 fn stmt_is_pure(s: &Stmt, me: &str, is_user_fn: &dyn Fn(&str) -> bool) -> bool {
     match s {
-        Stmt::Let(_, ann, e) => ann.is_none() && expr_is_pure(e, me, is_user_fn),
+        Stmt::Let(_, ann, e) | Stmt::Const(_, ann, e) => ann.is_none() && expr_is_pure(e, me, is_user_fn),
         Stmt::Assign(_, e) | Stmt::Return(e) | Stmt::ExprStmt(e) => expr_is_pure(e, me, is_user_fn),
         Stmt::PathAssign(Expr::Index(root, at), e) => {
             matches!(**root, Expr::Ident(_)) && expr_is_pure(at, me, is_user_fn) && expr_is_pure(e, me, is_user_fn)

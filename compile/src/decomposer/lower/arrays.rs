@@ -1,15 +1,15 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-use acord_core::interp::{typed_higher, Expr, LambdaDef, Op, Stmt};
+use acord_core::interp::{typed_higher, Expr, LambdaDef, Op, Stmt, TypedHigher};
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{types, InstBuilder, MemFlagsData, StackSlotData, StackSlotKind, Type, Value};
 use cranelift_frontend::Variable;
 
 use super::bounds::{assigned_names, assigned_once};
-use super::{as_resolved, Kind, Lower, Width, F64};
-use crate::decomposer::arrt::{empty_header, CAP, DATA, EVERY, HOLDS, LEN, REFS, TUPLE_SLOTS};
-use crate::decomposer::callrt::INDEX_OUT_OF_BOUNDS;
-use crate::decomposer::integral::address;
+use super::{as_resolved, Kind, Lower, Spelling, Width, F64};
+use crate::decomposer::arrt::{constant_cell, empty_header, Stored, CAP, DATA, EVERY, HOLDS, LEN, REFS, TUPLE_SLOTS};
+use crate::decomposer::callrt::{ARRAY_INDEX_TOO_WIDE, INDEX_OUT_OF_BOUNDS, TEXT_INDEX_TOO_WIDE};
+use crate::decomposer::integral::{address, whole_literal, EXACT_INT_LIMIT};
 use crate::decomposer::resolve::{array_of, constant_index, is_empty_array, kind_in};
 
 #[derive(Clone, Copy)]
@@ -27,7 +27,36 @@ pub(super) struct Borrowed {
 }
 
 pub(super) fn is_array(kind: Kind) -> bool {
-    matches!(kind, Kind::NumArray | Kind::IntArray | Kind::StrArray | Kind::BoolArray | Kind::Array(_) | Kind::Tuple(_))
+    matches!(kind, Kind::NumArray | Kind::IntArray(_) | Kind::StrArray | Kind::BoolArray | Kind::Array(_) | Kind::Tuple(_))
+}
+
+fn stored_in(array: Kind) -> Stored {
+    match array {
+        Kind::IntArray(stored) => stored,
+        _ => Stored::I64,
+    }
+}
+
+fn number_of(e: &Expr) -> Option<f64> {
+    match e {
+        Expr::Num(n) => Some(*n),
+        Expr::UnaryOp(Op::Neg, a) => number_of(a).map(|n| -n),
+        _ => None,
+    }
+}
+
+fn constant_numbers(xs: &[Expr]) -> Option<Vec<f64>> {
+    match xs.is_empty() {
+        true => None,
+        false => xs.iter().map(number_of).collect(),
+    }
+}
+
+pub(super) fn made_kind(want: Option<Kind>, made: Kind) -> Kind {
+    match (want, made) {
+        (Some(wanted @ Kind::IntArray(_)), Kind::IntArray(_)) => wanted,
+        _ => made,
+    }
 }
 
 pub(super) fn is_buffer(kind: Kind) -> bool {
@@ -150,6 +179,398 @@ pub(super) fn indexed_by(body: &[Stmt], counter: &str, out: &mut Vec<String>) {
     }
 }
 
+fn terms(e: &Expr, positive: bool, times: i64, defs: &HashMap<String, Expr>, open: &mut Vec<String>, out: &mut Vec<(bool, Expr)>) {
+    let multiple = |a: &Expr, b: &Expr| match (a, b) {
+        (Expr::Num(k), other) | (other, Expr::Num(k)) if whole_literal(*k) && *k != 0.0 => Some((*k as i64, other.clone())),
+        _ => None,
+    };
+    match e {
+        Expr::BinOp(Op::Add, a, b) => {
+            terms(a, positive, times, defs, open, out);
+            terms(b, positive, times, defs, open, out);
+        }
+        Expr::BinOp(Op::Sub, a, b) => {
+            terms(a, positive, times, defs, open, out);
+            terms(b, !positive, times, defs, open, out);
+        }
+        Expr::BinOp(Op::Mul, a, b)
+            if let Some((k, other)) = multiple(a, b)
+                && let Some(times) = times.checked_mul(k.abs()).filter(|t| (*t as f64) < EXACT_INT_LIMIT) =>
+        {
+            terms(&other, positive == (k > 0), times, defs, open, out)
+        }
+        Expr::Ident(n) if !open.contains(n) && let Some(def) = defs.get(n) => {
+            open.push(n.clone());
+            terms(def, positive, times, defs, open, out);
+            open.pop();
+        }
+        other if times == 1 => out.push((positive, other.clone())),
+        other => out.push((positive, Expr::BinOp(Op::Mul, Box::new(Expr::Num(times as f64)), Box::new(other.clone())))),
+    }
+}
+
+pub(super) fn split(at: &Expr, defs: &HashMap<String, Expr>) -> Vec<(bool, Expr)> {
+    let mut found = Vec::new();
+    terms(at, true, 1, defs, &mut Vec::new(), &mut found);
+    found
+}
+
+pub(super) fn summed<'e>(found: impl Iterator<Item = &'e (bool, Expr)>) -> Option<Expr> {
+    found.fold(None, |base, (positive, e)| {
+        let e = Box::new(e.clone());
+        Some(match (base, positive) {
+            (None, true) => *e,
+            (None, false) => Expr::BinOp(Op::Sub, Box::new(Expr::Num(0.0)), e),
+            (Some(b), true) => Expr::BinOp(Op::Add, Box::new(b), e),
+            (Some(b), false) => Expr::BinOp(Op::Sub, Box::new(b), e),
+        })
+    })
+}
+
+pub(super) fn normal(e: &Expr, defs: &HashMap<String, Expr>) -> String {
+    format!("{:?}", summed(split(e, defs).iter()).unwrap_or(Expr::Num(0.0)))
+}
+
+fn only_stride(found: &[(bool, Expr)], counter: &str) -> Option<Option<Option<Expr>>> {
+    let mut counted = found.iter().filter_map(|(positive, e)| stride(e, counter).map(|scale| (*positive, scale)));
+    match (counted.next(), counted.next()) {
+        (None, _) => Some(None),
+        (Some((true, scale)), None) => Some(Some(scale)),
+        _ => None,
+    }
+}
+
+pub(super) fn counted_base(at: &Expr, counter: &str, defs: &HashMap<String, Expr>) -> Option<(Expr, Option<Expr>)> {
+    let found = split(at, defs);
+    let scale = only_stride(&found, counter)??;
+    let base = summed(found.iter().filter(|(_, e)| stride(e, counter).is_none()));
+    match (base, scale) {
+        (Some(base), scale) => Some((base, scale)),
+        (None, Some(scale)) => Some((Expr::Num(0.0), Some(scale))),
+        (None, None) => None,
+    }
+}
+
+pub(super) fn box_form(at: &Expr, counters: &[String], defs: &HashMap<String, Expr>) -> Option<(Expr, Vec<Option<Expr>>)> {
+    let found = split(at, defs);
+    let mentions = |e: &Expr| {
+        let mut names = Vec::new();
+        names_in(e, &mut names);
+        names.iter().any(|n| counters.contains(n))
+    };
+    let mut scales = Vec::new();
+    for counter in counters {
+        let scale = match only_stride(&found, counter)? {
+            None => Some(Expr::Num(0.0)),
+            Some(scale) => scale,
+        };
+        if scale.as_ref().is_some_and(mentions) {
+            return None;
+        }
+        scales.push(scale);
+    }
+    let rest: Vec<&(bool, Expr)> = found.iter().filter(|(_, e)| counters.iter().all(|c| stride(e, c).is_none())).collect();
+    if rest.iter().any(|(_, e)| mentions(e)) {
+        return None;
+    }
+    Some((summed(rest.into_iter()).unwrap_or(Expr::Num(0.0)), scales))
+}
+
+fn product_factors<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) {
+    match e {
+        Expr::BinOp(Op::Mul, a, b) => {
+            product_factors(a, out);
+            product_factors(b, out);
+        }
+        other => out.push(other),
+    }
+}
+
+fn stride(e: &Expr, counter: &str) -> Option<Option<Expr>> {
+    let mut factors = Vec::new();
+    product_factors(e, &mut factors);
+    let at = factors.iter().position(|f| matches!(f, Expr::Ident(c) if c == counter))?;
+    factors.remove(at);
+    let steady = factors.iter().all(|f| {
+        let mut names = Vec::new();
+        names_in(f, &mut names);
+        !names.iter().any(|n| n == counter)
+    });
+    steady.then(|| factors.into_iter().cloned().reduce(|a, b| Expr::BinOp(Op::Mul, Box::new(a), Box::new(b))))
+}
+
+pub(super) fn reaches_in(body: &[Stmt], out: &mut Vec<(String, Expr)>) {
+    fn in_expr(e: &Expr, out: &mut Vec<(String, Expr)>) {
+        if let Expr::Index(root, at) = e
+            && let Expr::Ident(array) = &**root
+        {
+            out.push((array.clone(), (**at).clone()));
+        }
+        match e {
+            Expr::Index(a, b) | Expr::BinOp(_, a, b) | Expr::Range(a, b) | Expr::ComplexPair(a, b) => {
+                in_expr(a, out);
+                in_expr(b, out);
+            }
+            Expr::UnaryOp(_, a) | Expr::Field(a, _) | Expr::IsCheck(a, _) => in_expr(a, out),
+            Expr::Call(_, args) | Expr::Array(args) => args.iter().for_each(|a| in_expr(a, out)),
+            _ => {}
+        }
+    }
+    for s in body {
+        match s {
+            Stmt::Let(_, _, e) | Stmt::Assign(_, e) | Stmt::Return(e) | Stmt::ExprStmt(e) => in_expr(e, out),
+            Stmt::PathAssign(target, e) => {
+                in_expr(target, out);
+                in_expr(e, out);
+            }
+            Stmt::IfElse(c, t, e) => {
+                in_expr(c, out);
+                reaches_in(t, out);
+                if let Some(e) = e {
+                    reaches_in(e, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+pub(super) struct Reach {
+    pub(super) array: String,
+    pub(super) base: Expr,
+    pub(super) scale: Option<Expr>,
+    pub(super) read: Expr,
+    pub(super) computed: Expr,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Indexed {
+    Array,
+    Text,
+}
+
+impl Indexed {
+    fn too_wide(self) -> i64 {
+        match self {
+            Indexed::Array => ARRAY_INDEX_TOO_WIDE,
+            Indexed::Text => TEXT_INDEX_TOO_WIDE,
+        }
+    }
+}
+
+pub(super) struct Affine {
+    pub(super) constant: i64,
+    pub(super) factors: Vec<(String, Expr, i64)>,
+}
+
+impl Affine {
+    pub(super) fn coefficient(&self, key: &str) -> i64 {
+        self.factors.iter().find(|(k, _, _)| k == key).map_or(0, |(_, _, c)| *c)
+    }
+
+    fn add(&mut self, e: &Expr, times: i64) -> Option<()> {
+        if let Some(k) = whole_product(e) {
+            self.constant = self.constant.checked_add(k.checked_mul(times)?)?;
+            return Some(());
+        }
+        match e {
+            Expr::BinOp(Op::Add, a, b) => {
+                self.add(a, times)?;
+                self.add(b, times)
+            }
+            Expr::BinOp(Op::Sub, a, b) => {
+                self.add(a, times)?;
+                self.add(b, times.checked_neg()?)
+            }
+            Expr::UnaryOp(Op::Neg, a) => self.add(a, times.checked_neg()?),
+            Expr::BinOp(Op::Mul, a, b) => match (whole_product(a), whole_product(b)) {
+                (Some(k), _) => self.add(b, times.checked_mul(k)?),
+                (_, Some(k)) => self.add(a, times.checked_mul(k)?),
+                _ => self.factor(e, times),
+            },
+            _ => self.factor(e, times),
+        }
+    }
+
+    fn factor(&mut self, e: &Expr, times: i64) -> Option<()> {
+        let key = format!("{e:?}");
+        match self.factors.iter_mut().find(|(k, _, _)| *k == key) {
+            Some((_, _, c)) => *c = c.checked_add(times)?,
+            None => self.factors.push((key, e.clone(), times)),
+        }
+        Some(())
+    }
+
+    fn varying(spanned: &[&Affine]) -> usize {
+        let same = |values: Vec<i64>| values.iter().all(|&v| v == values[0]);
+        let mut keys: Vec<&str> = spanned.iter().flat_map(|f| f.factors.iter().map(|(k, _, _)| k.as_str())).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        let factors = keys.iter().filter(|&&k| !same(spanned.iter().map(|f| f.coefficient(k)).collect())).count();
+        factors + usize::from(!same(spanned.iter().map(|f| f.constant).collect()))
+    }
+}
+
+pub(super) fn affine(e: &Expr) -> Option<Affine> {
+    let mut form = Affine { constant: 0, factors: Vec::new() };
+    form.add(e, 1)?;
+    form.factors.retain(|(_, _, c)| *c != 0);
+    let exact = |n: i64| (n.unsigned_abs() as f64) < EXACT_INT_LIMIT;
+    (exact(form.constant) && form.factors.iter().all(|(_, _, c)| exact(*c))).then_some(form)
+}
+
+pub(super) fn exact_spans(forms: &[Affine]) -> Vec<Vec<usize>> {
+    let mut spans: Vec<Vec<usize>> = Vec::new();
+    for (i, form) in forms.iter().enumerate() {
+        let joins = |span: &Vec<usize>| {
+            let spanned: Vec<&Affine> = span.iter().map(|&j| &forms[j]).chain([form]).collect();
+            Affine::varying(&spanned) <= 1
+        };
+        match spans.iter().position(joins) {
+            Some(at) => spans[at].push(i),
+            None => spans.push(vec![i]),
+        }
+    }
+    spans
+}
+
+pub(super) fn whole_product(e: &Expr) -> Option<i64> {
+    match e {
+        Expr::Num(n) if whole_literal(*n) => Some(*n as i64),
+        Expr::BinOp(Op::Mul, a, b) => whole_product(a)?.checked_mul(whole_product(b)?),
+        _ => None,
+    }
+}
+
+pub(super) fn offset_by(body: &[Stmt], counter: &str, defs: &HashMap<String, Expr>, out: &mut Vec<Reach>) {
+    fn in_expr(e: &Expr, counter: &str, defs: &HashMap<String, Expr>, out: &mut Vec<Reach>) {
+        if let Expr::Index(root, at) = e
+            && let Expr::Ident(array) = &**root
+            && let Some((base, scale)) = counted_base(at, counter, defs)
+        {
+            out.push(Reach { array: array.clone(), base, scale, read: (**at).clone(), computed: seen_through(at, defs, &mut Vec::new()) });
+        }
+        match e {
+            Expr::Index(a, b) | Expr::BinOp(_, a, b) | Expr::Range(a, b) | Expr::ComplexPair(a, b) => {
+                in_expr(a, counter, defs, out);
+                in_expr(b, counter, defs, out);
+            }
+            Expr::UnaryOp(_, a) | Expr::Field(a, _) | Expr::IsCheck(a, _) => in_expr(a, counter, defs, out),
+            Expr::Call(_, args) | Expr::Array(args) => args.iter().for_each(|a| in_expr(a, counter, defs, out)),
+            _ => {}
+        }
+    }
+    for s in body {
+        match s {
+            Stmt::Let(_, _, e) | Stmt::Assign(_, e) | Stmt::Return(e) | Stmt::ExprStmt(e) => in_expr(e, counter, defs, out),
+            Stmt::PathAssign(target, e) => {
+                in_expr(target, counter, defs, out);
+                in_expr(e, counter, defs, out);
+            }
+            Stmt::While(c, b) => {
+                in_expr(c, counter, defs, out);
+                offset_by(b, counter, defs, out);
+            }
+            Stmt::IfElse(c, t, e) => {
+                in_expr(c, counter, defs, out);
+                offset_by(t, counter, defs, out);
+                if let Some(e) = e {
+                    offset_by(e, counter, defs, out);
+                }
+            }
+            Stmt::ForLoop(_, iter, b) => {
+                in_expr(iter, counter, defs, out);
+                offset_by(b, counter, defs, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+pub(super) fn unbranched_accesses<'e>(body: &'e [Stmt], out: &mut Vec<(&'e str, &'e Expr)>) {
+    fn in_expr<'e>(e: &'e Expr, out: &mut Vec<(&'e str, &'e Expr)>) {
+        if let Expr::Index(root, at) = e
+            && let Expr::Ident(array) = &**root
+        {
+            out.push((array, at));
+        }
+        match e {
+            Expr::BinOp(Op::And | Op::Or, a, _) => in_expr(a, out),
+            Expr::Index(a, b) | Expr::BinOp(_, a, b) | Expr::Range(a, b) | Expr::ComplexPair(a, b) => {
+                in_expr(a, out);
+                in_expr(b, out);
+            }
+            Expr::UnaryOp(_, a) | Expr::Field(a, _) | Expr::IsCheck(a, _) => in_expr(a, out),
+            Expr::Call(_, args) | Expr::Array(args) => args.iter().for_each(|a| in_expr(a, out)),
+            _ => {}
+        }
+    }
+    for s in body {
+        match s {
+            Stmt::Let(_, _, e) | Stmt::Assign(_, e) | Stmt::Return(e) | Stmt::ExprStmt(e) => in_expr(e, out),
+            Stmt::PathAssign(target, e) => {
+                in_expr(target, out);
+                in_expr(e, out);
+            }
+            Stmt::While(c, b) | Stmt::ForLoop(_, c, b) => {
+                in_expr(c, out);
+                unbranched_accesses(b, out);
+            }
+            Stmt::IfElse(c, _, _) => in_expr(c, out),
+            _ => {}
+        }
+    }
+}
+
+pub(super) fn arrays_read(e: &Expr, out: &mut Vec<String>) {
+    match e {
+        Expr::Index(root, _) => match &**root {
+            Expr::Ident(array) => out.push(array.clone()),
+            other => arrays_read(other, out),
+        },
+        Expr::BinOp(_, a, b) => {
+            arrays_read(a, out);
+            arrays_read(b, out);
+        }
+        Expr::UnaryOp(_, a) => arrays_read(a, out),
+        Expr::Call(_, args) => args.iter().for_each(|a| arrays_read(a, out)),
+        _ => {}
+    }
+}
+
+pub(super) fn spread_key(index: &Expr) -> usize {
+    index as *const Expr as usize
+}
+
+pub(super) fn seen_through(e: &Expr, defs: &HashMap<String, Expr>, open: &mut Vec<String>) -> Expr {
+    match e {
+        Expr::Ident(n) if !open.contains(n) && let Some(def) = defs.get(n) => {
+            open.push(n.clone());
+            let seen = seen_through(def, defs, open);
+            open.pop();
+            seen
+        }
+        Expr::BinOp(op, a, b) => Expr::BinOp(*op, Box::new(seen_through(a, defs, open)), Box::new(seen_through(b, defs, open))),
+        Expr::UnaryOp(op, a) => Expr::UnaryOp(*op, Box::new(seen_through(a, defs, open))),
+        Expr::Index(a, b) => Expr::Index(Box::new(seen_through(a, defs, open)), Box::new(seen_through(b, defs, open))),
+        Expr::Call(name, args) => Expr::Call(name.clone(), args.iter().map(|a| seen_through(a, defs, open)).collect()),
+        other => other.clone(),
+    }
+}
+
+pub(super) fn names_in(e: &Expr, out: &mut Vec<String>) {
+    match e {
+        Expr::Ident(n) => out.push(n.clone()),
+        Expr::BinOp(_, a, b) => {
+            names_in(a, out);
+            names_in(b, out);
+        }
+        Expr::UnaryOp(_, a) => names_in(a, out),
+        Expr::Call(_, args) => args.iter().for_each(|a| names_in(a, out)),
+        _ => {}
+    }
+}
+
 fn element_of_named(e: &Expr) -> bool {
     matches!(e, Expr::Index(base, _) if matches!(&**base, Expr::Ident(_)))
 }
@@ -185,7 +606,9 @@ pub(super) fn hidden_in_body(body: &[Stmt], arrays: &dyn Fn(&Expr) -> bool, out:
     }
 }
 
-fn consumed_in_expr(e: &Expr, lent: bool, writes: bool, out: &mut HashSet<String>) {
+pub(crate) type Lending = HashMap<String, Vec<bool>>;
+
+fn consumed_in_expr(e: &Expr, lent: bool, writes: bool, lending: &Lending, out: &mut HashSet<String>) {
     match e {
         Expr::Ident(n) => {
             if !lent {
@@ -193,65 +616,87 @@ fn consumed_in_expr(e: &Expr, lent: bool, writes: bool, out: &mut HashSet<String
             }
         }
         Expr::Index(base, index) => {
-            consumed_in_expr(base, true, writes, out);
-            consumed_in_expr(index, false, writes, out);
+            consumed_in_expr(base, true, writes, lending, out);
+            consumed_in_expr(index, false, writes, lending, out);
         }
         Expr::Call(name, args) => {
             if let Some((_, def)) = typed_higher(name, args) {
-                consumed_in_expr(&args[0], true, writes, out);
-                args[1..args.len() - 1].iter().for_each(|a| consumed_in_expr(a, false, writes, out));
-                consumed_in_body(&def.body, writes, out);
+                consumed_in_expr(&args[0], true, writes, lending, out);
+                args[1..args.len() - 1].iter().for_each(|a| consumed_in_expr(a, false, writes, lending, out));
+                consumed_in_body(&def.body, writes, lending, out);
             } else {
-                let lends = REDUCTIONS.contains(&name.as_str()) && args.len() == 1;
-                args.iter().for_each(|a| consumed_in_expr(a, lends, writes, out));
+                let reduces = REDUCTIONS.contains(&name.as_str()) && args.len() == 1;
+                let kept = lending.get(name.as_str());
+                for (at, a) in args.iter().enumerate() {
+                    let lends = reduces || kept.is_some_and(|kept| kept.get(at) == Some(&false));
+                    consumed_in_expr(a, lends, writes, lending, out);
+                }
             }
         }
-        Expr::Path { args: Some(args), .. } => args.iter().for_each(|a| consumed_in_expr(a, true, writes, out)),
+        Expr::Path { args: Some(args), .. } => args.iter().for_each(|a| consumed_in_expr(a, true, writes, lending, out)),
         Expr::BinOp(_, a, b) | Expr::Range(a, b) | Expr::ComplexPair(a, b) => {
-            consumed_in_expr(a, false, writes, out);
-            consumed_in_expr(b, false, writes, out);
+            consumed_in_expr(a, false, writes, lending, out);
+            consumed_in_expr(b, false, writes, lending, out);
         }
-        Expr::UnaryOp(_, a) | Expr::Field(a, _) | Expr::IsCheck(a, _) => consumed_in_expr(a, false, writes, out),
-        Expr::Array(xs) => xs.iter().for_each(|x| consumed_in_expr(x, false, writes, out)),
-        Expr::Struct(fields) => fields.iter().for_each(|(_, v)| consumed_in_expr(v, false, writes, out)),
-        Expr::Lambda(def) => consumed_in_body(&def.body, writes, out),
+        Expr::UnaryOp(_, a) | Expr::Field(a, _) | Expr::IsCheck(a, _) => consumed_in_expr(a, false, writes, lending, out),
+        Expr::Array(xs) => xs.iter().for_each(|x| consumed_in_expr(x, false, writes, lending, out)),
+        Expr::Struct(fields) => fields.iter().for_each(|(_, v)| consumed_in_expr(v, false, writes, lending, out)),
+        Expr::Lambda(def) => consumed_in_body(&def.body, writes, lending, out),
         _ => {}
     }
 }
 
-fn consumed_in_body(body: &[Stmt], writes: bool, out: &mut HashSet<String>) {
+fn consumed_in_body(body: &[Stmt], writes: bool, lending: &Lending, out: &mut HashSet<String>) {
     for s in body {
         match s {
             Stmt::PathAssign(Expr::Index(root, at), e) => {
                 if writes && let Expr::Ident(n) = &**root {
                     out.insert(n.clone());
                 }
-                consumed_in_expr(at, false, writes, out);
-                consumed_in_expr(e, false, writes, out);
+                consumed_in_expr(at, false, writes, lending, out);
+                consumed_in_expr(e, false, writes, lending, out);
             }
             Stmt::Let(n, _, e) | Stmt::Assign(n, e) => {
                 out.insert(n.clone());
-                consumed_in_expr(e, false, writes, out);
+                consumed_in_expr(e, false, writes, lending, out);
             }
-            Stmt::Return(e) | Stmt::ExprStmt(e) => consumed_in_expr(e, false, writes, out),
+            Stmt::Return(e) | Stmt::ExprStmt(e) => consumed_in_expr(e, false, writes, lending, out),
             Stmt::While(c, b) => {
-                consumed_in_expr(c, false, writes, out);
-                consumed_in_body(b, writes, out);
+                consumed_in_expr(c, false, writes, lending, out);
+                consumed_in_body(b, writes, lending, out);
             }
             Stmt::IfElse(c, t, e) => {
-                consumed_in_expr(c, false, writes, out);
-                consumed_in_body(t, writes, out);
+                consumed_in_expr(c, false, writes, lending, out);
+                consumed_in_body(t, writes, lending, out);
                 if let Some(e) = e {
-                    consumed_in_body(e, writes, out);
+                    consumed_in_body(e, writes, lending, out);
                 }
             }
             Stmt::ForLoop(v, iter, b) => {
                 out.insert(v.clone());
-                consumed_in_expr(iter, true, writes, out);
-                consumed_in_body(b, writes, out);
+                consumed_in_expr(iter, true, writes, lending, out);
+                consumed_in_body(b, writes, lending, out);
             }
             _ => {}
         }
+    }
+}
+
+pub(crate) fn lending(fns: &[(&str, &[String], &[Stmt])]) -> Lending {
+    let mut kept: Lending = fns.iter().map(|(name, params, _)| (name.to_string(), vec![false; params.len()])).collect();
+    loop {
+        let next: Lending = fns
+            .iter()
+            .map(|(name, params, body)| {
+                let mut consumed = HashSet::new();
+                consumed_in_body(body, true, &kept, &mut consumed);
+                (name.to_string(), params.iter().map(|p| consumed.contains(p)).collect())
+            })
+            .collect();
+        if next == kept {
+            return kept;
+        }
+        kept = next;
     }
 }
 
@@ -275,22 +720,28 @@ pub(super) fn written_in_body(body: &[Stmt], out: &mut HashSet<String>) {
     }
 }
 
-pub(crate) fn lent_params(params: &[String], kinds: &[Kind], body: &[Stmt]) -> Vec<bool> {
+pub(crate) fn lent_params(params: &[String], kinds: &[Kind], body: &[Stmt], lending: &Lending) -> Vec<bool> {
     let mut consumed = HashSet::new();
-    consumed_in_body(body, true, &mut consumed);
+    consumed_in_body(body, true, lending, &mut consumed);
     params.iter().zip(kinds).map(|(p, &k)| is_buffer(k) && !consumed.contains(p)).collect()
 }
 
-fn occurrences(e: &Expr, name: &str) -> usize {
+#[derive(Clone, Copy, PartialEq)]
+enum Reads {
+    Counted,
+    Passed,
+}
+
+fn occurrences(e: &Expr, name: &str, reads: Reads) -> usize {
+    let of = |e: &Expr| occurrences(e, name, reads);
     match e {
         Expr::Ident(n) => usize::from(n == name),
-        Expr::Index(a, b) | Expr::BinOp(_, a, b) | Expr::Range(a, b) | Expr::ComplexPair(a, b) => {
-            occurrences(a, name) + occurrences(b, name)
-        }
-        Expr::UnaryOp(_, a) | Expr::Field(a, _) | Expr::IsCheck(a, _) => occurrences(a, name),
-        Expr::Call(_, args) | Expr::Array(args) => args.iter().map(|a| occurrences(a, name)).sum(),
-        Expr::Path { args: Some(args), .. } => args.iter().map(|a| occurrences(a, name)).sum(),
-        Expr::Struct(fields) => fields.iter().map(|(_, v)| occurrences(v, name)).sum(),
+        Expr::Index(base, at) if reads == Reads::Passed && matches!(&**base, Expr::Ident(n) if n == name) => of(at),
+        Expr::Index(a, b) | Expr::BinOp(_, a, b) | Expr::Range(a, b) | Expr::ComplexPair(a, b) => of(a) + of(b),
+        Expr::UnaryOp(_, a) | Expr::Field(a, _) | Expr::IsCheck(a, _) => of(a),
+        Expr::Call(_, args) | Expr::Array(args) => args.iter().map(of).sum(),
+        Expr::Path { args: Some(args), .. } => args.iter().map(of).sum(),
+        Expr::Struct(fields) => fields.iter().map(|(_, v)| of(v)).sum(),
         Expr::Lambda(def) => usize::from(mentions(def, name)),
         _ => 0,
     }
@@ -300,16 +751,20 @@ fn mentions(def: &LambdaDef, name: &str) -> bool {
     crate::decomposer::dynlower::mentioned_names(&def.body).contains(name)
 }
 
-pub(super) fn movable(statement_root: &Expr, candidates: &[&str]) -> HashSet<String> {
+pub(super) fn movable(statement_root: &Expr, candidates: &[&str], typed: &HashSet<String>) -> HashSet<String> {
     let direct: Vec<&str> = match statement_root {
         Expr::Ident(n) => vec![n.as_str()],
         Expr::BinOp(Op::Add, a, b) => [a, b].iter().filter_map(|side| if let Expr::Ident(n) = &***side { Some(n.as_str()) } else { None }).collect(),
         Expr::Call(_, args) => args.iter().filter_map(|a| if let Expr::Ident(n) = a { Some(n.as_str()) } else { None }).collect(),
         _ => Vec::new(),
     };
+    let reads = match statement_root {
+        Expr::Call(callee, _) if typed.contains(callee) => Reads::Passed,
+        _ => Reads::Counted,
+    };
     candidates
         .iter()
-        .filter(|name| direct.contains(name) && occurrences(statement_root, name) == 1)
+        .filter(|name| direct.contains(name) && occurrences(statement_root, name, reads) == 1)
         .map(|name| name.to_string())
         .collect()
 }
@@ -354,9 +809,15 @@ impl Lower<'_, '_> {
     }
 
     fn refresh(&mut self, name: &str, handle: Value) {
-        let len = match self.known.lengths.get(&handle) {
-            Some(&len) => len,
-            None => self.fb.ins().load(types::I64, MemFlagsData::trusted(), handle, LEN),
+        let Some(&len) = self.known.lengths.get(&handle) else {
+            let owns = self.owns(name, handle);
+            let flags = if owns { MemFlagsData::trusted().with_checked() } else { MemFlagsData::trusted() };
+            let len = self.fb.ins().load(types::I64, flags, handle, LEN);
+            self.keep_span(name, handle, len);
+            if owns {
+                self.own_array(name, handle, len);
+            }
+            return;
         };
         self.keep_span(name, handle, len);
     }
@@ -371,13 +832,19 @@ impl Lower<'_, '_> {
 
     fn keep_span(&mut self, name: &str, handle: Value, len: Value) {
         let span = self.spans[name];
+        let len = match self.proved_length(name) {
+            Some(k) => self.fb.ins().iconst(types::I64, k),
+            None => len,
+        };
         let data = self.fb.ins().iadd_imm_s(handle, DATA as i64);
         self.fb.def_var(span.data, data);
         self.fb.def_var(span.len, len);
+        self.owned.remove(name);
     }
 
     pub(super) fn clear_array(&mut self, name: &str) {
         self.unique.remove(name);
+        self.owned.remove(name);
         let span = self.spans[name];
         let past_header = self.fb.ins().iconst(types::I64, DATA as i64);
         let zero = self.fb.ins().iconst(types::I64, 0);
@@ -403,7 +870,7 @@ impl Lower<'_, '_> {
 
     fn is_fresh(&self, e: &Expr) -> bool {
         match e {
-            Expr::Array(_) => true,
+            Expr::Array(xs) => constant_numbers(xs).is_none(),
             Expr::Call(name, _) => {
                 !self.typed.contains(name) && matches!(name.as_str(), "push" | "range" | "map" | "filter")
             }
@@ -411,7 +878,7 @@ impl Lower<'_, '_> {
         }
     }
 
-    fn make_unique(&mut self, name: &str) {
+    pub(super) fn make_unique(&mut self, name: &str) {
         if self.unique.contains(name) {
             return;
         }
@@ -440,17 +907,17 @@ impl Lower<'_, '_> {
         let kind = self.kind_of(name);
         let elem = self.element(kind).ok_or_else(|| format!("'{name}' is not an array"))?;
         let (v, k) = self.owned_array(value)?;
-        let v = self.slot_for(v, k, elem)?;
+        let v = self.slot_in(v, k, kind, self.named_class(name))?;
         self.array_var(name)?;
         let len = self.fb.use_var(self.spans[name].len);
         let at = self.position(name, index, len)?;
         self.make_unique(name);
         let data = self.fb.use_var(self.spans[name].data);
         if is_buffer(elem) {
-            let old = self.load_element(data, at, elem);
+            let old = self.load_element(data, at, kind);
             self.release(old);
         }
-        self.store_element(data, at, v);
+        self.store_element(data, at, v, kind);
         Ok(())
     }
 
@@ -458,8 +925,9 @@ impl Lower<'_, '_> {
         match kind {
             Kind::Tuple(_) => slots.iter().enumerate().filter(|(_, k)| is_buffer(**k)).try_fold(0u64, |mask, (at, _)| match at < TUPLE_SLOTS {
                 true => Ok(mask | 1 << at),
-                false => Err("a tuple holding a string past its sixty-first place is not lowered".to_string()),
+                false => Err("a tuple holding a string past its fifty-eighth place is not lowered".to_string()),
             }),
+            Kind::IntArray(stored) => Ok(stored.holds()),
             _ => Ok(match self.element(kind).is_some_and(is_buffer) {
                 true => EVERY,
                 false => 0,
@@ -469,7 +937,7 @@ impl Lower<'_, '_> {
 
     pub(super) fn unique_through(&mut self, body: &[Stmt]) -> HashSet<String> {
         let mut shared = HashSet::new();
-        consumed_in_body(body, false, &mut shared);
+        consumed_in_body(body, false, &Lending::new(), &mut shared);
         let mut written = HashSet::new();
         written_in_body(body, &mut written);
         let mut hoisted: Vec<String> = written
@@ -542,6 +1010,29 @@ impl Lower<'_, '_> {
         Ok(self.handle(name))
     }
 
+    pub(super) fn owned_array_as(&mut self, e: &Expr, want: Kind, class: Option<usize>) -> Result<(Value, Kind), String> {
+        if self.width == Width::Float || !matches!(want, Kind::IntArray(_)) {
+            return self.owned_array(e);
+        }
+        let Expr::Call(name, args) = e else {
+            return match e {
+                Expr::Array(xs) => self.lower_array_lit(xs, Some(want), class),
+                _ => self.owned_array(e),
+            };
+        };
+        if self.typed.contains(name) {
+            return self.owned_array(e);
+        }
+        match (name.as_str(), args.as_slice(), typed_higher(name, args)) {
+            ("range", [from, to], _) => self.range_of(from, to, Some(want)),
+            ("push", [items, value], _) => self.push_onto(items, value, Some(want)),
+            (_, _, Some((higher @ (TypedHigher::Map | TypedHigher::Filter), def))) => {
+                self.lower_higher(higher, def, args, Some(want), class)
+            }
+            _ => self.owned_array(e),
+        }
+    }
+
     pub(super) fn owned_array(&mut self, e: &Expr) -> Result<(Value, Kind), String> {
         if let Expr::Ident(name) = e
             && is_buffer(self.kind_of(name))
@@ -594,9 +1085,9 @@ impl Lower<'_, '_> {
                 (self.empty_array(), self.kind_of(name))
             }
             false => {
-                self.moving = movable(e, &[name]);
+                self.moving = movable(e, &[name], self.typed);
                 let offered = self.moving.contains(name);
-                let owned = self.owned_array(e);
+                let owned = self.owned_array_as(e, self.kind_of(name), self.named_class(name));
                 moved = offered && !self.moving.contains(name);
                 self.moving.clear();
                 owned?
@@ -627,19 +1118,84 @@ impl Lower<'_, '_> {
         }
     }
 
+    pub(super) fn proved_length(&self, array: &str) -> Option<i64> {
+        match self.width {
+            Width::Float => None,
+            Width::Narrow | Width::Wide => self.ranges.length(self.fn_name, array),
+        }
+    }
+
+    fn within_length(&self, array: &str, index: &Expr) -> bool {
+        let Some(length) = self.proved_length(array) else { return false };
+        let at = self.interval_of(index);
+        at.least.is_some_and(|k| k >= 0) && at.most.is_some_and(|k| k < length)
+    }
+
+    pub(super) fn covered(&self, array: &str, index: &Expr) -> bool {
+        self.offset_for(array, index).is_some()
+            || self.spreads.contains(&spread_key(index))
+            || self.within_length(array, index)
+            || matches!(index, Expr::Ident(i) if self.unchecked.contains(&(array.to_string(), i.clone())))
+    }
+
+    fn offset_for(&self, array: &str, index: &Expr) -> Option<(Value, Option<Value>, String)> {
+        let read = format!("{index:?}");
+        self.offsets.iter().find_map(|o| {
+            let found = counted_base(index, &o.counter, if o.boxed { &self.held } else { &self.inlined });
+            let same = found.is_some_and(|(b, s)| format!("{b:?}") == o.base && s.map(|s| format!("{s:?}")) == o.scale.as_ref().map(|(s, _)| s.clone()));
+            (o.array == array && o.read == read && same).then(|| (o.value, o.scale.as_ref().map(|(_, v)| *v), o.counter.clone()))
+        })
+    }
+
+    pub(super) fn counted_reach(&mut self, array: &str, index: &Expr, counter: &str) -> Option<Value> {
+        match self.offset_for(array, index) {
+            Some((base, None, of)) if of == counter => Some(base),
+            Some(_) => None,
+            None => (matches!(index, Expr::Ident(i) if i == counter) && self.unchecked.contains(&(array.to_string(), counter.to_string())))
+                .then(|| self.fb.ins().iconst(types::I64, 0)),
+        }
+    }
+
+    pub(super) fn element_bytes(&self, array: Kind) -> i64 {
+        stored_in(array).bytes() as i64
+    }
+
     fn position(&mut self, array: &str, index: &Expr, len: Value) -> Result<Value, String> {
-        let Expr::Ident(counter) = index else { return self.index_into(index, len) };
+        if let Some((base, scale, counter)) = self.offset_for(array, index) {
+            let (v, k) = self.lower_expr(&Expr::Ident(counter))?;
+            let step = match k {
+                Kind::Int => v,
+                _ => self.fb.ins().fcvt_to_sint_sat(types::I64, v),
+            };
+            let step = match scale {
+                Some(scale) => self.fb.ins().imul(step, scale),
+                None => step,
+            };
+            return Ok(self.fb.ins().iadd(base, step));
+        }
+        if self.spreads.contains(&spread_key(index)) || self.within_length(array, index) {
+            let (v, k) = self.lower_expr(index)?;
+            return match (k, self.width) {
+                (Kind::Int, Width::Wide) => Ok(self.fb.ins().ireduce(types::I64, v)),
+                (Kind::Int, _) => Ok(v),
+                _ => self.check_index(index, v, k, len, Indexed::Array),
+            };
+        }
+        let Expr::Ident(counter) = index else { return self.index_into(index, len, Indexed::Array) };
         if !self.unchecked.contains(&(array.to_string(), counter.clone())) {
-            return self.index_into(index, len);
+            return self.index_into(index, len, Indexed::Array);
         }
         let (v, k) = self.lower_expr(index)?;
+        if k == Kind::Int && self.owned.contains(array) && self.stated.get(counter) == Some(&v) {
+            self.checked_at.insert(v);
+        }
         Ok(match k {
             Kind::Int => v,
             _ => self.fb.ins().fcvt_to_sint_sat(types::I64, v),
         })
     }
 
-    pub(super) fn index_within(&mut self, index: &Expr, len: i64) -> Result<Value, String> {
+    pub(super) fn index_within(&mut self, index: &Expr, len: i64, indexed: Indexed) -> Result<Value, String> {
         let bounds = self.interval_of(index);
         if bounds.least.is_some_and(|k| k >= 0) && bounds.most.is_some_and(|k| k < len) {
             let (v, k) = self.lower_expr(index)?;
@@ -651,57 +1207,137 @@ impl Lower<'_, '_> {
             };
         }
         let count = self.fb.ins().iconst(types::I64, len);
-        self.index_into(index, count)
+        self.index_into(index, count, indexed)
     }
 
-    pub(super) fn index_into(&mut self, index: &Expr, len: Value) -> Result<Value, String> {
+    pub(super) fn index_into(&mut self, index: &Expr, len: Value, indexed: Indexed) -> Result<Value, String> {
         let (v, k) = self.lower_expr(index)?;
         if let Some(&at) = self.known.positions.get(&(v, len)) {
             return Ok(at);
         }
-        let at = self.check_index(index, v, k, len)?;
+        let at = self.check_index(index, v, k, len, indexed)?;
         self.known.positions.insert((v, len), at);
         Ok(at)
     }
 
-    fn check_index(&mut self, index: &Expr, v: Value, k: Kind, len: Value) -> Result<Value, String> {
-        let (i, fits) = match (k, self.width) {
+    fn check_index(&mut self, index: &Expr, v: Value, k: Kind, len: Value, indexed: Indexed) -> Result<Value, String> {
+        let i = match (k, self.width) {
             (Kind::Int, Width::Wide) => {
                 let narrow = self.fb.ins().ireduce(types::I64, v);
                 let back = self.fb.ins().sextend(types::I128, narrow);
-                (narrow, Some(self.fb.ins().icmp(IntCC::Equal, back, v)))
+                let fits = self.fb.ins().icmp(IntCC::Equal, back, v);
+                let none = self.f64c(0.0);
+                self.guard(fits, indexed.too_wide(), none, none);
+                narrow
             }
-            (Kind::Int, _) => (v, None),
-            (Kind::Num, _) => (self.fb.ins().fcvt_to_sint_sat(types::I64, v), None),
+            (Kind::Int, _) => v,
+            (Kind::Num, _) => self.fb.ins().fcvt_to_sint_sat(types::I64, v),
             (other, _) => return Err(format!("an index of {other:?} is not lowered")),
         };
-        let at = match self.nonnegative(index) {
-            true => i,
-            false => {
-                let negative = self.fb.ins().icmp_imm_s(IntCC::SignedLessThan, i, 0);
-                let from_end = self.fb.ins().iadd(len, i);
-                self.fb.ins().select(negative, from_end, i)
-            }
-        };
-        let within = self.fb.ins().icmp(IntCC::UnsignedLessThan, at, len);
-        let inside = match fits {
-            Some(fits) => self.fb.ins().band(within, fits),
-            None => within,
-        };
-        let shown = self.fb.ins().fcvt_from_sint(F64, i);
-        let count = self.fb.ins().fcvt_from_sint(F64, len);
-        self.guard(inside, INDEX_OUT_OF_BOUNDS, shown, count);
+        let inside = self.fb.ins().icmp(IntCC::UnsignedLessThan, i, len);
+        if self.nonnegative(index) {
+            self.guard_index(inside, i, len);
+            return Ok(i);
+        }
+        let from_end = self.fb.create_block();
+        let found = self.fb.create_block();
+        let at = self.fb.append_block_param(found, types::I64);
+        self.fb.set_cold_block(from_end);
+        self.fb.ins().brif(inside, found, &[i.into()], from_end, &[]);
+        self.fb.switch_to_block(from_end);
+        self.fb.seal_block(from_end);
+        let counted = self.fb.ins().iadd(len, i);
+        let negative = self.fb.ins().icmp_imm_s(IntCC::SignedLessThan, i, 0);
+        let reaches = self.fb.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, counted, 0);
+        let inside = self.fb.ins().band(negative, reaches);
+        self.guard_index(inside, i, len);
+        self.fb.ins().jump(found, &[counted.into()]);
+        self.fb.switch_to_block(found);
+        self.fb.seal_block(found);
         Ok(at)
     }
 
-    pub(super) fn load_element(&mut self, data: Value, at: Value, elem: Kind) -> Value {
-        let offset = self.fb.ins().ishl_imm_u(at, 3);
-        let addr = self.fb.ins().iadd(data, offset);
-        let raw = self.fb.ins().load(slot_type(elem), MemFlagsData::trusted(), addr, 0);
+    fn guard_index(&mut self, inside: Value, i: Value, len: Value) {
+        let shown = self.fb.ins().fcvt_from_sint(F64, i);
+        let count = self.fb.ins().fcvt_from_sint(F64, len);
+        self.guard(inside, INDEX_OUT_OF_BOUNDS, shown, count);
+    }
+
+    fn element_address(&mut self, data: Value, at: Value, stored: Stored) -> Value {
+        let offset = match stored.bytes().trailing_zeros() {
+            0 => at,
+            shift => self.fb.ins().ishl_imm_u(at, shift as i64),
+        };
+        self.fb.ins().iadd(data, offset)
+    }
+
+    pub(super) fn load_element(&mut self, data: Value, at: Value, array: Kind) -> Value {
+        let elem = self.element(array).expect("an array names its element");
+        let stored = stored_in(array);
+        let addr = self.element_address(data, at, stored);
+        let flags = self.read_flags(at);
+        let raw = match stored {
+            Stored::U8 => self.fb.ins().uload8(types::I64, flags, addr, 0),
+            Stored::I8 => self.fb.ins().sload8(types::I64, flags, addr, 0),
+            Stored::U16 => self.fb.ins().uload16(types::I64, flags, addr, 0),
+            Stored::I16 => self.fb.ins().sload16(types::I64, flags, addr, 0),
+            Stored::U32 => self.fb.ins().uload32(flags, addr, 0),
+            Stored::I32 => self.fb.ins().sload32(flags, addr, 0),
+            Stored::I64 => self.fb.ins().load(slot_type(elem), flags, addr, 0),
+            Stored::I128 => return self.two_slot_element(addr),
+        };
         match (elem, self.width) {
             (Kind::Int, Width::Wide) => self.fb.ins().sextend(types::I128, raw),
             _ => raw,
         }
+    }
+
+    fn two_slot_element(&mut self, addr: Value) -> Value {
+        let v = self.fb.ins().load(types::I128, MemFlagsData::trusted(), addr, 0);
+        if self.width == Width::Wide {
+            return v;
+        }
+        let narrow = self.fb.ins().ireduce(types::I64, v);
+        let back = self.fb.ins().sextend(types::I128, narrow);
+        let past = self.fb.ins().icmp(IntCC::NotEqual, back, v);
+        self.overflow(past);
+        narrow
+    }
+
+    fn put(&mut self, addr: Value, offset: i32, value: Value, stored: Stored) {
+        let flags = MemFlagsData::trusted();
+        let value = match (stored, self.fb.func.dfg.value_type(value)) {
+            (Stored::I128, types::I64) => self.fb.ins().sextend(types::I128, value),
+            _ => value,
+        };
+        match stored.bytes() {
+            1 => self.fb.ins().istore8(flags, value, addr, offset),
+            2 => self.fb.ins().istore16(flags, value, addr, offset),
+            4 => self.fb.ins().istore32(flags, value, addr, offset),
+            _ => self.fb.ins().store(flags, value, addr, offset),
+        };
+    }
+
+    pub(super) fn slot_in(&mut self, v: Value, k: Kind, array: Kind, class: Option<usize>) -> Result<Value, String> {
+        let elem = self.element(array).ok_or_else(|| format!("{array:?} is not an array"))?;
+        match (array, k, self.width) {
+            (Kind::IntArray(Stored::I128), Kind::Int, _) => Ok(v),
+            (Kind::IntArray(Stored::I64), Kind::Int, Width::Wide) => {
+                let narrow = self.fb.ins().ireduce(types::I64, v);
+                let back = self.fb.ins().sextend(types::I128, narrow);
+                let past = self.fb.ins().icmp(IntCC::NotEqual, back, v);
+                match class.filter(|&class| !self.ranges.needs_two_slots(class)) {
+                    Some(class) => self.overflow_into_two_slots(past, class),
+                    None => self.overflow(past),
+                }
+                Ok(narrow)
+            }
+            _ => self.slot_for(v, k, elem),
+        }
+    }
+
+    pub(super) fn named_class(&self, name: &str) -> Option<usize> {
+        self.ranges.class(self.fn_name, name)
     }
 
     pub(super) fn slot_for(&mut self, v: Value, k: Kind, elem: Kind) -> Result<Value, String> {
@@ -722,15 +1358,108 @@ impl Lower<'_, '_> {
     pub(super) fn fit_array(&mut self, v: Value, from: Kind, to: Kind) -> Result<Value, String> {
         match (from, to) {
             (from, to) if from == to => Ok(v),
-            (Kind::IntArray, Kind::NumArray) => Ok(self.call_rt("acord_arr_floats", &[v])),
+            (Kind::IntArray(_), Kind::NumArray) => Ok(self.call_rt("acord_arr_floats", &[v])),
             (from, to) => Err(format!("an array of {from:?} meets an array of {to:?}")),
         }
     }
 
-    pub(super) fn store_element(&mut self, data: Value, at: Value, value: Value) {
-        let offset = self.fb.ins().ishl_imm_u(at, 3);
-        let addr = self.fb.ins().iadd(data, offset);
-        self.fb.ins().store(MemFlagsData::trusted(), value, addr, 0);
+    pub(super) fn store_element(&mut self, data: Value, at: Value, value: Value, array: Kind) {
+        let stored = stored_in(array);
+        let addr = self.element_address(data, at, stored);
+        self.put(addr, 0, value, stored);
+    }
+
+    pub(super) fn fill_elements(&mut self, from: Value, count: Value, value: Value, array: Kind) {
+        let stored = stored_in(array);
+        let bytes = stored.bytes() as i64;
+        let word = self.word_of(value, bytes);
+        let span = self.fb.ins().imul_imm_s(count, bytes);
+        let end = self.fb.ins().iadd(from, span);
+        let whole = self.fb.ins().band_imm_s(span, -8);
+        let words_end = self.fb.ins().iadd(from, whole);
+        let rest = self.each_place(from, words_end, 8, |l, at| {
+            l.fb.ins().store(MemFlagsData::new().with_notrap(), word, at, 0);
+        });
+        self.each_place(rest, end, bytes, |l, at| l.put(at, 0, value, stored));
+    }
+
+    pub(super) fn fill_short(&mut self, from: Value, count: i64, value: Value, array: Kind) {
+        let stored = stored_in(array);
+        let bytes = stored.bytes() as i64;
+        let word = self.word_of(value, bytes);
+        let words = count * bytes / 8;
+        for at in 0..words {
+            self.fb.ins().store(MemFlagsData::new().with_notrap(), word, from, (at * 8) as i32);
+        }
+        for at in (words * 8..count * bytes).step_by(bytes as usize) {
+            self.put(from, at as i32, value, stored);
+        }
+    }
+
+    pub(super) fn copy_short(&mut self, to: Value, from: Value, bytes: i64) {
+        let flags = MemFlagsData::new().with_notrap();
+        let mut at = 0;
+        for size in [8, 4, 2, 1] {
+            while bytes - at >= size {
+                let offset = at as i32;
+                match size {
+                    8 => {
+                        let v = self.fb.ins().load(types::I64, flags, from, offset);
+                        self.fb.ins().store(flags, v, to, offset);
+                    }
+                    4 => {
+                        let v = self.fb.ins().uload32(flags, from, offset);
+                        self.fb.ins().istore32(flags, v, to, offset);
+                    }
+                    2 => {
+                        let v = self.fb.ins().uload16(types::I64, flags, from, offset);
+                        self.fb.ins().istore16(flags, v, to, offset);
+                    }
+                    _ => {
+                        let v = self.fb.ins().uload8(types::I64, flags, from, offset);
+                        self.fb.ins().istore8(flags, v, to, offset);
+                    }
+                }
+                at += size;
+            }
+        }
+    }
+
+    fn word_of(&mut self, value: Value, bytes: i64) -> Value {
+        match (self.fb.func.dfg.value_type(value), bytes) {
+            (F64, _) => self.fb.ins().bitcast(types::I64, MemFlagsData::new(), value),
+            (_, 8) => value,
+            _ => {
+                let held = self.fb.ins().band_imm_s(value, (1 << (8 * bytes)) - 1);
+                self.fb.ins().imul_imm_s(held, (u64::MAX / ((1 << (8 * bytes)) - 1)) as i64)
+            }
+        }
+    }
+
+    fn each_place(&mut self, from: Value, to: Value, step: i64, mut put: impl FnMut(&mut Self, Value)) -> Value {
+        let head = self.fb.create_block();
+        let body = self.fb.create_block();
+        let after = self.fb.create_block();
+        let at = self.fb.append_block_param(head, types::I64);
+        let left = self.fb.append_block_param(after, types::I64);
+        self.fb.ins().jump(head, &[from.into()]);
+        self.fb.switch_to_block(head);
+        let more = self.fb.ins().icmp(IntCC::UnsignedLessThan, at, to);
+        self.fb.ins().brif(more, body, &[], after, &[at.into()]);
+        self.fb.switch_to_block(body);
+        self.fb.seal_block(body);
+        put(self, at);
+        let next = self.fb.ins().iadd_imm_s(at, step);
+        self.fb.ins().jump(head, &[next.into()]);
+        self.fb.seal_block(head);
+        self.fb.switch_to_block(after);
+        self.fb.seal_block(after);
+        left
+    }
+
+    fn store_at(&mut self, handle: Value, place: usize, value: Value, array: Kind) {
+        let stored = stored_in(array);
+        self.put(handle, DATA + (stored.bytes() * place) as i32, value, stored);
     }
 
     pub(super) fn element_of(&mut self, borrowed: Borrowed, index: &Expr) -> Result<(Value, Kind), String> {
@@ -740,9 +1469,9 @@ impl Lower<'_, '_> {
         let elem = self.element(borrowed.kind).ok_or_else(|| format!("index of {:?} declines", borrowed.kind))?;
         let at = match borrowed.named.clone() {
             Some(name) => self.position(&name, index, borrowed.len)?,
-            None => self.index_into(index, borrowed.len)?,
+            None => self.index_into(index, borrowed.len, Indexed::Array)?,
         };
-        let value = self.load_element(borrowed.data, at, elem);
+        let value = self.load_element(borrowed.data, at, borrowed.kind);
         if is_buffer(elem) {
             self.retain(value);
         }
@@ -763,19 +1492,23 @@ impl Lower<'_, '_> {
         Ok((value, kind))
     }
 
-    pub(super) fn push_onto(&mut self, items: &Expr, value: &Expr) -> Result<(Value, Kind), String> {
-        let named = matches!(items, Expr::Ident(_));
-        let mut early = None;
-        if !named {
-            early = Some(self.push_target(items, None)?);
-        }
-        let (v, k) = self.owned_array(value)?;
-        let (handle, kind) = match early {
-            Some(found) => found,
-            None => self.push_target(items, Some(k))?,
+    pub(super) fn push_onto(&mut self, items: &Expr, value: &Expr, want: Option<Kind>) -> Result<(Value, Kind), String> {
+        let (handle, kind, v) = match items {
+            Expr::Ident(name) => {
+                let kind = self.kind_of(name);
+                let (v, k) = self.owned_array(value)?;
+                let v = self.slot_in(v, k, kind, self.named_class(name))?;
+                let (handle, _) = self.owned_array(items)?;
+                (handle, kind, v)
+            }
+            _ => {
+                let (handle, kind) = self.push_target(items, want)?;
+                let (v, k) = self.owned_array(value)?;
+                (handle, kind, self.slot_in(v, k, kind, None)?)
+            }
         };
         let elem = self.element(kind).ok_or_else(|| format!("pushing onto {kind:?}"))?;
-        let v = self.slot_for(v, k, elem)?;
+        let holds = self.holding(kind, &[])?;
         let refs = self.fb.ins().load(types::I64, MemFlagsData::trusted(), handle, REFS);
         let len = self.fb.ins().load(types::I64, MemFlagsData::trusted(), handle, LEN);
         let cap = self.fb.ins().load(types::I64, MemFlagsData::trusted(), handle, CAP);
@@ -789,13 +1522,14 @@ impl Lower<'_, '_> {
         self.fb.ins().brif(fits, put, &[handle.into()], grow, &[]);
         self.fb.switch_to_block(grow);
         self.fb.seal_block(grow);
-        let grown = self.call_rt("acord_arr_grow", &[handle]);
+        let width = self.fb.ins().iconst(types::I64, holds as i64);
+        let grown = self.call_rt("acord_arr_grow", &[handle, width]);
         self.fb.ins().jump(put, &[grown.into()]);
         self.fb.switch_to_block(put);
         self.fb.seal_block(put);
         let target = self.fb.block_params(put)[0];
         let data = self.fb.ins().iadd_imm_s(target, DATA as i64);
-        self.store_element(data, len, v);
+        self.store_element(data, len, v, kind);
         let longer = self.fb.ins().iadd_imm_s(len, 1);
         self.fb.ins().store(MemFlagsData::trusted(), longer, target, LEN);
         self.known.lengths.insert(target, longer);
@@ -806,24 +1540,45 @@ impl Lower<'_, '_> {
         Ok((target, kind))
     }
 
-    fn push_target(&mut self, items: &Expr, elem: Option<Kind>) -> Result<(Value, Kind), String> {
+    fn push_target(&mut self, items: &Expr, want: Option<Kind>) -> Result<(Value, Kind), String> {
         if is_empty_array(items) {
-            let kind = elem.and_then(|elem| self.layouts.borrow_mut().array_of(elem)).unwrap_or(Kind::NumArray);
-            return Ok((self.empty_array(), kind));
+            return Ok((self.empty_array(), made_kind(want, Kind::NumArray)));
         }
         self.owned_array(items)
     }
 
-    pub(super) fn range_of(&mut self, from: &Expr, to: &Expr) -> Result<(Value, Kind), String> {
-        let lo = self.lower_index_bound(from)?;
-        let hi = self.lower_index_bound(to)?;
+    pub(super) fn range_span(&mut self, from: &Expr, to: &Expr, spelling: Spelling) -> Result<(Value, Value), String> {
+        let lo = self.lower_index_bound(from, spelling)?;
+        let hi = self.lower_index_bound(to, spelling)?;
         let (lo, hi) = (self.narrow(lo), self.narrow(hi));
         let (flo, fhi) = (self.fb.ins().fcvt_from_sint(F64, lo), self.fb.ins().fcvt_from_sint(F64, hi));
         self.check_range_size(flo, fhi);
         let span = self.fb.ins().isub(hi, lo);
         let none = self.fb.ins().iconst(types::I64, 0);
-        let count = self.fb.ins().smax(span, none);
-        let handle = self.new_array(count, 0);
+        Ok((lo, self.fb.ins().smax(span, none)))
+    }
+
+    pub(super) fn range_item(&mut self, lo: Value, i: Value) -> Value {
+        let n = self.fb.ins().iadd(lo, i);
+        match self.width {
+            Width::Float => self.fb.ins().fcvt_from_sint(F64, n),
+            Width::Narrow => n,
+            Width::Wide => self.fb.ins().sextend(types::I128, n),
+        }
+    }
+
+    pub(super) fn range_kind(&self) -> Kind {
+        match self.width {
+            Width::Float => Kind::NumArray,
+            Width::Narrow | Width::Wide => Kind::IntArray(Stored::I64),
+        }
+    }
+
+    pub(super) fn range_of(&mut self, from: &Expr, to: &Expr, want: Option<Kind>) -> Result<(Value, Kind), String> {
+        let kind = made_kind(want, self.range_kind());
+        let (lo, count) = self.range_span(from, to, Spelling::Called)?;
+        let none = self.fb.ins().iconst(types::I64, 0);
+        let handle = self.new_array(count, self.holding(kind, &[])?);
         let data = self.fb.ins().iadd_imm_s(handle, DATA as i64);
         let index = self.fb.declare_var(types::I64);
         self.fb.def_var(index, none);
@@ -842,17 +1597,13 @@ impl Lower<'_, '_> {
             Width::Float => self.fb.ins().fcvt_from_sint(F64, n),
             Width::Narrow | Width::Wide => n,
         };
-        self.store_element(data, i, x);
+        self.store_element(data, i, x, kind);
         let next = self.fb.ins().iadd_imm_s(i, 1);
         self.fb.def_var(index, next);
         self.fb.ins().jump(header, &[]);
         self.fb.seal_block(header);
         self.fb.switch_to_block(after);
         self.fb.seal_block(after);
-        let kind = match self.width {
-            Width::Float => Kind::NumArray,
-            Width::Narrow | Width::Wide => Kind::IntArray,
-        };
         Ok((handle, kind))
     }
 
@@ -874,7 +1625,7 @@ impl Lower<'_, '_> {
             }
             _ => {
                 let zero = self.fb.ins().iconst(types::I64, 0);
-                let head = self.load_element(items.data, zero, Kind::Int);
+                let head = self.load_element(items.data, zero, items.kind);
                 self.fb.def_var(acc, head);
                 1
             }
@@ -891,7 +1642,7 @@ impl Lower<'_, '_> {
         self.fb.ins().brif(more, body, &[], after, &[]);
         self.fb.switch_to_block(body);
         self.fb.seal_block(body);
-        let x = self.load_element(items.data, i, Kind::Int);
+        let x = self.load_element(items.data, i, items.kind);
         let held = self.fb.use_var(acc);
         let next = match name {
             "sum" => self.checked(Op::Add, held, x),
@@ -947,7 +1698,33 @@ impl Lower<'_, '_> {
         self.call_rt("acord_arr_alloc", &[len, holds])
     }
 
-    pub(super) fn lower_array_lit(&mut self, xs: &[Expr]) -> Result<(Value, Kind), String> {
+    fn constant_array(&mut self, numbers: &[f64], want: Option<Kind>) -> Result<(Value, Kind), String> {
+        let elem = match self.width != Width::Float && numbers.iter().all(|&n| whole_literal(n)) {
+            true => Kind::Int,
+            false => Kind::Num,
+        };
+        let kind = made_kind(want, array_of(elem).ok_or_else(|| format!("array of {elem:?} is not lowered"))?);
+        let stored = stored_in(kind);
+        let values: Vec<i128> = numbers
+            .iter()
+            .map(|&n| match elem {
+                Kind::Int => n as i128,
+                _ => i128::from(n.to_bits() as i64),
+            })
+            .collect();
+        if let Some(v) = values.iter().find(|&&v| !stored.holds_value(v)) {
+            return Err(format!("{v} is stored in an element of {stored:?}"));
+        }
+        let cell = self.fb.ins().iconst(types::I64, constant_cell(stored, &values) as *const i64 as i64);
+        let handle = self.fb.ins().load(types::I64, MemFlagsData::trusted().with_readonly().with_can_move(), cell, 0);
+        self.retain(handle);
+        Ok((handle, kind))
+    }
+
+    pub(super) fn lower_array_lit(&mut self, xs: &[Expr], want: Option<Kind>, class: Option<usize>) -> Result<(Value, Kind), String> {
+        if let Some(numbers) = constant_numbers(xs) {
+            return self.constant_array(&numbers, want);
+        }
         let mut lowered: Vec<(Value, Kind)> = Vec::with_capacity(xs.len());
         for x in xs {
             lowered.push(self.owned_array(x)?);
@@ -965,22 +1742,66 @@ impl Lower<'_, '_> {
             Some(_) if numbers => Kind::Num,
             Some(&(_, k)) => k,
         };
-        let kind = match elem {
-            Kind::Int => Kind::IntArray,
-            other => array_of(other).ok_or_else(|| format!("array of {other:?} is not lowered"))?,
-        };
+        let kind = made_kind(want, array_of(elem).ok_or_else(|| format!("array of {elem:?} is not lowered"))?);
         let mut slots: Vec<Value> = Vec::with_capacity(xs.len());
         for (v, k) in lowered {
-            slots.push(self.slot_for(v, k, elem).map_err(|_| "heterogeneous array literal declines".to_string())?);
+            slots.push(self.slot_in(v, k, kind, class).map_err(|_| "heterogeneous array literal declines".to_string())?);
         }
         if xs.is_empty() {
-            return Ok((self.empty_array(), Kind::NumArray));
+            let kind = match want {
+                Some(wanted @ Kind::IntArray(_)) => wanted,
+                _ => Kind::NumArray,
+            };
+            return Ok((self.empty_array(), kind));
         }
         let count = self.fb.ins().iconst(types::I64, xs.len() as i64);
         let handle = self.new_array(count, self.holding(kind, &[])?);
         for (i, v) in slots.into_iter().enumerate() {
-            self.fb.ins().store(MemFlagsData::trusted(), v, handle, DATA + 8 * i as i32);
+            self.store_at(handle, i, v, kind);
         }
         Ok((handle, kind))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use acord_core::interp::{parse_program, Expr, Stmt};
+
+    use super::{affine, exact_spans};
+
+    fn parsed(text: &str) -> Expr {
+        let stmts = parse_program(&format!("let v = {text}")).expect("the index parses");
+        match stmts.as_slice() {
+            [Stmt::Let(_, _, e)] => e.clone(),
+            other => panic!("one binding, found {other:?}"),
+        }
+    }
+
+    fn key(text: &str) -> String {
+        format!("{:?}", parsed(text))
+    }
+
+    fn form(text: &str) -> (i64, Vec<(String, i64)>) {
+        let form = affine(&parsed(text)).expect("the index is affine");
+        (form.constant, form.factors.into_iter().map(|(key, _, times)| (key, times)).collect())
+    }
+
+    fn spans(texts: &[&str]) -> Vec<Vec<usize>> {
+        let forms: Vec<_> = texts.iter().map(|t| affine(&parsed(t)).expect("the index is affine")).collect();
+        exact_spans(&forms)
+    }
+
+    #[test]
+    fn an_index_distributes_its_whole_multiples_and_keeps_a_product_of_names_as_one_factor() {
+        assert_eq!(form("(d + 2) * 2 - e"), (4, vec![(key("d"), 2), (key("e"), -1)]));
+        assert_eq!(form("(d + 2) * e"), (0, vec![(key("(d + 2) * e"), 1)]));
+    }
+
+    #[test]
+    fn reads_that_differ_in_one_way_share_a_span_and_reads_that_differ_in_two_do_not() {
+        assert_eq!(spans(&["(d + 2) * 2", "(d + 4) * 2", "d * 2"]), vec![vec![0, 1, 2]]);
+        assert_eq!(spans(&["at - 7 * s", "at", "at + 6 * s"]), vec![vec![0, 1, 2]]);
+        assert_eq!(spans(&["at + 1", "at + s"]), vec![vec![0], vec![1]]);
+        assert_eq!(spans(&["a * 2 + b", "b * 2 + a"]), vec![vec![0], vec![1]]);
     }
 }

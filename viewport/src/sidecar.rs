@@ -306,13 +306,15 @@ fn write_zip(toml_text: &str, block_files: &[BlockFile]) -> Result<Vec<u8>, Stri
     Ok(buf)
 }
 
+const MOST_CONFIG: u64 = 64 * 1024 * 1024;
+
 fn read_zip(bytes: &[u8]) -> Option<String> {
     let cursor = Cursor::new(bytes);
     let mut zip = ZipArchive::new(cursor).ok()?;
-    let mut entry = zip.by_name(CONFIG_ENTRY).ok()?;
+    let entry = zip.by_name(CONFIG_ENTRY).ok()?;
     let mut text = String::new();
-    entry.read_to_string(&mut text).ok()?;
-    Some(text)
+    entry.take(MOST_CONFIG + 1).read_to_string(&mut text).ok()?;
+    (text.len() as u64 <= MOST_CONFIG).then_some(text)
 }
 
 fn wrap_base64(s: &str, width: usize) -> String {
@@ -337,6 +339,13 @@ fn wrap_base64(s: &str, width: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_config_is_read_up_to_its_cap_and_one_past_it_is_refused() {
+        let read = |config: &str| read_zip(&write_zip(config, &[]).expect("the archive is written"));
+        let past = " ".repeat(MOST_CONFIG as usize + 1);
+        assert_eq!([read("a = 1\n"), read(&past)], [Some("a = 1\n".to_string()), None]);
+    }
 
     fn sample_sidecar() -> Sidecar {
         let mut tables = HashMap::new();

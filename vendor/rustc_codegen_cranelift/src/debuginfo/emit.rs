@@ -21,6 +21,13 @@ pub(super) fn address_for_data(data_id: DataId) -> Address {
     Address::Symbol { symbol: (symbol | 1 << 31) as usize, addend: 0 }
 }
 
+const EXCEPT_TABLE: usize = 1 << 30;
+
+pub(super) fn address_for_except_table(index: usize) -> Address {
+    assert!(index & (EXCEPT_TABLE | 1 << 31) == 0);
+    Address::Symbol { symbol: index | EXCEPT_TABLE, addend: 0 }
+}
+
 impl DebugContext {
     pub(crate) fn emit(&mut self, product: &mut ObjectProduct) {
         let unit_range_list_id = self.dwarf.unit.ranges.add(self.unit_range_list.clone());
@@ -64,6 +71,18 @@ pub(crate) struct DebugReloc {
 pub(crate) enum DebugRelocName {
     Section(SectionId),
     Symbol(usize),
+    Placed(object::write::SymbolId),
+}
+
+impl DebugReloc {
+    pub(super) fn placed(&self, except_tables: &[object::write::SymbolId]) -> DebugReloc {
+        match self.name {
+            DebugRelocName::Symbol(id) if id & 1 << 31 == 0 && id & EXCEPT_TABLE != 0 => {
+                DebugReloc { name: DebugRelocName::Placed(except_tables[id & !EXCEPT_TABLE]), ..self.clone() }
+            }
+            _ => self.clone(),
+        }
+    }
 }
 
 /// A [`Writer`] that collects all necessary relocations.
@@ -83,7 +102,7 @@ impl WriterRelocate {
     pub(super) fn relocate_for_jit(mut self, jit_module: &cranelift_jit::JITModule) -> Vec<u8> {
         for reloc in self.relocs.drain(..) {
             match reloc.name {
-                super::DebugRelocName::Section(_) => unreachable!(),
+                super::DebugRelocName::Section(_) | super::DebugRelocName::Placed(_) => unreachable!(),
                 super::DebugRelocName::Symbol(sym) => {
                     let addr = if sym & 1 << 31 == 0 {
                         let func_id = FuncId::from_u32(sym.try_into().unwrap());
@@ -192,12 +211,16 @@ impl Writer for WriterRelocate {
                         gimli::DW_EH_PE_sdata8 => 8,
                         _ => return Err(gimli::write::Error::UnsupportedPointerEncoding(eh_pe)),
                     };
+                    let through_got = eh_pe.is_indirect() && symbol & 1 << 31 == 0;
                     self.relocs.push(DebugReloc {
                         offset: self.len() as u32,
                         size,
                         name: DebugRelocName::Symbol(symbol),
                         addend,
-                        kind: object::RelocationKind::Relative,
+                        kind: match through_got {
+                            true => object::RelocationKind::GotRelative,
+                            false => object::RelocationKind::Relative,
+                        },
                     });
                     self.write_udata(0, size)
                 }

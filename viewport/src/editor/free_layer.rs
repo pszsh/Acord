@@ -290,15 +290,19 @@ impl super::EditorState {
         &self,
         elem: Element<'a, Message, Theme, iced_wgpu::Renderer>,
         block_id: crate::selection::BlockId,
+        on_double_click: Option<Message>,
     ) -> Element<'a, Message, Theme, iced_wgpu::Renderer> {
         if !matches!(self.render_mode, RenderMode::Live) {
             return elem;
         }
-        MouseArea::new(elem)
+        let area = MouseArea::new(elem)
             .on_press(Message::BlockPromotePress(block_id))
             .on_release(Message::PromoteRelease)
-            .on_right_release(Message::ShowObjectContextMenu { node_id: FreeNodeId::Block(block_id) })
-            .into()
+            .on_right_release(Message::ShowObjectContextMenu { node_id: FreeNodeId::Block(block_id) });
+        match on_double_click {
+            Some(message) => area.on_double_click(message).into(),
+            None => area.into(),
+        }
     }
 
     /// wraps an inline image element with the promote press/release mouse area in live mode.
@@ -440,7 +444,7 @@ impl super::EditorState {
                     .map(|ct| self.build_computed_table_widget(ct)),
                 FreeNodeId::Block(block_id) => self
                     .build_free_module_widget(*block_id)
-                    .map(|el| self.wrap_block_with_promote(el, *block_id)),
+                    .map(|el| self.wrap_block_with_promote(el, *block_id, None)),
                 FreeNodeId::Image(block_id, after_line, src) => self
                     .computed_images
                     .iter()

@@ -1,0 +1,11 @@
+[package]
+name = "acord-natives"
+version = "0.1.0"
+edition = "2024"
+description = "The Rust version of every benchmark program"
+repository = "https://git.else-if.org/jess/Acord"
+license-file = "../../LICENCE"
+publish = false
+
+[lib]
+crate-type = ["rlib"]

@@ -203,3 +203,14 @@ use super::helpers::*;
         i.register_table("b", vec![vec!["0".into(), "0".into()]]);
         assert!(i.exec("@b:A1:B1 = 1").is_err());
     }
+
+#[test]
+fn a_cell_range_is_refused_past_the_iteration_limit_and_read_within_it() {
+    let read = |range: &str| {
+        let mut i = Interpreter::new();
+        i.set_limits(crate::interp::limits::Limits { call_depth: None, iterations: Some(10) });
+        i.register_table("t", vec![vec!["1".into()], vec!["2".into()]]);
+        i.eval(&format!("len({range})")).map(|v| v.display()).map_err(|e| e.to_string())
+    };
+    assert_eq!([read("@t:A1:A10"), read("@t:A1:A11")], [Ok("10".to_string()), Err("range too large (11 elements)".to_string())]);
+}

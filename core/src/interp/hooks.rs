@@ -82,7 +82,11 @@ impl HookList {
             return Err(format!("hook '{}' already registered", name));
         }
         self.hooks.push(hook);
-        self.resolve_order()
+        if let Err(cycle) = self.resolve_order() {
+            self.hooks.pop();
+            return Err(cycle);
+        }
+        Ok(())
     }
 
     /// Kahn-style topo sort with priority tie-breaking on the resolved free set.

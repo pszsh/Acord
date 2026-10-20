@@ -5,6 +5,8 @@ use std::process::Command;
 
 use acord_core::interp::{Expr, Stmt};
 
+use super::foreign_hook::HookAbi;
+
 pub fn shim_cargo(cargo: impl AsRef<OsStr>, dir: &Path) -> Command {
     let mut command = Command::new(cargo);
     command.current_dir(dir).env_remove("CARGO_TARGET_DIR").env_remove("RUSTUP_TOOLCHAIN");
@@ -173,17 +175,15 @@ impl Abi {
 }
 
 thread_local! {
-    static OBJECTS: std::cell::RefCell<Vec<Option<(Box<dyn std::any::Any>, &'static str)>>> =
+    static OBJECTS: std::cell::RefCell<Vec<Option<(std::rc::Rc<dyn std::any::Any>, &'static str)>>> =
         const { std::cell::RefCell::new(Vec::new()) };
-    static FREELIST: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
     static SEQBUF: std::cell::RefCell<Vec<Vec<Abi>>> = const { std::cell::RefCell::new(Vec::new()) };
     static STRBUF: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 #[no_mangle]
 pub extern "C" fn acord__obj_reset() {
-    OBJECTS.with(|o| o.borrow_mut().clear());
-    FREELIST.with(|f| f.borrow_mut().clear());
+    OBJECTS.with(|o| o.borrow_mut().iter_mut().for_each(|held| *held = None));
 }
 
 #[no_mangle]
@@ -197,21 +197,28 @@ pub extern "C" fn acord__strbuf_reset() {
 }
 
 fn acord_obj_store(o: Box<dyn std::any::Any>, ty: &'static str) -> u64 {
-    if let Some(i) = FREELIST.with(|f| f.borrow_mut().pop()) {
-        OBJECTS.with(|t| t.borrow_mut()[i] = Some((o, ty)));
-        return i as u64;
-    }
     OBJECTS.with(|t| {
         let mut t = t.borrow_mut();
-        t.push(Some((o, ty)));
+        t.push(Some((std::rc::Rc::from(o), ty)));
         (t.len() - 1) as u64
     })
 }
 
-fn acord_obj_take<T: std::any::Any>(h: u64) -> T {
-    let (o, _) = OBJECTS.with(|t| t.borrow_mut()[h as usize].take()).unwrap();
-    FREELIST.with(|f| f.borrow_mut().push(h as usize));
-    *o.downcast::<T>().unwrap()
+fn acord_obj_held(a: &Abi) -> std::rc::Rc<dyn std::any::Any> {
+    if a.tag != 4 {
+        panic!("a crate function was given something that is not one of its objects");
+    }
+    OBJECTS
+        .with(|t| t.borrow().get(a.handle as usize).and_then(|held| held.as_ref()).map(|(o, _)| o.clone()))
+        .expect("this crate object is no longer held")
+}
+
+fn acord_obj_ref<T: std::any::Any>(o: &std::rc::Rc<dyn std::any::Any>) -> &T {
+    o.downcast_ref::<T>().expect("this crate object is not of the type the function takes")
+}
+
+fn acord_obj_cloned<T: std::any::Any + Clone>(a: &Abi) -> T {
+    acord_obj_ref::<T>(&acord_obj_held(a)).clone()
 }
 
 #[no_mangle]
@@ -344,7 +351,7 @@ pub fn flat_arity(c: &CrateCall) -> Option<usize> {
     c.arg_tags.iter().all(|&t| t == 1).then_some(c.arity)
 }
 
-pub fn classify_arg_kinds(calls: &mut [CrateCall], lib: &libloading::Library) {
+pub unsafe fn classify_arg_kinds(calls: &mut [CrateCall], lib: &libloading::Library) {
     for c in calls.iter_mut() {
         let kind_sym = format!("{}__kind", c.mangled);
         if let Ok(k) = unsafe { lib.get::<unsafe extern "C" fn() -> u16>(kind_sym.as_bytes()) } {
@@ -371,9 +378,9 @@ pub fn classify_arg_kinds(calls: &mut [CrateCall], lib: &libloading::Library) {
     }
 }
 
-pub fn classify_arg_kinds_from_path(path: &std::path::Path, calls: &mut [CrateCall]) {
+pub unsafe fn classify_arg_kinds_from_path(path: &std::path::Path, calls: &mut [CrateCall]) {
     if let Ok(lib) = unsafe { libloading::Library::new(path) } {
-        classify_arg_kinds(calls, &lib);
+        unsafe { classify_arg_kinds(calls, &lib) };
     }
 }
 
@@ -445,6 +452,7 @@ fn expand_head(segments: &[String], aliases: &Aliases) -> Option<Vec<String>> {
 fn rewrite_stmt(s: &mut Stmt, aliases: &Aliases) {
     match s {
         Stmt::Let(_, _, e)
+        | Stmt::Const(_, _, e)
         | Stmt::Assign(_, e)
         | Stmt::Return(e)
         | Stmt::ExprStmt(e)
@@ -531,7 +539,7 @@ fn rewrite_expr(e: &mut Expr, aliases: &Aliases) {
 pub fn collect_crate_calls(stmts: &[Stmt]) -> Vec<CrateCall> {
     let mut out: Vec<CrateCall> = Vec::new();
     for s in stmts {
-        walk_stmt(s, &mut out);
+        s.visit_exprs(&mut |e| out.extend(crate_call(e)));
     }
     out.sort_by(|a, b| a.mangled.cmp(&b.mangled));
     out.dedup_by(|a, b| a.mangled == b.mangled);
@@ -600,13 +608,13 @@ impl MethodCollect<'_> {
     fn walk_stmts(&mut self, stmts: &[Stmt]) {
         for s in stmts {
             match s {
-                Stmt::Let(name, None, e) => {
+                Stmt::Let(name, None, e) | Stmt::Const(name, None, e) => {
                     self.walk_expr(e);
                     if let Some(ty) = self.foreign_type(e) {
                         self.vars.insert(name.clone(), ty);
                     }
                 }
-                Stmt::Let(_, _, e) | Stmt::Assign(_, e) | Stmt::Return(e) | Stmt::ExprStmt(e) => {
+                Stmt::Let(_, _, e) | Stmt::Const(_, _, e) | Stmt::Assign(_, e) | Stmt::Return(e) | Stmt::ExprStmt(e) => {
                     self.walk_expr(e)
                 }
                 Stmt::While(c, b) => {
@@ -674,8 +682,19 @@ pub fn crate_deps(stmts: &[Stmt]) -> Vec<String> {
     out
 }
 
+#[cfg(test)]
+pub(crate) fn wrapper_names(calls: &[CrateCall]) -> std::sync::Arc<[String]> {
+    calls.iter().map(|call| call.mangled.clone()).collect()
+}
+
+fn prelude() -> String {
+    format!(
+        "{ABI_PRELUDE}\nconst _: () = {{\n    use std::mem::{{offset_of, size_of}};\n    assert!(size_of::<Abi>() == {ABI_SIZE});\n    assert!(offset_of!(Abi, tag) == {ABI_OFF_TAG});\n    assert!(offset_of!(Abi, num) == {ABI_OFF_NUM});\n    assert!(offset_of!(Abi, ptr) == {ABI_OFF_PTR});\n    assert!(offset_of!(Abi, len) == {ABI_OFF_LEN});\n    assert!(offset_of!(Abi, handle) == {ABI_OFF_HANDLE});\n}};\n"
+    )
+}
+
 pub fn emit_shim(calls: &[CrateCall]) -> String {
-    let mut out = String::from(ABI_PRELUDE);
+    let mut out = prelude();
     out.push('\n');
     for c in calls {
         out.push_str(&emit_wrapper(c));
@@ -685,7 +704,7 @@ pub fn emit_shim(calls: &[CrateCall]) -> String {
 }
 
 pub fn emit_probe_shim(calls: &[CrateCall]) -> String {
-    let mut out = String::from(ABI_PRELUDE);
+    let mut out = prelude();
     out.push('\n');
     for c in calls {
         out.push_str(&emit_kind_probe(c));
@@ -726,22 +745,12 @@ fn emit_rettypename_probe(c: &CrateCall) -> String {
     )
 }
 
-#[repr(C)]
-struct ProbeAbi {
-    tag: u8,
-    num: f64,
-    ptr: *const u8,
-    len: usize,
-    handle: u64,
-}
-
-pub fn query_rettypenames(calls: &[CrateCall], lib: &libloading::Library) -> HashMap<String, String> {
+pub unsafe fn query_rettypenames(calls: &[CrateCall], lib: &libloading::Library) -> HashMap<String, String> {
     let mut out = HashMap::new();
     for c in calls {
         let sym = format!("{}__rettypename", c.mangled);
-        if let Ok(f) = unsafe { lib.get::<unsafe extern "C" fn(*mut ProbeAbi)>(sym.as_bytes()) } {
-            let mut a =
-                ProbeAbi { tag: 0, num: 0.0, ptr: std::ptr::null(), len: 0, handle: 0 };
+        if let Ok(f) = unsafe { lib.get::<unsafe extern "C" fn(*mut HookAbi)>(sym.as_bytes()) } {
+            let mut a = HookAbi::empty();
             unsafe { f(&mut a) };
             if !a.ptr.is_null() && a.len > 0 {
                 let bytes = unsafe { std::slice::from_raw_parts(a.ptr, a.len) };
@@ -752,9 +761,9 @@ pub fn query_rettypenames(calls: &[CrateCall], lib: &libloading::Library) -> Has
     out
 }
 
-pub fn query_rettypenames_from_path(path: &std::path::Path, calls: &[CrateCall]) -> HashMap<String, String> {
+pub unsafe fn query_rettypenames_from_path(path: &std::path::Path, calls: &[CrateCall]) -> HashMap<String, String> {
     match unsafe { libloading::Library::new(path) } {
-        Ok(lib) => query_rettypenames(calls, &lib),
+        Ok(lib) => unsafe { query_rettypenames(calls, &lib) },
         Err(_) => HashMap::new(),
     }
 }
@@ -852,13 +861,16 @@ fn emit_stage_bindings(c: &CrateCall, skip_receiver: bool) -> (String, Vec<Strin
                 None => passed.push(format!("FromAbi::from_abi(&s[{i}])")),
             },
             ArgKind::Handle => {
-                pre.push_str(&format!("        let __a{i} = acord_obj_take(s[{i}].handle);\n"));
+                pre.push_str(&format!("        let __a{i} = acord_obj_cloned(&s[{i}]);\n"));
                 passed.push(format!("__a{i}"));
             }
-            ArgKind::HandleRef if skip_receiver && i == 0 => passed.push(String::new()),
-            ArgKind::HandleRef => passed.push(format!(
-                "__b[s[{i}].handle as usize].as_ref().unwrap().0.downcast_ref().unwrap()"
-            )),
+            ArgKind::HandleRef => {
+                pre.push_str(&format!("        let __h{i} = acord_obj_held(&s[{i}]);\n"));
+                passed.push(match skip_receiver && i == 0 {
+                    true => String::new(),
+                    false => format!("acord_obj_ref(&__h{i})"),
+                });
+            }
         }
     }
     (pre, passed)
@@ -893,10 +905,7 @@ fn emit_wrapper_byref(c: &CrateCall) -> String {
     let pre =
         format!("        let s = unsafe {{ std::slice::from_raw_parts(args, n) }};\n{staged}");
     let call_args: Vec<String> = passed.into_iter().skip(1).collect();
-    let recv = format!(
-        "__b[s[0].handle as usize].as_ref().unwrap().0.downcast_ref::<{ty}>().unwrap().clone()",
-        ty = recv_type(&c.rust_path),
-    );
+    let recv = format!("acord_obj_ref::<{ty}>(&__h0).clone()", ty = recv_type(&c.rust_path));
     let target = match c.member {
         Member::Field => format!("({recv}).{member}", member = member_name(&c.rust_path)),
         _ => format!(
@@ -905,9 +914,7 @@ fn emit_wrapper_byref(c: &CrateCall) -> String {
             args = call_args.join(", "),
         ),
     };
-    format!(
-        "{pre}        OBJECTS.with(|__t| {{\n            let __b = __t.borrow();\n            (&Wrap({target})).to_abi()\n        }})\n",
-    )
+    format!("{pre}        (&Wrap({target})).to_abi()\n")
 }
 
 fn crate_call(e: &Expr) -> Option<CrateCall> {
@@ -925,49 +932,6 @@ fn crate_call(e: &Expr) -> Option<CrateCall> {
         ret_tag: 0,
         member: Member::Path,
     })
-}
-
-fn walk_stmt(s: &Stmt, out: &mut Vec<CrateCall>) {
-    match s {
-        Stmt::Let(_, _, e) | Stmt::Assign(_, e) | Stmt::Return(e) | Stmt::ExprStmt(e) => {
-            walk_expr(e, out)
-        }
-        Stmt::While(c, b) => {
-            walk_expr(c, out);
-            b.iter().for_each(|s| walk_stmt(s, out));
-        }
-        Stmt::IfElse(c, t, e) => {
-            walk_expr(c, out);
-            t.iter().for_each(|s| walk_stmt(s, out));
-            if let Some(e) = e {
-                e.iter().for_each(|s| walk_stmt(s, out));
-            }
-        }
-        Stmt::ForLoop(_, it, b) => {
-            walk_expr(it, out);
-            b.iter().for_each(|s| walk_stmt(s, out));
-        }
-        Stmt::FnDef { body, .. } => body.iter().for_each(|s| walk_stmt(s, out)),
-        _ => {}
-    }
-}
-
-fn walk_expr(e: &Expr, out: &mut Vec<CrateCall>) {
-    if let Some(c) = crate_call(e) {
-        out.push(c);
-    }
-    match e {
-        Expr::Path { args: Some(args), .. } => args.iter().for_each(|a| walk_expr(a, out)),
-        Expr::Call(_, args) => args.iter().for_each(|a| walk_expr(a, out)),
-        Expr::BinOp(_, a, b) | Expr::Index(a, b) | Expr::Range(a, b) | Expr::ComplexPair(a, b) => {
-            walk_expr(a, out);
-            walk_expr(b, out);
-        }
-        Expr::UnaryOp(_, a) | Expr::Field(a, _) | Expr::IsCheck(a, _) => walk_expr(a, out),
-        Expr::Array(xs) => xs.iter().for_each(|x| walk_expr(x, out)),
-        Expr::Struct(fs) => fs.iter().for_each(|(_, v)| walk_expr(v, out)),
-        _ => {}
-    }
 }
 
 pub fn shim_symbol_names(calls: &[CrateCall]) -> HashSet<String> {
@@ -1015,7 +979,7 @@ mod tests {
     }
 
     #[test]
-    fn handle_arg_emits_obj_take_not_from_abi() {
+    fn handle_arg_emits_a_cloned_object_not_from_abi() {
         let call = CrateCall {
             mangled: "acord__glam__Vec3__dot".into(),
             rust_path: "glam::Vec3::dot".into(),
@@ -1026,8 +990,8 @@ mod tests {
             member: Member::Path,
         };
         let shim = emit_shim(std::slice::from_ref(&call));
-        assert!(shim.contains("acord_obj_take(s[0].handle)"), "{shim}");
-        assert!(shim.contains("acord_obj_take(s[1].handle)"), "{shim}");
+        assert!(shim.contains("acord_obj_cloned(&s[0])"), "{shim}");
+        assert!(shim.contains("acord_obj_cloned(&s[1])"), "{shim}");
         assert!(shim.contains("glam::Vec3::dot("), "{shim}");
         assert!(!shim.contains("FromAbi::from_abi"), "handle args must not read from_abi: {shim}");
     }
@@ -1045,7 +1009,7 @@ mod tests {
         };
         let shim = emit_shim(std::slice::from_ref(&call));
         assert!(shim.contains("FromAbi::from_abi(&s[0])"), "{shim}");
-        assert!(!shim.contains("acord_obj_take(s["), "scalar wrapper must not extract a handle: {shim}");
+        assert!(!shim.contains("acord_obj_cloned(&s[") && !shim.contains("acord_obj_held(&s["), "scalar wrapper must not extract a handle: {shim}");
     }
 
     fn calls_of(src: &str) -> Vec<CrateCall> {
@@ -1166,7 +1130,7 @@ mod tests {
             member: Member::Method,
         };
         let shim = emit_shim(std::slice::from_ref(&length));
-        assert!(shim.contains("downcast_ref::<glam::Vec3>()"), "receiver needs an explicit type: {shim}");
+        assert!(shim.contains("acord_obj_ref::<glam::Vec3>(&__h0)"), "receiver needs an explicit type: {shim}");
         assert!(shim.contains(".clone()).length()"), "method must be called on the receiver: {shim}");
         assert!(
             !shim.contains("glam::Vec3::length("),
@@ -1220,7 +1184,8 @@ mod tests {
             ret_tag: 0,
             member: Member::Path,
         };
-        let shim = emit_shim(&[make, area, w]);
+        let calls = [make, area, w];
+        let shim = emit_shim(&calls);
         let lib_src = format!(
             "{shim}\n#[derive(Clone, Copy)]\npub struct Rect {{ pub w: f64, pub h: f64 }}\nimpl Rect {{\n    pub fn new(w: f64, h: f64) -> Rect {{ Rect {{ w, h }} }}\n    pub fn area(self) -> f64 {{ self.w * self.h }}\n}}\n"
         );
@@ -1252,7 +1217,7 @@ mod tests {
 
         let lib = std::sync::Arc::new(unsafe { libloading::Library::new(&out_lib) }.expect("load"));
         let mut i = acord_core::interp::Interpreter::new();
-        i.register_hook(std::rc::Rc::new(super::super::foreign_hook::ForeignHook::new(lib.clone())))
+        i.register_hook(std::rc::Rc::new(super::super::foreign_hook::ForeignHook::new(lib.clone(), wrapper_names(&calls))))
             .unwrap();
         i.exec("let r = crate::shimlib::Rect::new(3, 4)").unwrap();
         let a = i.eval("r.area()").unwrap();
@@ -1267,7 +1232,7 @@ mod tests {
     }
 
     #[test]
-    fn byref_wrapper_uses_a_borrow_scope_not_obj_take() {
+    fn byref_wrapper_reads_its_receiver_where_it_is_held() {
         let m = CrateCall {
             mangled: "acord__Mesh__measure".into(),
             rust_path: "Mesh::measure".into(),
@@ -1278,12 +1243,9 @@ mod tests {
             member: Member::Method,
         };
         let shim = emit_shim(std::slice::from_ref(&m));
-        assert!(shim.contains("OBJECTS.with(|__t|"), "by-ref must borrow the table: {shim}");
-        assert!(shim.contains("downcast_ref::<Mesh>().unwrap()"), "{shim}");
-        assert!(
-            !shim.contains("acord_obj_take(s[0].handle)"),
-            "a by-ref receiver must not be consumed: {shim}"
-        );
+        assert!(shim.contains("let __h0 = acord_obj_held(&s[0]);"), "{shim}");
+        assert!(shim.contains("acord_obj_ref::<Mesh>(&__h0)"), "{shim}");
+        assert!(!shim.contains("acord_obj_cloned(&s[0])"), "a by-ref receiver must not be copied out whole: {shim}");
     }
 
     #[test]
@@ -1363,7 +1325,7 @@ mod tests {
             member: Member::Path,
         };
         let shim = emit_shim(std::slice::from_ref(&call));
-        assert!(shim.contains("acord_obj_take(s[0].handle)"), "{shim}");
+        assert!(shim.contains("acord_obj_cloned(&s[0])"), "{shim}");
         assert!(shim.contains("FromAbi::from_abi(&s[1])"), "{shim}");
     }
 
@@ -1403,7 +1365,7 @@ mod tests {
             member: Member::Path,
         };
         let shim_src = emit_shim(&[splat, dot]);
-        assert!(shim_src.contains("acord_obj_take(s[0].handle)"), "{shim_src}");
+        assert!(shim_src.contains("acord_obj_cloned(&s[0])"), "{shim_src}");
 
         let dir = std::env::temp_dir().join(format!("acord-argextract-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1729,7 +1691,7 @@ mod generic_items {
         is(kinds, vec![3, 1, 1], "return tags")
             .expect("a generic item reports the return type of the instantiation, not of the definition");
 
-        classify_arg_kinds(&mut calls, &probe_lib);
+        unsafe { classify_arg_kinds(&mut calls, &probe_lib) };
         is(
             calls.iter().map(|c| c.arg_tags.clone()).collect::<Vec<_>>(),
             vec![vec![3u16], vec![1u16], vec![TAG_SEQ | (1 << 8)]],

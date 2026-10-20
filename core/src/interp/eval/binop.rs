@@ -91,7 +91,11 @@ impl Interpreter {
             (Op::Div, Value::Number(a), Value::Number(b)) => Ok(Value::Number(a / b)),
             (Op::Mod, Value::Number(a), Value::Number(b)) => Ok(Value::Number(a % b)),
             (Op::Pow, Value::Number(a), Value::Number(b)) => {
-                Ok(self.number_result(*op, *a, *b, crate::interp::powi::pow_f64(*a, *b)))
+                let base = match *a == 0.0 && !self.on(enables::F64) {
+                    true => 0.0,
+                    false => *a,
+                };
+                Ok(self.number_result(*op, base, *b, crate::interp::powi::pow_f64(base, *b)))
             }
 
             (Op::Add, Value::Str(a), Value::Str(b)) => Ok(Value::Str(format!("{}{}", a, b))),

@@ -9,6 +9,10 @@ use super::Parser;
 
 impl Parser {
     pub fn parse_expr(&mut self) -> Result<Expr, Diagnostic> {
+        stacker::maybe_grow(64 * 1024, 2 * 1024 * 1024, || self.parse_expr_inner())
+    }
+
+    fn parse_expr_inner(&mut self) -> Result<Expr, Diagnostic> {
         let left = self.parse_or()?;
         if self.peek() == &TokenKind::Pipe {
             return self.err_here("unexpected '|', did you mean '||'?");

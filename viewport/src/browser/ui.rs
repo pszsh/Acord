@@ -18,6 +18,7 @@ const GAP: f32 = 16.0;
 const OUTER_PAD: f32 = 16.0;
 const CARD_PAD: f32 = 10.0;
 const CARD_ASPECT: f32 = 0.72;
+pub const RENAME_FIELD: &str = "browser-rename";
 
 pub fn view(state: &BrowserState) -> Element<'_, BrowserMessage, Theme, iced_wgpu::Renderer> {
     let p = palette::current();
@@ -259,6 +260,7 @@ fn card<'a>(
 
     let title: Element<_, _, _> = if renaming {
         text_input("Name", &state.rename_text)
+            .id(RENAME_FIELD)
             .on_input(BrowserMessage::UpdateRename)
             .on_submit(BrowserMessage::CommitRename)
             .size(title_size)
@@ -438,7 +440,7 @@ fn preview_line<'a>(
         let slice = &line.text[range.start..range.end];
         let color = highlight_color(*kind);
         let mut s = span(slice).color(color);
-        if let Some(font) = highlight_font(*kind) {
+        if let Some(font) = highlight_font(*kind, crate::fonts::TEXT_FONT) {
             s = s.font(font);
         }
         spans.push(s);
@@ -507,6 +509,7 @@ fn menu_column<'a>(
         items.push(menu_separator());
     }
 
+    items.push(menu_item("New Document", BrowserMessage::NewDocument));
     items.push(menu_item("New Folder", BrowserMessage::NewFolder));
     if full {
         items.push(menu_item("New Folder with Selection", BrowserMessage::NewFolderWithSelection));

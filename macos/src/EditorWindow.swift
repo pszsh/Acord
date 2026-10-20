@@ -57,9 +57,17 @@ class EditorWindow: NSObject {
     }
 
     func loadFromURL(_ url: URL) {
-        appState.loadNoteFromFile(url)
-        viewport.setLang(url.pathExtension)
-        appState.markClean(viewport.getText())
+        switch appState.loadNoteFromFile(url) {
+        case .opened:
+            viewport.setLang(url.pathExtension)
+            appState.markClean(viewport.getText())
+        case .notText:
+            let alert = NSAlert()
+            alert.messageText = "\(url.lastPathComponent) is not UTF-8 text, so Acord did not open it."
+            alert.runModal()
+        case .notRead:
+            break
+        }
     }
 
     func hasUnsavedFile() -> Bool {
@@ -84,36 +92,7 @@ class EditorWindow: NSObject {
     private func setupTitleBar() {
         let accessory = TitleBarAccessoryController()
         window.addTitlebarAccessoryViewController(accessory)
-
-        let tbv = accessory.titleView
-        tbv.onCommit = { [weak self] rawTitle in
-            guard let self = self else { return }
-            let trimmed = rawTitle.trimmingCharacters(in: .whitespaces)
-            let normalizedTitle: String
-            if trimmed.isEmpty {
-                normalizedTitle = ""
-            } else if trimmed.hasPrefix("#") {
-                normalizedTitle = trimmed
-            } else {
-                normalizedTitle = "# " + trimmed
-            }
-
-            let lines = self.appState.documentText.components(separatedBy: "\n")
-            let firstIsTitle = lines.first
-                .map { $0.trimmingCharacters(in: .whitespaces).hasPrefix("#") }
-                ?? false
-            let body: [String] = firstIsTitle ? Array(lines.dropFirst()) : lines
-
-            let newLines: [String]
-            if normalizedTitle.isEmpty {
-                newLines = body
-            } else {
-                newLines = [normalizedTitle] + body
-            }
-            self.appState.documentText = newLines.joined(separator: "\n")
-        }
-
-        titleBarView = tbv
+        titleBarView = accessory.titleView
     }
 
     // MARK: - Combine bindings
@@ -236,14 +215,6 @@ class EditorWindow: NSObject {
             self?.viewport.sendCommand(12)
         }
         observers.append(newNote)
-
-        let focusTitle = NotificationCenter.default.addObserver(
-            forName: .focusTitle, object: nil, queue: .main
-        ) { [weak self] _ in
-            guard let self = self, self.window.isKeyWindow else { return }
-            self.titleBarView?.beginEditing()
-        }
-        observers.append(focusTitle)
     }
 
     private func applySettingsChange() {
@@ -364,6 +335,13 @@ class EditorWindow: NSObject {
     func newNote() {
         appState.newNote()
         viewport.setLang("")
+    }
+
+    func followMove(from: String, to: String) {
+        guard let current = appState.currentFileURL,
+              let followed = IcedBrowserView.followedPath(current.path, from: from, to: to) else { return }
+        syncTextFromViewport()
+        appState.followMove(to: URL(fileURLWithPath: followed))
     }
 
     func saveNote() {

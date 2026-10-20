@@ -63,6 +63,16 @@ use super::helpers::*;
     }
 
     #[test]
+    fn a_function_called_by_name_reads_the_variable_its_program_bound_whatever_its_name() {
+        let read = |name: &str| {
+            let mut i = Interpreter::new();
+            i.exec(&format!("let {name} = 5\nfn g(x) {{\n    return {name} + x\n}}")).expect("the program runs");
+            i.call("g", &[Value::Number(1.0)]).map(|v| v.display())
+        };
+        assert_eq!([read("k"), read("__call_arg_0")], [Ok("6".to_string()), Ok("6".to_string())]);
+    }
+
+    #[test]
     fn call_passes_extern_through_user_fn() {
         let mut i = Interpreter::new();
         i.exec("fn pass(x) {\n    return x\n}").unwrap();

@@ -54,8 +54,11 @@ impl Mag {
         }
     }
 
-    pub fn display_with(&self, unit: &str) -> String {
+    pub fn display_with(&self, unit: &str, notation: Notation) -> String {
         match self {
+            Mag::Float(n) if notation == Notation::Scientific => {
+                format!("{}{}{}", format_scientific(*n), crate::interp::spice::unit_separator(unit), unit)
+            }
             Mag::Float(n) => format_spice(*n, unit),
             Mag::Exact(n) => {
                 let body = n.display();
@@ -183,35 +186,56 @@ pub struct ExternHandle {
 
 impl Value {
     pub fn display(&self) -> String {
+        self.shown(Notation::Plain)
+    }
+
+    pub fn shown(&self, notation: Notation) -> String {
+        self.shown_on(notation, &mut Vec::new())
+    }
+
+    pub(crate) fn element_on(&self, notation: Notation, path: &mut Vec<*const ()>) -> String {
         match self {
-            Value::Number(n) => format_number(*n),
+            Value::Str(s) => format!("\"{}\"", s),
+            Value::Void => "null".to_string(),
+            other => other.shown_on(notation, path),
+        }
+    }
+
+    fn shown_on(&self, notation: Notation, path: &mut Vec<*const ()>) -> String {
+        match self {
+            Value::Number(n) => notation.number(*n),
             Value::Big(n) => n.display(),
             Value::Bool(b) => b.to_string(),
             Value::Str(s) => s.clone(),
             Value::Array(items) => {
-                let inner: Vec<String> = items.iter().map(|v| match v {
-                    Value::Str(s) => format!("\"{}\"", s),
-                    Value::Void => "null".to_string(),
-                    other => other.display(),
-                }).collect();
+                let inner: Vec<String> = items.iter().map(|v| v.element_on(notation, path)).collect();
                 format!("[{}]", inner.join(", "))
             }
-            Value::Spice(n, unit) => n.display_with(unit),
-            Value::Ring(r) => r.borrow().display(),
+            Value::Spice(n, unit) => n.display_with(unit, notation),
+            Value::Ring(r) => {
+                let at = Rc::as_ptr(r) as *const ();
+                if path.contains(&at) {
+                    return "ring(...)".to_string();
+                }
+                path.push(at);
+                let shown = r.borrow().display_on(path);
+                path.pop();
+                shown
+            }
             Value::Fn(f) => f.label(),
             Value::Extern(h) => format!("<{} #{}>", h.kind, h.id),
             Value::Struct(s) => {
+                let at = Rc::as_ptr(s) as *const ();
+                if path.contains(&at) {
+                    return "{...}".to_string();
+                }
+                path.push(at);
                 let map = s.borrow();
                 let parts: Vec<String> = map.iter()
                     .filter(|(k, _)| k.as_str() != TYPE_TAG)
-                    .map(|(k, v)| {
-                        let rendered = match v {
-                            Value::Str(s) => format!("\"{}\"", s),
-                            Value::Void => "null".to_string(),
-                            other => other.display(),
-                        };
-                        format!("{}: {}", k, rendered)
-                    }).collect();
+                    .map(|(k, v)| format!("{}: {}", k, v.element_on(notation, path)))
+                    .collect();
+                path.pop();
                 let body = format!("{{{}}}", parts.join(", "));
                 match map.get(TYPE_TAG) {
                     Some(Value::Str(name)) => format!("{} {}", name, body),
@@ -283,15 +307,42 @@ impl Num {
     }
 }
 
-pub(crate) fn format_number(n: f64) -> String {
-    if n == n.trunc() && n.abs() < 1e15 {
-        format!("{}", n as i64)
-    } else {
-        let s = format!("{:.10}", n);
-        let s = s.trim_end_matches('0');
-        let s = s.trim_end_matches('.');
-        s.to_string()
+const SHOWN_DECIMALS: i32 = 10;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Notation {
+    Plain,
+    Metric,
+    Scientific,
+}
+
+impl Notation {
+    fn number(self, n: f64) -> String {
+        match self {
+            Notation::Plain => format_number(n),
+            Notation::Metric => format_spice(n, ""),
+            Notation::Scientific => format_scientific(n),
+        }
     }
+}
+
+pub fn format_scientific(n: f64) -> String {
+    if n == 0.0 || !n.is_finite() {
+        return format_number(n);
+    }
+    let shown = format!("{:.*e}", SHOWN_DECIMALS as usize, n);
+    let (mantissa, exponent) = shown.split_once('e').expect("an e-formatted number has an exponent");
+    format!("{}e{}", mantissa.trim_end_matches('0').trim_end_matches('.'), exponent)
+}
+
+pub fn format_number(n: f64) -> String {
+    if n == n.trunc() && n.abs() < 1e15 {
+        return format!("{}", n as i64);
+    }
+    let leading_zeros = -1 - n.abs().log10().floor() as i32;
+    let decimals = SHOWN_DECIMALS.max(SHOWN_DECIMALS + leading_zeros);
+    let s = format!("{:.*}", decimals as usize, n);
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
 /// names the kind of a Value for error messages and dispatch.

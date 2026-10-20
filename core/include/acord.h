@@ -20,7 +20,13 @@
 
 #define RING 5
 
+#define SCINOTE 6
+
 typedef struct AcordDoc AcordDoc;
+
+typedef struct Limits Limits;
+
+
 
  struct AcordDoc *acord_doc_new(void);
 
@@ -35,6 +41,12 @@ typedef struct AcordDoc AcordDoc;
  char *acord_eval_line(const char *text);
 
  char *acord_write_document(const char *path, const uint8_t *bytes, uintptr_t len);
+
+ char *acord_follow_title(const char *path, const char *text, char **followed);
+
+ char *acord_adopt_title(const char *open, const char *disk);
+
+ char *acord_new_document_path(const char *folder, const char *text);
 
  struct AcordDoc *acord_doc_load(const char *path);
 

@@ -15,7 +15,7 @@ pub(crate) struct Gpu {
 }
 
 impl Gpu {
-    pub(crate) fn create_native(
+    pub(crate) unsafe fn create_native(
         raw_display: RawDisplayHandle,
         raw_window: RawWindowHandle,
         width: f32,

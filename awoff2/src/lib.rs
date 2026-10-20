@@ -4,6 +4,7 @@ use std::io::Read;
 
 const SIGNATURE: &[u8; 4] = b"wOF2";
 const HEADER_LEN: usize = 48;
+const MOST_DECODED: u64 = 30 * 1024 * 1024;
 const CUSTOM_TAG: u8 = 63;
 
 const KNOWN_TAGS: [&[u8; 4]; 63] = [
@@ -24,6 +25,8 @@ pub enum Error {
     BadTableDirectory,
     Brotli,
     ShortPayload,
+    LongPayload,
+    TooLarge,
     BadGlyfStream,
     UnsupportedTransform(String),
 }
@@ -36,6 +39,8 @@ impl std::fmt::Display for Error {
             Error::BadTableDirectory => write!(f, "WOFF2 table directory is malformed"),
             Error::Brotli => write!(f, "WOFF2 payload failed to decompress"),
             Error::ShortPayload => write!(f, "WOFF2 payload is shorter than its table directory"),
+            Error::LongPayload => write!(f, "WOFF2 payload is longer than its table directory"),
+            Error::TooLarge => write!(f, "WOFF2 font's tables add up to more than 30 MB"),
             Error::BadGlyfStream => write!(f, "WOFF2 glyf transform streams are malformed"),
             Error::UnsupportedTransform(tag) => {
                 write!(f, "WOFF2 table '{}' uses a transform that is not decoded yet", tag)
@@ -196,11 +201,19 @@ pub fn decode(data: &[u8]) -> Result<Vec<u8>, Error> {
         ));
     }
 
+    let declared: u64 = tables.iter().map(|t| u64::from(t.payload_length)).sum();
+    if declared > MOST_DECODED {
+        return Err(Error::TooLarge);
+    }
     let compressed = data.get(cursor.at..).ok_or(Error::Truncated)?;
     let mut payload = Vec::new();
     brotli::Decompressor::new(compressed, 4096)
+        .take(declared + 1)
         .read_to_end(&mut payload)
         .map_err(|_| Error::Brotli)?;
+    if payload.len() as u64 > declared {
+        return Err(Error::LongPayload);
+    }
 
     let mut at = 0usize;
     let mut built: Vec<([u8; 4], Vec<u8>)> = Vec::with_capacity(tables.len());
@@ -268,6 +281,36 @@ mod tests {
     fn base128_rejects_a_leading_pad_byte() {
         let mut c = Cursor { bytes: &[0x80, 0x01], at: 0 };
         assert_eq!(c.base128().unwrap_err(), Error::BadTableDirectory);
+    }
+
+    fn one_table_font(declared: u32, stream: &[u8]) -> Vec<u8> {
+        let mut font = Vec::with_capacity(HEADER_LEN + 8);
+        font.extend_from_slice(SIGNATURE);
+        font.extend_from_slice(&0x4f54_544fu32.to_be_bytes());
+        font.extend_from_slice(&0u32.to_be_bytes());
+        font.extend_from_slice(&1u16.to_be_bytes());
+        font.resize(HEADER_LEN, 0);
+        font.push(13);
+        let mut groups = vec![(declared & 0x7f) as u8];
+        let mut rest = declared >> 7;
+        while rest > 0 {
+            groups.push((rest & 0x7f) as u8 | 0x80);
+            rest >>= 7;
+        }
+        font.extend(groups.into_iter().rev());
+        let mut compressed = brotli::CompressorWriter::new(Vec::new(), 4096, 1, 22);
+        std::io::Write::write_all(&mut compressed, stream).expect("brotli compresses in memory");
+        font.extend(compressed.into_inner());
+        font
+    }
+
+    #[test]
+    fn a_payload_is_decoded_up_to_what_its_directory_declares_and_no_further() {
+        let fits = decode(&one_table_font(8, &[7; 8])).map(|sfnt| sfnt.len());
+        let longer = decode(&one_table_font(8, &[7; 9])).map(|sfnt| sfnt.len());
+        let most = 30 * 1024 * 1024;
+        let bomb = decode(&one_table_font(most + 1, &vec![0; most as usize + 1])).map(|sfnt| sfnt.len());
+        assert_eq!([fits, longer, bomb], [Ok(36), Err(Error::LongPayload), Err(Error::TooLarge)]);
     }
 
     #[test]

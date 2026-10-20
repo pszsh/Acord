@@ -64,6 +64,10 @@ where
     pub(crate) fn dfg(&self) -> &crate::ir::DataFlowGraph {
         &self.lower_ctx.f.dfg
     }
+
+    pub(crate) fn opaque(&self, value: crate::ir::Value) -> bool {
+        self.lower_ctx.is_fact_named(value)
+    }
 }
 
 impl<P> generated_code::Context for PulleyIsleContext<'_, '_, InstAndKind<P>, PulleyBackend<P>>

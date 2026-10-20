@@ -25,13 +25,14 @@ pub struct DocumentResult {
 
 pub fn evaluate_document(text: &str) -> DocumentResult {
     let mut interp = interp::Interpreter::new();
+    interp.set_limits(interp::limits::Limits::EDITOR);
     evaluate_document_with_interp(&mut interp, text)
 }
 
 fn render_result(interp: &interp::Interpreter, v: &interp::Value, format: &interp::EvalFormat) -> String {
     match format {
         interp::EvalFormat::Table => {
-            value_to_table_json(&interp.render_value(v, interp::DisplayFormat::Table))
+            value_to_table_json(&interp.render_value(v, interp::DisplayFormat::Table), interp.notation())
         }
         interp::EvalFormat::Tree => serde_json::to_string(&interp.render_tree(v))
             .expect("a tree is strings, lists and flags, which always serialise"),
@@ -54,12 +55,12 @@ fn data_fields(val: &interp::Value) -> Option<Vec<(String, interp::Value)>> {
     }
 }
 
-fn cells_of(val: &interp::Value) -> Vec<String> {
+fn cells_of(val: &interp::Value, notation: interp::Notation) -> Vec<String> {
     match val {
-        interp::Value::Array(items) => items.iter().map(|c| c.display()).collect(),
+        interp::Value::Array(items) => items.iter().map(|c| c.shown(notation)).collect(),
         other => match data_fields(other) {
-            Some(fields) => fields.iter().map(|(_, v)| v.display()).collect(),
-            None => vec![other.display()],
+            Some(fields) => fields.iter().map(|(_, v)| v.shown(notation)).collect(),
+            None => vec![other.shown(notation)],
         },
     }
 }
@@ -76,24 +77,24 @@ fn column_names(values: &[interp::Value]) -> Vec<String> {
     names
 }
 
-fn row_for(keyed: Option<&str>, val: &interp::Value, columns: &[String]) -> Vec<String> {
+fn row_for(keyed: Option<&str>, val: &interp::Value, columns: &[String], notation: interp::Notation) -> Vec<String> {
     let mut row: Vec<String> = keyed.map(|k| vec![k.to_string()]).unwrap_or_default();
     match data_fields(val) {
         Some(fields) if !columns.is_empty() => {
             for name in columns {
                 let cell = fields.iter()
                     .find(|(k, _)| k == name)
-                    .map(|(_, v)| v.display())
+                    .map(|(_, v)| v.shown(notation))
                     .unwrap_or_default();
                 row.push(cell);
             }
         }
-        _ => row.extend(cells_of(val)),
+        _ => row.extend(cells_of(val, notation)),
     }
     row
 }
 
-fn value_to_table_json(val: &interp::Value) -> String {
+fn value_to_table_json(val: &interp::Value, notation: interp::Notation) -> String {
     let table: Vec<Vec<String>> = match val {
         interp::Value::Array(rows) => {
             let columns = column_names(rows);
@@ -101,7 +102,7 @@ fn value_to_table_json(val: &interp::Value) -> String {
             if !columns.is_empty() {
                 out.push(columns.clone());
             }
-            out.extend(rows.iter().map(|row| row_for(None, row, &columns)));
+            out.extend(rows.iter().map(|row| row_for(None, row, &columns, notation)));
             out
         }
         _ => match data_fields(val) {
@@ -115,37 +116,27 @@ fn value_to_table_json(val: &interp::Value) -> String {
                     out.push(header);
                 }
                 out.extend(
-                    fields.iter().map(|(k, v)| row_for(Some(k), v, &columns)),
+                    fields.iter().map(|(k, v)| row_for(Some(k), v, &columns, notation)),
                 );
                 out
             }
-            None => return val.display(),
+            None => return val.shown(notation),
         },
     };
-    serde_json::to_string(&table).unwrap_or_else(|_| val.display())
+    serde_json::to_string(&table).unwrap_or_else(|_| val.shown(notation))
 }
 
 pub fn evaluate_line(text: &str) -> Result<String, String> {
     let mut interp = interp::Interpreter::new();
+    interp.set_limits(interp::limits::Limits::EDITOR);
     match interp.eval(text) {
         Ok(v) => Ok(v.display()),
         Err(_) => {
             // cord-expr/cord-trig fallback path
             let graph = cord_expr::parse_expr(text)?;
             let val = cord_trig::eval::evaluate(&graph, 0.0, 0.0, 0.0);
-            Ok(format_value(val))
+            Ok(interp::format_number(val))
         }
-    }
-}
-
-fn format_value(val: f64) -> String {
-    if val == val.trunc() && val.abs() < 1e15 {
-        format!("{}", val as i64)
-    } else {
-        let s = format!("{:.10}", val);
-        let s = s.trim_end_matches('0');
-        let s = s.trim_end_matches('.');
-        s.to_string()
     }
 }
 
@@ -228,6 +219,7 @@ pub fn evaluate_modules(sources: &[ModuleSource]) -> Vec<ModuleResult> {
         let source = &sources[idx];
 
         let mut interp = interp::Interpreter::new();
+        interp.set_limits(interp::limits::Limits::EDITOR);
 
         if !source.is_root && let Some(ref root_exp) = root_exports {
             interp.import_all(root_exp);
@@ -378,6 +370,12 @@ mod tests {
     }
 
     #[test]
+    fn a_document_evaluated_through_core_stops_at_the_editors_loop_limit() {
+        let errors = |doc: &str| evaluate_document(doc).errors.into_iter().map(|e| e.error).collect::<Vec<String>>();
+        assert_eq!([errors("let k = 0\nwhile (k < 10) {\n    k = k + 1\n}"), errors("while (1 < 2) {\n}")], [Vec::<String>::new(), vec!["loop exceeded 1000000 iterations".to_string()]]);
+    }
+
+    #[test]
     fn simple_eval() {
         let result = evaluate_line("2 + 3").unwrap();
         assert_eq!(result, "5");
@@ -424,14 +422,21 @@ mod tests {
     }
 
     #[test]
-    fn format_integer() {
-        assert_eq!(format_value(42.0), "42");
+    fn spice_shows_every_number_with_its_metric_prefix_and_without_it_in_full() {
+        let lines = "let MU_0: f64 = 4.0 * pi * 1e-7;\n/= MU_0\nlet EPS_0: f64 = 8.854187812e-12;\n/= EPS_0\n/= 5000\n/= [0.002, 3]";
+        let shown = |doc: &str| evaluate_document(doc).results.into_iter().map(|r| r.result).collect::<Vec<String>>();
+        assert_eq!(shown(&format!("enable spice\n{lines}")), ["1.2566370614µ", "8.854187812p", "5k", "[2m, 3]"]);
+        assert_eq!(shown(lines), ["0.000001256637061", "0.000000000008854187812", "5000", "[0.002, 3]"]);
     }
 
     #[test]
-    fn format_float() {
-        let s = format_value(4.25);
-        assert!(s.starts_with("4.25"));
+    fn scinote_shows_every_number_in_scientific_notation_ahead_of_spice() {
+        let lines = "/= 8.854187812e-12\n/= 5000\n/= 0\n/= [0.002, 3]\n/=| [[5000, 0.002]]";
+        let shown = |doc: &str| evaluate_document(doc).results.into_iter().map(|r| r.result).collect::<Vec<String>>();
+        let scientific = ["8.854187812e-12", "5e3", "0", "[2e-3, 3e0]", r#"[["5e3","2e-3"]]"#];
+        assert_eq!(shown(&format!("enable scinote\nenable spice\n{lines}\n/= 2.2nF")), [&scientific[..], &["2.2e-9F"]].concat());
+        assert_eq!(shown(&format!("enable enote\n{lines}")), scientific);
+        assert_eq!(shown(&format!("enable spice\n{lines}")), ["8.854187812p", "5k", "0", "[2m, 3]", r#"[["5k","2m"]]"#]);
     }
 
     #[test]

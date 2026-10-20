@@ -1,10 +1,11 @@
-use acord_core::interp::{Expr, LambdaDef, TypedHigher};
+use acord_core::interp::{Expr, LambdaDef, Stmt, TypedHigher};
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{types, InstBuilder, MemFlagsData, Value};
 use cranelift_frontend::Variable;
 
-use super::arrays::{is_buffer, made_name, written_in_body};
-use super::{CutAt, Kind, Lower, Width, F64};
+use super::arrays::{is_buffer, made_kind, made_name, written_in_body, Borrowed};
+use super::bounds::range_ends;
+use super::{spelling_of, CutAt, Kind, Lower, Width, F64};
 use crate::decomposer::integral::closure_is_whole;
 use crate::decomposer::resolve::array_of;
 use crate::decomposer::arrt::LEN;
@@ -12,15 +13,47 @@ use crate::decomposer::callrt::REDUCE_EMPTY;
 use crate::decomposer::dynlower::own_names;
 use crate::decomposer::resolve::closure_result;
 
+enum Items {
+    Borrowed(Borrowed),
+    Counted { lo: Value },
+}
+
+fn returns_zero(def: &LambdaDef) -> bool {
+    matches!(def.body.as_slice(), [Stmt::Return(Expr::Num(n)) | Stmt::ExprStmt(Expr::Num(n))] if *n == 0.0 && n.is_sign_positive())
+}
+
 impl Lower<'_, '_> {
-    pub(super) fn lower_higher(&mut self, higher: TypedHigher, def: &LambdaDef, args: &[Expr]) -> Result<(Value, Kind), String> {
-        let borrowed = self.borrow_array(&args[0])?;
-        let elem = match borrowed.kind {
+    fn item(&mut self, items: &Items, i: Value) -> Value {
+        match items {
+            Items::Borrowed(borrowed) => self.load_element(borrowed.data, i, borrowed.kind),
+            Items::Counted { lo } => self.range_item(*lo, i),
+        }
+    }
+
+    pub(super) fn lower_higher(
+        &mut self,
+        higher: TypedHigher,
+        def: &LambdaDef,
+        args: &[Expr],
+        want: Option<Kind>,
+        class: Option<usize>,
+    ) -> Result<(Value, Kind), String> {
+        let (items, kind, len) = match range_ends(&args[0]) {
+            Some((from, to)) => {
+                let (lo, count) = self.range_span(from, to, spelling_of(&args[0]))?;
+                (Items::Counted { lo }, self.range_kind(), count)
+            }
+            None => {
+                let borrowed = self.borrow_array(&args[0])?;
+                let (kind, len) = (borrowed.kind, borrowed.len);
+                (Items::Borrowed(borrowed), kind, len)
+            }
+        };
+        let elem = match kind {
             Kind::NumArray => Kind::Num,
-            Kind::IntArray => Kind::Int,
+            Kind::IntArray(_) => Kind::Int,
             other => return Err(format!("a closure over {other:?} is not lowered")),
         };
-        let (data, len) = (borrowed.data, borrowed.len);
         let acc = self.fb.declare_var(F64);
         let kept = self.fb.declare_var(types::I64);
         let zero = self.f64c(0.0);
@@ -36,7 +69,8 @@ impl Lower<'_, '_> {
                 let filled = self.fb.ins().icmp_imm_s(IntCC::SignedGreaterThan, len, 0);
                 self.guard(filled, REDUCE_EMPTY, zero, zero);
                 let first = self.fb.ins().iconst(types::I64, 0);
-                let head = self.load_element(data, first, Kind::Num);
+                let head = self.item(&items, first);
+                let head = self.coerce(head, elem, Kind::Num)?;
                 self.fb.def_var(acc, head);
                 start = 1;
             }
@@ -51,14 +85,24 @@ impl Lower<'_, '_> {
             }
         }
         let result = self.closure_kind(def, elem)?;
-        let built = match higher {
-            TypedHigher::Map => array_of(result).ok_or_else(|| format!("a map to {result:?} is not lowered"))?,
-            _ => borrowed.kind,
-        };
+        let built = made_kind(
+            want,
+            match higher {
+                TypedHigher::Map => array_of(result).ok_or_else(|| format!("a map to {result:?} is not lowered"))?,
+                _ => kind,
+            },
+        );
         if matches!(higher, TypedHigher::Map | TypedHigher::Filter) {
             let fresh = self.new_array(len, self.holding(built, &[])?);
             self.hidden.insert(made.clone(), built);
             self.put_array(&made, fresh);
+        }
+        if higher == TypedHigher::Map && returns_zero(def) {
+            self.depth_once_for(len);
+            if let Items::Borrowed(borrowed) = items {
+                self.give_back(borrowed);
+            }
+            return Ok((self.take_made(&made, kept, false), built));
         }
         let out = match higher {
             TypedHigher::Map | TypedHigher::Filter => Some(self.fb.use_var(self.spans[&made].data)),
@@ -81,13 +125,13 @@ impl Lower<'_, '_> {
 
         self.fb.switch_to_block(body);
         self.fb.seal_block(body);
-        let x = self.load_element(data, i, elem);
+        let x = self.item(&items, i);
         match higher {
             TypedHigher::Map => {
                 let r = self.call_closure(def, result, &[(x, elem)])?;
-                let slot = self.slot_for(r, result, built.array_elem().expect("a map builds an array"))?;
+                let slot = self.slot_in(r, result, built, class)?;
                 let out = out.expect("a map builds an array");
-                self.store_element(out, i, slot);
+                self.store_element(out, i, slot, built);
                 self.fb.ins().jump(next, &[]);
             }
             TypedHigher::Filter => {
@@ -99,8 +143,8 @@ impl Lower<'_, '_> {
                 self.fb.seal_block(keep);
                 let at = self.fb.use_var(kept);
                 let out = out.expect("a filter builds an array");
-                let slot = self.slot_for(x, elem, elem)?;
-                self.store_element(out, at, slot);
+                let slot = self.slot_in(x, elem, built, class)?;
+                self.store_element(out, at, slot, built);
                 let more = self.fb.ins().iadd_imm_s(at, 1);
                 self.fb.def_var(kept, more);
                 self.fb.ins().jump(next, &[]);
@@ -137,7 +181,9 @@ impl Lower<'_, '_> {
 
         self.fb.switch_to_block(after);
         self.fb.seal_block(after);
-        self.give_back(borrowed);
+        if let Items::Borrowed(borrowed) = items {
+            self.give_back(borrowed);
+        }
         Ok(match higher {
             TypedHigher::Map | TypedHigher::Filter => (self.take_made(&made, kept, higher == TypedHigher::Filter), built),
             TypedHigher::Fold | TypedHigher::Reduce => (self.fb.use_var(acc), Kind::Num),
@@ -215,8 +261,14 @@ impl Lower<'_, '_> {
         let outer = self.returning.replace((done, value, result));
         let terminated = std::mem::replace(&mut self.terminated, false);
         let unchecked = std::mem::take(&mut self.unchecked);
+        let offsets = std::mem::take(&mut self.offsets);
+        let boxes = std::mem::take(&mut self.boxes);
+        let held = (std::mem::take(&mut self.held), std::mem::take(&mut self.holdable));
         let lowered = self.lower_seq_tail(&def.body);
         self.unchecked = unchecked;
+        self.offsets = offsets;
+        self.boxes = boxes;
+        (self.held, self.holdable) = held;
         let ended = self.terminated;
         self.returning = outer;
         self.terminated = terminated;
