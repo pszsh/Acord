@@ -153,7 +153,7 @@ fn count_live(change: i64) {
     let _ = change;
 }
 
-fn unit(holds: u64) -> usize {
+pub(crate) fn unit(holds: u64) -> usize {
     match holds & TEXT {
         0 => Stored::of(holds).bytes(),
         _ => 1,
@@ -427,8 +427,68 @@ pub fn reset() {
     SEQS.with(|s| s.borrow_mut().clear());
 }
 
-extern "C" fn alloc(len: i64, holds: i64) -> i64 {
+extern "C" fn alloc<const STRIDE: usize>(len: i64, holds: i64) -> i64 {
+    assert_eq!(unit(holds as u64), STRIDE, "an array of {STRIDE}-byte elements is allocated");
     allocate(len as usize, len as usize, holds as u64)
+}
+
+extern "C" fn alloc_arrays(len: i64, holds: i64) -> i64 {
+    assert_ne!(holds as u64 & EVERY, 0, "an array of arrays is allocated");
+    let h = allocate(len as usize, len as usize, holds as u64);
+    for slot in slots(h) {
+        *slot = empty() as u64;
+    }
+    h
+}
+
+extern "C" fn unshare_arrays(h: i64) -> i64 {
+    assert_ne!(header(h).holds & EVERY, 0, "an array of arrays is copied");
+    unshare(h)
+}
+
+extern "C" fn grow_arrays(h: i64, holds: i64) -> i64 {
+    assert_ne!(holds as u64 & EVERY, 0, "an array of arrays grows");
+    grow(h, holds)
+}
+
+extern "C" fn unshare_of<const STRIDE: usize>(h: i64) -> i64 {
+    assert_eq!(unit(header(h).holds), STRIDE, "an array of {STRIDE}-byte elements is copied");
+    unshare(h)
+}
+
+extern "C" fn grow_of<const STRIDE: usize>(h: i64, holds: i64) -> i64 {
+    assert_eq!(unit(holds as u64), STRIDE, "an array of {STRIDE}-byte elements grows");
+    grow(h, holds)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Count {
+    Argument(u8),
+    ArrayAt(u8),
+    Grown(u8),
+}
+
+pub fn array_returns() -> [(&'static str, u32, Option<Count>); 18] {
+    [
+        ("acord_arr_alloc1", 1, Some(Count::Argument(0))),
+        ("acord_arr_alloc2", 2, Some(Count::Argument(0))),
+        ("acord_arr_alloc4", 4, Some(Count::Argument(0))),
+        ("acord_arr_alloc8", 8, Some(Count::Argument(0))),
+        ("acord_arr_alloc16", 16, Some(Count::Argument(0))),
+        ("acord_arr_unshare1", 1, Some(Count::ArrayAt(0))),
+        ("acord_arr_unshare2", 2, Some(Count::ArrayAt(0))),
+        ("acord_arr_unshare4", 4, Some(Count::ArrayAt(0))),
+        ("acord_arr_unshare8", 8, Some(Count::ArrayAt(0))),
+        ("acord_arr_unshare16", 16, Some(Count::ArrayAt(0))),
+        ("acord_arr_grow1", 1, Some(Count::Grown(0))),
+        ("acord_arr_grow2", 2, Some(Count::Grown(0))),
+        ("acord_arr_grow4", 4, Some(Count::Grown(0))),
+        ("acord_arr_grow8", 8, Some(Count::Grown(0))),
+        ("acord_arr_grow16", 16, Some(Count::Grown(0))),
+        ("acord_arr_empty", 8, None),
+        ("acord_arr_floats", 8, Some(Count::ArrayAt(0))),
+        ("acord_arr_from_seq", 8, None),
+    ]
 }
 
 pub(crate) fn resize(h: i64, cap: usize) -> i64 {
@@ -544,7 +604,7 @@ extern "C" fn to_seq(h: i64) -> i64 {
 extern "C" fn from_seq(ptr: i64, len: i64) -> i64 {
     let n = len.max(0) as usize;
     if ptr == 0 || n == 0 {
-        return alloc(0, 0);
+        return allocate(0, 0, 0);
     }
     let cells = unsafe { std::slice::from_raw_parts(ptr as *const AbiCell, n) };
     let bits: Vec<u64> = cells.iter().map(|c| c.num.to_bits()).collect();
@@ -553,13 +613,28 @@ extern "C" fn from_seq(ptr: i64, len: i64) -> i64 {
 
 pub fn symbols() -> Vec<RtSym> {
     vec![
-        RtSym { name: "acord_arr_alloc", ptr: alloc as *const u8, int_params: 2, float_params: 0, returns_int: true },
+        RtSym { name: "acord_arr_alloc1", ptr: alloc::<1> as *const u8, int_params: 2, float_params: 0, returns_int: true },
+        RtSym { name: "acord_arr_alloc2", ptr: alloc::<2> as *const u8, int_params: 2, float_params: 0, returns_int: true },
+        RtSym { name: "acord_arr_alloc4", ptr: alloc::<4> as *const u8, int_params: 2, float_params: 0, returns_int: true },
+        RtSym { name: "acord_arr_alloc8", ptr: alloc::<8> as *const u8, int_params: 2, float_params: 0, returns_int: true },
+        RtSym { name: "acord_arr_alloc16", ptr: alloc::<16> as *const u8, int_params: 2, float_params: 0, returns_int: true },
+        RtSym { name: "acord_arr_alloc_arrays", ptr: alloc_arrays as *const u8, int_params: 2, float_params: 0, returns_int: true },
+        RtSym { name: "acord_arr_unshare_arrays", ptr: unshare_arrays as *const u8, int_params: 1, float_params: 0, returns_int: true },
+        RtSym { name: "acord_arr_grow_arrays", ptr: grow_arrays as *const u8, int_params: 2, float_params: 0, returns_int: true },
         RtSym { name: "acord_arr_empty", ptr: empty as *const u8, int_params: 0, float_params: 0, returns_int: true },
         RtSym { name: "acord_arr_release", ptr: release as *const u8, int_params: 1, float_params: 0, returns_int: true },
         RtSym { name: "acord_arr_release_many", ptr: release_many as *const u8, int_params: 2, float_params: 0, returns_int: true },
-        RtSym { name: "acord_arr_unshare", ptr: unshare as *const u8, int_params: 1, float_params: 0, returns_int: true },
+        RtSym { name: "acord_arr_unshare1", ptr: unshare_of::<1> as *const u8, int_params: 1, float_params: 0, returns_int: true },
+        RtSym { name: "acord_arr_unshare2", ptr: unshare_of::<2> as *const u8, int_params: 1, float_params: 0, returns_int: true },
+        RtSym { name: "acord_arr_unshare4", ptr: unshare_of::<4> as *const u8, int_params: 1, float_params: 0, returns_int: true },
+        RtSym { name: "acord_arr_unshare8", ptr: unshare_of::<8> as *const u8, int_params: 1, float_params: 0, returns_int: true },
+        RtSym { name: "acord_arr_unshare16", ptr: unshare_of::<16> as *const u8, int_params: 1, float_params: 0, returns_int: true },
         RtSym { name: "acord_arr_copy", ptr: copy as *const u8, int_params: 3, float_params: 0, returns_int: true },
-        RtSym { name: "acord_arr_grow", ptr: grow as *const u8, int_params: 2, float_params: 0, returns_int: true },
+        RtSym { name: "acord_arr_grow1", ptr: grow_of::<1> as *const u8, int_params: 2, float_params: 0, returns_int: true },
+        RtSym { name: "acord_arr_grow2", ptr: grow_of::<2> as *const u8, int_params: 2, float_params: 0, returns_int: true },
+        RtSym { name: "acord_arr_grow4", ptr: grow_of::<4> as *const u8, int_params: 2, float_params: 0, returns_int: true },
+        RtSym { name: "acord_arr_grow8", ptr: grow_of::<8> as *const u8, int_params: 2, float_params: 0, returns_int: true },
+        RtSym { name: "acord_arr_grow16", ptr: grow_of::<16> as *const u8, int_params: 2, float_params: 0, returns_int: true },
         RtSym { name: "acord_arr_floats", ptr: into_floats as *const u8, int_params: 1, float_params: 0, returns_int: true },
         RtSym { name: "acord_arr_sum", ptr: sum as *const u8, int_params: 1, float_params: 0, returns_int: false },
         RtSym { name: "acord_arr_avg", ptr: avg as *const u8, int_params: 1, float_params: 0, returns_int: false },

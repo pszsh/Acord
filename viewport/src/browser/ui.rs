@@ -428,7 +428,7 @@ fn preview_line<'a>(
     fallback: Color,
 ) -> Element<'a, BrowserMessage, Theme, iced_wgpu::Renderer> {
     if line.text.is_empty() {
-        return Space::new().width(Length::Shrink).height(Length::Fixed(size * 0.6)).into();
+        return Space::new().width(Length::Shrink).height(Length::Fixed(crate::spacing::Spacing::of(size).blank_line())).into();
     }
 
     let mut spans: Vec<TextSpan<'a, ()>> = Vec::new();

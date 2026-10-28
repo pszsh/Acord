@@ -274,7 +274,7 @@ impl Num {
         match self {
             Num::Int(i) => i.to_f64().value(),
             Num::Ratio(r) => r.to_f64().value(),
-            Num::Real(f) => f.to_f64().value(),
+            Num::Real(f) => super::value_tower::real_to_f64(f),
             Num::Complex(re, _) => scalar_of(re),
         }
     }
@@ -541,6 +541,47 @@ mod tower_surface_tests {
         assert_eq!(eval_big("rational(1,2)").as_f64(), Some(0.5));
         assert_eq!(eval_big("3;;4").as_f64(), None);
         assert_eq!(Value::Str("x".into()).as_f64(), None);
+    }
+
+    fn real_of(src: &str) -> DBig {
+        match eval_big(src) {
+            Value::Big(Num::Real(real)) => real,
+            other => panic!("{src} is a {}, not a real", type_name(&other)),
+        }
+    }
+
+    #[test]
+    fn a_real_reads_back_as_the_nearest_f64_and_a_tie_rounds_away_from_zero() {
+        let short_subnormal = Value::Big(Num::Real(DBig::from_parts(IBig::from(169529320632287u64), -322)));
+        let read = [
+            eval_big("real(1) / 3"),
+            eval_big("-real(1) / 3"),
+            eval_big("real(1) / 3 / 10^200"),
+            eval_big("real(1) / 3 / 10^315"),
+            short_subnormal,
+            eval_big("real(9007199254740993) - real(1) / 10^20"),
+            eval_big("real(9007199254740993)"),
+        ]
+        .map(|real| real.as_f64());
+        assert_eq!(
+            read,
+            [
+                Some(0.3333333333333333),
+                Some(-0.3333333333333333),
+                Some(3.3333333333333335e-201),
+                Some(3.33333334e-316),
+                Some(1.69529320632287e-308),
+                Some(9007199254740992.0),
+                Some(9007199254740994.0),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_long_real_in_the_normal_range_is_read_from_its_leading_bits_and_a_tie_or_a_subnormal_is_not() {
+        let read = ["real(1) / 3", "real(9007199254740993)", "real(1) / 3 / 10^315"]
+            .map(|src| crate::interp::value_tower::nearest_f64(&real_of(src)));
+        assert_eq!(read, [Some(0.3333333333333333), None, None]);
     }
 
     #[test]

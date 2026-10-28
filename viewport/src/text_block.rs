@@ -10,7 +10,9 @@ use crate::text_widget::{self, Style};
 use crate::block::{Block, BlockCommand, LayeredView, ViewCtx};
 use crate::palette;
 use crate::selection::{BlockId, InnerPath};
-use crate::syntax::{self, SyntaxHighlighter, SyntaxSettings};
+use crate::syntax::{self, BlockHighlights, SyntaxHighlighter, SyntaxSettings};
+
+pub const PADDING: f32 = 8.0;
 
 pub struct TextBlock {
     pub id: BlockId,
@@ -19,15 +21,21 @@ pub struct TextBlock {
     pub start_line: usize,
     /// Language hint for syntax highlighting.
     pub lang: String,
+    pub highlights: Option<std::sync::Arc<BlockHighlights>>,
 }
 
 impl TextBlock {
+    pub fn unwrapped_height(&self, line_height: f32) -> f32 {
+        self.content.line_count() as f32 * line_height + PADDING * 2.0
+    }
+
     pub fn new(id: BlockId, text: &str, start_line: usize, lang: String) -> Self {
         Self {
             id,
             content: text_widget::Content::with_text(text),
             start_line,
             lang,
+            highlights: None,
         }
     }
 }
@@ -70,12 +78,7 @@ impl<Message: Clone + 'static> Block<Message> for TextBlock {
             .font(ctx.font)
             .size(ctx.font_size)
             .height(Length::Fill)
-            .padding(Padding {
-                top: 8.0,
-                right: 8.0,
-                bottom: 8.0,
-                left: 8.0,
-            })
+            .padding(Padding::new(PADDING))
             .wrapping(Wrapping::WordOrGlyph)
             .style(|_theme: &Theme, _status: text_widget::Status| {
                 let p = palette::current();
@@ -94,7 +97,7 @@ impl<Message: Clone + 'static> Block<Message> for TextBlock {
             user_idents: syntax::scan_user_idents_in(&source),
             rules: syntax::SyntaxRules::cordial(),
             source,
-            heavy_token: 0,
+            highlights: self.highlights.clone().unwrap_or_else(BlockHighlights::none),
         };
         let editor_el: Element<'a, Message, Theme, iced_wgpu::Renderer> = editor
             .highlight_with::<SyntaxHighlighter>(

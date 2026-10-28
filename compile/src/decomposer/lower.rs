@@ -6,6 +6,7 @@ use acord_core::interp::limits::Limits;
 use acord_core::interp::{typed_higher, Expr, Op, Stmt, TypedHigher};
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::immediates::Ieee64;
+use cranelift_codegen::ir::pcc::Fact;
 use cranelift_codegen::ir::{
     types, AbiParam, Block, BlockArg, FuncRef, InstBuilder, MemFlagsData, Signature, StackSlot, StackSlotData,
     StackSlotKind, UserFuncName, Value,
@@ -99,44 +100,55 @@ pub fn cl_type(k: Kind) -> types::Type {
     }
 }
 
-pub fn signature_with(module: &JITModule, params: &[Kind], ret: Kind, depth: bool) -> Signature {
-    signature_at(module, params, ret, depth, Width::Narrow)
+pub fn signature_with(module: &JITModule, params: &[Kind], ret: Kind, depth: bool, layouts: &LayoutRegistry, given: &[Interval]) -> Signature {
+    signature_at(module, params, ret, depth, Width::Narrow, layouts, given)
 }
 
-pub fn signature_at(module: &JITModule, params: &[Kind], ret: Kind, depth: bool, width: Width) -> Signature {
+pub fn signature_at(module: &JITModule, params: &[Kind], ret: Kind, depth: bool, width: Width, layouts: &LayoutRegistry, given: &[Interval]) -> Signature {
     let slot = |k: Kind| match k {
         Kind::Int => width.int_type(),
         other => cl_type(other),
+    };
+    let contracted = |k: Kind| match facts::contract(k, layouts) {
+        Some(fact) => AbiParam::new(slot(k)).with_fact(fact),
+        None => AbiParam::new(slot(k)),
     };
     let mut sig = module.make_signature();
     sig.params.push(AbiParam::new(module.target_config().pointer_type()));
     if depth {
         sig.params.push(AbiParam::new(types::I64));
     }
-    for &k in params {
-        sig.params.push(AbiParam::new(slot(k)));
+    for (i, &k) in params.iter().enumerate() {
+        sig.params.push(match (width, facts::proved_range(k, given.get(i))) {
+            (Width::Narrow, Some(fact)) => AbiParam::new(types::I64).with_fact(fact),
+            _ => contracted(k),
+        });
     }
-    sig.returns.push(AbiParam::new(slot(ret)));
+    sig.returns.push(contracted(ret));
     sig.returns.push(AbiParam::new(types::I64));
     sig
 }
 
-pub fn buffered_signature(module: &JITModule) -> Signature {
+fn buffer_signature(module: &JITModule, kinds: &[Kind], slot: i32, layouts: &LayoutRegistry, given: &[Interval]) -> Signature {
     let pt = module.target_config().pointer_type();
     let mut sig = module.make_signature();
     sig.params.push(AbiParam::new(pt));
-    sig.params.push(AbiParam::new(pt));
+    sig.params.push(match facts::buffer_fact(kinds, slot, layouts, given) {
+        Some(fact) => AbiParam::new(pt).with_fact(fact),
+        None => AbiParam::new(pt),
+    });
     sig.returns.push(AbiParam::new(types::I64));
     sig
 }
 
-pub fn entry_signature(module: &JITModule) -> Signature {
-    let pt = module.target_config().pointer_type();
-    let mut sig = module.make_signature();
-    sig.params.push(AbiParam::new(pt));
-    sig.params.push(AbiParam::new(pt));
-    sig.returns.push(AbiParam::new(types::I64));
-    sig
+pub fn buffered_signature(module: &JITModule, kinds: &[Kind], layouts: &LayoutRegistry, given: &[Interval]) -> Signature {
+    buffer_signature(module, kinds, SLOT, layouts, given)
+}
+
+pub const ENTRY_SLOT: i32 = 8;
+
+pub fn entry_signature(module: &JITModule, kinds: &[Kind], layouts: &LayoutRegistry, given: &[Interval]) -> Signature {
+    buffer_signature(module, kinds, ENTRY_SLOT, layouts, given)
 }
 
 pub struct Lent<'a> {
@@ -149,19 +161,25 @@ pub fn define_entry(
     module: &mut JITModule,
     target: FuncId,
     entry: FuncId,
-    params: &[types::Type],
-    ret: types::Type,
+    params: &[Kind],
+    ret: Kind,
     depth: bool,
     lent: Option<Lent>,
+    layouts: &LayoutRegistry,
+    given: &[Interval],
     batch: &mut Batch,
 ) -> Result<(), String> {
     let frontend_config = module.target_config();
     let mut ctx = module.make_context();
-    ctx.func.signature = entry_signature(module);
+    ctx.func.signature = entry_signature(module, params, layouts, given);
     ctx.func.name = UserFuncName::user(0, entry.as_u32());
+    let ret = cl_type(ret);
     {
         let mut fbctx = FunctionBuilderContext::new();
         let mut fb = FunctionBuilder::new(&mut ctx.func, &mut fbctx);
+        if let Some(buffer) = facts::buffer_of(params, ENTRY_SLOT, layouts, given) {
+            fb.func.create_memory_type(buffer);
+        }
         let block = fb.create_block();
         fb.append_block_params_for_function_params(block);
         fb.switch_to_block(block);
@@ -174,7 +192,8 @@ pub fn define_entry(
             call_args.push(fb.ins().load(types::I64, MemFlagsData::trusted(), state, DEPTH_OFFSET));
         }
         for (i, &param) in params.iter().enumerate() {
-            call_args.push(fb.ins().load(param, MemFlagsData::trusted(), args, (i * 8) as i32));
+            let proved = facts::proved_range(param, given.get(i)).is_some();
+            call_args.push(fb.ins().load(cl_type(param), facts::slot_flags(param, proved), args, i as i32 * ENTRY_SLOT));
         }
         let call = fb.ins().call(callee, &call_args);
         let result = fb.inst_results(call)[0];
@@ -232,8 +251,12 @@ pub fn declare_runtime(module: &mut JITModule) -> Result<HashMap<&'static str, F
         for _ in 0..sym.float_params {
             sig.params.push(AbiParam::new(F64));
         }
-        sig.returns
-            .push(AbiParam::new(if sym.returns_int { types::I64 } else { F64 }));
+        let returned = AbiParam::new(if sym.returns_int { types::I64 } else { F64 });
+        sig.returns.push(match super::arrt::array_returns().iter().find(|(name, _, _)| *name == sym.name) {
+            Some(&(_, stride, Some(count))) => returned.with_fact(facts::counted_by(facts::contract_of_stride(stride), count)),
+            Some(&(_, stride, None)) => returned.with_fact(facts::contract_of_stride(stride)),
+            None => returned,
+        });
         let id = module
             .declare_function(sym.name, Linkage::Import, &sig)
             .map_err(|e| format!("declare {}: {e}", sym.name))?;
@@ -284,10 +307,10 @@ impl FnPlan<'_> {
         self.params.iter().map(|p| self.var_kinds.get(p).copied().unwrap_or(Kind::Num)).collect()
     }
 
-    pub fn signature(&self, module: &JITModule, depth: bool) -> Signature {
+    pub fn signature(&self, module: &JITModule, depth: bool, layouts: &LayoutRegistry, given: &[Interval]) -> Signature {
         match self.buffered {
-            true => buffered_signature(module),
-            false => signature_at(module, &self.param_kinds(), self.ret_kind, depth, self.width),
+            true => buffered_signature(module, &self.param_kinds(), layouts, given),
+            false => signature_at(module, &self.param_kinds(), self.ret_kind, depth, self.width, layouts, given),
         }
     }
 }
@@ -299,7 +322,11 @@ pub fn lower_function(
     id: FuncId,
     batch: &mut Batch,
 ) -> Result<(), String> {
-    let sig = plan.signature(module, ctx.limits.call_depth.is_some());
+    let given = match (plan.buffered, plan.width) {
+        (true, _) | (false, Width::Narrow) => ctx.ranges.parameters(plan.name),
+        (false, Width::Float | Width::Wide) => Vec::new(),
+    };
+    let sig = plan.signature(module, ctx.limits.call_depth.is_some(), &ctx.layouts.borrow(), &given);
     let mut fctx = module.make_context();
     fctx.func.signature = sig.clone();
     fctx.func.name = UserFuncName::user(0, id.as_u32());
@@ -313,12 +340,12 @@ pub fn lower_function(
         batch.push(module, id, fctx.func, label)
     });
     if pushed.is_err() {
-        emit_stub(module, id, sig, ctx.rt["acord_fail"], batch);
+        emit_stub(module, id, sig, ctx.rt["acord_fail"], plan.ret_kind, &ctx.layouts.borrow(), batch);
     }
     pushed
 }
 
-fn emit_stub(module: &mut JITModule, id: FuncId, sig: Signature, fail: FuncId, batch: &mut Batch) {
+fn emit_stub(module: &mut JITModule, id: FuncId, sig: Signature, fail: FuncId, ret: Kind, layouts: &LayoutRegistry, batch: &mut Batch) {
     let returns: Vec<types::Type> = sig.returns.iter().map(|r| r.value_type).collect();
     let frontend_config = module.target_config();
     let mut ctx = module.make_context();
@@ -343,7 +370,10 @@ fn emit_stub(module: &mut JITModule, id: FuncId, sig: Signature, fail: FuncId, b
                 other => fb.ins().iconst(other, 0),
             })
             .collect();
-        if let [_, flag] = zeros.as_mut_slice() {
+        if let [value, flag] = zeros.as_mut_slice() {
+            if let Some(contract) = facts::contract(ret, layouts) {
+                *value = facts::shared_empty(module, &mut fb, facts::exactly(contract, 0)).expect("the shared empty array has a cell");
+            }
             *flag = fb.ins().iconst(types::I64, 1);
         }
         fb.ins().return_(&zeros);
@@ -362,6 +392,11 @@ fn lower_body(
     let ptr_type = frontend_config.pointer_type();
     let mut fbctx = FunctionBuilderContext::new();
     let mut fb = FunctionBuilder::new(&mut fctx.func, &mut fbctx);
+    if plan.buffered
+        && let Some(buffer) = facts::buffer_of(&plan.param_kinds(), SLOT, &ctx.layouts.borrow(), &ctx.ranges.parameters(plan.name))
+    {
+        fb.func.create_memory_type(buffer);
+    }
     let entry = fb.create_block();
     fb.append_block_params_for_function_params(entry);
     fb.switch_to_block(entry);
@@ -432,10 +467,9 @@ fn lower_body(
         bound: HashMap::new(),
         cut_at: None,
         unchecked: HashSet::new(),
-        owned: HashSet::new(),
+        rooted: HashSet::new(),
+        cells: HashMap::new(),
         checked_at: HashSet::new(),
-        counting: None,
-        stated: HashMap::new(),
         offsets: Vec::new(),
         spreads: HashSet::new(),
         boxes: Vec::new(),
@@ -514,10 +548,9 @@ struct Lower<'a, 'b> {
     bound: HashMap<String, Kind>,
     cut_at: Option<CutAt>,
     unchecked: HashSet<(String, String)>,
-    owned: HashSet<String>,
+    rooted: HashSet<String>,
+    cells: HashMap<Fact, cranelift_codegen::ir::MemoryType>,
     checked_at: HashSet<Value>,
-    counting: Option<(String, Value)>,
-    stated: HashMap<String, Value>,
     offsets: Vec<Offset>,
     spreads: HashSet<usize>,
     boxes: Vec<Boxed>,
@@ -647,8 +680,6 @@ struct Prechecked {
     boxes: Vec<Boxed>,
     hoists: Vec<hoist::Hoist>,
     spreads: Vec<usize>,
-    bound: Value,
-    compared: bool,
 }
 
 impl Version<'_> {
@@ -908,7 +939,7 @@ impl Lower<'_, '_> {
             self.release_all();
             self.store_note();
             let _ = self.call_rt("acord_fail", &[self.state, code, a, b]);
-            let nothing = self.zero_of(self.ret_kind);
+            let nothing = self.nothing_of(self.ret_kind)?;
             let failed = self.fb.ins().iconst(types::I64, 1);
             self.finish(nothing, failed);
         }
@@ -950,7 +981,8 @@ impl Lower<'_, '_> {
 
     fn load_slot(&mut self, buffer: Value, index: usize, kind: Kind) -> Value {
         let ty = self.ty(kind);
-        self.fb.ins().load(ty, MemFlagsData::trusted(), buffer, index as i32 * SLOT)
+        let proved = facts::proved_range(kind, self.ranges.parameters(self.fn_name).get(index)).is_some();
+        self.fb.ins().load(ty, facts::slot_flags(kind, proved), buffer, index as i32 * SLOT)
     }
 
     fn zero_of(&mut self, kind: Kind) -> Value {
@@ -1289,7 +1321,7 @@ impl Lower<'_, '_> {
         };
         let (v, k) = match is_buffer(kind) {
             true if is_empty_array(e) => {
-                (self.empty_array(), kind)
+                (self.empty_of(kind), kind)
             }
             true => {
                 let held: Vec<&str> = self.spans.keys().filter(|n| !is_hidden(n)).map(String::as_str).collect();
@@ -2002,11 +2034,8 @@ impl Lower<'_, '_> {
     }
 
     fn checked_sum(&mut self, a: Value, b: Value, checks: &mut Vec<Value>) -> Value {
-        let sum = self.fb.ins().iadd(a, b);
-        let from_a = self.fb.ins().bxor(a, sum);
-        let from_b = self.fb.ins().bxor(b, sum);
-        let flipped = self.fb.ins().band(from_a, from_b);
-        checks.push(self.fb.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, flipped, 0));
+        let (sum, overflowed) = self.fb.ins().sadd_overflow(a, b);
+        checks.push(self.fb.ins().bxor_imm_u(overflowed, 1));
         sum
     }
 
@@ -2020,18 +2049,13 @@ impl Lower<'_, '_> {
             Some(first) => self.checked_sum(lowest, first, checks),
         };
         checks.push(self.fb.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, least, 0));
-        match by {
-            None => {
-                let room = self.fb.ins().isub(len, count);
-                checks.push(self.fb.ins().icmp(IntCC::SignedLessThanOrEqual, highest, room));
-            }
-            Some(by) => {
-                let last = self.fb.ins().iadd_imm_s(count, -1);
-                let reach = self.checked_product(last, by, checks);
-                let most = self.checked_sum(highest, reach, checks);
-                checks.push(self.fb.ins().icmp(IntCC::SignedLessThan, most, len));
-            }
-        }
+        let last = self.fb.ins().iadd_imm_s(count, -1);
+        let reach = match by {
+            Some(by) => self.checked_product(last, by, checks),
+            None => last,
+        };
+        let most = self.checked_sum(highest, reach, checks);
+        checks.push(self.fb.ins().icmp(IntCC::SignedLessThan, most, len));
     }
 
     fn steady_bound(&self, e: &Expr, assigned: &HashSet<&str>) -> bool {
@@ -2181,9 +2205,8 @@ impl Lower<'_, '_> {
             let next = self.fb.ins().iadd_imm_s(depth, 1);
             checks.push(self.fb.ins().icmp_imm_s(IntCC::SignedLessThanOrEqual, next, limit as i64));
         }
-        let compared = self.compares_whole_numbers(&checks);
         let fits = checks.into_iter().reduce(|all, check| self.fb.ins().band(all, check));
-        Ok(Prechecked { fits, offsets, boxes, hoists, spreads, bound: most, compared })
+        Ok(Prechecked { fits, offsets, boxes, hoists, spreads })
     }
 
     fn spreads_checked(&mut self, spreads: &[Spread], checks: &mut Vec<Value>) -> Result<Vec<usize>, String> {
@@ -2204,14 +2227,10 @@ impl Lower<'_, '_> {
     }
 
     fn lower_versioned(&mut self, cond: &Expr, body: &[Stmt], version: Version, start: Option<&(String, i64)>) -> Result<(), String> {
-        let Prechecked { fits, offsets, boxes, hoists, spreads, bound, compared } = self.prechecked(&version)?;
+        let Prechecked { fits, offsets, boxes, hoists, spreads } = self.prechecked(&version)?;
         let Some(fits) = fits else {
             return self.lower_while_body(cond, body, false, start);
         };
-        let plain = matches!(cond, Expr::BinOp(Op::Lt, counter, _) if matches!(&**counter, Expr::Ident(i) if *i == version.index));
-        if compared && plain && self.kind_of(&version.index) == Kind::Int && self.enters_nonnegative(&version) {
-            self.counting = Some((version.index.clone(), bound));
-        }
         let fast = self.fb.create_block();
         let slow = self.fb.create_block();
         let joined = self.fb.create_block();
@@ -2334,20 +2353,9 @@ impl Lower<'_, '_> {
         self.bounds = kept.clone();
         self.assume(self.facts_when(cond, true));
         self.fb.switch_to_block(body_b);
-        let counted = self.counting.take().map(|(index, bound)| {
-            let counter = self.fb.use_var(self.vars[&index]);
-            self.state_counter(counter, bound);
-            self.stated.insert(index.clone(), counter);
-            (index, counter)
-        });
         self.count_iteration(iterations);
         self.terminated = false;
-        let ran = self.within(0, |l| l.lower_seq(body));
-        if let Some((index, counter)) = counted {
-            self.stated.remove(&index);
-            self.unstate_unless_relied_on(counter);
-        }
-        ran?;
+        self.within(0, |l| l.lower_seq(body))?;
         if !self.terminated {
             self.pass_or_leave(cond, cap.as_ref(), body_b, after)?;
         }
@@ -2976,6 +2984,12 @@ impl Lower<'_, '_> {
         self.fb.inst_results(call)[0]
     }
 
+    fn call_rt_returning(&mut self, name: &str, args: &[Value], fact: Fact) -> Value {
+        let fref = self.imports.get_returning(self.fb.func, self.rt_ids[name], fact);
+        let call = self.fb.ins().call(fref, args);
+        self.fb.inst_results(call)[0]
+    }
+
     fn coerce_str(&mut self, v: Value, k: Kind) -> Result<Value, String> {
         Ok(match k {
             Kind::Str => v,
@@ -3594,14 +3608,15 @@ mod tests {
 
     #[test]
     fn a_call_to_a_function_that_did_not_compile_fails_and_says_so() {
-        use super::{buffered_signature, declare_runtime, emit_stub, Batch, Linkage, Module, NOT_COMPILED};
+        use super::{buffered_signature, declare_runtime, emit_stub, Batch, LayoutRegistry, Linkage, Module, NOT_COMPILED};
         use crate::decomposer::callrt::{take_failure, CallState};
-        let (mut module, mut optimizer) = crate::decomposer::engine::make_module(&[]).expect("a module is made");
+        let (mut module, mut optimizer) = crate::decomposer::engine::make_module(&[], true).expect("a module is made");
         let rt = declare_runtime(&mut module).expect("the runtime is declared");
-        let sig = buffered_signature(&module);
+        let layouts = LayoutRegistry::default();
+        let sig = buffered_signature(&module, &[], &layouts, &[]);
         let id = module.declare_function("stubbed", Linkage::Local, &sig).expect("the function is declared");
         let mut batch = Batch::default();
-        emit_stub(&mut module, id, sig, rt["acord_fail"], &mut batch);
+        emit_stub(&mut module, id, sig, rt["acord_fail"], super::Kind::Int, &layouts, &mut batch);
         batch.define(&mut module, &mut optimizer, None).expect("the stub is defined");
         module.finalize_definitions().expect("the module is finalized");
         let run = unsafe { std::mem::transmute::<*const u8, extern "C" fn(*mut CallState, *mut u8) -> i64>(module.get_finalized_function(id)) };

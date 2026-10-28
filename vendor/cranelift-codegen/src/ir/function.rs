@@ -173,6 +173,9 @@ pub struct FunctionStencil {
     /// Global values referenced.
     pub global_values: PrimaryMap<ir::GlobalValue, ir::GlobalValueData>,
 
+    /// The fact each global value is declared with.
+    pub global_value_facts: SecondaryMap<ir::GlobalValue, Option<ir::pcc::Fact>>,
+
     /// Memory types for proof-carrying code.
     pub memory_types: PrimaryMap<ir::MemoryType, ir::MemoryTypeData>,
 
@@ -218,6 +221,7 @@ impl FunctionStencil {
         self.sized_stack_slots.clear();
         self.dynamic_stack_slots.clear();
         self.global_values.clear();
+        self.global_value_facts.clear();
         self.memory_types.clear();
         self.dfg.clear();
         self.layout.clear();
@@ -264,25 +268,6 @@ impl FunctionStencil {
     /// Declares a memory type for use by the function.
     pub fn create_memory_type(&mut self, data: MemoryTypeData) -> MemoryType {
         self.memory_types.push(data)
-    }
-
-    /// Resolve every value alias, including those named by facts and memory types.
-    pub fn resolve_all_aliases(&mut self) {
-        for data in self.memory_types.values_mut() {
-            let fields = match data {
-                MemoryTypeData::Array { length, root, fields, .. } => {
-                    *length = self.dfg.resolve_aliases(*length);
-                    *root = self.dfg.resolve_aliases(*root);
-                    fields
-                }
-                MemoryTypeData::Struct { fields, .. } => fields,
-                _ => continue,
-            };
-            for expr in fields.iter_mut().filter_map(|field| field.fact.as_mut()).flat_map(|fact| fact.exprs_mut()) {
-                expr.base = expr.base.map(|value| self.dfg.resolve_aliases(value));
-            }
-        }
-        self.dfg.resolve_all_aliases();
     }
 
     /// Find the global dyn_scale value associated with given DynamicType.
@@ -443,6 +428,7 @@ impl Function {
                 sized_stack_slots: StackSlots::new(),
                 dynamic_stack_slots: DynamicStackSlots::new(),
                 global_values: PrimaryMap::new(),
+                global_value_facts: SecondaryMap::new(),
                 memory_types: PrimaryMap::new(),
                 dfg: DataFlowGraph::new(),
                 layout: Layout::new(),

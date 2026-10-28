@@ -4,8 +4,9 @@ use acord_core::interp::Expr;
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{types, InstBuilder, MemFlagsData, StackSlotData, StackSlotKind, Value};
 
-use super::arrays::Indexed;
+use super::facts::slot_flags;
 use super::{as_resolved, is_buffer, is_hidden, FrameShape, FrameSpec, Kind, LiveShape, Lower, Site, Width, SLOT, STATUS_OFFSET};
+use cranelift_codegen::ir::pcc::Fact;
 use crate::decomposer::callrt::{CARRIED, PENDING, PENDING_OFFSET, SPILL_OFFSET};
 use crate::decomposer::cut::{cut, entry_site, live_in, Called, Owner, Target};
 use crate::decomposer::integral::address;
@@ -173,7 +174,7 @@ impl Lower<'_, '_> {
         self.fb.ins().store(MemFlagsData::trusted(), site, self.state, PENDING_OFFSET);
         let pending = self.fb.ins().iconst(types::I64, PENDING);
         self.fb.ins().store(MemFlagsData::trusted(), pending, self.state, STATUS_OFFSET);
-        let nothing = self.zero_of(self.ret_kind);
+        let nothing = self.nothing_of(self.ret_kind).expect("the shared empty array has a cell");
         let failed = self.fb.ins().iconst(types::I64, 1);
         self.finish(nothing, failed);
     }
@@ -199,14 +200,11 @@ impl Lower<'_, '_> {
 
         self.fb.switch_to_block(settle);
         self.fb.seal_block(settle);
-        let out = {
-            let slot = self.fb.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 16, 4));
-            self.fb.ins().stack_addr(self.ptr_type, slot, 0)
-        };
+        let out = self.out_slot(call.kind);
         self.publish_depth();
         let _ = self.call_rt("acord_settle", &[self.state, out]);
         let settled = self.fb.ins().load(types::I64, MemFlagsData::trusted(), self.state, STATUS_OFFSET);
-        let got = self.fb.ins().load(ty, MemFlagsData::trusted(), out, 0);
+        let got = self.fb.ins().load(ty, slot_flags(call.kind, false), out, 0);
         let still = self.fb.ins().icmp_imm_s(IntCC::NotEqual, settled, 0);
         self.fb.ins().brif(still, other, &[], cont, &[got.into()]);
 
@@ -225,6 +223,16 @@ impl Lower<'_, '_> {
         self.fb.switch_to_block(cont);
         self.fb.seal_block(cont);
         self.fb.block_params(cont)[0]
+    }
+
+    fn out_slot(&mut self, kind: Kind) -> Value {
+        let mut slot = StackSlotData::new(StackSlotKind::ExplicitSlot, 16, 4);
+        if let Some(contract) = self.contract(kind) {
+            let cell = self.constant_cell_type(&contract);
+            slot = slot.with_fact(Fact::Mem { ty: cell, min_offset: 0, max_offset: 0, nullable: false });
+        }
+        let slot = self.fb.create_sized_stack_slot(slot);
+        self.fb.ins().stack_addr(self.ptr_type, slot, 0)
     }
 
     fn spill(&mut self, values: &[Value], carried: bool) -> Value {
@@ -259,10 +267,7 @@ impl Lower<'_, '_> {
         let site = self.fb.ins().iconst(types::I64, id as i64);
         let out = match self.result {
             Some(result) => result,
-            None => {
-                let slot = self.fb.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 16, 4));
-                self.fb.ins().stack_addr(self.ptr_type, slot, 0)
-            }
+            None => self.out_slot(self.ret_kind),
         };
         self.publish_depth();
         let _ = self.call_rt("acord_resume", &[self.state, site, buffer, out]);
@@ -273,7 +278,7 @@ impl Lower<'_, '_> {
             }
             None => {
                 let ty = self.ty(self.ret_kind);
-                let value = self.fb.ins().load(ty, MemFlagsData::trusted(), out, 0);
+                let value = self.fb.ins().load(ty, slot_flags(self.ret_kind, false), out, 0);
                 let status = self.fb.ins().load(types::I64, MemFlagsData::trusted(), self.state, STATUS_OFFSET);
                 self.fb.ins().return_(&[value, status]);
             }
@@ -288,7 +293,8 @@ impl Lower<'_, '_> {
             return Ok(None);
         };
         let borrowed = self.borrow_array(base)?;
-        let at = self.index_into(index, borrowed.len, Indexed::Array)?;
+        let at = self.position(name, index, borrowed.len)?;
+        self.checked_at.insert(at);
         Ok(Some(Held::Element { data: borrowed.data, at, array: kind, kind: elem }))
     }
 
@@ -440,14 +446,11 @@ impl Lower<'_, '_> {
         let id = entry_site(self.sites.expect("an integer lowering always records its sites"), &owner, ret);
         let buffer = self.spill(args, false);
         let site = self.fb.ins().iconst(types::I64, id as i64);
-        let out = {
-            let slot = self.fb.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 16, 4));
-            self.fb.ins().stack_addr(self.ptr_type, slot, 0)
-        };
+        let out = self.out_slot(ret);
         self.publish_depth();
         let _ = self.call_rt("acord_resume", &[self.state, site, buffer, out]);
         self.propagate_or_carry(called);
         let ty = self.ty(ret);
-        Ok((self.fb.ins().load(ty, MemFlagsData::trusted(), out, 0), ret))
+        Ok((self.fb.ins().load(ty, slot_flags(ret, false), out, 0), ret))
     }
 }

@@ -81,7 +81,8 @@ use crate::{
     flowgraph::ControlFlowGraph,
     inst_predicates::{inst_addr_offset_type, inst_store_data, visit_block_succs},
     ir::{
-        AliasRegion, Block, Endianness, Function, Inst, Opcode, Type, Value, immediates::Offset32,
+        AliasRegion, Block, Endianness, Function, Inst, InstructionData, Opcode, Type, Value, ValueDef,
+        immediates::Offset32,
     },
     post_dominator_tree::PostDominatorTree,
     trace,
@@ -1041,6 +1042,7 @@ impl<'a> AliasAnalysis<'a> {
                     OptResult::None => {}
                     OptResult::AliasedLoad(replaced_result) => {
                         let result = pos.func.dfg.inst_results(inst)[0];
+                        carry_checked(pos.func, inst, replaced_result);
                         pos.func.dfg.clear_results(inst);
                         pos.func.dfg.change_to_alias(result, replaced_result);
                         pos.remove_inst_and_step_back();
@@ -1064,6 +1066,29 @@ impl<'a> AliasAnalysis<'a> {
                 }
             }
         }
+    }
+}
+
+pub(crate) fn carry_checked(func: &mut Function, removed: Inst, kept: Value) {
+    let InstructionData::Load { flags, .. } = func.dfg.insts[removed] else {
+        return;
+    };
+    if !func.dfg.mem_flags[flags].checked() {
+        return;
+    }
+    let kept = func.dfg.resolve_aliases(kept);
+    let ValueDef::Result(def, _) = func.dfg.value_def(kept) else {
+        return;
+    };
+    let InstructionData::Load { flags: kept_flags, .. } = func.dfg.insts[def] else {
+        return;
+    };
+    let checked = func.dfg.mem_flags[kept_flags].with_checked();
+    let Ok(upgraded) = func.dfg.mem_flags.insert(checked) else {
+        return;
+    };
+    if let InstructionData::Load { flags, .. } = &mut func.dfg.insts[def] {
+        *flags = upgraded;
     }
 }
 

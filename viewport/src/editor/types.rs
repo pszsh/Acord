@@ -178,6 +178,8 @@ pub enum Message {
     ColorPickerChanged(crate::color_picker::ColorMsg),
     CloseColorPicker,
     OverlayClickCatch,
+    OpenSectionMenu { block_id: crate::selection::BlockId, start: usize, below: iced_wgpu::core::Vector },
+    PickSectionLanguage { at: usize, choice: acord_core::highlight::Choice },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -209,18 +211,13 @@ pub enum ShellAction {
 }
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
-pub(super) const MENU_CATS: [(MenuCategory, &'static str); 5] = [
+pub(super) const MENU_CATS: [(MenuCategory, &str); 5] = [
     (MenuCategory::File,   "File"),
     (MenuCategory::Edit,   "Edit"),
     (MenuCategory::Render, "Render"),
     (MenuCategory::Mode,   "Mode"),
     (MenuCategory::View,   "View"),
 ];
-
-#[cfg(any(target_os = "linux", target_os = "windows"))]
-pub(super) fn cat_btn_width(label: &str, char_w: f32, pad_x: f32) -> f32 {
-    label.chars().count() as f32 * char_w + pad_x * 2.0
-}
 
 pub const RESULT_PREFIX: &str = "→ ";
 
@@ -329,7 +326,7 @@ pub struct ComputedImage {
 
 #[derive(Debug, Clone)]
 pub enum SliceLayout {
-    Prose { text: String, height: f32 },
+    Prose { text: String, width: f32, height: f32 },
     Art { index: usize, width: f32, height: f32 },
 }
 
@@ -583,6 +580,7 @@ pub enum CtxTarget {
     TableCell { block_idx: usize },
     /// right-clicked block or image with pin and mode ops
     Object(FreeNodeId),
+    Section { at: usize },
 }
 
 /// on-screen context menu state anchored at viewport coordinates

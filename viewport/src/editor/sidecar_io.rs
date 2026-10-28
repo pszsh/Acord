@@ -518,14 +518,13 @@ impl super::EditorState {
     }
 
     fn lay_out_page(&self, cut: &[Slice], max_w: f32) -> Vec<SliceLayout> {
-        let columns = (max_w / (self.font_size * 0.6)).max(20.0) as usize;
         cut.iter()
             .enumerate()
             .map(|(index, slice)| match slice {
                 Slice::Prose(prose) => {
-                    let text = wrap(prose, columns);
-                    let height = text.lines().count().max(1) as f32 * self.line_height();
-                    SliceLayout::Prose { text, height }
+                    let line = self.line_height();
+                    let height = crate::fonts::wrapped_height(prose, crate::fonts::TEXT_FONT, self.font_size, line, max_w).max(line);
+                    SliceLayout::Prose { text: prose.clone(), width: max_w, height }
                 }
                 Slice::Art { picture, span, .. } => {
                     let width = (max_w * span).clamp(1.0, max_w);
@@ -702,24 +701,6 @@ pub(super) fn slice_height(slice: &SliceLayout) -> f32 {
     }
 }
 
-pub(super) fn wrap(text: &str, columns: usize) -> String {
-    let mut out: Vec<String> = Vec::new();
-    for paragraph in text.lines() {
-        let mut line = String::new();
-        for word in paragraph.split_whitespace() {
-            let room = columns.saturating_sub(line.chars().count());
-            if !line.is_empty() && word.chars().count() + 1 > room {
-                out.push(std::mem::take(&mut line));
-            }
-            if !line.is_empty() {
-                line.push(' ');
-            }
-            line.push_str(word);
-        }
-        out.push(line);
-    }
-    out.join("\n")
-}
 
 fn carries_text(svg: &str) -> bool {
     svg.matches("<text").count() >= TEXT_PAGE_MIN
@@ -1170,18 +1151,6 @@ mod svg_text_rendering {
         assert!(ed.settle_pages());
         assert_eq!(ed.get_clean_text().trim(), replacement);
         assert!(ed.pending_pages.is_empty());
-    }
-
-    #[test]
-    fn wrapping_keeps_every_line_within_the_column() {
-        let wrapped = wrap("one two three four five six seven eight nine ten", 12);
-        assert!(wrapped.lines().all(|l| l.chars().count() <= 12), "{wrapped}");
-        assert_eq!(wrapped.replace('\n', " "), "one two three four five six seven eight nine ten");
-    }
-
-    #[test]
-    fn wrapping_holds_the_blank_line_between_paragraphs() {
-        assert_eq!(wrap("one two\n\nthree", 40), "one two\n\nthree");
     }
 
     #[test]

@@ -58,10 +58,6 @@ impl<'a, 'b> RV64IsleContext<'a, 'b, MInst, Riscv64Backend> {
     pub(crate) fn dfg(&self) -> &crate::ir::DataFlowGraph {
         &self.lower_ctx.f.dfg
     }
-
-    pub(crate) fn opaque(&self, value: Value) -> bool {
-        self.lower_ctx.is_fact_named(value)
-    }
 }
 
 impl generated_code::Context for RV64IsleContext<'_, '_, MInst, Riscv64Backend> {

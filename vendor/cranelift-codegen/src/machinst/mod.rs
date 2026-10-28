@@ -306,6 +306,19 @@ pub trait MachInst: Clone + Debug {
     /// Is this an "args" pseudoinst?
     fn is_args(&self) -> bool;
 
+    /// The contracts this instruction's operands owe.
+    fn demands(&self) -> Vec<(Reg, crate::ir::pcc::Fact)> {
+        Vec::new()
+    }
+
+    /// Rewrites the registers the demands name.
+    fn resolve_demands(&mut self, _resolve: &mut dyn FnMut(Reg) -> Reg) {}
+
+    /// The registers a call passes, in signature order.
+    fn call_arguments(&self) -> Vec<Reg> {
+        Vec::new()
+    }
+
     /// Classify the type of call instruction this is.
     ///
     /// This enables more granular function type analysis and optimization.

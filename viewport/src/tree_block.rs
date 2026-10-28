@@ -1,6 +1,5 @@
 use acord_core::interp::{Act, Lead, NodeAction, Role, Tree, TreeNode};
-use iced_graphics::text::Paragraph;
-use iced_wgpu::core::text::{self, LineHeight, Paragraph as _, Shaping, Wrapping};
+use iced_wgpu::core::text::Shaping;
 use iced_wgpu::core::{
     alignment, mouse, Background, Border, Color, Element, Event, Length, Padding, Pixels,
     Point, Rectangle, Shadow, Size, Theme,
@@ -32,7 +31,7 @@ const MARK_ALPHA: f32 = 0.16;
 fn node_height(font_size: f32) -> f32 { font_size * (20.0 / BASE_FONT) }
 fn indent_px(font_size: f32) -> f32 { font_size * (20.0 / BASE_FONT) }
 fn branch_inset(font_size: f32) -> f32 { font_size * (12.0 / BASE_FONT) }
-fn glyph_width(font_size: f32) -> f32 { font_size * crate::fonts::CODE_ADVANCE }
+fn cell(font_size: f32) -> f32 { crate::fonts::monospace_cell(crate::fonts::CODE_FONT, font_size) }
 const WIDGET_INNER_PADDING: Padding = Padding {
     top: 4.0,
     right: 8.0,
@@ -213,22 +212,6 @@ fn fit(space: f32, reserved: usize, advance: f32) -> usize {
         .max(1)
 }
 
-fn advance(font_size: f32) -> f32 {
-    const SAMPLE: &str = "0000000000";
-    let measured = Paragraph::with_text(iced_wgpu::core::Text {
-        content: SAMPLE,
-        bounds: Size::INFINITE,
-        size: Pixels(font_size),
-        line_height: LineHeight::Relative(1.3),
-        font: crate::fonts::CODE_FONT,
-        align_x: text::Alignment::Default,
-        align_y: alignment::Vertical::Top,
-        shaping: Shaping::Advanced,
-        wrapping: Wrapping::None,
-    });
-    measured.min_width() / glyphs(SAMPLE) as f32
-}
-
 pub struct TreeProgram {
     rows: Vec<Row>,
     lead: Lead,
@@ -242,7 +225,7 @@ impl TreeProgram {
         let rows = flatten(tree);
         let nh = node_height(font_size);
         let ind = indent_px(font_size);
-        let gw = glyph_width(font_size);
+        let gw = cell(font_size);
         let drawn: usize = rows.iter().map(Row::row_count).sum();
         let total_height = (drawn as f32 * nh).max(nh);
         let content_width = rows
@@ -361,7 +344,7 @@ fn put(
         max_width: f32::INFINITY,
         color: oklab::lighten_for_size(color, font_size),
         size: Pixels(font_size),
-        line_height: LineHeight::Relative(1.3),
+        line_height: crate::spacing::Spacing::LINE_HEIGHT,
         font: crate::fonts::CODE_FONT,
         align_x: alignment::Horizontal::Left.into(),
         align_y: alignment::Vertical::Top,
@@ -384,7 +367,7 @@ impl canvas::Program<TreeMessage, Theme, iced_wgpu::Renderer> for TreeProgram {
             return None;
         };
         let p = cursor.position_in(bounds)?;
-        let (message, click) = self.press(p, advance(self.font_size), state.take());
+        let (message, click) = self.press(p, cell(self.font_size), state.take());
         *state = click;
         message.map(|m| canvas::Action::publish(m).and_capture())
     }
@@ -398,7 +381,7 @@ impl canvas::Program<TreeMessage, Theme, iced_wgpu::Renderer> for TreeProgram {
         let Some(p) = cursor.position_in(bounds) else {
             return mouse::Interaction::default();
         };
-        let reachable = self.disclosure_at(p, advance(self.font_size)).is_some()
+        let reachable = self.disclosure_at(p, cell(self.font_size)).is_some()
             || self.row_at(p).is_some_and(|i| self.rows[i].acts());
         match reachable {
             true => mouse::Interaction::Pointer,
@@ -424,7 +407,7 @@ impl canvas::Program<TreeMessage, Theme, iced_wgpu::Renderer> for TreeProgram {
         let fs = self.font_size;
         let nh = node_height(fs);
         let ind = indent_px(fs);
-        let adv = advance(fs);
+        let adv = cell(fs);
 
         let hovered = cursor
             .position_in(bounds)
@@ -530,7 +513,7 @@ fn plan(tree: &Tree, font_size: f32) -> Plan {
     let nh = node_height(font_size);
     let pad = box_pad(font_size);
     let gap = box_gap(font_size);
-    let box_w = BOX_GLYPHS as f32 * glyph_width(font_size) + pad * 2.0;
+    let box_w = BOX_GLYPHS as f32 * cell(font_size) + pad * 2.0;
     let box_h = |node: &TreeNode| {
         let buttons = match node.actions.is_empty() {
             true => 0.0,
@@ -957,7 +940,7 @@ mod tests {
                     lead: Lead::Root,
                 };
                 let widest = 3 + "longer than the first".len();
-                let needed = indent_px(BASE_FONT) + SPINE_X + WIDTH_SLACK + widest as f32 * glyph_width(BASE_FONT);
+                let needed = indent_px(BASE_FONT) + SPINE_X + WIDTH_SLACK + widest as f32 * cell(BASE_FONT);
                 is(TreeProgram::new(&tree, BASE_FONT).width(), needed, "a node whose second line is longest")
                     .expect("the width comes from the widest line, not the first");
             }
@@ -1075,7 +1058,7 @@ mod tests {
         fn a_press_on_the_marker_names_the_node_it_opens() {
             let program = TreeProgram::new(&tree_of("[1, [2, 3]]"), BASE_FONT);
             let nh = node_height(BASE_FONT);
-            let adv = glyph_width(BASE_FONT);
+            let adv = cell(BASE_FONT);
             let second_row = nh * 1.5;
 
             is(
@@ -1120,7 +1103,7 @@ mod tests {
             fn a_press_on_a_label_publishes_its_click() {
                 let program = TreeProgram::new(&acted(), BASE_FONT);
                 let nh = node_height(BASE_FONT);
-                let adv = glyph_width(BASE_FONT);
+                let adv = cell(BASE_FONT);
                 let on = |row: f32| Point::new(SPINE_X + adv * 3.0, nh * row + nh * 0.5);
 
                 is(acts(program.press(on(0.0), adv, None).0), Some(Act::new("centre", vec!["0".into()])), "a press on an acting label")
@@ -1137,7 +1120,7 @@ mod tests {
                 fn a_second_press_in_the_same_place_is_the_double() {
                     let program = TreeProgram::new(&acted(), BASE_FONT);
                     let nh = node_height(BASE_FONT);
-                    let adv = glyph_width(BASE_FONT);
+                    let adv = cell(BASE_FONT);
                     let on = |row: f32| Point::new(SPINE_X + adv * 3.0, nh * row + nh * 0.5);
 
                     let (_, first) = program.press(on(0.0), adv, None);

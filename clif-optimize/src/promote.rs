@@ -59,7 +59,7 @@ fn promote_round(func: &mut Function) -> usize {
     if shares_branch_tables(func) {
         return 0;
     }
-    func.resolve_all_aliases();
+    func.dfg.resolve_all_aliases();
     drop_unreached(func);
     let cfg = ControlFlowGraph::with_function(func);
     let domtree = DominatorTree::with_function(func, &cfg);
@@ -958,7 +958,7 @@ block2:
         let slots = promoted(&mut functions, "%carried");
         let func = functions.iter_mut().find(|func| func.name.to_string() == "%carried").expect("the named function");
         let shared_after = shares_its_list(func, jump, copy);
-        func.resolve_all_aliases();
+        func.dfg.resolve_all_aliases();
         is(
             (shared_before, shared_after, slots, destination(func, jump), destination(func, copy)),
             (

@@ -37,6 +37,7 @@ impl super::EditorState {
             | Message::TableMoveRight => true,
             Message::SelectAllBlocks => true,
             Message::ShowContextMenu { .. } | Message::HideContextMenu => true,
+            Message::OpenSectionMenu { .. } | Message::PickSectionLanguage { .. } => true,
             Message::ShowObjectContextMenu { .. }
             | Message::PinObject(_)
             | Message::UnpinObject(_)
@@ -469,7 +470,7 @@ impl super::EditorState {
             None
         };
         let line_target = match &tmsg {
-            TableMessage::RowHeaderPress(r) => Some(table_block::Line::Row(*r)),
+            TableMessage::RowHeaderPress(r, _) => Some(table_block::Line::Row(*r)),
             TableMessage::ColHeaderPress(c) => Some(table_block::Line::Col(*c)),
             _ => None,
         };
@@ -545,6 +546,7 @@ impl super::EditorState {
             &message,
             Message::ShowContextMenu { .. }
             | Message::ShowObjectContextMenu { .. }
+            | Message::OpenSectionMenu { .. }
             | Message::FocusedTableOp(..)
             | Message::TableMsg(_, TableMessage::CursorMove(_,_))
             | Message::TableMsg(_, TableMessage::CellEnter(_,_))
@@ -634,7 +636,7 @@ impl super::EditorState {
                 self.rescale_math();
             }
             Message::ZoomReset => {
-                self.font_size = 14.0;
+                self.font_size = crate::spacing::Spacing::DEFAULT_SIZE;
                 self.rescale_math();
             }
             Message::Undo => {
@@ -940,6 +942,12 @@ impl super::EditorState {
             }
             Message::HideContextMenu => {
                 self.context_menu = None;
+            }
+            Message::OpenSectionMenu { block_id, start, below } => {
+                self.open_section_menu(block_id, start, below);
+            }
+            Message::PickSectionLanguage { at, choice } => {
+                self.pick_section_language(at, choice);
             }
             Message::ToggleMenu(cat) => {
                 self.menu_open = if self.menu_open == Some(cat) { None } else { Some(cat) };

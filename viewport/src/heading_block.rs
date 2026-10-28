@@ -1,5 +1,4 @@
 use iced_wgpu::core::alignment;
-use iced_wgpu::core::text::LineHeight;
 use iced_wgpu::core::{
     mouse, Element, Font, Length, Pixels, Point, Rectangle, Theme,
 };
@@ -90,11 +89,11 @@ impl<Message: Clone> canvas::Program<Message, Theme, iced_wgpu::Renderer> for He
             max_width: bounds.width - 16.0,
             color: oklab::lighten_for_size(color, self.font_size),
             size: Pixels(self.font_size),
-            line_height: LineHeight::Relative(1.4),
+            line_height: crate::spacing::Spacing::HEADING_LINE_HEIGHT,
             font: Font { weight: self.level.weight(), ..crate::fonts::HEADING_FONT },
             align_x: iced_wgpu::core::text::Alignment::Left,
             align_y: alignment::Vertical::Top,
-            shaping: iced_wgpu::core::text::Shaping::Basic,
+            shaping: iced_wgpu::core::text::Shaping::Advanced,
         });
 
         vec![frame.into_geometry()]
@@ -106,16 +105,18 @@ fn build<Message: Clone + 'static>(
     text: &str,
     base_font_size: f32,
 ) -> Element<'static, Message, Theme, iced_wgpu::Renderer> {
-    let font_size = base_font_size * level.scale();
-    let height = font_size * 1.4 + 8.0;
     canvas::Canvas::new(HeadingProgram {
         level,
         text: text.to_string(),
-        font_size,
+        font_size: base_font_size * level.scale(),
     })
     .width(Length::Fill)
-    .height(Length::Fixed(height))
+    .height(Length::Fixed(height(level, base_font_size)))
     .into()
+}
+
+pub fn height(level: HeadingLevel, base_font_size: f32) -> f32 {
+    crate::spacing::Spacing::heading_height(base_font_size * level.scale())
 }
 
 pub struct HeadingBlock {

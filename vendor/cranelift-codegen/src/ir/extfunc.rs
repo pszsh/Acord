@@ -134,7 +134,7 @@ impl fmt::Display for Signature {
 ///
 /// This describes the value type being passed to or from a function along with flags that affect
 /// how the argument is passed.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "enable-serde", derive(Serialize, Deserialize))]
 pub struct AbiParam {
     /// Type of the argument value.
@@ -143,24 +143,36 @@ pub struct AbiParam {
     pub purpose: ArgumentPurpose,
     /// Method for extending argument to a full register.
     pub extension: ArgumentExtension,
+    /// The contract the value meets.
+    pub fact: Option<crate::ir::pcc::Fact>,
 }
 
 impl AbiParam {
-    /// Create a parameter with default flags.
+    /// A parameter with default flags.
     pub fn new(vt: Type) -> Self {
         Self {
             value_type: vt,
             extension: ArgumentExtension::None,
             purpose: ArgumentPurpose::Normal,
+            fact: None,
         }
     }
 
-    /// Create a special-purpose parameter that is not (yet) bound to a specific register.
+    /// A special-purpose parameter not yet bound to a register.
     pub fn special(vt: Type, purpose: ArgumentPurpose) -> Self {
         Self {
             value_type: vt,
             extension: ArgumentExtension::None,
             purpose,
+            fact: None,
+        }
+    }
+
+    /// This parameter with a contract.
+    pub fn with_fact(self, fact: crate::ir::pcc::Fact) -> Self {
+        Self {
+            fact: Some(fact),
+            ..self
         }
     }
 
@@ -193,6 +205,9 @@ impl fmt::Display for AbiParam {
         }
         if self.purpose != ArgumentPurpose::Normal {
             write!(f, " {}", self.purpose)?;
+        }
+        if let Some(fact) = &self.fact {
+            write!(f, " ! {fact}")?;
         }
         Ok(())
     }

@@ -80,6 +80,9 @@ pub struct StackSlotData {
     /// entities. This opaque `StackSlotKey` allows the embedder to do
     /// so.
     pub key: Option<StackSlotKey>,
+
+    /// The fact the slot's address carries.
+    pub fact: Option<crate::ir::pcc::Fact>,
 }
 
 /// An opaque key uniquely identifying a stack slot.
@@ -110,6 +113,15 @@ impl StackSlotData {
             size,
             align_shift,
             key: None,
+            fact: None,
+        }
+    }
+
+    /// This slot with a fact on its address.
+    pub fn with_fact(self, fact: crate::ir::pcc::Fact) -> Self {
+        Self {
+            fact: Some(fact),
+            ..self
         }
     }
 
@@ -126,6 +138,7 @@ impl StackSlotData {
             size,
             align_shift,
             key: Some(key),
+            fact: None,
         }
     }
 }
@@ -142,7 +155,11 @@ impl fmt::Display for StackSlotData {
             None => "".into(),
         };
 
-        write!(f, "{} {}{align_shift}{key}", self.kind, self.size)
+        let fact = match &self.fact {
+            Some(fact) => format!(" ! {fact}"),
+            None => "".into(),
+        };
+        write!(f, "{} {}{align_shift}{key}{fact}", self.kind, self.size)
     }
 }
 

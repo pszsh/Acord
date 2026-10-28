@@ -119,17 +119,14 @@ impl super::EditorState {
                     let Some(block) = self.registry.get(id) else { continue };
                     let any = block.as_any();
                     if let Some(tab) = any.downcast_ref::<TableBlock>() {
-                        let w: f32 = tab.col_widths.iter().sum::<f32>() + 60.0;
-                        let h = (tab.rows.len().max(1) as f32) * (self.font_size * 1.6) + 16.0;
-                        total_h += h;
-                        if w > max_w { max_w = w; }
-                    } else if any.is::<HeadingBlock>() {
-                        total_h += self.font_size * 2.4 + 8.0;
+                        total_h += tab.height(self.font_size);
+                        max_w = max_w.max(tab.width());
+                    } else if let Some(heading) = any.downcast_ref::<HeadingBlock>() {
+                        total_h += crate::heading_block::height(heading.level, self.font_size);
                     } else if any.is::<HrBlock>() {
-                        total_h += 24.0;
+                        total_h += crate::hr_block::HEIGHT;
                     } else if let Some(tb) = any.downcast_ref::<TextBlock>() {
-                        let lc = tb.content.line_count() as f32;
-                        total_h += lc * self.font_size * 1.3 + 16.0;
+                        total_h += tb.unwrapped_height(self.line_height());
                     }
                 }
                 (max_w, total_h.max(80.0))
@@ -480,7 +477,7 @@ impl super::EditorState {
             let Some(inner) = inner_opt else { continue };
 
             let is_active = self.active_free.as_ref() == Some(id);
-            let band = (self.font_size * 1.3).max(18.0);
+            let band = self.line_height().max(18.0);
             let body: Element<'_, Message, Theme, iced_wgpu::Renderer> = if is_active {
                 let right = self.build_resize_band(
                     id.clone(),

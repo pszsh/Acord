@@ -1456,11 +1456,9 @@ fn shared_memory_types(func: &ir::Function, callee: &ir::Function) -> Vec<bool> 
         .memory_types
         .iter()
         .map(|(mt, data)| {
-            !matches!(data, ir::MemoryTypeData::Array { .. })
-                && func
-                    .memory_types
-                    .get(mt)
-                    .is_some_and(|caller| *caller == inlined_memory_type_data(data, &same_index))
+            func.memory_types
+                .get(mt)
+                .is_some_and(|caller| *caller == inlined_memory_type_data(data, &same_index))
         })
         .collect()
 }
@@ -1473,10 +1471,7 @@ fn inlined_memory_type_data(data: &ir::MemoryTypeData, memory_types: &[ir::Memor
                 offset: field.offset,
                 ty: field.ty,
                 readonly: field.readonly,
-                fact: field
-                    .fact
-                    .as_ref()
-                    .and_then(|fact| inlined_fact(fact, memory_types, &|_| None)),
+                fact: field.fact.as_ref().map(|fact| inlined_fact(fact, memory_types)),
             })
             .collect()
     };
@@ -1486,40 +1481,16 @@ fn inlined_memory_type_data(data: &ir::MemoryTypeData, memory_types: &[ir::Memor
             fields: inlined_fields(fields),
         },
         ir::MemoryTypeData::Memory { size } => ir::MemoryTypeData::Memory { size: *size },
-        ir::MemoryTypeData::Array {
-            header,
-            stride,
-            length,
-            length_offset,
-            root,
-            fields,
-        } => ir::MemoryTypeData::Array {
-            header: *header,
-            stride: *stride,
-            length: *length,
-            length_offset: *length_offset,
-            root: *root,
-            fields: inlined_fields(fields),
-        },
         ir::MemoryTypeData::Empty => ir::MemoryTypeData::Empty,
     }
 }
 
-fn inlined_fact(
-    fact: &Fact,
-    memory_types: &[ir::MemoryType],
-    value: &dyn Fn(ir::Value) -> Option<ir::Value>,
-) -> Option<Fact> {
+fn inlined_fact(fact: &Fact, memory_types: &[ir::MemoryType]) -> Fact {
     let mut fact = fact.clone();
-    if let Fact::Mem { ty, .. } | Fact::DynamicMem { ty, .. } = &mut fact {
+    if let Fact::Mem { ty, .. } = &mut fact {
         *ty = memory_types[ty.index()];
     }
-    for expr in fact.exprs_mut() {
-        if let Some(base) = expr.base {
-            expr.base = Some(value(base)?);
-        }
-    }
-    Some(fact)
+    fact
 }
 
 fn copy_facts(
@@ -1528,33 +1499,31 @@ fn copy_facts(
     callee: &ir::Function,
     entity_map: &EntityMap,
 ) {
+    let gv_offset = entity_map.global_value_offset.expect("global values are copied before facts");
+    for (gv, fact) in callee.global_value_facts.iter() {
+        if let Some(fact) = fact {
+            let inlined = ir::GlobalValue::from_u32(gv.as_u32() + gv_offset);
+            func.global_value_facts[inlined] = Some(inlined_fact(fact, &entity_map.memory_types));
+        }
+    }
+    let slot_offset = entity_map.stack_slot_offset.expect("stack slots are copied before facts");
+    for (slot, data) in callee.sized_stack_slots.iter() {
+        if let Some(fact) = &data.fact {
+            let inlined = ir::StackSlot::from_u32(slot.as_u32() + slot_offset);
+            func.sized_stack_slots[inlined].fact = Some(inlined_fact(fact, &entity_map.memory_types));
+        }
+    }
     let entry_params = callee
         .layout
         .entry_block()
         .map_or(&[][..], |block| callee.dfg.block_params(block));
     let inlined_value = |value: ir::Value| allocs.get_inlined_value(callee, value);
-    for (mt, data) in callee.memory_types.iter() {
-        let ir::MemoryTypeData::Array { length, root, .. } = data else {
-            continue;
-        };
-        let inlined = &mut func.memory_types[entity_map.memory_types[mt.index()]];
-        match (inlined_value(*length), inlined_value(*root), &mut *inlined) {
-            (Some(new_length), Some(new_root), ir::MemoryTypeData::Array { length, root, .. }) => {
-                *length = new_length;
-                *root = new_root;
-            }
-            _ => *inlined = ir::MemoryTypeData::Empty,
-        }
-    }
     for (callee_value, fact) in callee.dfg.facts.iter() {
         let Some(fact) = fact else { continue };
         let Some(value) = inlined_value(callee_value) else {
             continue;
         };
-        let Some(fact) = inlined_fact(fact, &entity_map.memory_types, &inlined_value)
-        else {
-            continue;
-        };
+        let fact = inlined_fact(fact, &entity_map.memory_types);
         if entry_params.contains(&callee_value) || callee.dfg.value_is_alias(callee_value) {
             func.dfg.add_fact(value, fact);
         } else {

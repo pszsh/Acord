@@ -38,10 +38,12 @@ impl<Message: Clone> canvas::Program<Message, Theme, iced_wgpu::Renderer> for HR
     }
 }
 
+pub const HEIGHT: f32 = 20.0;
+
 fn build<Message: Clone + 'static>() -> Element<'static, Message, Theme, iced_wgpu::Renderer> {
     canvas::Canvas::new(HRProgram)
         .width(Length::Fill)
-        .height(Length::Fixed(20.0))
+        .height(Length::Fixed(HEIGHT))
         .into()
 }
 

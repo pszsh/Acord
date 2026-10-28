@@ -71,6 +71,18 @@ pub struct AnchoredItem<'a, Message, Theme = iced_wgpu::core::Theme> {
     pub after_line: usize,
     pub height: f32,
     pub element: Element<'a, Message, Theme, iced_wgpu::Renderer>,
+    pub placement: Placement,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Placement {
+    Below,
+    LineEnd,
+}
+
+fn beside_line_end(row_end: f32, gap: f32, width: f32, room: f32) -> Option<f32> {
+    let x = row_end + gap;
+    (x + width <= room).then_some(x)
 }
 
 pub struct InlineMath {
@@ -336,45 +348,17 @@ fn build_color_spans<'a>(
     text: &'a str,
     glyphs: &[cosmic_text::LayoutGlyph],
     attrs_list: &cosmic_text::AttrsList,
-    base_font: Font,
     font_size_px: f32,
     marker_ranges: &[std::ops::Range<usize>],
 ) -> Vec<Span<'a>> {
-    use iced_wgpu::core::font::{Style as IcedStyle, Weight as IcedWeight};
-
     fn cosmic_to_iced(c: cosmic_text::Color, font_size_px: f32) -> Color {
         let raw = Color::from_rgba8(c.r(), c.g(), c.b(), c.a() as f32 / 255.0);
         crate::oklab::lighten_for_size(raw, font_size_px)
     }
 
-    fn cosmic_to_iced_weight(w: cosmic_text::Weight) -> IcedWeight {
-        match w.0 {
-            0..=149 => IcedWeight::Thin,
-            150..=249 => IcedWeight::ExtraLight,
-            250..=349 => IcedWeight::Light,
-            350..=449 => IcedWeight::Normal,
-            450..=549 => IcedWeight::Medium,
-            550..=649 => IcedWeight::Semibold,
-            650..=749 => IcedWeight::Bold,
-            750..=849 => IcedWeight::ExtraBold,
-            _ => IcedWeight::Black,
-        }
-    }
+    type StyleKey = (Option<u32>, Font);
 
-    fn cosmic_to_iced_style(s: cosmic_text::Style) -> IcedStyle {
-        match s {
-            cosmic_text::Style::Normal => IcedStyle::Normal,
-            cosmic_text::Style::Italic => IcedStyle::Italic,
-            cosmic_text::Style::Oblique => IcedStyle::Oblique,
-        }
-    }
-
-    type StyleKey = (Option<u32>, IcedWeight, IcedStyle);
-
-    let style_at = |byte_idx: usize| -> (IcedWeight, IcedStyle) {
-        let attrs = attrs_list.get_span(byte_idx);
-        (cosmic_to_iced_weight(attrs.weight), cosmic_to_iced_style(attrs.style))
-    };
+    let font_at = |byte_idx: usize| crate::fonts::of_attrs(&attrs_list.get_span(byte_idx));
 
     let push_span = |spans: &mut Vec<Span<'a>>,
                      range: std::ops::Range<usize>,
@@ -387,14 +371,7 @@ fn build_color_spans<'a>(
             let c = cosmic_text::Color(raw);
             span = span.color(cosmic_to_iced(c, font_size_px));
         }
-        if key.1 != IcedWeight::Normal || key.2 != IcedStyle::Normal {
-            span = span.font(Font {
-                weight: key.1,
-                style: key.2,
-                ..base_font
-            });
-        }
-        spans.push(span);
+        spans.push(span.font(key.1));
     };
 
     let whole_text = 0..text.len();
@@ -422,8 +399,7 @@ fn build_color_spans<'a>(
     };
 
     if glyphs.is_empty() {
-        let (w, s) = style_at(0);
-        let key: StyleKey = (None, w, s);
+        let key: StyleKey = (None, font_at(0));
         let mut spans = Vec::new();
         for seg in &visible_segments {
             push_span(&mut spans, seg.clone(), key);
@@ -442,8 +418,7 @@ fn build_color_spans<'a>(
             if glyph.start < seg.start || glyph.start >= seg.end {
                 continue;
             }
-            let (w, s) = style_at(glyph.start);
-            let key: StyleKey = (glyph.color_opt.map(|c| c.0), w, s);
+            let key: StyleKey = (glyph.color_opt.map(|c| c.0), font_at(glyph.start));
             match cur_key {
                 None => {
                     seg_start = glyph.start;
@@ -871,7 +846,7 @@ where
         let font_size: f32 = self.text_size
             .map(f32::from)
             .unwrap_or(14.0);
-        let char_width = font_size * crate::fonts::CODE_ADVANCE;
+        let char_width = crate::fonts::monospace_cell(crate::fonts::CODE_FONT, font_size);
         (digits.max(2) as f32 * char_width + 16.0).ceil()
     }
 
@@ -989,7 +964,7 @@ where
                 font: crate::fonts::CODE_FONT,
                 align_x: text::Alignment::Right,
                 align_y: alignment::Vertical::Top,
-                shaping: text::Shaping::Basic,
+                shaping: text::Shaping::Advanced,
                 wrapping: Wrapping::None,
             },
             Point::new(gutter_right - 8.0, y),
@@ -1381,6 +1356,7 @@ where
         let line_h: f32 = self.line_height.to_absolute(
             self.text_size.unwrap_or_else(|| renderer.default_size()),
         ).into();
+        let inline_gap = crate::spacing::Spacing::of(f32::from(self.text_size.unwrap_or_else(|| renderer.default_size()))).inline_gap();
 
         let mut child_nodes = Vec::with_capacity(self.anchored_children.len());
         let child_limits = layout::Limits::new(
@@ -1461,21 +1437,38 @@ where
             let line_visual_h = visual_rows as f32 * line_h;
             widget_y += line_visual_h;
             viewport_y += line_visual_h;
+            let last_row_y = widget_y - line_h;
+            let mut row_end = match plans.contains_key(&line) {
+                true => f32::INFINITY,
+                false => text_line.layout_opt().and_then(|rows| rows.last()).map_or(0.0, |row| row.w),
+            };
             while next_child < self.anchored_children.len()
                 && slots[next_child] == AnchorSlot::OnLine(line)
             {
                 let child = &mut self.anchored_children[next_child];
-                let mut node = child.element.as_widget_mut().layout(
+                let node = child.element.as_widget_mut().layout(
                     &mut tree.children[next_child],
                     renderer,
                     &child_limits,
                 );
-                node = node.move_to(Point::new(
-                    self.padding.left + gw,
-                    self.padding.top + widget_y,
-                ));
-                child.height = node.bounds().height;
-                widget_y += child.height;
+                let width = node.bounds().width;
+                let beside = match child.placement {
+                    Placement::LineEnd => beside_line_end(row_end, inline_gap, width, content_w),
+                    Placement::Below => None,
+                };
+                let node = match beside {
+                    Some(x) => {
+                        row_end = x + width;
+                        child.height = 0.0;
+                        node.move_to(Point::new(self.padding.left + gw + x, self.padding.top + last_row_y))
+                    }
+                    None => {
+                        child.height = node.bounds().height;
+                        let below = node.move_to(Point::new(self.padding.left + gw, self.padding.top + widget_y));
+                        widget_y += child.height;
+                        below
+                    }
+                };
                 child_nodes.push(node);
                 next_child += 1;
             }
@@ -2104,7 +2097,7 @@ where
                                 if seg.start > 0 { markers.push(0..seg.start); }
                                 if seg.end < line_len { markers.push(seg.end..line_len); }
                                 let spans = build_color_spans(
-                                    line_text, &glyphs, attrs_list, font, font_size_px, &markers,
+                                    line_text, &glyphs, attrs_list, font_size_px, &markers,
                                 );
                                 let justify = seg.end != line_len;
                                 let (align, seg_w) = if justify {
@@ -2136,7 +2129,6 @@ where
                                 line_text,
                                 &glyphs,
                                 attrs_list,
-                                font,
                                 font_size_px,
                                 &marker_ranges,
                             );
@@ -2476,12 +2468,25 @@ where
 
     fn mouse_interaction(
         &self,
-        _tree: &widget::Tree,
+        tree: &widget::Tree,
         layout: Layout<'_>,
         cursor: mouse::Cursor,
-        _viewport: &Rectangle,
-        _renderer: &iced_wgpu::Renderer,
+        viewport: &Rectangle,
+        renderer: &iced_wgpu::Renderer,
     ) -> mouse::Interaction {
+        let from_child = self
+            .anchored_children
+            .iter()
+            .zip(&tree.children)
+            .zip(layout.children())
+            .map(|((child, child_tree), child_layout)| {
+                child.element.as_widget().mouse_interaction(child_tree, child_layout, cursor, viewport, renderer)
+            })
+            .find(|interaction| *interaction != mouse::Interaction::None);
+        if let Some(interaction) = from_child {
+            return interaction;
+        }
+
         let is_disabled = self.on_edit.is_none();
 
         if cursor.is_over(layout.bounds()) {
@@ -3064,7 +3069,7 @@ mod concealment {
             source: SOURCE.to_string(),
             user_idents: Default::default(),
             rules: SyntaxRules::cordial(),
-            heavy_token: 0,
+            highlights: crate::syntax::BlockHighlights::none(),
         });
         let attrs = cosmic_text::AttrsList::new(&cosmic_text::Attrs::new());
         SOURCE
@@ -3072,7 +3077,7 @@ mod concealment {
             .enumerate()
             .map(|(line_i, line)| {
                 let hidden = editor.hidden_ranges(line_i, line, Some(&syntax));
-                build_color_spans(line, &[], &attrs, crate::fonts::CODE_FONT, 14.0, &hidden)
+                build_color_spans(line, &[], &attrs, 14.0, &hidden)
                     .iter()
                     .map(|span| span.text.as_ref())
                     .collect()
@@ -3105,5 +3110,81 @@ mod concealment {
             "the same two lines in Live mode, the cursor on the first",
         )
         .expect("the cursor line keeps its markers and the other line drops them");
+    }
+}
+
+#[cfg(test)]
+mod drawn_fonts {
+    use super::*;
+    use crate::fonts::{CODE_FONT, HEADING_FONT, TEXT_FONT};
+    use iced_wgpu::core::font::Weight;
+
+    const SIZE: f32 = 14.0;
+
+    struct LaidOut {
+        glyphs: Vec<cosmic_text::LayoutGlyph>,
+        attrs: cosmic_text::AttrsList,
+        width: f32,
+    }
+
+    fn laid_out(pieces: &[(&str, Font)]) -> LaidOut {
+        crate::fonts::install();
+        let mut system = iced_graphics::text::font_system().write().expect("the font system lock");
+        let system = system.raw();
+        let mut buffer = cosmic_text::Buffer::new(system, cosmic_text::Metrics::new(SIZE, SIZE));
+        let spans = pieces.iter().map(|&(piece, font)| (piece, iced_graphics::text::to_attributes(font)));
+        buffer.set_rich_text(system, spans, &iced_graphics::text::to_attributes(TEXT_FONT), cosmic_text::Shaping::Advanced, None);
+        buffer.shape_until_scroll(system, false);
+        let (glyphs, width) = buffer
+            .layout_runs()
+            .map(|run| (run.glyphs.to_vec(), run.line_w))
+            .next()
+            .expect("the line lays out");
+        LaidOut { glyphs, attrs: buffer.lines[0].attrs_list().clone(), width }
+    }
+
+    fn drawn_width(laid: &LaidOut, pieces: &[(&str, Font)]) -> f32 {
+        let line = pieces.iter().map(|(piece, _)| *piece).collect::<String>();
+        let spans = build_color_spans(&line, &laid.glyphs, &laid.attrs, SIZE, &[]);
+        iced_graphics::text::Paragraph::with_spans(Text {
+            content: spans.as_slice(),
+            bounds: Size::INFINITE,
+            size: Pixels(SIZE),
+            line_height: LineHeight::Absolute(Pixels(SIZE)),
+            font: TEXT_FONT,
+            align_x: text::Alignment::Default,
+            align_y: alignment::Vertical::Top,
+            shaping: text::Shaping::Advanced,
+            wrapping: Wrapping::None,
+        })
+        .min_width()
+    }
+
+    fn is<T: PartialEq + fmt::Debug>(got: T, wanted: T, what: &str) -> Result<(), String> {
+        if got == wanted {
+            return Ok(());
+        }
+        Err(format!("{what}: got {got:?}, wanted {wanted:?}"))
+    }
+
+    #[test]
+    fn a_line_is_drawn_in_the_fonts_it_is_laid_out_in() {
+        let heading = [("### Disciplines:Control/Systems Engineering,", Font { weight: Weight::Semibold, ..HEADING_FONT })];
+        let code = [("run ", TEXT_FONT), ("`spore run`", CODE_FONT), (" here", TEXT_FONT)];
+        let in_text_font = |pieces: &[(&'static str, Font)]| {
+            pieces.iter().map(|&(piece, font)| (piece, Font { family: TEXT_FONT.family, ..font })).collect::<Vec<_>>()
+        };
+        let (as_heading, as_code) = (laid_out(&heading), laid_out(&code));
+        is(
+            (
+                drawn_width(&as_heading, &heading),
+                drawn_width(&as_code, &code),
+                laid_out(&in_text_font(&heading)).width == as_heading.width,
+                laid_out(&in_text_font(&code)).width == as_code.width,
+            ),
+            (as_heading.width, as_code.width, false, false),
+            "the drawn widths of a semibold heading and of a line holding inline code, then whether each would be as wide in the text font",
+        )
+        .expect("a line is drawn in the family it is laid out in, heading and code font alike, so the cursor sits where the text is");
     }
 }

@@ -3,7 +3,6 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use acord_core::interp::{integer_of, whole_number, Expr, Interpreter, Op, Stmt, Value};
-use cranelift_codegen::ir::types;
 use cranelift_jit::JITModule;
 use cranelift_module::{FuncId, Linkage, Module};
 
@@ -16,7 +15,7 @@ use crate::decomposer::dynlower::{Annotations, DynPlan};
 use crate::decomposer::arrt::{fits_width, from_wholes, into_width, release, width_of, Stored};
 use crate::decomposer::dynrt::{boxed, unboxed};
 use crate::decomposer::lower::{
-    buffered_signature, cl_type, define_entry, lent_params, lower_function, signature_at, signature_with, FnPlan, Lent, LowerCtx, Width,
+    buffered_signature, define_entry, lent_params, lower_function, signature_at, signature_with, FnPlan, Lent, LowerCtx, Width,
 };
 use crate::decomposer::resolve::{variant_name, Kind, Resolved};
 use crate::decomposer::strrt::RtSym;
@@ -202,7 +201,7 @@ impl Decomposer {
 
         let mut whole_ids: HashMap<String, FuncId> = HashMap::new();
         for owner in &planned {
-            let sig = signature_with(module, &param_kinds(owner), owner.ret, self.limits.call_depth.is_some());
+            let sig = signature_with(module, &param_kinds(owner), owner.ret, self.limits.call_depth.is_some(), &self.layouts.borrow(), &self.ranges.parameters(&owner.name));
             let id = module
                 .declare_function(&format!("{}$int", owner.name), Linkage::Export, &sig)
                 .map_err(|e| e.to_string())?;
@@ -242,11 +241,11 @@ impl Decomposer {
 
         let mut entries = Vec::new();
         for owner in planned.iter().filter(|o| ok.contains(&o.name)) {
-            let entry = declare_entry(module, &format!("{}$int", owner.name))?;
-            let params: Vec<types::Type> = param_kinds(owner).into_iter().map(cl_type).collect();
+            let params = param_kinds(owner);
+            let entry = declare_entry(module, &format!("{}$int", owner.name), &params, &self.layouts.borrow(), &self.ranges.parameters(&owner.name))?;
             let depth = self.limits.call_depth.is_some();
             let lent = Lent { params: &self.lent[&owner.name], release: self.rt["acord_arr_release"] };
-            define_entry(module, whole_ids[&owner.name], entry, &params, cl_type(owner.ret), depth, Some(lent), batch)?;
+            define_entry(module, whole_ids[&owner.name], entry, &params, owner.ret, depth, Some(lent), &self.layouts.borrow(), &self.ranges.parameters(&owner.name),batch)?;
             entries.push((owner.name.clone(), entry));
         }
         let kept: HashMap<String, FuncId> = whole_ids.into_iter().filter(|(n, _)| ok.contains(n)).collect();
@@ -320,7 +319,7 @@ impl Decomposer {
             format!("{name}$int{}", *c)
         };
         let params = param_kinds(&owner);
-        let sig = signature_with(module, &params, owner.ret, depth);
+        let sig = signature_with(module, &params, owner.ret, depth, &self.layouts.borrow(), &self.ranges.parameters(&owner.name));
         let id = module.declare_function(&symbol, Linkage::Export, &sig).ok()?;
         let plan = FnPlan {
             name: &owner.name,
@@ -336,11 +335,10 @@ impl Decomposer {
             accumulates: None,
         };
         lower_function(module, &self.ctx_with(&self.whole), &plan, id, batch).ok()?;
-        let entry = declare_entry(module, &symbol).ok()?;
-        let types: Vec<types::Type> = params.iter().map(|&k| cl_type(k)).collect();
+        let entry = declare_entry(module, &symbol, &params, &self.layouts.borrow(), &self.ranges.parameters(&owner.name)).ok()?;
         let lends = lent_params(&owner.params, &params, &owner.body, &self.lending);
         let lent = Lent { params: &lends, release: self.rt["acord_arr_release"] };
-        define_entry(module, id, entry, &types, cl_type(owner.ret), depth, Some(lent), batch).ok()?;
+        define_entry(module, id, entry, &params, owner.ret, depth, Some(lent), &self.layouts.borrow(), &self.ranges.parameters(&owner.name), batch).ok()?;
         Some((entry, owner))
     }
 
@@ -821,7 +819,7 @@ impl Decomposer {
         });
         let wide = self.wide_set();
         let mut module = self.module.borrow_mut();
-        let sig = buffered_signature(&module);
+        let sig = buffered_signature(&module, &param_kinds(&owner), &self.layouts.borrow(), &self.ranges.parameters(&owner.name));
         let symbol = {
             let mut built = self.name_counter.borrow_mut();
             *built += 1;
@@ -870,7 +868,7 @@ impl Decomposer {
         };
         let mut wide: HashMap<String, FuncId> = HashMap::new();
         for owner in &owners {
-            let sig = signature_at(&module, &param_kinds(owner), owner.ret, depth, Width::Wide);
+            let sig = signature_at(&module, &param_kinds(owner), owner.ret, depth, Width::Wide, &self.layouts.borrow(), &[]);
             if let Ok(id) = module.declare_function(&format!("{}$wide${generation}", owner.name), Linkage::Export, &sig) {
                 wide.insert(owner.name.clone(), id);
             }
@@ -937,7 +935,7 @@ impl Decomposer {
         let mut batch = Batch::default();
         let defined = {
             let mut pool = self.pool.borrow_mut();
-            define_dynamic(&mut module, &self.rt, self.limits, &plan, &mut pool, &mut batch)
+            define_dynamic(&mut module, &self.rt, self.limits, &plan, &mut pool, &self.layouts.borrow(), &mut batch)
         };
         let (_, entry) = defined.ok()?;
         batch.define(&mut module, &mut self.optimizer.borrow_mut(), None).ok()?;

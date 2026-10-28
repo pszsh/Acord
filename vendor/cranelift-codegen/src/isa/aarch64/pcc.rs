@@ -8,7 +8,7 @@ use crate::isa::aarch64::inst::args::{Cond, ShiftOp};
 use crate::isa::aarch64::inst::regs::zero_reg;
 use crate::ir::condcodes::IntCC;
 use crate::isa::aarch64::inst::args::CondBrKind;
-use crate::isa::aarch64::inst::{ALUOp, MoveWideOp, OperandSize};
+use crate::isa::aarch64::inst::{ALUOp, ALUOp3, FPUOp2, FpuToIntOp, IntToFpuOp, MoveWideOp, OperandSize, ScalarSize};
 use crate::isa::aarch64::inst::{AMode, ExtendOp};
 use crate::machinst::Reg;
 use crate::machinst::pcc::*;
@@ -32,7 +32,51 @@ fn extend_fact(ctx: &FactContext, value: &Fact, mode: ExtendOp) -> Option<Fact> 
 #[derive(Clone, Debug, Default)]
 pub struct FactFlowState {
     compare: Option<(Operand, Operand)>,
+    fcompare: Option<(u32, u32)>,
     test: Option<u32>,
+    overflow: Option<u32>,
+}
+
+fn chosen_node(reg: Reg) -> Option<Node> {
+    match reg == zero_reg() {
+        true => Some(Node::Zero),
+        false => index_of(reg).map(Node::Reg),
+    }
+}
+
+fn decided_on(cond: Cond, compare: Option<(Operand, Operand)>) -> Option<Condition> {
+    let (cc, (lhs, rhs)) = condition_code(cond).zip(compare)?;
+    Some(Condition::Compare { cc, lhs, rhs })
+}
+
+fn overflow_condition(cond: Cond, overflow: Option<u32>) -> Option<Condition> {
+    let sum = overflow?;
+    match cond {
+        Cond::Vs => Some(Condition::Overflows(sum)),
+        Cond::Vc => Some(Condition::Fits(sum)),
+        _ => None,
+    }
+}
+
+fn float_condition(cond: Cond, fcompare: Option<(u32, u32)>) -> Option<Condition> {
+    let (lhs, rhs) = fcompare?;
+    Some(match cond {
+        Cond::Mi => Condition::Float { strict: true, lhs, rhs },
+        Cond::Ls => Condition::Float { strict: false, lhs, rhs },
+        Cond::Gt => Condition::Float { strict: true, lhs: rhs, rhs: lhs },
+        Cond::Ge => Condition::Float { strict: false, lhs: rhs, rhs: lhs },
+        Cond::Eq => Condition::FloatEqual(lhs, rhs),
+        _ => return None,
+    })
+}
+
+fn expanded_f64(imm: u8) -> u64 {
+    let sign = u64::from(imm >> 7);
+    let b = u64::from((imm >> 6) & 1);
+    let cd = u64::from((imm >> 4) & 0b11);
+    let efgh = u64::from(imm & 0b1111);
+    let exponent = ((1 - b) << 10) | (if b == 1 { 0b1111_1111 << 2 } else { 0 }) | cd;
+    (sign << 63) | (exponent << 52) | (efgh << 48)
 }
 
 fn condition_code(cond: Cond) -> Option<IntCC> {
@@ -53,6 +97,17 @@ fn condition_code(cond: Cond) -> Option<IntCC> {
 
 fn register(reg: Reg) -> Option<Operand> {
     index_of(reg).map(Operand::Reg)
+}
+
+fn either(a: &Fact, b: &Fact) -> Option<Fact> {
+    match (a, b) {
+        (Fact::Range { bit_width: 64, min: a_min, max: a_max }, Fact::Range { bit_width: 64, min: b_min, max: b_max }) => Some(Fact::Range {
+            bit_width: 64,
+            min: (*a_min).min(*b_min),
+            max: (*a_max).max(*b_max),
+        }),
+        _ => None,
+    }
 }
 
 fn pointer_plus(ctx: &FactContext, vcode: &VCode<Inst>, rn: Reg, rm: Reg, scale: u32) -> Option<Fact> {
@@ -78,10 +133,13 @@ fn note_compare_and(ctx: &FactContext, rd: Reg, rn: Reg, rm: Reg) {
     }
 }
 
-fn equate(ctx: &FactContext, rd: Reg, rn: Option<Reg>, k: i64) {
+fn equate(ctx: &FactContext, vcode: &VCode<Inst>, rd: Reg, rn: Option<Reg>, k: i64) {
     let Some(out) = index_of(rd) else {
         return;
     };
+    if vcode.vreg_fact(rd.into()).is_some_and(|fact| matches!(fact, Fact::InArray { .. } | Fact::Mem { .. })) {
+        return;
+    }
     match rn {
         None => ctx.equate(out, None, k),
         Some(rn) => {
@@ -98,7 +156,7 @@ pub(crate) fn check(
     inst_idx: InsnIndex,
     state: &mut FactFlowState,
 ) -> PccResult<()> {
-    let inst = &vcode[inst_idx];
+    let inst = vcode[inst_idx].clone();
     trace!("Checking facts on inst: {:?}", inst);
 
     // We only persist flag state for one instruction, because we
@@ -106,10 +164,12 @@ pub(crate) fn check(
     // the `cmp_state` here and perhaps use it below but don't let it
     // remain.
     let compare = state.compare.take();
+    let fcompare = state.fcompare.take();
     let test = state.test.take();
+    let overflow = state.overflow.take();
     trace!(" * with compare = {compare:?}, test = {test:?}");
 
-    match *inst {
+    match inst {
         Inst::Args { .. } => {
             // Defs on the args have "axiomatic facts": we trust the
             // ABI code to pass through the values unharmed, so the
@@ -125,6 +185,13 @@ pub(crate) fn check(
         | Inst::ULoad64 { rd, ref mem, flags } => {
             let access_ty = inst.mem_type().unwrap();
             check_load(ctx, Some(rd.to_reg()), flags, mem, vcode, access_ty)
+        }
+        Inst::FpuLoad64 { rd, mem: AMode::Const { addr }, flags } if !flags.checked() => {
+            ensure_no_fact(vcode, rd.to_reg())?;
+            if let (Some(out), Ok(bytes)) = (index_of(rd.to_reg()), <[u8; 8]>::try_from(vcode.constant_bytes(addr))) {
+                ctx.float_const(out, u64::from_le_bytes(bytes));
+            }
+            Ok(())
         }
         Inst::FpuLoad16 { rd, ref mem, flags }
         | Inst::FpuLoad32 { rd, ref mem, flags }
@@ -222,15 +289,28 @@ pub(crate) fn check(
         } => check_store_addr(ctx, flags, rn, vcode, access_ty),
 
         Inst::AluRRR {
-            alu_op: ALUOp::Add | ALUOp::AddS,
+            alu_op: alu_op @ (ALUOp::Add | ALUOp::AddS),
             size: OperandSize::Size64,
             rd,
             rn,
             rm,
-        } if rd.to_reg() != zero_reg() => check_output(ctx, vcode, rd, &[rn, rm], |vcode| {
-            let summed = pointer_plus(ctx, vcode, rn, rm, 1).or_else(|| pointer_plus(ctx, vcode, rm, rn, 1));
-            clamp_range(ctx, 64, 64, summed)
-        }),
+        } if rd.to_reg() != zero_reg() => {
+            check_output(ctx, vcode, rd, &[rn, rm], |vcode| {
+                let summed = pointer_plus(ctx, vcode, rn, rm, 1).or_else(|| pointer_plus(ctx, vcode, rm, rn, 1));
+                clamp_range(ctx, 64, 64, summed)
+            })?;
+            let pointer = vcode.vreg_fact(rd.to_reg().into()).is_some_and(|fact| matches!(fact, Fact::InArray { .. } | Fact::Mem { .. }));
+            if let (false, Some(out), Some(a), Some(b)) = (pointer, index_of(rd.to_reg()), index_of(rn), index_of(rm)) {
+                ctx.summed(out, Node::Reg(a), Node::Reg(b), false);
+                if a == b {
+                    ctx.scaled(out, a, 2);
+                }
+            }
+            if alu_op == ALUOp::AddS {
+                state.overflow = index_of(rd.to_reg());
+            }
+            Ok(())
+        }
         Inst::AluRRR {
             alu_op: ALUOp::Add | ALUOp::AddS,
             size,
@@ -258,7 +338,7 @@ pub(crate) fn check(
             Ok(())
         }
         Inst::AluRRImm12 {
-            alu_op: ALUOp::Add | ALUOp::AddS,
+            alu_op: alu_op @ (ALUOp::Add | ALUOp::AddS),
             size,
             rd,
             rn,
@@ -274,7 +354,10 @@ pub(crate) fn check(
                 )
             })?;
             if size == OperandSize::Size64 {
-                equate(ctx, rd.to_reg(), Some(rn), imm12);
+                equate(ctx, vcode, rd.to_reg(), Some(rn), imm12);
+                if alu_op == ALUOp::AddS {
+                    state.overflow = index_of(rd.to_reg());
+                }
             }
             Ok(())
         }
@@ -295,7 +378,7 @@ pub(crate) fn check(
                 )
             })?;
             if size == OperandSize::Size64 {
-                equate(ctx, rd.to_reg(), Some(rn), -imm12);
+                equate(ctx, vcode, rd.to_reg(), Some(rn), -imm12);
             }
             Ok(())
         }
@@ -305,18 +388,26 @@ pub(crate) fn check(
             rd,
             rn,
             rm,
-        } => check_binop(ctx, vcode, 64, rd, rn, rm, |rn, rm| {
-            if let Some(k) = rm.as_const(64) {
-                clamp_range(
-                    ctx,
-                    64,
-                    size.bits().into(),
-                    ctx.offset(rn, size.bits().into(), -(k as i64)),
-                )
-            } else {
-                clamp_range(ctx, 64, size.bits().into(), None)
+        } => {
+            check_binop(ctx, vcode, 64, rd, rn, rm, |rn, rm| {
+                if let Some(k) = rm.as_const(64) {
+                    clamp_range(
+                        ctx,
+                        64,
+                        size.bits().into(),
+                        ctx.offset(rn, size.bits().into(), -(k as i64)),
+                    )
+                } else {
+                    clamp_range(ctx, 64, size.bits().into(), None)
+                }
+            })?;
+            if size == OperandSize::Size64
+                && let (Some(out), Some(a), Some(b)) = (index_of(rd.to_reg()), index_of(rn), index_of(rm))
+            {
+                ctx.summed(out, Node::Reg(a), Node::Reg(b), true);
             }
-        }),
+            Ok(())
+        }
         Inst::AluRRRShift {
             alu_op: ALUOp::Add | ALUOp::AddS,
             size: OperandSize::Size64,
@@ -443,9 +534,99 @@ pub(crate) fn check(
             check_output(ctx, vcode, rd, &[], |_vcode| clamp_range(ctx, 64, size.bits().into(), None))
         }
 
+        Inst::CSel { rd, rn, rm, cond } => {
+            check_binop(ctx, vcode, 64, rd, rn, rm, |rn, rm| Ok(either(rn, rm)))?;
+            if let (Some(out), Some(a), Some(b)) = (index_of(rd.to_reg()), chosen_node(rn), chosen_node(rm)) {
+                ctx.chosen(out, a, b, 0, decided_on(cond, compare));
+            }
+            state.compare = compare;
+            Ok(())
+        }
+
+        Inst::CSInc { rd, rn, rm, cond } => {
+            check_binop(ctx, vcode, 64, rd, rn, rm, |rn, rm| Ok(ctx.offset(rm, 64, 1).and_then(|rm| either(rn, &rm))))?;
+            if let (Some(out), Some(a), Some(b)) = (index_of(rd.to_reg()), chosen_node(rn), chosen_node(rm)) {
+                ctx.chosen(out, a, b, 1, decided_on(cond, compare));
+            }
+            state.compare = compare;
+            Ok(())
+        }
+
         Inst::CSet { rd, cond } => {
-            note_compare_set(ctx, rd.to_reg(), cond, compare);
+            match (overflow_condition(cond, overflow).or_else(|| float_condition(cond, fcompare)), index_of(rd.to_reg())) {
+                (Some(condition), Some(out)) => ctx.compared(out, vec![condition]),
+                _ => note_compare_set(ctx, rd.to_reg(), cond, compare),
+            }
             check_output(ctx, vcode, rd, &[], |_vcode| Ok(Some(Fact::Range { bit_width: 64, min: 0, max: 1 })))
+        }
+
+        Inst::FpuCmp { size: ScalarSize::Size64, rn, rm } => {
+            state.fcompare = index_of(rn).zip(index_of(rm));
+            Ok(())
+        }
+
+        Inst::FpuRRR { fpu_op: FPUOp2::Add, size: ScalarSize::Size64, rd, rn, rm } => {
+            ensure_no_fact(vcode, rd.to_reg())?;
+            if let (Some(out), Some(a), Some(b)) = (index_of(rd.to_reg()), index_of(rn), index_of(rm)) {
+                ctx.float_sum(out, a, b);
+            }
+            Ok(())
+        }
+
+        Inst::FpuRRR { fpu_op: FPUOp2::Sub, size: ScalarSize::Size64, rd, rn, rm } => {
+            ensure_no_fact(vcode, rd.to_reg())?;
+            if let (Some(out), Some(a), Some(b)) = (index_of(rd.to_reg()), index_of(rn), index_of(rm)) {
+                ctx.float_difference(out, a, b);
+            }
+            Ok(())
+        }
+
+        Inst::FpuToInt { op: FpuToIntOp::F64ToI64, rd, rn } => {
+            ensure_no_fact(vcode, rd.to_reg())?;
+            if let (Some(out), Some(from)) = (index_of(rd.to_reg()), index_of(rn)) {
+                ctx.converted(out, from);
+            }
+            Ok(())
+        }
+
+        Inst::IntToFpu { op: IntToFpuOp::I64ToF64, rd, rn } => {
+            ensure_no_fact(vcode, rd.to_reg())?;
+            if let (Some(out), Some(from)) = (index_of(rd.to_reg()), index_of(rn)) {
+                ctx.float_from_int(out, from);
+            }
+            Ok(())
+        }
+
+        Inst::FpuMoveFPImm { rd, imm, size: ScalarSize::Size64 } => {
+            ensure_no_fact(vcode, rd.to_reg())?;
+            if let Some(out) = index_of(rd.to_reg()) {
+                ctx.float_const(out, expanded_f64(imm.imm));
+            }
+            Ok(())
+        }
+
+        Inst::VecDupImm { rd, imm, invert: false, .. } if imm.imm == 0 && imm.shift == 0 && !imm.shift_ones => {
+            ensure_no_fact(vcode, rd.to_reg())?;
+            if let Some(out) = index_of(rd.to_reg()) {
+                ctx.float_const(out, 0);
+            }
+            Ok(())
+        }
+
+        Inst::MovToFpu { rd, rn, size: ScalarSize::Size64 } => {
+            ensure_no_fact(vcode, rd.to_reg())?;
+            if let (Some(out), Some(bits)) = (index_of(rd.to_reg()), vcode.vreg_fact(rn.into()).and_then(|fact| fact.as_const(64))) {
+                ctx.float_const(out, bits);
+            }
+            Ok(())
+        }
+
+        Inst::FpuMove64 { rd, rn } => {
+            ensure_no_fact(vcode, rd.to_reg())?;
+            if let (Some(out), Some(from)) = (index_of(rd.to_reg()), index_of(rn)) {
+                ctx.float_copy(out, from);
+            }
+            Ok(())
         }
 
         Inst::CondBr {
@@ -454,10 +635,11 @@ pub(crate) fn check(
             kind,
         } => {
             let condition = match kind {
-                CondBrKind::Cond(cond) => match (condition_code(cond), compare, test) {
-                    (Some(cc), Some((lhs, rhs)), _) => Some(Condition::Compare { cc, lhs, rhs }),
-                    (Some(IntCC::NotEqual), None, Some(reg)) => Some(Condition::Holds(reg)),
-                    (Some(IntCC::Equal), None, Some(reg)) => Some(Condition::Fails(reg)),
+                CondBrKind::Cond(cond) => match (overflow_condition(cond, overflow).or_else(|| float_condition(cond, fcompare)), condition_code(cond), compare, test) {
+                    (Some(condition), ..) => Some(condition),
+                    (None, Some(cc), Some((lhs, rhs)), _) => Some(Condition::Compare { cc, lhs, rhs }),
+                    (None, Some(IntCC::NotEqual), None, Some(reg)) => Some(Condition::Holds(reg)),
+                    (None, Some(IntCC::Equal), None, Some(reg)) => Some(Condition::Fails(reg)),
                     _ => None,
                 },
                 CondBrKind::NotZero(reg, _) => index_of(reg).map(Condition::Holds),
@@ -475,8 +657,42 @@ pub(crate) fn check(
             rm,
         } => {
             check_unop(ctx, vcode, 64, rd, rm, |rm| Ok(Some(rm.clone())))?;
-            equate(ctx, rd.to_reg(), Some(rm), 0);
+            equate(ctx, vcode, rd.to_reg(), Some(rm), 0);
             Ok(())
+        }
+
+        Inst::AluRRImmLogic {
+            alu_op: ALUOp::And,
+            size,
+            rd,
+            rn,
+            imml,
+        } => {
+            if imml.value() & 1 == 1
+                && let (Some(out), Some(conditions)) = (index_of(rd.to_reg()), index_of(rn).and_then(|rn| ctx.conditions(rn)))
+            {
+                ctx.compared(out, conditions);
+            }
+            check_output(ctx, vcode, rd, &[], |_vcode| clamp_range(ctx, 64, size.bits().into(), None))?;
+            if size == OperandSize::Size64
+                && let (Some(out), Some(input)) = (index_of(rd.to_reg()), index_of(rn))
+            {
+                ctx.masked(out, input, imml.value());
+            }
+            Ok(())
+        }
+
+        Inst::AluRRImmLogic {
+            alu_op: ALUOp::Eor,
+            size,
+            rd,
+            rn,
+            imml,
+        } if imml.value() == 1 => {
+            if let (Some(out), Some([condition])) = (index_of(rd.to_reg()), index_of(rn).and_then(|rn| ctx.conditions(rn)).as_deref()) {
+                ctx.compared(out, vec![condition.negated()]);
+            }
+            check_output(ctx, vcode, rd, &[], |_vcode| clamp_range(ctx, 64, size.bits().into(), None))
         }
 
         Inst::AluRRImmLogic {
@@ -490,6 +706,97 @@ pub(crate) fn check(
             check_constant(ctx, vcode, rd, size.bits().into(), constant)
         }
 
+        Inst::AluRRRR {
+            alu_op: ALUOp3::MAdd,
+            size: OperandSize::Size64,
+            rd,
+            rn,
+            rm,
+            ra,
+        } => {
+            check_output(ctx, vcode, rd, &[], |_vcode| clamp_range(ctx, 64, 64, None))?;
+            let pointer = vcode.vreg_fact(ra.into()).is_some_and(|fact| matches!(fact, Fact::InArray { .. } | Fact::Mem { .. }));
+            if let (false, Some(out), Some(a), Some(b)) = (pointer, index_of(rd.to_reg()), index_of(rn), index_of(rm)) {
+                let added = (ra != zero_reg()).then(|| index_of(ra)).flatten();
+                if ra == zero_reg() || added.is_some() {
+                    ctx.multiplied(out, a, b, added);
+                }
+            }
+            Ok(())
+        }
+        Inst::AluRRR {
+            alu_op: ALUOp::SMulH,
+            size: OperandSize::Size64,
+            rd,
+            rn,
+            rm,
+        } => {
+            check_output(ctx, vcode, rd, &[], |_vcode| clamp_range(ctx, 64, 64, None))?;
+            if let (Some(out), Some(a), Some(b)) = (index_of(rd.to_reg()), index_of(rn), index_of(rm)) {
+                ctx.high(out, a, b);
+            }
+            Ok(())
+        }
+        Inst::AluRRR {
+            alu_op: ALUOp::UMulH,
+            size: OperandSize::Size64,
+            rd,
+            rn,
+            rm,
+        } => {
+            check_output(ctx, vcode, rd, &[], |_vcode| clamp_range(ctx, 64, 64, None))?;
+            if let (Some(out), Some(a), Some(b)) = (index_of(rd.to_reg()), index_of(rn), index_of(rm)) {
+                ctx.unsigned_high(out, a, b);
+            }
+            Ok(())
+        }
+        Inst::AluRRR {
+            alu_op: alu_op @ (ALUOp::UDiv | ALUOp::SDiv),
+            size: OperandSize::Size64,
+            rd,
+            rn,
+            rm,
+        } => {
+            check_output(ctx, vcode, rd, &[], |_vcode| clamp_range(ctx, 64, 64, None))?;
+            if let (Some(out), Some(dividend), Some(divisor)) = (index_of(rd.to_reg()), index_of(rn), index_of(rm)) {
+                ctx.divided(out, dividend, divisor, alu_op == ALUOp::SDiv);
+            }
+            Ok(())
+        }
+        Inst::AluRRRR {
+            alu_op: ALUOp3::MSub,
+            size: OperandSize::Size64,
+            rd,
+            rn,
+            rm,
+            ra,
+        } => {
+            check_output(ctx, vcode, rd, &[], |_vcode| clamp_range(ctx, 64, 64, None))?;
+            if let (Some(out), Some(quotient), Some(divisor), Some(dividend)) = (index_of(rd.to_reg()), index_of(rn), index_of(rm), index_of(ra)) {
+                ctx.subtracted_product(out, quotient, divisor, dividend);
+            }
+            Ok(())
+        }
+        Inst::AluRRImmShift {
+            alu_op: alu_op @ (ALUOp::Lsr | ALUOp::Asr),
+            size: OperandSize::Size64,
+            rd,
+            rn,
+            immshift,
+        } => {
+            check_output(ctx, vcode, rd, &[], |_vcode| clamp_range(ctx, 64, 64, None))?;
+            if let (Some(out), Some(input)) = (index_of(rd.to_reg()), index_of(rn)) {
+                let shift = match alu_op {
+                    ALUOp::Lsr => Shift::Logical,
+                    _ => Shift::Arithmetic,
+                };
+                ctx.shifted_right(out, input, immshift.value(), shift);
+                if alu_op == ALUOp::Asr && immshift.value() == 63 {
+                    ctx.sign(out, input);
+                }
+            }
+            Ok(())
+        }
         Inst::AluRRR { rd, size, .. }
         | Inst::AluRRImm12 { rd, size, .. }
         | Inst::AluRRRShift { rd, size, .. }
@@ -542,6 +849,15 @@ pub(crate) fn check(
             }
         }
 
+        Inst::Call { .. } | Inst::CallInd { .. } | Inst::ReturnCall { .. } | Inst::ReturnCallInd { .. } | Inst::Rets { .. } => Ok(()),
+
+        Inst::LoadExtNameGot { .. } | Inst::LoadExtNameNear { .. } | Inst::LoadExtNameFar { .. } => Ok(()),
+
+        Inst::LoadAddr {
+            mem: AMode::SlotOffset { .. },
+            ..
+        } => Ok(()),
+
         _ if vcode.inst_defines_facts(inst_idx) => Err(PccError::UnsupportedFact),
 
         _ => Ok(()),
@@ -553,24 +869,30 @@ fn check_load(
     rd: Option<Reg>,
     flags: MemFlagsData,
     addr: &AMode,
-    vcode: &VCode<Inst>,
+    vcode: &mut VCode<Inst>,
     ty: Type,
 ) -> PccResult<()> {
-    let result_fact = rd.and_then(|rd| vcode.vreg_fact(rd.into()));
+    let result_fact = rd.and_then(|rd| vcode.vreg_fact(rd.into())).cloned();
     let bits = u16::try_from(ty.bits()).unwrap();
-    check_addr(
+    let loaded = check_addr(
         ctx,
         flags,
         addr,
         vcode,
         ty,
         LoadOrStore::Load {
-            result_fact,
+            result_fact: result_fact.as_ref(),
             from_bits: bits,
             to_bits: bits,
             loaded_into: rd.and_then(index_of),
         },
-    )
+    )?;
+    if let (Some(rd), Some(fact), None) = (rd, loaded, result_fact)
+        && fact.propagates()
+    {
+        vcode.set_vreg_fact(rd.into(), fact);
+    }
+    Ok(())
 }
 
 fn check_store(
@@ -582,14 +904,16 @@ fn check_store(
     ty: Type,
 ) -> PccResult<()> {
     let stored_fact = rd.and_then(|rd| vcode.vreg_fact(rd.into()));
+    let stored = rd.and_then(index_of).map(Operand::Reg);
     check_addr(
         ctx,
         flags,
         addr,
         vcode,
         ty,
-        LoadOrStore::Store { stored_fact },
+        LoadOrStore::Store { stored_fact, stored },
     )
+    .map(|_| ())
 }
 
 fn check_addr<'a>(
@@ -599,17 +923,23 @@ fn check_addr<'a>(
     vcode: &VCode<Inst>,
     ty: Type,
     op: LoadOrStore<'a>,
-) -> PccResult<()> {
+) -> PccResult<Option<Fact>> {
+    let address = address_fact(ctx, vcode, addr, ty);
     if !flags.checked() {
         return match op {
-            LoadOrStore::Load { result_fact, .. } => unchecked(result_fact),
-            LoadOrStore::Store { .. } => Ok(()),
+            LoadOrStore::Load { result_fact, .. } => unchecked(result_fact).map(|()| None),
+            LoadOrStore::Store { stored, .. } => {
+                if let Ok(Some(address)) = &address {
+                    ctx.note_store(address, ty, stored)?;
+                }
+                Ok(None)
+            }
         };
     }
 
     trace!("check_addr: {:?}", addr);
 
-    let check = |addr: &Fact, ty: Type| -> PccResult<()> {
+    let check = |addr: &Fact, ty: Type| -> PccResult<Option<Fact>> {
         match op {
             LoadOrStore::Load {
                 result_fact,
@@ -617,52 +947,56 @@ fn check_addr<'a>(
                 to_bits,
                 loaded_into,
             } => {
-                ctx.note_load(addr, ty, loaded_into);
+                ctx.note_load(addr, ty, loaded_into, 0);
                 let loaded_fact =
-                    clamp_range(ctx, to_bits, from_bits, ctx.load(addr, ty)?.cloned())?;
+                    clamp_range(ctx, to_bits, from_bits, ctx.load(addr, ty)?)?;
                 trace!(
                     "checking a load: loaded_fact = {loaded_fact:?} result_fact = {result_fact:?}"
                 );
                 if ctx.subsumes_fact_optionals(loaded_fact.as_ref(), result_fact) {
-                    Ok(())
+                    Ok(loaded_fact)
                 } else {
                     Err(PccError::UnsupportedFact)
                 }
             }
-            LoadOrStore::Store { stored_fact } => ctx.store(addr, ty, stored_fact),
+            LoadOrStore::Store { stored_fact, stored } => {
+                ctx.store(addr, ty, stored_fact)?;
+                ctx.note_store(addr, ty, stored)?;
+                Ok(None)
+            }
         }
     };
 
+    match address? {
+        Some(address) => check(&address, ty),
+        None => Ok(None),
+    }
+}
+
+fn address_fact(ctx: &FactContext, vcode: &VCode<Inst>, addr: &AMode, ty: Type) -> PccResult<Option<Fact>> {
     match addr {
         &AMode::RegReg { rn, rm } => {
             let sum = fail_if_missing(pointer_plus(ctx, vcode, rn, rm, 1).or_else(|| pointer_plus(ctx, vcode, rm, rn, 1)))?;
             trace!("sum = {sum:?}");
-            check(&sum, ty)
+            Ok(Some(sum))
         }
-        &AMode::RegScaled { rn, rm } => {
-            let sum = fail_if_missing(pointer_plus(ctx, vcode, rn, rm, ty.bytes()))?;
-            check(&sum, ty)
-        }
+        &AMode::RegScaled { rn, rm } => Ok(Some(fail_if_missing(pointer_plus(ctx, vcode, rn, rm, ty.bytes()))?)),
         &AMode::RegScaledExtended { rn, rm, extendop } => {
             let rn = get_fact_or_default(vcode, rn, 64);
             let rm = get_fact_or_default(vcode, rm, 64);
             let rm_extended = fail_if_missing(extend_fact(ctx, &rm, extendop))?;
             let rm_scaled = fail_if_missing(ctx.scale(&rm_extended, 64, ty.bytes()))?;
-            let sum = fail_if_missing(ctx.add(&rn, &rm_scaled, 64))?;
-            check(&sum, ty)
+            Ok(Some(fail_if_missing(ctx.add(&rn, &rm_scaled, 64))?))
         }
         &AMode::RegExtended { rn, rm, extendop } => {
             let rn = get_fact_or_default(vcode, rn, 64);
             let rm = get_fact_or_default(vcode, rm, 64);
             let rm_extended = fail_if_missing(extend_fact(ctx, &rm, extendop))?;
-            let sum = fail_if_missing(ctx.add(&rn, &rm_extended, 64))?;
-            check(&sum, ty)?;
-            Ok(())
+            Ok(Some(fail_if_missing(ctx.add(&rn, &rm_extended, 64))?))
         }
         &AMode::Unscaled { rn, simm9 } => {
             let rn = get_fact_or_default(vcode, rn, 64);
-            let sum = fail_if_missing(ctx.offset(&rn, 64, simm9.value.into()))?;
-            check(&sum, ty)
+            Ok(Some(fail_if_missing(ctx.offset(&rn, 64, simm9.value.into()))?))
         }
         &AMode::UnsignedOffset { rn, uimm12 } => {
             let rn = get_fact_or_default(vcode, rn, 64);
@@ -676,29 +1010,19 @@ fn check_addr<'a>(
             // This `unwrap()` will always succeed because the value
             // will always be positive and much smaller than
             // `i64::MAX` (see above).
-            let sum = fail_if_missing(ctx.offset(&rn, 64, i64::try_from(offset).unwrap()))?;
-            check(&sum, ty)
+            Ok(Some(fail_if_missing(ctx.offset(&rn, 64, i64::try_from(offset).unwrap()))?))
         }
-        &AMode::Label { .. } | &AMode::Const { .. } => {
-            // Always accept: labels and constants must be within the
-            // generated code (else they won't be resolved).
-            Ok(())
-        }
+        &AMode::Label { .. } | &AMode::Const { .. } => Ok(None),
         &AMode::RegOffset { rn, off, .. } => {
             let rn = get_fact_or_default(vcode, rn, 64);
-            let sum = fail_if_missing(ctx.offset(&rn, 64, off))?;
-            check(&sum, ty)
+            Ok(Some(fail_if_missing(ctx.offset(&rn, 64, off))?))
         }
+        &AMode::SlotOffset { off } => Ok(Some(fail_if_missing(ctx.slot_at(vcode.abi.sized_stackslot_offsets(), off))?)),
         &AMode::SPOffset { .. }
         | &AMode::FPOffset { .. }
         | &AMode::IncomingArg { .. }
-        | &AMode::SlotOffset { .. }
         | &AMode::SPPostIndexed { .. }
-        | &AMode::SPPreIndexed { .. } => {
-            // We trust ABI code (for now!) and no lowering rules
-            // lower input value accesses directly to these.
-            Ok(())
-        }
+        | &AMode::SPPreIndexed { .. } => Ok(None),
     }
 }
 
@@ -731,7 +1055,7 @@ fn check_load_addr(
     }
     let fact = get_fact_or_default(vcode, reg, 64);
     let bits = u16::try_from(ty.bits()).unwrap();
-    let loaded = clamp_range(ctx, bits, bits, ctx.load(&fact, ty)?.cloned())?;
+    let loaded = clamp_range(ctx, bits, bits, ctx.load(&fact, ty)?)?;
     check_subsumes_optionals(ctx, loaded.as_ref(), result_fact)
 }
 
@@ -742,10 +1066,9 @@ fn check_store_addr(
     vcode: &VCode<Inst>,
     ty: Type,
 ) -> PccResult<()> {
-    if !flags.checked() {
-        return Ok(());
-    }
     let fact = get_fact_or_default(vcode, reg, 64);
-    let _output_fact = ctx.store(&fact, ty, None)?;
-    Ok(())
+    if flags.checked() {
+        ctx.store(&fact, ty, None)?;
+    }
+    ctx.note_store(&fact, ty, None)
 }

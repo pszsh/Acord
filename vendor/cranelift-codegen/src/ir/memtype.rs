@@ -63,7 +63,7 @@
 //!   field is not null (all zero bits).
 
 use crate::ir::pcc::Fact;
-use crate::ir::{Type, Value};
+use crate::ir::Type;
 use alloc::vec::Vec;
 
 #[cfg(feature = "enable-serde")]
@@ -93,22 +93,6 @@ pub enum MemoryTypeData {
     Memory {
         /// Accessible size.
         size: u64,
-    },
-
-    /// An array: a header, then `length` elements of `stride` bytes.
-    Array {
-        /// Bytes before the payload.
-        header: u64,
-        /// Bytes per element.
-        stride: u32,
-        /// The value holding the element count.
-        length: Value,
-        /// The header offset the length is read from.
-        length_offset: u64,
-        /// The pointer to the header.
-        root: Value,
-        /// Header fields, sorted by offset.
-        fields: Vec<MemoryTypeField>,
     },
 
     /// A type with no size.
@@ -151,10 +135,6 @@ impl core::fmt::Display for MemoryTypeData {
             Self::Memory { size } => {
                 write!(f, "memory {size:#x}")
             }
-            Self::Array { header, stride, length, length_offset, root, fields } => {
-                write!(f, "array {header} + {stride} * {length} at {length_offset} of {root} ")?;
-                write_fields(f, fields)
-            }
             Self::Empty => {
                 write!(f, "empty")
             }
@@ -195,7 +175,6 @@ impl MemoryTypeData {
         match self {
             Self::Struct { size, .. } => Some(*size),
             Self::Memory { size } => Some(*size),
-            Self::Array { .. } => None,
             Self::Empty => Some(0),
         }
     }

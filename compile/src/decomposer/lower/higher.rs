@@ -93,7 +93,7 @@ impl Lower<'_, '_> {
             },
         );
         if matches!(higher, TypedHigher::Map | TypedHigher::Filter) {
-            let fresh = self.new_array(len, self.holding(built, &[])?);
+            let fresh = self.new_array(len, self.holding(built, &[])?, built);
             self.hidden.insert(made.clone(), built);
             self.put_array(&made, fresh);
         }

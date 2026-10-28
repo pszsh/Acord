@@ -94,7 +94,7 @@ pub unsafe fn create(
     #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "windows")))]
     {
         let _ = (ptr, width, height, scale);
-        return None;
+        None
     }
 
     #[cfg(any(target_os = "macos", target_os = "ios", target_os = "windows"))]

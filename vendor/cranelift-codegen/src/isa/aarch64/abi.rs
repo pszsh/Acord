@@ -1326,6 +1326,7 @@ impl ABIMachineSpec for AArch64MachineDeps {
                 callee_pop_size: 0,
                 try_call_info: None,
                 patchable: false,
+                demands: Vec::new(),
             }),
         });
         insts

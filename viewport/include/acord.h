@@ -35,6 +35,8 @@
 
 #define ALL (((((PAREN | BRACKET) | BRACE) | SINGLE) | DOUBLE) | BACKTICK)
 
+#define HEIGHT 20.0
+
 #define BASE_BOOST 0.30
 
 #define THRESHOLD_PX 6.0
@@ -47,7 +49,9 @@
 
 #define USER_IDENT_HOP 3
 
-#define CODE_ADVANCE 0.632
+#define PADDING 8.0
+
+#define Spacing_DEFAULT_SIZE 14.0
 
 /**
  * wgpu surface, iced renderer, and state for one browser window.

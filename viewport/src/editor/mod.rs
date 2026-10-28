@@ -9,6 +9,7 @@ mod find;
 mod free_layer;
 mod mode;
 mod review;
+mod sections;
 mod sidecar_io;
 mod state;
 mod text_ops;
@@ -40,7 +41,7 @@ use types::{
     md_style,
 };
 #[cfg(any(target_os = "linux", target_os = "windows"))]
-use types::{cat_btn_width, MENU_CATS};
+use types::MENU_CATS;
 
 use iced_wgpu::core::keyboard::{self};
 use iced_wgpu::core::keyboard::key;
@@ -66,6 +67,7 @@ use crate::syntax::{self, SyntaxHighlighter, SyntaxSettings, compute_line_decors
 use crate::table_block::{self, TableBlock, TableMessage};
 use crate::text_block::TextBlock;
 use crate::tree_block::TreeMessage;
+use crate::widgets::{dialog, menu, style};
 
 fn clamp_overlay(pos: f32, size: f32, viewport: f32) -> f32 {
     if viewport <= size {
@@ -220,8 +222,6 @@ impl EditorState {
             );
         }
 
-        let lang_for_block = self.lang_str();
-
         let hidden_blocks: HashSet<crate::selection::BlockId> = self
             .free_placements
             .keys()
@@ -242,7 +242,7 @@ impl EditorState {
 
             if let Some(tb) = any.downcast_ref::<TextBlock>() {
                 let block_idx = bi;
-                let line_h = self.font_size * 1.3;
+                let line_h = self.line_height();
 
                 if single_text_block {
                     let is_focused = bi == self.focused_block;
@@ -285,13 +285,7 @@ impl EditorState {
                             }
                         });
 
-                    let settings = SyntaxSettings {
-                        lang: lang_for_block.clone(),
-                        source: tb.content.text(),
-                        user_idents: self.cached_user_idents.clone(),
-                        rules: self.syntax_rules.clone(),
-                        heavy_token: self.heavy_token,
-                    };
+                    let settings = self.syntax_settings(tb);
                     let editor_el: Element<'_, Message, Theme, iced_wgpu::Renderer> = editor
                         .highlight_with::<SyntaxHighlighter>(
                             settings,
@@ -309,7 +303,6 @@ impl EditorState {
                     let this_global_line = global_line;
                     global_line += line_count;
                     let _ = line_h; // text_widget::layout owns the height now
-                    let _ = lang_for_block; // build_text_block_widget reads lang_str directly
                     block_elements.push(self.build_text_block_widget(tb, block_idx, this_global_line, top_pad));
                 }
                 continue;
@@ -435,22 +428,23 @@ impl EditorState {
                 tb.rows.get(r).and_then(|row| row.get(c)).cloned()
             })?;
 
+        let spacing = self.spacing();
         let copy_btn = iced_widget::button(
             iced_widget::text("Copy")
-                .size(11.0)
+                .size(spacing.hint())
                 .font(crate::fonts::TEXT_FONT)
         )
-        .padding(Padding { top: 2.0, right: 8.0, bottom: 2.0, left: 8.0 })
-        .style(context_menu_item_style)
+        .padding(spacing.compact_padding())
+        .style(style::menu_item)
         .on_press(Message::CopyLiteral(cell_text.clone()));
 
         let close_btn = iced_widget::button(
             iced_widget::text("\u{2715}")
-                .size(11.0)
+                .size(spacing.hint())
                 .font(crate::fonts::TEXT_FONT)
         )
-        .padding(Padding { top: 2.0, right: 8.0, bottom: 2.0, left: 8.0 })
-        .style(context_menu_item_style)
+        .padding(spacing.compact_padding())
+        .style(style::menu_item)
         .on_press(Message::FocusedTableOp(TableMessage::CloseSpillover));
 
         let header = iced_widget::row![
@@ -458,7 +452,7 @@ impl EditorState {
             copy_btn,
             close_btn,
         ]
-        .spacing(4.0)
+        .spacing(spacing.button_gap())
         .align_y(iced_wgpu::core::Alignment::Center);
 
         let body = iced_widget::scrollable(
@@ -483,7 +477,7 @@ impl EditorState {
             border: Border {
                 color: p.surface1,
                 width: 1.0,
-                radius: 4.0.into(),
+                radius: spacing.panel_radius().into(),
             },
             text_color: Some(p.text),
             shadow: iced_wgpu::core::Shadow::default(),
@@ -644,7 +638,8 @@ impl EditorState {
         let p = palette::current();
         let lh = self.line_height();
         let items = self.collect_layer_items(block_id);
-        let mut anchored = Vec::with_capacity(items.len());
+        let mut anchored = self.section_labels(block_id);
+        anchored.reserve(items.len());
 
         for (after_line, item) in &items {
             match item {
@@ -720,6 +715,7 @@ impl EditorState {
                         after_line: *after_line,
                         height: item.element_height(lh, self.font_size, self.graph_room()),
                         element: el,
+                        placement: text_widget::Placement::Below,
                     });
                 }
                 LayerItem::Table(ct) => {
@@ -733,6 +729,7 @@ impl EditorState {
                         after_line: *after_line,
                         height: item.element_height(lh, self.font_size, self.graph_room()),
                         element: el,
+                        placement: text_widget::Placement::Below,
                     });
                 }
                 LayerItem::Tree(ct) => {
@@ -751,6 +748,7 @@ impl EditorState {
                         after_line: *after_line,
                         height: item.element_height(lh, self.font_size, self.graph_room()),
                         element: el,
+                        placement: text_widget::Placement::Below,
                     });
                 }
                 LayerItem::Image(img) => {
@@ -790,6 +788,7 @@ impl EditorState {
                         after_line: *after_line,
                         height: item.element_height(lh, self.font_size, self.graph_room()),
                         element: wrapped,
+                        placement: text_widget::Placement::Below,
                     });
                 }
                 LayerItem::Math(m) => {
@@ -819,6 +818,7 @@ impl EditorState {
                         after_line: *after_line,
                         height: item.element_height(lh, self.font_size, self.graph_room()),
                         element: el,
+                        placement: text_widget::Placement::Below,
                     });
                 }
             }
@@ -840,7 +840,6 @@ impl EditorState {
         let cursor_line = tb.content.cursor().position.line;
         let text = tb.content.text();
         let decors = compute_line_decors(&text);
-        let lang_for_block = self.lang_str();
 
         let editor = text_widget::TextEditor::new(&tb.content)
             .id(block_editor_id(tb.id))
@@ -875,13 +874,7 @@ impl EditorState {
                 }
             });
 
-        let settings = SyntaxSettings {
-            lang: lang_for_block,
-            source: tb.content.text(),
-            user_idents: self.cached_user_idents.clone(),
-            rules: self.syntax_rules.clone(),
-            heavy_token: self.heavy_token,
-        };
+        let settings = self.syntax_settings(tb);
         editor
             .highlight_with::<SyntaxHighlighter>(
                 settings,
@@ -891,6 +884,16 @@ impl EditorState {
                 },
             )
             .into()
+    }
+
+    fn syntax_settings(&self, tb: &TextBlock) -> SyntaxSettings {
+        SyntaxSettings {
+            lang: self.lang_str(),
+            source: tb.content.text(),
+            user_idents: self.cached_user_idents.clone(),
+            rules: self.syntax_rules.clone(),
+            highlights: tb.highlights.clone().unwrap_or_else(crate::syntax::BlockHighlights::none),
+        }
     }
 
     pub(super) fn build_page_widget<'a>(
@@ -907,13 +910,15 @@ impl EditorState {
         let mut stack: Vec<Element<'a, Message, Theme, iced_wgpu::Renderer>> = Vec::new();
         for slice in &img.slices {
             match slice {
-                SliceLayout::Prose { text, .. } => stack.push(
+                SliceLayout::Prose { text, width, .. } => stack.push(
                     iced_widget::text(text.clone())
                         .font(crate::fonts::TEXT_FONT)
                         .size(self.font_size)
                         .line_height(iced_wgpu::core::text::LineHeight::Absolute(
                             self.line_height().into(),
                         ))
+                        .width(Length::Fixed(*width))
+                        .wrapping(Wrapping::Word)
                         .color(p.text)
                         .into(),
                 ),
@@ -1011,37 +1016,11 @@ impl EditorState {
         &self,
         state: &ContextMenuState,
     ) -> Element<'_, Message, Theme, iced_wgpu::Renderer> {
-        let p = palette::current();
+        let spacing = self.spacing();
+        let item = |label: &str, msg: Message| menu::Row::item(label, "", msg);
+        let sep = || menu::Row::separator();
 
-        let item = |label: &str, msg: Message| -> Element<'_, Message, Theme, iced_wgpu::Renderer> {
-            iced_widget::button(
-                iced_widget::text(label.to_string())
-                    .size(12.0)
-                    .font(crate::fonts::TEXT_FONT)
-            )
-            .width(Length::Fill)
-            .padding(Padding { top: 4.0, right: 12.0, bottom: 4.0, left: 12.0 })
-            .style(context_menu_item_style)
-            .on_press(msg)
-            .into()
-        };
-
-        // a fresh hairline divider per call
-        let sep = || -> Element<'_, Message, Theme, iced_wgpu::Renderer> {
-            iced_widget::container(iced_widget::text(""))
-                .width(Length::Fill)
-                .height(Length::Fixed(1.0))
-                .style(move |_theme: &Theme| iced_widget::container::Style {
-                    background: Some(Background::Color(p.surface1)),
-                    border: Border::default(),
-                    text_color: None,
-                    shadow: iced_wgpu::core::Shadow::default(),
-                    snap: false,
-                })
-                .into()
-        };
-
-        let menu_items: Vec<Element<'_, Message, Theme, iced_wgpu::Renderer>> = match &state.target {
+        let rows: Vec<menu::Row<Message>> = match &state.target {
             CtxTarget::TableCell { block_idx } => {
                 let block_idx = *block_idx;
                 vec![
@@ -1074,11 +1053,8 @@ impl EditorState {
                 let placed = self.free_placements.contains_key(node_id);
                 let mode = self.object_mode(node_id);
                 // one object-mode option, bulleted when active
-                let mode_item = |label: &str, m: LayoutMode| -> Element<'_, Message, Theme, iced_wgpu::Renderer> {
-                    item(
-                        &format!("{} {}", if mode == m { "•" } else { " " }, label),
-                        Message::SetObjectMode { node_id: node_id.clone(), mode: m },
-                    )
+                let mode_item = |label: &str, m: LayoutMode| -> menu::Row<Message> {
+                    menu::Row::choice(label, mode == m, Message::SetObjectMode { node_id: node_id.clone(), mode: m })
                 };
                 vec![
                     if placed {
@@ -1092,34 +1068,18 @@ impl EditorState {
                     mode_item("Anchored", LayoutMode::Anchored),
                 ]
             }
+            CtxTarget::Section { at } => self.section_menu_rows(*at),
         };
 
-        let menu_items_len = menu_items.len();
-        let menu = iced_widget::container(
-            iced_widget::column(menu_items).spacing(0.0).width(Length::Fixed(180.0))
-        )
-        .style(move |_theme: &Theme| iced_widget::container::Style {
-            background: Some(Background::Color(p.surface0)),
-            border: Border {
-                color: p.surface1,
-                width: 1.0,
-                radius: 4.0.into(),
-            },
-            text_color: Some(p.text),
-            shadow: iced_wgpu::core::Shadow::default(),
-            snap: false,
-        });
-
-        let menu_element: Element<'_, Message, Theme, iced_wgpu::Renderer> = menu.into();
+        let size = menu::dropdown_size(&rows, spacing);
         let (vw, vh) = self.viewport_size;
-        let approx_h = menu_items_len as f32 * (self.font_size + 8.0);
-        let x = clamp_overlay(state.x, 180.0, vw);
-        let y = clamp_overlay(state.y, approx_h, vh);
+        let x = clamp_overlay(state.x, size.width, vw);
+        let y = clamp_overlay(state.y, size.height, vh);
         let positioned = iced_widget::column![
             iced_widget::Space::new().width(Length::Shrink).height(Length::Fixed(y)),
             iced_widget::row![
                 iced_widget::Space::new().width(Length::Fixed(x)).height(Length::Shrink),
-                menu_element
+                menu::dropdown(rows, spacing)
             ]
         ];
         iced_widget::stack![
@@ -1131,100 +1091,18 @@ impl EditorState {
 
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     fn menu_strip(&self) -> Element<'_, Message, Theme, iced_wgpu::Renderer> {
-        let p = palette::current();
-        let f = self.font_size;
-        let char_w = f * 0.6;
-        let cat_pad_x = f * 0.85;
-        let strip_pad_y = f * 0.18;
-        let strip_label_size = f * 0.92;
-
-        let mut row: Vec<Element<'_, Message, Theme, iced_wgpu::Renderer>> = Vec::new();
-        for (cat, label) in MENU_CATS {
-            let active = self.menu_open == Some(cat);
-            row.push(
-                iced_widget::button(
-                    iced_widget::text(label.to_string())
-                        .size(strip_label_size)
-                        .font(crate::fonts::TEXT_FONT)
-                )
-                .width(Length::Fixed(cat_btn_width(label, char_w, cat_pad_x)))
-                .padding(Padding { top: strip_pad_y, right: cat_pad_x, bottom: strip_pad_y, left: cat_pad_x })
-                .style(move |_t: &Theme, _s| iced_widget::button::Style {
-                    background: if active { Some(Background::Color(p.surface1)) } else { None },
-                    text_color: p.text,
-                    border: Border::default(),
-                    shadow: Shadow::default(),
-                    snap: false,
-                })
-                .on_press(Message::ToggleMenu(cat))
-                .into()
-            );
-        }
-
-        iced_widget::container(iced_widget::row(row).spacing(0.0))
-            .width(Length::Fill)
-            .style(move |_t: &Theme| iced_widget::container::Style {
-                background: Some(Background::Color(p.mantle)),
-                border: Border::default(),
-                text_color: Some(p.text),
-                shadow: Shadow::default(),
-                snap: false,
-            })
-            .into()
+        let categories = MENU_CATS.iter().map(|(cat, label)| menu::Category::new(*cat, *label)).collect();
+        menu::strip(categories, |cat| self.menu_open == Some(*cat), self.spacing(), Message::ToggleMenu)
     }
 
     /// returns the dropdown panel for the open category, anchored under the strip button.
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     fn menu_dropdown(&self, cat: MenuCategory) -> Element<'_, Message, Theme, iced_wgpu::Renderer> {
-        let p = palette::current();
-        let f = self.font_size;
-        let char_w = f * 0.6;
-        let cat_pad_x = f * 0.85;
-        let strip_pad_y = f * 0.18;
-        let strip_label_size = f * 0.92;
-        let item_pad_x = f * 0.95;
-        let item_pad_y = f * 0.32;
-        let dropdown_radius = f * 0.30;
-        let separator_h = (f * 0.08).max(1.0);
-        let label_size = f * 0.85;
-        let hint_size = f * 0.78;
+        let spacing = self.spacing();
+        let item = |label: &str, shortcut: &str, msg: Message| menu::Row::item(label, shortcut, msg);
+        let sep = || menu::Row::separator();
 
-        let strip_h = strip_label_size * 1.3 + strip_pad_y * 2.0;
-
-        let item = |label: &str, shortcut: &str, msg: Message| -> Element<'_, Message, Theme, iced_wgpu::Renderer> {
-            let label_w = iced_widget::text(label.to_string())
-                .size(label_size)
-                .font(crate::fonts::TEXT_FONT)
-                .width(Length::Fill);
-            let hint_w = iced_widget::text(shortcut.to_string())
-                .size(hint_size)
-                .font(crate::fonts::TEXT_FONT)
-                .color(p.overlay0);
-            iced_widget::button(
-                iced_widget::row![label_w, hint_w].spacing(f)
-            )
-            .width(Length::Fill)
-            .padding(Padding { top: item_pad_y, right: item_pad_x, bottom: item_pad_y, left: item_pad_x })
-            .style(context_menu_item_style)
-            .on_press(msg)
-            .into()
-        };
-
-        let sep = || -> Element<'_, Message, Theme, iced_wgpu::Renderer> {
-            iced_widget::container(iced_widget::text(""))
-                .width(Length::Fill)
-                .height(Length::Fixed(separator_h))
-                .style(move |_t: &Theme| iced_widget::container::Style {
-                    background: Some(Background::Color(p.surface1)),
-                    border: Border::default(),
-                    text_color: None,
-                    shadow: Shadow::default(),
-                    snap: false,
-                })
-                .into()
-        };
-
-        let items: Vec<Element<'_, Message, Theme, iced_wgpu::Renderer>> = match cat {
+        let rows: Vec<menu::Row<Message>> = match cat {
             MenuCategory::File => vec![
                 item("New Note",                "Ctrl+N",       Message::Shell(ShellAction::NewNote)),
                 item("Open...",                 "Ctrl+O",       Message::Shell(ShellAction::Open)),
@@ -1269,45 +1147,18 @@ impl EditorState {
             ],
         };
 
-        let mut x_offset = 0.0_f32;
-        for (c, label) in MENU_CATS {
-            if c == cat { break; }
-            x_offset += cat_btn_width(label, char_w, cat_pad_x);
-        }
-
-        let dropdown_width = {
-            let max_label_chars = match cat {
-                MenuCategory::File => "Documents...".len(),
-                MenuCategory::Edit => "Insert Table".len(),
-                MenuCategory::Render => "Evaluate".len(),
-                MenuCategory::Mode => "Anchored".len(),
-                MenuCategory::View => "Reset Zoom".len(),
-            };
-            let max_hint_chars = 13_usize; // widest hint string in chars
-            (max_label_chars + max_hint_chars) as f32 * char_w + item_pad_x * 2.0 + f
-        };
-
-        let panel = iced_widget::container(
-            iced_widget::column(items).spacing(0.0).width(Length::Fixed(dropdown_width))
-        )
-        .style(move |_t: &Theme| iced_widget::container::Style {
-            background: Some(Background::Color(p.surface0)),
-            border: Border {
-                color: p.surface1,
-                width: 1.0,
-                radius: dropdown_radius.into(),
-            },
-            text_color: Some(p.text),
-            shadow: Shadow::default(),
-            snap: false,
-        });
-
-        let x = clamp_overlay(x_offset, dropdown_width, self.viewport_size.0);
+        let x_offset: f32 = MENU_CATS
+            .iter()
+            .take_while(|(c, _)| *c != cat)
+            .map(|(_, label)| menu::category_button_width(label, spacing))
+            .sum();
+        let width = menu::dropdown_size(&rows, spacing).width;
+        let x = clamp_overlay(x_offset, width, self.viewport_size.0);
         iced_widget::column![
-            iced_widget::Space::new().width(Length::Shrink).height(Length::Fixed(strip_h)),
+            iced_widget::Space::new().width(Length::Shrink).height(Length::Fixed(menu::strip_height(spacing))),
             iced_widget::row![
                 iced_widget::Space::new().width(Length::Fixed(x)).height(Length::Shrink),
-                panel,
+                menu::dropdown(rows, spacing),
             ],
         ]
         .into()
@@ -1315,65 +1166,59 @@ impl EditorState {
 
     fn settings_panel(&self) -> Element<'_, Message, Theme, iced_wgpu::Renderer> {
         let p = palette::current();
-        let f = self.font_size;
-        let item_pad_x = f * 0.95;
-        let item_pad_y = f * 0.32;
-        let panel_radius = f * 0.30;
-        let label_size = f * 0.92;
-        let title_size = f * 1.05;
-        let row_gap = f * 0.55;
-        let panel_width = f * 28.0;
+        let spacing = self.spacing();
+        let label_size = spacing.label();
 
         let title = iced_widget::text("Settings")
-            .size(title_size)
+            .size(spacing.title())
             .font(crate::fonts::TEXT_FONT)
             .color(p.text);
 
-        let theme_row = self.settings_segment_row(
+        let theme_row = dialog::segmented_row(
             "Theme",
-            label_size,
             &[
                 ("Auto",  "auto"),
                 ("Light", "light"),
                 ("Dark",  "dark"),
             ],
             &self.settings_view.theme_mode,
+            spacing,
             |v| Message::Shell(ShellAction::SetThemeMode(v.to_string())),
         );
 
-        let line_row = self.settings_segment_row(
+        let line_row = dialog::segmented_row(
             "Line indicator",
-            label_size,
             &[
                 ("On",  "on"),
                 ("Off", "off"),
                 ("Vim", "vim"),
             ],
             &self.settings_view.line_indicator,
+            spacing,
             |v| Message::Shell(ShellAction::SetLineIndicator(v.to_string())),
         );
 
-        let rainbow_row = self.settings_segment_row(
+        let rainbow_row = dialog::segmented_row(
             "Gutter rainbow",
-            label_size,
             &[
                 ("Off", "false"),
                 ("On",  "true"),
             ],
             if self.settings_view.gutter_rainbow { "true" } else { "false" },
+            spacing,
             |v| Message::Shell(ShellAction::SetGutterRainbow(v == "true")),
         );
 
         let quit_row = self.settings_view.unsaved_on_quit.as_deref().map(|current| {
-            self.settings_segment_row(
+            dialog::segmented_row(
                 "Unsaved files on quit",
-                label_size,
                 &[
                     ("Ask", "ask"),
                     ("Save", "save"),
                     ("Don't save", "discard"),
                 ],
                 current,
+                spacing,
                 |v| Message::Shell(ShellAction::SetUnsavedOnQuit(v.to_string())),
             )
         });
@@ -1393,14 +1238,14 @@ impl EditorState {
                 .size(label_size)
                 .font(crate::fonts::TEXT_FONT)
         )
-        .padding(Padding { top: item_pad_y * 0.6, right: item_pad_x * 0.7, bottom: item_pad_y * 0.6, left: item_pad_x * 0.7 })
+        .padding(spacing.action_padding())
         .on_press(Message::Shell(ShellAction::PickAutoSaveDir))
-        .style(context_menu_item_style);
+        .style(style::menu_item);
         let dir_row: Element<'_, Message, Theme, iced_wgpu::Renderer> = iced_widget::column![
             dir_label,
-            iced_widget::row![dir_value, dir_btn].spacing(f * 0.5),
+            iced_widget::row![dir_value, dir_btn].spacing(spacing.inline_gap()),
         ]
-        .spacing(f * 0.2)
+        .spacing(spacing.stack_gap())
         .into();
 
         let close_btn = iced_widget::button(
@@ -1408,9 +1253,9 @@ impl EditorState {
                 .size(label_size)
                 .font(crate::fonts::TEXT_FONT)
         )
-        .padding(Padding { top: item_pad_y * 0.6, right: item_pad_x, bottom: item_pad_y * 0.6, left: item_pad_x })
+        .padding(spacing.action_padding())
         .on_press(Message::Shell(ShellAction::Settings))
-        .style(context_menu_item_style);
+        .style(style::menu_item);
 
         let mut rows: Vec<Element<'_, Message, Theme, iced_wgpu::Renderer>> =
             vec![title.into(), theme_row, line_row, rainbow_row];
@@ -1423,107 +1268,32 @@ impl EditorState {
             ]
             .into(),
         );
-        let panel = iced_widget::container(
-            iced_widget::column(rows)
-            .spacing(row_gap)
-            .width(Length::Fixed(panel_width))
-        )
-        .padding(Padding { top: f, right: f, bottom: f, left: f })
-        .style(move |_t: &Theme| iced_widget::container::Style {
-            background: Some(Background::Color(p.surface0)),
-            border: Border {
-                color: p.surface1,
-                width: 1.0,
-                radius: panel_radius.into(),
-            },
-            text_color: Some(p.text),
-            shadow: Shadow::default(),
-            snap: false,
-        });
-
-        iced_widget::container(panel)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .center_x(Length::Fill)
-            .center_y(Length::Fill)
-            .style(move |_t: &Theme| iced_widget::container::Style {
-                background: Some(Background::Color(Color { r: 0.0, g: 0.0, b: 0.0, a: 0.4 })),
-                border: Border::default(),
-                text_color: None,
-                shadow: Shadow::default(),
-                snap: false,
-            })
-            .into()
-    }
-
-    fn settings_segment_row<'a>(
-        &'a self,
-        label: &str,
-        label_size: f32,
-        options: &[(&str, &'a str)],
-        current: &str,
-        msg_for: impl Fn(&'a str) -> Message,
-    ) -> Element<'a, Message, Theme, iced_wgpu::Renderer> {
-        let p = palette::current();
-        let f = self.font_size;
-        let mut buttons: Vec<Element<'a, Message, Theme, iced_wgpu::Renderer>> = Vec::new();
-        for (display, value) in options {
-            let active = *value == current;
-            let display = display.to_string();
-            let value = *value;
-            buttons.push(
-                iced_widget::button(
-                    iced_widget::text(display)
-                        .size(label_size)
-                        .font(crate::fonts::TEXT_FONT)
-                )
-                .padding(Padding { top: f * 0.18, right: f * 0.55, bottom: f * 0.18, left: f * 0.55 })
-                .style(move |_t: &Theme, _s| iced_widget::button::Style {
-                    background: if active { Some(Background::Color(p.surface2)) } else { Some(Background::Color(p.surface1)) },
-                    text_color: if active { p.text } else { p.subtext0 },
-                    border: Border { color: p.surface2, width: 1.0, radius: (f * 0.18).into() },
-                    shadow: Shadow::default(),
-                    snap: false,
-                })
-                .on_press(msg_for(value))
-                .into()
-            );
-        }
-        let label_w = iced_widget::text(label.to_string())
-            .size(label_size)
-            .font(crate::fonts::TEXT_FONT)
-            .color(p.text)
-            .width(Length::Fill);
-        iced_widget::row![
-            label_w,
-            iced_widget::row(buttons).spacing(f * 0.25),
-        ]
-        .spacing(f)
-        .into()
+        dialog::overlay(rows, spacing)
     }
 
     fn find_bar(&self) -> Element<'_, Message, Theme, iced_wgpu::Renderer> {
         let p = palette::current();
+        let spacing = self.spacing();
 
         let search_input = text_input::TextInput::new("Find...", &self.find.query)
             .on_input(Message::FindQueryChanged)
             .on_submit(Message::FindNext)
             .id(WidgetId::from(self.ids.find.clone()))
             .font(crate::fonts::TEXT_FONT)
-            .size(13.0)
-            .padding(Padding { top: 3.0, right: 6.0, bottom: 3.0, left: 6.0 })
+            .size(spacing.label())
+            .padding(spacing.field_padding())
             .width(Length::FillPortion(3))
-            .style(find_input_style);
+            .style(style::outlined_input(spacing));
 
         let replace_input = text_input::TextInput::new("Replace...", &self.find.replacement)
             .on_input(Message::ReplaceQueryChanged)
             .on_submit(Message::ReplaceOne)
             .id(WidgetId::from(self.ids.replace.clone()))
             .font(crate::fonts::TEXT_FONT)
-            .size(13.0)
-            .padding(Padding { top: 3.0, right: 6.0, bottom: 3.0, left: 6.0 })
+            .size(spacing.label())
+            .padding(spacing.field_padding())
             .width(Length::FillPortion(3))
-            .style(find_input_style);
+            .style(style::outlined_input(spacing));
 
         let match_label = if let Some(ref err) = self.find.regex_error {
             shortened(err)
@@ -1540,17 +1310,17 @@ impl EditorState {
         let label: Element<'_, Message, Theme, iced_wgpu::Renderer> =
             iced_widget::text(match_label)
                 .font(crate::fonts::TEXT_FONT)
-                .size(11.0)
-                .color(oklab::lighten_for_size(p.overlay1, 11.0))
+                .size(spacing.hint())
+                .color(oklab::lighten_for_size(p.overlay1, spacing.hint()))
                 .into();
 
         let btn = |txt: String, msg: Message| -> Element<'_, Message, Theme, iced_wgpu::Renderer> {
             iced_widget::button(
-                iced_widget::text(txt).font(crate::fonts::TEXT_FONT).size(11.0)
+                iced_widget::text(txt).font(crate::fonts::TEXT_FONT).size(spacing.hint())
             )
             .on_press(msg)
-            .padding(Padding { top: 2.0, right: 6.0, bottom: 2.0, left: 6.0 })
-            .style(find_btn_style)
+            .padding(spacing.compact_padding())
+            .style(style::outlined_button(spacing))
             .into()
         };
 
@@ -1567,12 +1337,12 @@ impl EditorState {
             btn("All".into(), Message::ReplaceAll),
             btn("X".into(), Message::HideFind),
         ]
-        .spacing(4.0)
+        .spacing(spacing.button_gap())
         .align_y(alignment::Vertical::Center);
 
         iced_widget::container(row)
             .width(Length::Fill)
-            .padding(Padding { top: 4.0, right: 8.0, bottom: 4.0, left: 8.0 })
+            .padding(spacing.bar_padding())
             .style(|_theme: &Theme| {
                 let p = palette::current();
                 container::Style {
@@ -1584,59 +1354,6 @@ impl EditorState {
                 }
             })
             .into()
-    }
-}
-
-fn find_input_style(_theme: &Theme, _status: text_input::Status) -> text_input::Style {
-    let p = palette::current();
-    text_input::Style {
-        background: Background::Color(p.surface0),
-        border: Border {
-            color: p.surface2,
-            width: 1.0,
-            radius: 3.0.into(),
-        },
-        icon: p.overlay2,
-        placeholder: p.overlay0,
-        value: p.text,
-        selection: Color { a: 0.4, ..p.blue },
-    }
-}
-
-fn find_btn_style(
-    _theme: &Theme,
-    _status: iced_widget::button::Status,
-) -> iced_widget::button::Style {
-    let p = palette::current();
-    iced_widget::button::Style {
-        background: Some(Background::Color(p.surface1)),
-        text_color: p.text,
-        border: Border {
-            color: p.surface2,
-            width: 1.0,
-            radius: 3.0.into(),
-        },
-        shadow: Shadow::default(),
-        snap: false,
-    }
-}
-
-fn context_menu_item_style(
-    _theme: &Theme,
-    status: iced_widget::button::Status,
-) -> iced_widget::button::Style {
-    let p = palette::current();
-    let bg = match status {
-        iced_widget::button::Status::Hovered => Some(Background::Color(p.surface1)),
-        iced_widget::button::Status::Pressed => Some(Background::Color(p.surface2)),
-        _ => None,
-    };
-    iced_widget::button::Style {
-        background: bg,
-        text_color: p.text,
-        border: Border::default(),
-        shadow: Shadow::default(),
-        snap: false,
     }
 }
 
@@ -1758,39 +1475,7 @@ fn macos_key_binding(key_press: KeyPress) -> Option<Binding<Message>> {
 }
 
 fn lang_from_extension(ext: &str) -> Option<String> {
-    let lang = match ext {
-        "rs" => "rust",
-        "c" | "h" => "c",
-        "cpp" | "cc" | "cxx" | "hpp" | "hxx" => "cpp",
-        "js" | "mjs" | "cjs" => "javascript",
-        "jsx" => "jsx",
-        "ts" | "mts" | "cts" => "typescript",
-        "tsx" => "tsx",
-        "py" => "python",
-        "go" => "go",
-        "rb" => "ruby",
-        "sh" | "bash" | "zsh" => "bash",
-        "java" => "java",
-        "html" | "htm" => "html",
-        "css" => "css",
-        "scss" => "scss",
-        "less" => "less",
-        "json" => "json",
-        "lua" => "lua",
-        "php" => "php",
-        "toml" => "toml",
-        "yaml" | "yml" => "yaml",
-        "swift" => "swift",
-        "zig" => "zig",
-        "sql" => "sql",
-        "mk" => "make",
-        "kicad_mod" | "kicad_pcb" | "kicad_sch" | "kicad_sym" | "kicad_wks" | "kicad_dru" => "kicad",
-        "sexp" | "scm" | "ss" | "sls" => "sexp",
-        // cordial uses a dedicated line-classifier, no tree-sitter binding.
-        "cord" | "cordial" => return None,
-        _ => return None,
-    };
-    Some(lang.to_string())
+    acord_core::highlight::resolve(ext).map(str::to_string)
 }
 
 
@@ -1821,10 +1506,7 @@ mod lang_tests {
 
     #[test]
     fn every_kicad_document_and_every_bare_s_expression_reaches_the_same_grammar() {
-        for ext in ["kicad_mod", "kicad_pcb", "kicad_sch", "kicad_sym", "kicad_wks", "kicad_dru"] {
-            assert_eq!(lang_from_extension(ext).as_deref(), Some("kicad"), "{ext:?}");
-        }
-        for ext in ["sexp", "scm", "ss", "sls"] {
+        for ext in ["kicad_mod", "kicad_pcb", "kicad_sch", "kicad_sym", "kicad_wks", "kicad_dru", "sexp", "scm", "ss", "sls"] {
             assert_eq!(lang_from_extension(ext).as_deref(), Some("sexp"), "{ext:?}");
         }
 

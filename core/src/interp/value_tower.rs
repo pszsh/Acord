@@ -1,6 +1,6 @@
 use std::str::FromStr;
 
-use dashu::base::{BitTest, SquareRootRem, UnsignedAbs};
+use dashu::base::{BitTest, Sign, SquareRootRem, UnsignedAbs};
 use dashu::float::round::mode::HalfAway;
 use dashu::float::DBig;
 use dashu::integer::{IBig, UBig};
@@ -21,6 +21,37 @@ pub(crate) fn f64_to_dbig(n: f64) -> Result<DBig, String> {
     DBig::from_str(&n.to_string())
         .map(at_prec)
         .map_err(|_| format!("cannot represent {} as a real number", n))
+}
+
+pub(crate) fn real_to_f64(real: &DBig) -> f64 {
+    nearest_f64(real).unwrap_or_else(|| real.to_f64().value())
+}
+
+pub(crate) fn nearest_f64(real: &DBig) -> Option<f64> {
+    let (sign, magnitude) = real.repr().significand().clone().into_parts();
+    let shift = magnitude.bit_len() as isize - 63;
+    let top = match shift >= 0 {
+        true => magnitude >> shift as usize,
+        false => magnitude << shift.unsigned_abs(),
+    };
+    let top = u64::try_from(top).ok()?;
+    let exponent = real.repr().exponent();
+    let low = scaled_f64(top, exponent, shift)?;
+    let high = scaled_f64(top + 1, exponent, shift)?;
+    (low == high).then_some(match sign {
+        Sign::Negative => -low,
+        Sign::Positive => low,
+    })
+}
+
+fn scaled_f64(digits: u64, exponent: isize, shift: isize) -> Option<f64> {
+    let near = f64::from_str(&format!("{digits}e{exponent}")).ok()?;
+    let product = near * power_of_two(shift)?;
+    (near.is_normal() && product.is_normal()).then_some(product)
+}
+
+fn power_of_two(shift: isize) -> Option<f64> {
+    (-1022..=1023).contains(&shift).then(|| f64::from_bits(((1023 + shift) as u64) << 52))
 }
 
 pub(crate) fn value_to_dbig(v: &Value) -> Result<DBig, String> {

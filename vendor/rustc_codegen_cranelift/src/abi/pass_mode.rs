@@ -79,8 +79,9 @@ fn cast_target_to_abi_params(cast: &CastTarget) -> SmallVec<[(Size, AbiParam); 2
     let mut offset = Size::ZERO;
 
     for arg in args {
+        let bytes = arg.value_type.bytes();
         res.push((offset, arg));
-        offset += Size::from_bytes(arg.value_type.bytes());
+        offset += Size::from_bytes(bytes);
     }
 
     // Append final integer

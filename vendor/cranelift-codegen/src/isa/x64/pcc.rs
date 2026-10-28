@@ -171,15 +171,13 @@ pub(crate) fn check(
         | Inst::TrapIfOr { .. } => Ok(()),
         Inst::Rets { .. } => Ok(()),
 
-        Inst::CallKnown { .. } | Inst::ReturnCallKnown { .. } | Inst::ReturnCallUnknown { .. } => {
-            defines_no_facts(vcode, inst_idx)
-        }
+        Inst::CallKnown { .. } | Inst::ReturnCallKnown { .. } | Inst::ReturnCallUnknown { .. } => Ok(()),
 
         Inst::CallUnknown { ref info } => {
             if let RegMem::Mem { addr } = &info.dest {
                 check_load(ctx, None, addr, vcode, I64, 64)?;
             }
-            defines_no_facts(vcode, inst_idx)
+            Ok(())
         }
 
         Inst::JmpTableSeq { tmp1, tmp2, .. } => {
@@ -188,10 +186,7 @@ pub(crate) fn check(
             Ok(())
         }
 
-        Inst::LoadExtName { dst, .. } => {
-            ensure_no_fact(vcode, *dst.to_reg())?;
-            Ok(())
-        }
+        Inst::LoadExtName { .. } => Ok(()),
 
         Inst::AtomicRmwSeq {
             ref mem,
@@ -359,23 +354,45 @@ fn check_access(ctx: &FactContext, vcode: &VCode<Inst>, inst: &AsmInst) -> PccRe
         return Ok(None);
     };
     if !access.amode.checked() {
+        if access.writes
+            && let Some(ty) = access.bits.and_then(Type::int)
+            && let Some(addr) = asm_address(ctx, vcode, access.amode, 64)
+        {
+            ctx.note_store(&addr, ty, stored_operand(inst))?;
+        }
         return Ok(None);
     }
     let bits = access.bits.ok_or(PccError::UnimplementedInst)?;
     let ty = Type::int(bits).ok_or(PccError::UnimplementedInst)?;
     let addr = asm_address(ctx, vcode, access.amode, 64).ok_or(PccError::MissingFact)?;
     let loaded = if access.reads {
-        ctx.load(&addr, ty)?.cloned()
+        ctx.load(&addr, ty)?
     } else {
         None
     };
-    if let AsmInst::movq_rm(i) = inst {
-        ctx.note_load(&addr, ty, index_of(i.r64.as_ref().to_writable_reg().to_reg()));
+    match inst {
+        AsmInst::movq_rm(i) => ctx.note_load(&addr, ty, index_of(i.r64.as_ref().to_writable_reg().to_reg()), 0),
+        AsmInst::addq_rm(i) => {
+            let pair = i.r64.as_ref();
+            if let Some(added) = vcode.vreg_fact(pair.read.to_reg().into()).and_then(|fact| fact.as_const(64)) {
+                ctx.note_load(&addr, ty, index_of(pair.write.to_writable_reg().to_reg()), added as i64);
+            }
+        }
+        _ => {}
     }
     if access.writes {
         ctx.store(&addr, ty, stored_fact(vcode, inst, bits).as_ref())?;
+        ctx.note_store(&addr, ty, stored_operand(inst))?;
     }
     Ok(loaded)
+}
+
+fn stored_operand(inst: &AsmInst) -> Option<crate::ir::pcc::Operand> {
+    match inst {
+        AsmInst::movq_mr(i) => index_of(i.r64.as_ref().to_reg()).map(crate::ir::pcc::Operand::Reg),
+        AsmInst::movq_mi_sxl(i) => Some(crate::ir::pcc::Operand::Imm(i64::from(i.imm32.value()))),
+        _ => None,
+    }
 }
 
 fn stored_fact(vcode: &VCode<Inst>, inst: &AsmInst, bits: u16) -> Option<Fact> {
@@ -608,7 +625,8 @@ fn check_store(
     ty: Type,
 ) -> PccResult<()> {
     let stored_fact = data.and_then(|data| vcode.vreg_fact(data.into()));
-    check_mem(ctx, dst, vcode, ty, LoadOrStore::Store { stored_fact }).map(|_| ())
+    let stored = data.and_then(index_of).map(crate::ir::pcc::Operand::Reg);
+    check_mem(ctx, dst, vcode, ty, LoadOrStore::Store { stored_fact, stored }).map(|_| ())
 }
 
 fn check_mem<'a>(
@@ -618,12 +636,16 @@ fn check_mem<'a>(
     ty: Type,
     op: LoadOrStore<'a>,
 ) -> PccResult<Option<Fact>> {
-    let addr = match amode {
-        SyntheticAmode::Real(amode) if amode.get_flags().checked() => {
-            compute_addr(ctx, vcode, amode, 64).ok_or(PccError::MissingFact)?
-        }
-        _ => return Ok(None),
+    let SyntheticAmode::Real(amode) = amode else {
+        return Ok(None);
     };
+    if !amode.get_flags().checked() {
+        if let (LoadOrStore::Store { stored, .. }, Some(address)) = (&op, compute_addr(ctx, vcode, amode, 64)) {
+            ctx.note_store(&address, ty, *stored)?;
+        }
+        return Ok(None);
+    }
+    let addr = compute_addr(ctx, vcode, amode, 64).ok_or(PccError::MissingFact)?;
 
     match op {
         LoadOrStore::Load {
@@ -632,8 +654,8 @@ fn check_mem<'a>(
             to_bits,
             loaded_into,
         } => {
-            ctx.note_load(&addr, ty, loaded_into);
-            let loaded_fact = clamp_range(ctx, to_bits, from_bits, ctx.load(&addr, ty)?.cloned())?;
+            ctx.note_load(&addr, ty, loaded_into, 0);
+            let loaded_fact = clamp_range(ctx, to_bits, from_bits, ctx.load(&addr, ty)?)?;
             trace!(
                 "loaded_fact = {:?} result_fact = {:?}",
                 loaded_fact, result_fact
@@ -644,8 +666,9 @@ fn check_mem<'a>(
                 Err(PccError::UnsupportedFact)
             }
         }
-        LoadOrStore::Store { stored_fact } => {
+        LoadOrStore::Store { stored_fact, stored } => {
             ctx.store(&addr, ty, stored_fact)?;
+            ctx.note_store(&addr, ty, stored)?;
             Ok(None)
         }
     }

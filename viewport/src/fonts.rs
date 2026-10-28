@@ -1,8 +1,11 @@
-use std::sync::{Arc, Once, OnceLock};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, Once, OnceLock};
 
 use cosmic_text::fontdb;
 use cosmic_text::{Fallback, PlatformFallback};
-use iced_wgpu::core::Font;
+use iced_graphics::text::Paragraph;
+use iced_wgpu::core::text::{self, LineHeight, Paragraph as _, Shaping, Wrapping};
+use iced_wgpu::core::{alignment, Font, Pixels, Size};
 use unicode_script::Script;
 
 pub const TEXT: &str = "Atkinson Hyperlegible Next";
@@ -14,7 +17,52 @@ pub const TEXT_FONT: Font = Font::with_name(TEXT);
 pub const CODE_FONT: Font = Font::with_name(CODE);
 pub const HEADING_FONT: Font = Font::with_name(HEADING);
 
-pub const CODE_ADVANCE: f32 = 0.632;
+const FAMILIES: [&str; 4] = [TEXT, CODE, HEADING, SYMBOLS];
+
+pub fn of_attrs(attrs: &cosmic_text::Attrs) -> Font {
+    use iced_wgpu::core::font::{Family, Stretch, Style, Weight};
+    let family = match attrs.family {
+        cosmic_text::Family::Name(name) => Family::Name(
+            FAMILIES.into_iter().find(|&bundled| bundled == name).expect("every family laid out is one Acord ships"),
+        ),
+        cosmic_text::Family::Serif => Family::Serif,
+        cosmic_text::Family::SansSerif => Family::SansSerif,
+        cosmic_text::Family::Cursive => Family::Cursive,
+        cosmic_text::Family::Fantasy => Family::Fantasy,
+        cosmic_text::Family::Monospace => Family::Monospace,
+    };
+    let weight = match attrs.weight.0 {
+        0..=149 => Weight::Thin,
+        150..=249 => Weight::ExtraLight,
+        250..=349 => Weight::Light,
+        350..=449 => Weight::Normal,
+        450..=549 => Weight::Medium,
+        550..=649 => Weight::Semibold,
+        650..=749 => Weight::Bold,
+        750..=849 => Weight::ExtraBold,
+        _ => Weight::Black,
+    };
+    let stretch = match attrs.stretch {
+        cosmic_text::Stretch::UltraCondensed => Stretch::UltraCondensed,
+        cosmic_text::Stretch::ExtraCondensed => Stretch::ExtraCondensed,
+        cosmic_text::Stretch::Condensed => Stretch::Condensed,
+        cosmic_text::Stretch::SemiCondensed => Stretch::SemiCondensed,
+        cosmic_text::Stretch::Normal => Stretch::Normal,
+        cosmic_text::Stretch::SemiExpanded => Stretch::SemiExpanded,
+        cosmic_text::Stretch::Expanded => Stretch::Expanded,
+        cosmic_text::Stretch::ExtraExpanded => Stretch::ExtraExpanded,
+        cosmic_text::Stretch::UltraExpanded => Stretch::UltraExpanded,
+    };
+    let style = match attrs.style {
+        cosmic_text::Style::Normal => Style::Normal,
+        cosmic_text::Style::Italic => Style::Italic,
+        cosmic_text::Style::Oblique => Style::Oblique,
+    };
+    Font { family, weight, stretch, style }
+}
+
+const CELL_SAMPLE: &str = "0000000000";
+const CELL_SAMPLE_SIZE: f32 = 100.0;
 
 const BUNDLED: [&[u8]; 7] = [
     include_bytes!("../fonts/atkinson-hyperlegible-next/AtkinsonHyperlegibleNext.woff2"),
@@ -34,6 +82,39 @@ pub fn install() {
         let (locale, db) = std::mem::replace(system.raw(), empty).into_locale_and_db();
         *system.raw() = with_bundled(locale, db);
     });
+}
+
+pub fn width(content: &str, font: Font, size: f32) -> f32 {
+    shaped(content, font, size, LineHeight::default(), Size::INFINITE, Wrapping::None).min_width()
+}
+
+pub fn wrapped_height(content: &str, font: Font, size: f32, line_height: f32, wrap_width: f32) -> f32 {
+    let bounds = Size::new(wrap_width, f32::INFINITY);
+    shaped(content, font, size, LineHeight::Absolute(Pixels(line_height)), bounds, Wrapping::Word).min_bounds().height
+}
+
+pub fn monospace_cell(font: Font, size: f32) -> f32 {
+    static CELLS: OnceLock<Mutex<HashMap<Font, f32>>> = OnceLock::new();
+    let mut cells = CELLS.get_or_init(Mutex::default).lock().expect("the monospace cell cache lock");
+    let per_point = *cells.entry(font).or_insert_with(|| {
+        width(CELL_SAMPLE, font, CELL_SAMPLE_SIZE) / (CELL_SAMPLE.chars().count() as f32 * CELL_SAMPLE_SIZE)
+    });
+    per_point * size
+}
+
+fn shaped(content: &str, font: Font, size: f32, line_height: LineHeight, bounds: Size, wrapping: Wrapping) -> Paragraph {
+    install();
+    Paragraph::with_text(iced_wgpu::core::Text {
+        content,
+        bounds,
+        size: Pixels(size),
+        line_height,
+        font,
+        align_x: text::Alignment::Default,
+        align_y: alignment::Vertical::Top,
+        shaping: Shaping::Advanced,
+        wrapping,
+    })
 }
 
 pub fn decoded(index: usize) -> Option<Vec<u8>> {
@@ -109,30 +190,68 @@ mod tests {
             .expect("a glyph Readex Pro lacks comes from the bundled symbol font");
     }
 
-    fn soft_pixels(system: &mut FontSystem, text: &str, attrs: &Attrs, hinted: bool) -> usize {
+    fn laid_out(system: &mut FontSystem, text: &str, family: &str) -> Vec<cosmic_text::LayoutGlyph> {
+        let attrs = Attrs::new().family(Family::Name(family)).weight(Weight::NORMAL);
         let mut buffer = Buffer::new(system, Metrics::new(14.0, 18.0));
-        buffer.set_text(system, text, attrs, Shaping::Advanced, None);
+        buffer.set_text(system, text, &attrs, Shaping::Advanced, None);
         buffer.shape_until_scroll(system, false);
-        let mut cache = cosmic_text::SwashCache::new();
-        let glyphs: Vec<_> = buffer.layout_runs().flat_map(|run| run.glyphs.iter().cloned()).collect();
-        glyphs
-            .into_iter()
-            .map(|mut glyph| {
-                if !hinted {
-                    glyph.cache_key_flags |= cosmic_text::CacheKeyFlags::DISABLE_HINTING;
-                }
-                let mask = cache.get_image_uncached(system, glyph.physical((0.4, 0.0), 1.0).cache_key).expect("the glyph rasterizes");
-                mask.data.iter().filter(|&&coverage| (48..=207).contains(&coverage)).count()
-            })
-            .sum()
+        buffer.layout_runs().flat_map(|run| run.glyphs.iter().cloned()).collect()
+    }
+
+    fn mask(system: &mut FontSystem, text: &str, hinted: bool) -> cosmic_text::SwashImage {
+        let mut glyph = laid_out(system, text, TEXT).into_iter().next().expect("the text lays out a glyph");
+        if !hinted {
+            glyph.cache_key_flags |= cosmic_text::CacheKeyFlags::DISABLE_HINTING;
+        }
+        cosmic_text::SwashCache::new().get_image_uncached(system, glyph.physical((0.4, 0.0), 1.0).cache_key).expect("the glyph rasterizes")
+    }
+
+    fn soft(coverage: &[u8]) -> usize {
+        coverage.iter().filter(|c| (48..=207).contains(*c)).count()
+    }
+
+    fn row_below_the_middle(image: &cosmic_text::SwashImage) -> Vec<u8> {
+        let (w, h) = (image.placement.width as usize, image.placement.height as usize);
+        let y = h * 3 / 4;
+        image.data[y * w..(y + 1) * w].to_vec()
+    }
+
+    fn middle_column(image: &cosmic_text::SwashImage) -> Vec<u8> {
+        let (w, h) = (image.placement.width as usize, image.placement.height as usize);
+        (0..h).map(|y| image.data[y * w + w / 2]).collect()
     }
 
     #[test]
-    fn a_bold_stem_of_an_unhinted_bundled_font_lands_on_whole_pixels() {
+    fn light_hinting_settles_horizontal_edges_on_whole_pixels_and_leaves_vertical_ones_where_the_outline_puts_them() {
         let mut system = bundled_only();
-        let bold = Attrs::new().family(Family::Name(TEXT)).weight(Weight::BOLD);
-        is((soft_pixels(&mut system, "H", &bold, true), soft_pixels(&mut system, "H", &bold, false)), (4, 39), "a bold H between pixels, hinted and not")
-            .expect("hinting puts a bold H's stems on whole pixels");
+        let bars = [true, false].map(|hinted| soft(&middle_column(&mask(&mut system, "=", hinted))));
+        let stems = [true, false].map(|hinted| row_below_the_middle(&mask(&mut system, "H", hinted)));
+        is((bars, stems[0] == stems[1]), ([0, 4], true), "soft pixels across the bars of =, hinted and not, and whether the stems of H are drawn alike")
+            .expect("hinting moves horizontal edges onto whole pixels and never moves a vertical edge");
+    }
+
+    #[test]
+    fn glyphs_along_a_line_keep_their_fractional_places_instead_of_whole_pixels() {
+        let mut system = bundled_only();
+        let places: Vec<(i32, cosmic_text::SubpixelBin)> = laid_out(&mut system, "0000", CODE)
+            .iter()
+            .map(|glyph| {
+                let physical = glyph.physical((0.0, 0.0), 1.0);
+                (physical.x, physical.cache_key.x_bin)
+            })
+            .collect();
+        use cosmic_text::SubpixelBin::{Three, Two, Zero};
+        is(places, vec![(0, Zero), (8, Three), (17, Three), (26, Two)], "where four code-font zeros at 14 px start, and in which quarter of a pixel")
+            .expect("a glyph is drawn a quarter pixel at a time where the layout puts it, so the gaps between glyphs stay even");
+    }
+
+    #[test]
+    fn a_glyph_is_hinted_at_one_pixel_per_unit_and_drawn_unhinted_at_two() {
+        let mut system = bundled_only();
+        let glyph = laid_out(&mut system, "n", TEXT).into_iter().next().expect("the text lays out a glyph");
+        let unhinted = [1.0, 2.0].map(|scale| glyph.physical((0.0, 0.0), scale).cache_key.flags.contains(cosmic_text::CacheKeyFlags::DISABLE_HINTING));
+        is(unhinted, [false, true], "whether the glyph is drawn unhinted at scale 1, then 2")
+            .expect("hinting serves a display of one pixel per unit and stands down at twice that density");
     }
 
     #[test]
@@ -147,5 +266,17 @@ mod tests {
         .expect("each generic family names a bundled family");
         is(families(&mut system, "text", &Attrs::new().family(Family::Name("Menlo"))), vec![SYMBOLS.to_string()], "a family nothing provides")
             .expect("a family that is not loaded falls back to the first bundled fallback");
+    }
+
+    #[test]
+    fn a_line_in_the_code_font_spans_exactly_its_cells_and_a_line_in_the_text_font_does_not() {
+        let line = "fn fill_factor(d_out: f64, d_in: f64) -> f64";
+        let spans_its_cells = |font: Font| {
+            let cells = line.chars().count() as f32 * monospace_cell(font, 14.0);
+            ((width(line, font, 14.0) * 100.0).round(), (cells * 100.0).round())
+        };
+        let [code, text] = [CODE_FONT, TEXT_FONT].map(spans_its_cells);
+        is([code.0 == code.1, text.0 == text.1], [true, false], "the code font, then the text font, against their cells")
+            .expect("a grid laid out in code-font cells lines up with the code font's own glyphs, and a proportional font's glyphs do not fill cells");
     }
 }

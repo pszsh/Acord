@@ -207,8 +207,6 @@ pub struct VCode<I: VCodeInst> {
     /// Facts on VRegs, for proof-carrying code verification.
     facts: Vec<Option<Fact>>,
 
-    symbols: Vec<(ir::Value, VReg)>,
-
     log2_min_function_alignment: u8,
 }
 
@@ -566,18 +564,17 @@ impl<I: VCodeInst> VCodeBuilder<I> {
     }
 
     /// Build the final VCode.
-    pub fn build(mut self, mut vregs: VRegAllocator<I>, symbols: Vec<(ir::Value, Reg)>) -> VCode<I> {
+    pub fn build(mut self, mut vregs: VRegAllocator<I>) -> VCode<I> {
         self.vcode.vreg_types = take(&mut vregs.vreg_types);
         self.vcode.facts = take(&mut vregs.facts);
-        self.vcode.symbols = symbols
-            .into_iter()
-            .map(|(value, reg)| (value, vregs.resolve_vreg_alias(reg.into())))
-            .collect();
 
         if self.direction == VCodeBuildDirection::Backward {
             self.reverse_and_finalize(&vregs);
         }
         self.collect_operands(&vregs);
+        for inst in self.vcode.insts.iter_mut() {
+            inst.resolve_demands(&mut |reg| Reg::from(vregs.resolve_vreg_alias(reg.into())));
+        }
 
         self.compute_preds_from_succs();
         self.vcode.debug_value_labels.sort_unstable();
@@ -675,13 +672,17 @@ impl<I: VCodeInst> VCode<I> {
             constants,
             debug_value_labels: vec![],
             facts: vec![],
-            symbols: vec![],
             log2_min_function_alignment,
         }
     }
 
-    pub(crate) fn symbols(&self) -> impl Iterator<Item = (ir::Value, u32)> + '_ {
-        self.symbols.iter().map(|&(value, vreg)| (value, vreg.vreg() as u32))
+    pub(crate) fn facts_snapshot(&self) -> Vec<Option<Fact>> {
+        self.facts.clone()
+    }
+
+    pub(crate) fn restore_facts(&mut self, facts: &[Option<Fact>]) {
+        self.facts.clear();
+        self.facts.extend_from_slice(facts);
     }
 
     /// Get the number of blocks. Block indices will be in the range `0 ..
@@ -1551,6 +1552,11 @@ impl<I: VCodeInst> VCode<I> {
         self.facts[vreg.vreg()].as_ref()
     }
 
+    /// The bytes of a pooled constant.
+    pub fn constant_bytes(&self, constant: VCodeConstant) -> &[u8] {
+        self.constants.get(constant).as_slice()
+    }
+
     /// Set the fact for a given VReg.
     pub fn set_vreg_fact(&mut self, vreg: VReg, fact: Fact) {
         trace!("set fact on {}: {:?}", vreg, fact);
@@ -1901,7 +1907,7 @@ impl<I: VCodeInst> VRegAllocator<I> {
     /// Set the proof-carrying code fact on a given virtual register.
     ///
     /// Returns the old fact, if any (only one fact can be stored).
-    fn set_fact(&mut self, vreg: regalloc2::VReg, fact: Fact) -> Option<Fact> {
+    pub(crate) fn set_fact(&mut self, vreg: regalloc2::VReg, fact: Fact) -> Option<Fact> {
         trace!("vreg {:?} has fact: {:?}", vreg, fact);
         debug_assert!(!self.vreg_aliases.contains_key(&vreg));
         self.facts[vreg.vreg()].replace(fact)

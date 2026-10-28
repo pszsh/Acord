@@ -64,7 +64,7 @@ pub use crate::ir::memflags::{
     MemFlagsSet,
 };
 pub use crate::ir::memtype::{MemoryTypeData, MemoryTypeField};
-pub use crate::ir::pcc::{Expr, Fact, FactContext, PccError, PccResult};
+pub use crate::ir::pcc::{ArrayLayout, Expr, Fact, FactContext, PccError, PccResult};
 pub use crate::ir::progpoint::ProgramPoint;
 pub use crate::ir::sourceloc::RelSourceLoc;
 pub use crate::ir::sourceloc::SourceLoc;

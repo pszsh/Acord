@@ -216,7 +216,7 @@ pub struct Lower<'func, I: VCodeInst> {
     /// See doc comment on `ValueUseState` for more details.
     value_ir_uses: SecondaryMap<Value, ValueUseState>,
 
-    fact_named: FxHashSet<Value>,
+    pending_demands: Vec<(Reg, Fact)>,
 
     /// Actual uses of each SSA value so far, incremented while lowering.
     value_lowered_uses: SecondaryMap<Value, u32>,
@@ -423,6 +423,18 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
                     if value_regs[result].is_invalid() && !ty.is_invalid() {
                         let regs = vregs.alloc_with_maybe_fact(ty, f.dfg.facts[result].clone())?;
                         value_regs[result] = regs;
+                        let axiom = match f.dfg.insts[inst] {
+                            InstructionData::UnaryGlobalValue { global_value, .. } => f.global_value_facts[global_value].clone(),
+                            InstructionData::StackAddr {
+                                opcode: crate::ir::Opcode::StackAddr,
+                                stack_slot,
+                                offset,
+                            } if i32::from(offset) == 0 => f.sized_stack_slots[stack_slot].fact.clone(),
+                            _ => None,
+                        };
+                        if let (Some(fact), Some(reg)) = (axiom, regs.only_reg()) {
+                            vregs.set_fact(reg.into(), fact);
+                        }
                         trace!(
                             "bb {} inst {} ({:?}): result {} regs {:?}",
                             bb, inst, f.dfg.insts[inst], result, regs,
@@ -504,11 +516,13 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
         }
 
         let value_ir_uses = compute_use_states(f, sret_param);
-        let fact_named = if flags.enable_pcc() {
-            crate::ir::pcc::named_values(f).into_iter().collect()
-        } else {
-            FxHashSet::default()
-        };
+        if let Some(entry) = f.layout.entry_block() {
+            for (param, abi) in f.dfg.block_params(entry).iter().zip(&f.signature.params) {
+                if let (Some(fact), Some(reg)) = (abi.fact.clone(), value_regs[*param].only_reg()) {
+                    vregs.set_fact(reg.into(), fact);
+                }
+            }
+        }
 
         Ok(Lower {
             f,
@@ -519,7 +533,7 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
             block_end_colors,
             side_effect_inst_entry_colors,
             value_ir_uses,
-            fact_named,
+            pending_demands: Vec::new(),
             value_lowered_uses: SecondaryMap::default(),
             inst_sunk: FxHashSet::default(),
             cur_scan_entry_color: None,
@@ -613,7 +627,10 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
                 regs,
                 &mut self.vregs,
             );
-            out_rets.extend(regs);
+            out_rets.extend(regs.into_iter().map(|mut pair| {
+                pair.fact = ret.fact.clone();
+                pair
+            }));
             for insn in insns {
                 self.emit(insn);
             }
@@ -652,6 +669,11 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
 
     /// Set up arguments values `args` for a call with signature `sig`.
     pub fn gen_call_args(&mut self, sig: Sig, args: &[ValueRegs<Reg>]) -> CallArgList {
+        for (fact, arg) in self.vcode.sigs().arg_facts(sig).iter().zip(args) {
+            if let (Some(fact), Some(reg)) = (fact, arg.only_reg()) {
+                self.pending_demands.push((reg, fact.clone()));
+            }
+        }
         let (uses, insts) = self.vcode.abi().gen_call_args(
             self.vcode.sigs(),
             sig,
@@ -713,7 +735,7 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
         try_call_info: Option<TryCallInfo>,
         patchable: bool,
     ) -> CallInfo<T> {
-        self.vcode.abi().gen_call_info(
+        let mut info = self.vcode.abi().gen_call_info(
             self.vcode.sigs(),
             sig,
             dest,
@@ -721,7 +743,9 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
             defs,
             try_call_info,
             patchable,
-        )
+        );
+        info.demands = core::mem::take(&mut self.pending_demands);
+        info
     }
 
     /// Has this instruction been sunk to a use-site (i.e., away from its
@@ -1231,18 +1255,7 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
             "built vcode:\n{:?}Backwards {:?}",
             &self.vregs, &self.vcode.vcode
         );
-        let symbols = if self.flags.enable_pcc() {
-            self.value_regs
-                .iter()
-                .filter_map(|(value, regs)| match regs.regs() {
-                    [reg] if reg.is_virtual() => Some((value, *reg)),
-                    _ => None,
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let vcode = self.vcode.build(self.vregs, symbols);
+        let vcode = self.vcode.build(self.vregs);
 
         Ok(vcode)
     }
@@ -1406,10 +1419,6 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
         &self.f.dfg
     }
 
-    pub(crate) fn is_fact_named(&self, value: Value) -> bool {
-        self.fact_named.contains(&value)
-    }
-
     /// Get the `Callee`.
     pub fn abi(&self) -> &Callee<I::ABIMachineSpec> {
         self.vcode.abi()
@@ -1567,12 +1576,6 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
             "get_input_for_val: val {} at cur_inst {:?} cur_scan_entry_color {:?}",
             val, self.cur_inst, self.cur_scan_entry_color,
         );
-        if self.fact_named.contains(&val) {
-            return NonRegInput {
-                inst: InputSourceInst::None,
-                constant: None,
-            };
-        }
         let inst = match self.f.dfg.value_def(val) {
             // OK to merge source instruction if we have a source
             // instruction, and one of these two conditions hold:

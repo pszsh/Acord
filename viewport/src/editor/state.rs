@@ -143,8 +143,7 @@ pub struct EditorState {
     pub syntax_rules: crate::syntax::SyntaxRules,
     /// optional rules for highlighting inline eval output.
     pub(super) eval_highlight: Option<crate::syntax::SyntaxRules>,
-    /// tree-sitter rebuild gate, bumped on idle.
-    pub(super) heavy_token: u64,
+    pub(super) section_picks: super::sections::SectionPicks,
     /// deferred-rebuild arm; set on edit, cleared on debounce fire.
     pub(super) heavy_pending: bool,
     /// setup applied to every interpreter the editor builds for eval.
@@ -167,7 +166,7 @@ impl EditorState {
             layout,
             modules: Vec::new(),
             focused_block: 0,
-            font_size: 14.0,
+            font_size: crate::spacing::Spacing::DEFAULT_SIZE,
             preview: false,
             render_mode: RenderMode::Live,
             parsed: Vec::new(),
@@ -251,7 +250,7 @@ impl EditorState {
             snapping: true,
             cached_user_idents: HashMap::new(),
             syntax_rules: crate::syntax::SyntaxRules::cordial(),
-            heavy_token: 0,
+            section_picks: Default::default(),
             heavy_pending: false,
             interp_setup: None,
             eval_highlight: None,
@@ -313,6 +312,8 @@ impl EditorState {
     pub(super) fn refresh_text_caches(&mut self) {
         let text = self.full_text();
         self.cached_user_idents = crate::syntax::scan_user_idents_in(&text);
+        self.section_picks.follow(&text);
+        self.refresh_highlights(super::sections::Refresh::Missing);
     }
 
     /// returns the queued shell action and clears it
@@ -419,8 +420,12 @@ impl EditorState {
         4
     }
 
+    pub(super) fn spacing(&self) -> crate::spacing::Spacing {
+        crate::spacing::Spacing::of(self.font_size)
+    }
+
     pub(super) fn line_height(&self) -> f32 {
-        self.font_size * 1.3
+        self.spacing().line()
     }
 
     /// returns true while an eval debounce is pending

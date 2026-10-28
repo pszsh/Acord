@@ -442,7 +442,7 @@ impl DataFlowGraph {
 
     /// Replace all uses of value aliases with their resolved values, and delete
     /// the aliases.
-    pub(crate) fn resolve_all_aliases(&mut self) {
+    pub fn resolve_all_aliases(&mut self) {
         let invalid_value = ValueDataPacked::from(ValueData::Alias {
             ty: types::INVALID,
             original: Value::reserved_value(),
@@ -515,11 +515,6 @@ impl DataFlowGraph {
                 if let Some(new_fact) = self.facts[value].take() {
                     self.add_fact(original, new_fact);
                 }
-            }
-        }
-        for expr in self.facts.values_mut().flatten().flat_map(Fact::exprs_mut) {
-            if let Some(ValueData::Alias { original, .. }) = expr.base.map(|value| self.values[value].into()) {
-                expr.base = Some(original);
             }
         }
 

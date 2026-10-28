@@ -101,21 +101,16 @@ pub(crate) fn check_output<I: VCodeInst, F: FnOnce(&VCode<I>) -> PccResult<Optio
     ins: &[Reg],
     f: F,
 ) -> PccResult<()> {
-    if let Some(Fact::DynamicRange { .. }) = vcode.vreg_fact(out.to_reg().into()) {
-        Ok(())
-    } else if let Some(fact) = vcode.vreg_fact(out.to_reg().into()) {
+    let _ = ins;
+    if let Some(fact) = vcode.vreg_fact(out.to_reg().into()) {
+        let fact = fact.clone();
         let result = f(vcode)?;
-        check_subsumes_optionals(ctx, result.as_ref(), Some(fact))
-    } else if ins.iter().any(|r| {
-        vcode
-            .vreg_fact(r.into())
-            .map(|fact| fact.propagates())
-            .unwrap_or(false)
-    }) {
-        if let Ok(Some(fact)) = f(vcode) {
-            trace!("setting vreg {:?} to {:?}", out, fact);
-            vcode.set_vreg_fact(out.to_reg().into(), fact);
-        }
+        check_subsumes_optionals(ctx, result.as_ref(), Some(&fact))
+    } else if let Ok(Some(fact)) = f(vcode)
+        && fact.propagates()
+    {
+        trace!("setting vreg {:?} to {:?}", out, fact);
+        vcode.set_vreg_fact(out.to_reg().into(), fact);
         Ok(())
     } else {
         Ok(())
@@ -165,9 +160,7 @@ pub(crate) fn check_constant<I: VCodeInst>(
     {
         ctx.equate(reg, None, value as i64);
     }
-    if let Some(Fact::DynamicRange { .. }) = vcode.vreg_fact(out.to_reg().into()) {
-        Ok(())
-    } else if let Some(fact) = vcode.vreg_fact(out.to_reg().into()) {
+    if let Some(fact) = vcode.vreg_fact(out.to_reg().into()) {
         check_subsumes(ctx, &result, fact)
     } else {
         trace!("setting vreg {:?} to {:?}", out, result);
@@ -192,5 +185,6 @@ pub(crate) enum LoadOrStore<'a> {
     },
     Store {
         stored_fact: Option<&'a Fact>,
+        stored: Option<crate::ir::pcc::Operand>,
     },
 }

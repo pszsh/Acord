@@ -8,7 +8,7 @@ use acord_core::interp::{
     fn_identity, is_pure_numeric_body, whole_number, CompiledDispatch, CompiledTypes, ExternHandle, Expr,
     Interpreter, LambdaDef, Stmt, Value,
 };
-use cranelift_codegen::ir::{types, AbiParam};
+use cranelift_codegen::ir::AbiParam;
 use cranelift_codegen::isa::OwnedTargetIsa;
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_jit::{JITBuilder, JITModule};
@@ -23,7 +23,7 @@ use super::cut::{Owner, Site, Target};
 use super::dynlower::{assumed_calls, lower_dyn_function, lower_dyn_into, Annotations, DynPlan, Pool};
 use super::specialize::{Source, Specializer};
 use super::lower::{
-    cl_type, declare_libm, declare_runtime, define_entry, entry_signature, lending, lent_params, lower_function, signature_with,
+    declare_libm, declare_runtime, define_entry, entry_signature, lending, lent_params, lower_function, signature_with,
     FnPlan, Lending, Lent, LowerCtx, Width,
 };
 use super::resolve::{self, variant_name, Call, Kind, LayoutRegistry};
@@ -323,8 +323,12 @@ impl Decomposer {
     }
 
     pub fn disassemble(stmts: Vec<Stmt>, limits: Limits) -> Result<String, String> {
+        Self::disassemble_checked(stmts, limits, checks_facts())
+    }
+
+    pub fn disassemble_checked(stmts: Vec<Stmt>, limits: Limits, checks: bool) -> Result<String, String> {
         let sink: RefCell<Vec<(String, String)>> = RefCell::new(Vec::new());
-        Self::compile_stmts(stmts, &[], None, limits, Some(&sink))?;
+        Self::compile_stmts(stmts, &[], None, limits, Some(&sink), checks)?;
         let mut out = String::new();
         for (name, text) in sink.borrow().iter() {
             out.push_str(&format!("== {name} ==\n{text}\n"));
@@ -338,7 +342,7 @@ impl Decomposer {
         lib: Option<std::sync::Arc<libloading::Library>>,
         limits: Limits,
     ) -> Result<Self, String> {
-        Self::compile_stmts(stmts, crate_symbols, lib, limits, None)
+        Self::compile_stmts(stmts, crate_symbols, lib, limits, None, checks_facts())
     }
 
     fn compile_stmts(
@@ -347,6 +351,7 @@ impl Decomposer {
         lib: Option<std::sync::Arc<libloading::Library>>,
         limits: Limits,
         disasm: Option<&RefCell<Vec<(String, String)>>>,
+        checks: bool,
     ) -> Result<Self, String> {
         let identities: HashMap<String, u64> = definitions(&stmts)
             .into_iter()
@@ -355,7 +360,7 @@ impl Decomposer {
         constants_as_lets(&mut stmts);
         super::crate_shim::resolve_crate_aliases(&mut stmts);
         let crate_symbols = with_flat_wrappers(crate_symbols, &lib);
-        let (module, optimizer) = make_module(&crate_symbols)?;
+        let (module, optimizer) = make_module(&crate_symbols, checks)?;
 
         let mut jit = Decomposer {
             module: RefCell::new(module),
@@ -505,7 +510,7 @@ impl Decomposer {
             let mut module = jit.module.borrow_mut();
             for c in &candidates {
                 if let Some(&rk) = fn_ret.get(&c.name) {
-                    let sig = signature_with(&module, &c.kinds, rk, jit.limits.call_depth.is_some());
+                    let sig = signature_with(&module, &c.kinds, rk, jit.limits.call_depth.is_some(), &jit.layouts.borrow(), &[]);
                     let id = module
                         .declare_function(&format!("{}$fn", c.name), Linkage::Export, &sig)
                         .map_err(|e| e.to_string())?;
@@ -567,11 +572,10 @@ impl Decomposer {
             let mut entry_ids: HashMap<String, FuncId> = HashMap::new();
             for c in &candidates {
                 if succeeded.contains_key(&c.name) {
-                    let entry = declare_entry(&mut module, &c.name)?;
-                    let params: Vec<types::Type> = c.kinds.iter().map(|&k| cl_type(k)).collect();
+                    let entry = declare_entry(&mut module, &c.name, &c.kinds, &jit.layouts.borrow(), &[])?;
                     let depth = jit.limits.call_depth.is_some();
                     let lent = Lent { params: &jit.lent[&c.name], release: jit.rt["acord_arr_release"] };
-                    define_entry(&mut module, fn_ids[&c.name], entry, &params, cl_type(fn_ret[&c.name]), depth, Some(lent), &mut batch)?;
+                    define_entry(&mut module, fn_ids[&c.name], entry, &c.kinds, fn_ret[&c.name], depth, Some(lent), &jit.layouts.borrow(), &[],&mut batch)?;
                     entry_ids.insert(c.name.clone(), entry);
                 }
             }
@@ -604,7 +608,7 @@ impl Decomposer {
             let mut dynamic_ids: Vec<(String, FuncId, FuncId)> = Vec::new();
             for c in &dynamic {
                 let plan = DynPlan { specs: Some(&specializer), ..c.plan() };
-                match define_dynamic(&mut module, &jit.rt, jit.limits, &plan, &mut pool, &mut batch) {
+                match define_dynamic(&mut module, &jit.rt, jit.limits, &plan, &mut pool, &jit.layouts.borrow(), &mut batch) {
                     Ok((function, entry)) => dynamic_ids.push((c.name.clone(), function, entry)),
                     Err(_) => {
                         jit.dynamic_failed.borrow_mut().insert(c.name.clone());
@@ -624,7 +628,7 @@ impl Decomposer {
                     bound: &[],
                     specs: Some(&specializer),
                 };
-                if let Ok((_, entry)) = define_dynamic(&mut module, &jit.rt, jit.limits, &plan, &mut pool, &mut batch) {
+                if let Ok((_, entry)) = define_dynamic(&mut module, &jit.rt, jit.limits, &plan, &mut pool, &jit.layouts.borrow(), &mut batch) {
                     closure_ids.push((def.clone(), entry));
                 }
             }
@@ -762,7 +766,7 @@ impl Decomposer {
             *c += 1;
             format!("{name}${}", *c)
         };
-        let sig = signature_with(&module, arg_kinds, resolved.ret_kind, self.limits.call_depth.is_some());
+        let sig = signature_with(&module, arg_kinds, resolved.ret_kind, self.limits.call_depth.is_some(), &self.layouts.borrow(), &[]);
         let id = module.declare_function(&symbol, Linkage::Export, &sig).ok()?;
         let ctx = LowerCtx {
             libm: &self.libm,
@@ -806,12 +810,11 @@ impl Decomposer {
             module.finalize_definitions().ok()?;
             return None;
         }
-        let entry = declare_entry(&mut module, &symbol).ok()?;
-        let params: Vec<types::Type> = arg_kinds.iter().map(|&k| cl_type(k)).collect();
+        let entry = declare_entry(&mut module, &symbol, arg_kinds, &self.layouts.borrow(), &[]).ok()?;
         let depth = self.limits.call_depth.is_some();
         let lends = lent_params(&cand.params, arg_kinds, &cand.body, &self.lending);
         let lent = Lent { params: &lends, release: self.rt["acord_arr_release"] };
-        define_entry(&mut module, id, entry, &params, cl_type(resolved.ret_kind), depth, Some(lent), &mut batch).ok()?;
+        define_entry(&mut module, id, entry, arg_kinds, resolved.ret_kind, depth, Some(lent), &self.layouts.borrow(), &[], &mut batch).ok()?;
         let whole = self.plan_variant_whole(&mut module, name, arg_kinds, &resolved, &mut batch);
         batch.define(&mut module, &mut self.optimizer.borrow_mut(), None).ok()?;
         module.finalize_definitions().ok()?;
@@ -1082,8 +1085,8 @@ fn dynamic_runs() -> u32 {
     DYNAMIC_RUNS.with(std::cell::Cell::get)
 }
 
-fn declare_entry(module: &mut JITModule, name: &str) -> Result<FuncId, String> {
-    let sig = entry_signature(module);
+fn declare_entry(module: &mut JITModule, name: &str, kinds: &[Kind], layouts: &LayoutRegistry, given: &[super::interval::Interval]) -> Result<FuncId, String> {
+    let sig = entry_signature(module, kinds, layouts, given);
     module
         .declare_function(&format!("{name}$entry"), Linkage::Export, &sig)
         .map_err(|e| e.to_string())
@@ -1099,9 +1102,9 @@ pub(super) fn checks_facts() -> bool {
     CHECKS_FACTS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-pub(super) fn make_module(crate_symbols: &[(String, *const u8)]) -> Result<(JITModule, Optimizer), String> {
+pub(super) fn make_module(crate_symbols: &[(String, *const u8)], checks: bool) -> Result<(JITModule, Optimizer), String> {
     let mut flags = settings::builder();
-    flags.set("enable_pcc", if checks_facts() { "true" } else { "false" }).map_err(|e| e.to_string())?;
+    flags.set("enable_pcc", if checks { "true" } else { "false" }).map_err(|e| e.to_string())?;
     flags.set("use_colocated_libcalls", "false").map_err(|e| e.to_string())?;
     flags.set("is_pic", "false").map_err(|e| e.to_string())?;
     flags.set("enable_verifier", if cfg!(debug_assertions) { "true" } else { "false" }).map_err(|e| e.to_string())?;
@@ -1356,7 +1359,7 @@ impl Decomposer {
                 bound: &[],
                 specs: None,
             };
-            define_dynamic(&mut module, &self.rt, self.limits, &plan, &mut pool, &mut batch)
+            define_dynamic(&mut module, &self.rt, self.limits, &plan, &mut pool, &self.layouts.borrow(), &mut batch)
         };
         let finalized = defined.and_then(|ids| {
             batch.define(&mut module, &mut self.optimizer.borrow_mut(), None)?;
@@ -1386,11 +1389,13 @@ fn define_dynamic(
     limits: Limits,
     plan: &DynPlan,
     pool: &mut Pool,
+    layouts: &LayoutRegistry,
     batch: &mut Batch,
 ) -> Result<(FuncId, FuncId), String> {
     let id = lower_dyn_function(module, rt, limits, plan, pool, batch)?;
-    let entry = declare_entry(module, &format!("{}$dyn", plan.name))?;
-    define_entry(module, id, entry, &vec![types::I64; plan.params.len()], types::I64, false, None, batch)?;
+    let handles = vec![Kind::Handle; plan.params.len()];
+    let entry = declare_entry(module, &format!("{}$dyn", plan.name), &handles, layouts, &[])?;
+    define_entry(module, id, entry, &handles, Kind::Int, false, None, layouts, &[], batch)?;
     Ok((id, entry))
 }
 
@@ -3502,9 +3507,18 @@ mod tests {
 
     #[cfg(target_arch = "aarch64")]
     fn integer_machine_code(src: &str, function: &str) -> String {
-        let text = Decomposer::disassemble(parse_program(src).unwrap(), Limits::default()).unwrap();
-        let heading = format!("== {function} as i64 ==");
-        let start = text.find(&heading).expect("the integer lowering's machine code is shown");
+        integer_machine_code_checked(src, function, true)
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    fn integer_machine_code_checked(src: &str, function: &str, checks: bool) -> String {
+        machine_code_checked(src, &format!("{function} as i64"), checks)
+    }
+
+    fn machine_code_checked(src: &str, lowering: &str, checks: bool) -> String {
+        let text = Decomposer::disassemble_checked(parse_program(src).unwrap(), Limits::default(), checks).unwrap();
+        let heading = format!("== {lowering} ==");
+        let start = text.find(&heading).expect("the lowering's machine code is shown");
         let section = &text[start + heading.len()..];
         section[..section.find("\n== ").unwrap_or(section.len())].to_string()
     }
@@ -4682,17 +4696,65 @@ mod tests {
             super::integer_clif(src, function).matches(" checked ").count()
         }
 
+        fn marked_for_the_checker_at(src: &str, lowering: &str, checks: bool) -> usize {
+            let text = Decomposer::disassemble_checked(parse_program(src).unwrap(), Limits::default(), checks).unwrap();
+            let heading = format!("== {lowering} clif ==");
+            let start = text.find(&heading).expect("the lowering's CLIF is shown");
+            let section = &text[start + heading.len()..];
+            section[..section.find("\n== ").unwrap_or(section.len())].matches(" checked ").count()
+        }
+
+        fn marked_for_the_checker_in_f64(src: &str, function: &str) -> usize {
+            super::strings::float_clif(src, function).matches(" checked ").count()
+        }
+
         #[test]
         fn a_read_the_fast_copy_leaves_unchecked_is_marked_for_the_fact_checker_and_a_read_past_its_counter_is_not() {
             assert_eq!(marked_for_the_checker(SUMMED, "total<NumArray,Num>"), 2, "the length and the read at the counter");
             assert_eq!(marked_for_the_checker(STEPPED_FIRST, "ahead<NumArray,Num>"), 1, "the length alone");
+            assert_eq!(marked_for_the_checker_in_f64(SUMMED, "total<NumArray,Num>"), 2, "the length and the read at the converted counter");
+            assert_eq!(marked_for_the_checker_in_f64(STEPPED_FIRST, "ahead<NumArray,Num>"), 1, "the length alone, in f64");
+        }
+
+        fn parameters_of(src: &str, function: &str) -> String {
+            let clif = super::integer_clif(src, function);
+            let signature = clif.lines().find(|line| line.starts_with("function ")).expect("the CLIF opens with its signature");
+            let params = &signature[signature.find('(').expect("a signature lists its parameters")..];
+            params[..params.find(" -> ").expect("a signature names its returns")].to_string()
+        }
+
+        #[test]
+        fn an_array_parameter_carries_its_layout_as_a_contract_on_the_signature_and_a_number_carries_none() {
+            assert_eq!(parameters_of(SUMMED, "total<NumArray,Num>"), "(i64, i64 ! array_pointer(32 + 8 * len at 8 cap at 16 up to 0xffffffffffffff6, 0), i64)");
+            assert_eq!(parameters_of(super::NUMBERS_PASSED, "fib"), "(i64, i64)");
+        }
+
+        #[test]
+        fn a_parameter_every_compiled_caller_passes_the_same_value_carries_that_value_as_a_contract() {
+            let fixed = SUMMED.replace("fn caller(n) {\n    return total([1, 2, 3], n)\n}", "fn caller() {\n    return total([1, 2, 3], 2)\n}");
+            assert_eq!(parameters_of(&fixed, "total<NumArray,Num>"), "(i64, i64 ! array_pointer(32 + 8 * len at 8 cap at 16 up to 0xffffffffffffff6, 0), i64 ! dynamic_range(64, 0x2, 0x2))");
+            assert_eq!(answered(&fixed, "caller", "caller()"), ok("3"));
+        }
+
+        #[test]
+        #[cfg(target_arch = "aarch64")]
+        fn the_machine_code_is_the_same_with_the_checker_on_and_off() {
+            let bytes = BRIGHTENED.replace("TOP", "255");
+            for (src, function) in [(SUMMED, "total<NumArray,Num>"), (STEPPED_FIRST, "ahead<NumArray,Num>"), (bytes.as_str(), "brighten<NumArray,Num>"), (FROM_BELOW, "around<NumArray,Num,Num,Num>")] {
+                for lowering in [function.to_string(), format!("{function} as i64")] {
+                    let checked = super::machine_code_checked(src, &lowering, true);
+                    let unchecked = super::machine_code_checked(src, &lowering, false);
+                    assert_eq!(checked, unchecked, "{lowering}");
+                    assert_eq!(marked_for_the_checker_at(src, &lowering, false), marked_for_the_checker_at(src, &lowering, true), "{lowering}");
+                }
+            }
         }
 
         fn allocations(src: &str, function: &str) -> usize {
             let clif = super::integer_clif(src, function);
             let declared = clif
                 .lines()
-                .find(|line| line.ends_with("; acord_arr_alloc"))
+                .find(|line| line.contains("; acord_arr_alloc"))
                 .and_then(|line| line.split_whitespace().next())
                 .expect("the function allocates")
                 .to_string();
@@ -4799,6 +4861,7 @@ mod tests {
             assert_eq!(answered(WINDOW, "caller", "caller(2, 3)"), Err("index 4 out of bounds (len 4)".to_string()));
             assert_eq!(answered(WINDOW, "caller", "caller(0 - 1, 2)"), ok("5"));
             assert_eq!(copies_and_checks(WINDOW, "caller"), (2, 1));
+            assert_eq!(marked_for_the_checker(WINDOW, "window<NumArray,Num,Num>"), 2, "the length load and the read at the base plus the counter");
             let moving = WINDOW.replace("        i = i + 1\n", "        b = b + 0\n        i = i + 1\n");
             assert_eq!(answered(&moving, "caller", "caller(1, 3)"), ok("9"));
             assert_eq!(copies_and_checks(&moving, "caller"), (1, 1));
@@ -4809,6 +4872,7 @@ mod tests {
             let falling = WINDOW.replace("v[b + i]", "v[b - i]");
             assert_eq!(answered(&falling, "caller", "caller(3, 3)"), ok("9"));
             assert_eq!(copies_and_checks(&falling, "caller"), (1, 1));
+            assert_eq!(marked_for_the_checker(&falling, "window<NumArray,Num,Num>"), 1, "the length load alone, the read being checked as it runs");
             let named = WINDOW.replace("        s = s + v[b + i]\n", "        let at = b + i\n        s = s + v[at]\n");
             assert_eq!(answered(&named, "caller", "caller(1, 3)"), ok("9"));
             assert_eq!(answered(&named, "caller", "caller(2, 3)"), Err("index 4 out of bounds (len 4)".to_string()));
@@ -4848,9 +4912,11 @@ mod tests {
             assert_eq!(answered(STRIDED, "caller", "caller(5, 0, 0 - 2, 7)"), Err("index -7 out of bounds (len 6)".to_string()));
             assert_eq!(answered(STRIDED, "caller", "caller(0, 0, 2^52, 2049)"), Err("index 4503599627370496 out of bounds (len 6)".to_string()));
             assert_eq!(copies_and_checks(STRIDED, "caller"), (2, 1));
+            assert_eq!(marked_for_the_checker(STRIDED, "strided<NumArray,Num,Num,Num,Num>"), 2, "the length load and the read at the base plus the counter times the stride");
             let moving = STRIDED.replace("        i = i + 1\n", "        s = s + 0\n        i = i + 1\n");
             assert_eq!(answered(&moving, "caller", "caller(1, 0, 2, 3)"), ok("12"));
             assert_eq!(copies_and_checks(&moving, "caller"), (1, 1));
+            assert_eq!(marked_for_the_checker(&moving, "strided<NumArray,Num,Num,Num,Num>"), 1, "the length load alone, the read being checked as it runs");
         }
 
         const DISTRIBUTED: &str = "enable f64\nfn f(a, x, y) {\n    let s = 0\n    let i = 0\n    while (i < 2) {\n        s = s + a[3 * (x - y) + i]\n        i = i + 1\n    }\n    return s\n}";
@@ -4894,6 +4960,7 @@ mod tests {
             assert_eq!(answered(PAIRED, "caller", "caller(4, 0 - 4, 2, 1)"), ok("17"));
             let clif = super::integer_clif(PAIRED, "caller");
             assert_eq!((clif.matches("= smin").count(), clif.matches("= smax").count()), (1, 1));
+            assert_eq!(marked_for_the_checker(PAIRED, "pair<NumArray,Num,Num,Num,Num>"), 3, "the length load and both reads, their bases between the span's lowest and highest");
             let apart = PAIRED.replace("v[b + c + i * s]", "v[b + c + i * (s + 1)]");
             assert_eq!(answered(&apart, "caller", "caller(0, 3, 2, 1)"), ok("9"));
             let clif = super::integer_clif(&apart, "caller");
@@ -5186,6 +5253,21 @@ mod tests {
         const ONLY_SPREAD: &str = "fn pick(pals, at, n) {\n    let s = 0\n    let x = 0\n    while (x < n) {\n        s = s + pals[at + x % 8]\n        x = x + 1\n    }\n    return s\n}\nfn caller(at, n) {\n    return pick(map(range(0, 24), |k| k + 1), at, n)\n}";
         const ONLY_HOIST: &str = "fn steady(v, k, n) {\n    let s = 0\n    let x = 0\n    while (x < n) {\n        s = s + v[k]\n        x = x + 1\n    }\n    return s\n}\nfn caller(k, n) {\n    return steady(map(range(0, 24), |j| j + 1), k, n)\n}";
 
+        fn marked_stores(src: &str, function: &str) -> usize {
+            super::integer_clif(src, function).lines().filter(|line| line.contains("store") && line.contains(" checked ")).count()
+        }
+
+        #[test]
+        fn a_write_the_fast_copy_leaves_unchecked_is_marked_for_the_fact_checker_as_are_a_computed_literals_stores_and_a_short_fills() {
+            assert_eq!(marked_stores(BOXED, "copy<NumArray,NumArray,Num,Num,Num,Num>"), 1, "the write at the base plus the row and column");
+            let computed = "fn f(n) {\n    return [n, n + 1, n + 2]\n}\nfn caller(n) {\n    return f(n)[1]\n}";
+            assert_eq!(marked_stores(computed, "f"), 3, "the three stores of a computed literal");
+            assert_eq!(marked_stores(&counted("13", "x", "256"), "caller"), 6, "the word and the five bytes of a thirteen-byte fill");
+            assert_eq!(marked_stores(&counted("70", "x", "256"), "caller"), 0, "a long fill walks a pointer and is not yet marked");
+            let pushed = "fn f(n) {\n    let a = [1]\n    a = push(a, n)\n    return len(a)\n}\nfn caller(n) {\n    return f(n)\n}";
+            assert_eq!(marked_stores(pushed, "f"), 1, "the element a push stores at the old length");
+        }
+
         #[test]
         fn a_loop_with_only_a_spread_or_a_steady_read_to_check_still_gets_its_unchecked_copy() {
             let spread = ["caller(16, 16)", "caller(17, 16)", "caller(0, 3)"].map(|call| answered(ONLY_SPREAD, "caller", call));
@@ -5197,6 +5279,17 @@ mod tests {
             let unknown_reach = ONLY_SPREAD.replace("x % 8", "x % n");
             assert_eq!(answered(&unknown_reach, "caller", "caller(16, 8)"), ok("164"));
             assert_eq!(loops(&unknown_reach, "pick<NumArray,Num,Num>"), 1);
+            let pick = "pick<NumArray,Num,Num>";
+            assert_eq!(marked_for_the_checker(ONLY_SPREAD, pick), 2, "the length load and the read at the base plus the remainder");
+            let by_seven = ONLY_SPREAD.replace("x % 8", "x % 7");
+            assert_eq!(answered(&by_seven, "caller", "caller(17, 16)"), ok("331"));
+            assert_eq!(marked_for_the_checker(&by_seven, pick), 2, "the length load and the read at the base plus a remainder by seven");
+            let signed = ONLY_SPREAD.replace("x % 8", "(x - 3) % 8");
+            assert_eq!(answered(&signed, "caller", "caller(7, 16)"), ok("160"));
+            assert_eq!(marked_for_the_checker(&signed, pick), 2, "the length load and the read at the base plus a signed remainder by eight");
+            let signed_by_seven = ONLY_SPREAD.replace("x % 8", "(x - 3) % 7");
+            assert_eq!(answered(&signed_by_seven, "caller", "caller(6, 16)"), ok("142"));
+            assert_eq!(marked_for_the_checker(&signed_by_seven, pick), 2, "the length load and the read at the base plus a signed remainder by seven");
         }
 
         const DECIDED: &str = "fn none() {\n    for k in range(0, 1) {\n        return k\n    }\n    return 0\n}\nfn summed(v, mode, n) {\n    if (n < 0) { return none() }\n    let m = 2\n    if (CONDITION) { m = 4 }\n    let s = 0\n    let k = 0\n    while (k < m) {\n        s = s + v[k + n]\n        k = k + 1\n    }\n    return s\n}\nfn caller(n) {\n    return summed([1, 2, 4, 8, 16], 1, n % 2)\n}";

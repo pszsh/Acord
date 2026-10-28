@@ -1792,7 +1792,7 @@ impl<'a> Verifier<'a> {
         if actual_types.len() != expected_types.len() {
             return errors.nonfatal((inst, self.context(inst), message));
         }
-        for (i, (actual_type, &expected_type)) in actual_types.zip(expected_types).enumerate() {
+        for (i, (actual_type, expected_type)) in actual_types.zip(expected_types).enumerate() {
             if actual_type != expected_type.value_type {
                 errors.report((
                     inst,

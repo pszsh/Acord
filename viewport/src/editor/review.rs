@@ -68,7 +68,7 @@ impl super::EditorState {
 
     pub(super) fn review_layer(&self) -> Option<Drawn<'_>> {
         let review = self.review?;
-        let size = self.font_size * 0.92;
+        let size = self.spacing().label();
         let buttons: Vec<Drawn<'_>> =
             review.steps().into_iter().map(|(step, enabled)| step_button(step, enabled, size)).collect();
         Some(

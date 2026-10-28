@@ -1,6 +1,6 @@
 //! Optimization driver using ISLE rewrite rules on an egraph.
 
-mod div_const;
+pub(crate) mod div_const;
 
 use crate::egraph::{NewOrExistingInst, OptimizeCtx};
 pub use crate::ir::condcodes::{FloatCC, IntCC};
@@ -47,10 +47,6 @@ impl IsleContext<'_, '_, '_> {
     #[allow(dead_code, reason = "dead code, only on nightly rust at this time")]
     pub(crate) fn dfg(&self) -> &crate::ir::DataFlowGraph {
         &self.ctx.func.dfg
-    }
-
-    pub(crate) fn opaque(&self, value: Value) -> bool {
-        self.ctx.pinned.contains(&value)
     }
 }
 
@@ -107,7 +103,7 @@ where
                     continue;
                 }
                 ValueDef::Result(inst, _)
-                    if ctx.ctx.func.dfg.inst_results(inst).len() == 1 && !ctx.opaque(value) =>
+                    if ctx.ctx.func.dfg.inst_results(inst).len() == 1 =>
                 {
                     // Charge one unit of fuel per yielded match. When
                     // fuel is exhausted, terminate iteration early:

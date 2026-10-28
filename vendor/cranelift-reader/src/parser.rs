@@ -14,7 +14,7 @@ use cranelift_codegen::ir::immediates::{
     Ieee16, Ieee32, Ieee64, Ieee128, Imm64, Offset32, Uimm32, Uimm64,
 };
 use cranelift_codegen::ir::instructions::{InstructionData, InstructionFormat, VariableArgs};
-use cranelift_codegen::ir::pcc::{Expr, Fact};
+use cranelift_codegen::ir::pcc::{ArrayLayout, Counted, Elements, Expr, Fact};
 use cranelift_codegen::ir::{self, StackSlotKey, UserExternalNameRef};
 use cranelift_codegen::ir::{DebugTag, types::*};
 
@@ -1477,6 +1477,11 @@ impl<'a> Parser<'a> {
             self.consume();
         }
 
+        if self.token() == Some(Token::Bang) {
+            self.consume();
+            arg.fact = Some(self.parse_fact()?);
+        }
+
         Ok(arg)
     }
 
@@ -1514,7 +1519,11 @@ impl<'a> Parser<'a> {
                 Some(Token::GlobalValue(..)) => {
                     self.start_gathering_comments();
                     self.parse_global_value_decl(&mut ctx.function.dfg.mem_flags)
-                        .and_then(|(gv, dat)| ctx.add_gv(gv, dat, self.loc))
+                        .and_then(|(gv, dat, fact)| {
+                            ctx.add_gv(gv, dat, self.loc)?;
+                            ctx.function.global_value_facts[gv] = fact;
+                            Ok(())
+                        })
                 }
                 Some(Token::MemoryType(..)) => {
                     self.start_gathering_comments();
@@ -1609,10 +1618,14 @@ impl<'a> Parser<'a> {
         }
         let align_shift = u8::try_from(align.ilog2()).unwrap(); // Always succeeds: range 0..=31.
 
-        let data = match key {
+        let mut data = match key {
             Some(key) => StackSlotData::new_with_key(kind, bytes as u32, align_shift, key),
             None => StackSlotData::new(kind, bytes as u32, align_shift),
         };
+        if self.token() == Some(Token::Bang) {
+            self.consume();
+            data.fact = Some(self.parse_fact()?);
+        }
 
         // Collect any trailing comments.
         self.token();
@@ -1667,7 +1680,7 @@ impl<'a> Parser<'a> {
     fn parse_global_value_decl(
         &mut self,
         mem_flags: &mut MemFlagsSet,
-    ) -> ParseResult<(GlobalValue, GlobalValueData)> {
+    ) -> ParseResult<(GlobalValue, GlobalValueData, Option<Fact>)> {
         let gv = self.match_gv("expected global value number: gv«n»")?;
 
         self.match_token(Token::Equal, "expected '=' in global value declaration")?;
@@ -1738,10 +1751,16 @@ impl<'a> Parser<'a> {
         };
 
         // Collect any trailing comments.
+        let fact = if self.token() == Some(Token::Bang) {
+            self.consume();
+            Some(self.parse_fact()?)
+        } else {
+            None
+        };
         self.token();
         self.claim_gathered_comments(gv);
 
-        Ok((gv, data))
+        Ok((gv, data, fact))
     }
 
     // Parse one field definition in a memory-type struct decl.
@@ -1818,37 +1837,6 @@ impl<'a> Parser<'a> {
                 self.consume();
                 let size: u64 = self.match_uimm64("expected u64 constant value for size in static-memory memory-type declaration")?.into();
                 MemoryTypeData::Memory { size }
-            }
-            Some(Token::Identifier("array")) => {
-                self.consume();
-                let header: u64 = self.match_uimm64("expected the header size of an `array` memory type")?.into();
-                self.match_token(Token::Plus, "expected `+` after the header size of an `array` memory type")?;
-                let stride: u32 = self.match_uimm32("expected the element size of an `array` memory type")?.into();
-                self.match_token(Token::Multiply, "expected `*` after the element size of an `array` memory type")?;
-                let length = self.match_value("expected the length value of an `array` memory type")?;
-                self.match_token(Token::Identifier("at"), "expected `at` before the length's offset in an `array` memory type")?;
-                let length_offset: u64 = self.match_uimm64("expected the length's offset in an `array` memory type")?.into();
-                self.match_token(Token::Identifier("of"), "expected `of` before the pointer of an `array` memory type")?;
-                let root = self.match_value("expected the pointer value of an `array` memory type")?;
-                self.match_token(Token::LBrace, "expected the header fields of an `array` memory type")?;
-                let mut fields = vec![];
-                while self.token() != Some(Token::RBrace) {
-                    fields.push(self.parse_memory_type_field()?);
-                    if self.token() == Some(Token::Comma) {
-                        self.consume();
-                    } else {
-                        break;
-                    }
-                }
-                self.match_token(Token::RBrace, "expected a closing brace after the header fields of an `array` memory type")?;
-                MemoryTypeData::Array {
-                    header,
-                    stride,
-                    length,
-                    length_offset,
-                    root,
-                    fields,
-                }
             }
             Some(Token::Identifier("empty")) => {
                 self.consume();
@@ -2334,6 +2322,54 @@ impl<'a> Parser<'a> {
     // max-value ::= uimm64
     // valid-range ::= uimm64
     // mt-offset ::= uimm64
+    fn parse_array_layout(&mut self) -> ParseResult<ArrayLayout> {
+        let header: u64 = self.match_uimm64("expected the header size of an `array_pointer` fact")?.into();
+        self.match_token(Token::Plus, "expected `+` after the header size of an `array_pointer` fact")?;
+        let stride: u32 = self.match_uimm32("expected the element size of an `array_pointer` fact")?.into();
+        self.match_token(Token::Multiply, "expected `*` after the element size of an `array_pointer` fact")?;
+        self.match_token(Token::Identifier("len"), "expected `len` after the element size of an `array_pointer` fact")?;
+        self.match_token(Token::Identifier("at"), "expected `at` before the length's offset in an `array_pointer` fact")?;
+        let length_offset: u64 = self.match_uimm64("expected the length's offset in an `array_pointer` fact")?.into();
+        let capacity_offset: Option<u64> = match self.token() {
+            Some(Token::Identifier("cap")) => {
+                self.consume();
+                self.match_token(Token::Identifier("at"), "expected `at` before the capacity's offset in an `array_pointer` fact")?;
+                Some(self.match_uimm64("expected the capacity's offset in an `array_pointer` fact")?.into())
+            }
+            _ => None,
+        };
+        let shortest: u64 = match self.token() {
+            Some(Token::Identifier("from")) => {
+                self.consume();
+                self.match_uimm64("expected the least length after `from` in an `array_pointer` fact")?.into()
+            }
+            _ => 0,
+        };
+        self.match_token(Token::Identifier("up"), "expected `up to` before the largest length in an `array_pointer` fact")?;
+        self.match_token(Token::Identifier("to"), "expected `up to` before the largest length in an `array_pointer` fact")?;
+        let longest: u64 = self.match_uimm64("expected the largest length in an `array_pointer` fact")?.into();
+        let elements = match self.token() {
+            Some(Token::Identifier("of")) => {
+                self.consume();
+                match self.token() {
+                    Some(Token::Identifier("itself")) => {
+                        self.consume();
+                        Elements::Itself
+                    }
+                    Some(Token::LPar) => {
+                        self.consume();
+                        let nested = self.parse_array_layout()?;
+                        self.match_token(Token::RPar, "expected a `)` after the nested layout in an `array_pointer` fact")?;
+                        Elements::Arrays(Box::new(nested))
+                    }
+                    _ => return Err(self.error("expected `itself` or a `(` after `of` in an `array_pointer` fact")),
+                }
+            }
+            _ => Elements::Values,
+        };
+        Ok(ArrayLayout { header, stride, length_offset, capacity_offset, longest, shortest, elements })
+    }
+
     fn parse_fact(&mut self) -> ParseResult<Fact> {
         match self.token() {
             Some(Token::Identifier("range")) => {
@@ -2377,19 +2413,58 @@ impl<'a> Parser<'a> {
             Some(Token::Identifier("dynamic_range")) => {
                 self.consume();
                 self.match_token(Token::LPar, "`dynamic_range` fact needs an opening `(`")?;
-                let bit_width: u64 = self
-                    .match_uimm64("expected a bit-width value for `dynamic_range` fact")?
-                    .into();
+                let bit_width: u64 = self.match_uimm64("expected a bit-width value for `dynamic_range` fact")?.into();
                 self.match_token(Token::Comma, "expected a comma")?;
-                let min = self.parse_expr()?;
+                let min: i64 = self.match_imm64("expected the least value of a `dynamic_range` fact")?.into();
                 self.match_token(Token::Comma, "expected a comma")?;
-                let max = self.parse_expr()?;
+                let max: i64 = self.match_imm64("expected the greatest value of a `dynamic_range` fact")?.into();
                 self.match_token(Token::RPar, "`dynamic_range` fact needs a closing `)`")?;
-                Ok(Fact::DynamicRange {
-                    bit_width: u16::try_from(bit_width).unwrap(),
-                    min,
-                    max,
-                })
+                if bit_width != 64 {
+                    return Err(self.error("a `dynamic_range` fact written out is 64 bits wide"));
+                }
+                if min > max {
+                    return Err(self.error("the least value must be at most the greatest on a `dynamic_range` fact"));
+                }
+                Ok(Fact::DynamicRange { bit_width: 64, min: Expr::constant(min), max: Expr::constant(max) })
+            }
+            Some(Token::Identifier("array_pointer")) => {
+                self.consume();
+                self.match_token(Token::LPar, "`array_pointer` fact needs an opening `(`")?;
+                let layout = self.parse_array_layout()?;
+                self.match_token(Token::Comma, "expected a comma after the layout in an `array_pointer` fact")?;
+                let offset: i64 = self.match_imm64("expected the offset of an `array_pointer` fact")?.into();
+                let mut nullable = false;
+                let mut counted = None;
+                while self.token() == Some(Token::Comma) {
+                    self.consume();
+                    match self.token() {
+                        Some(Token::Identifier("nullable")) => {
+                            self.consume();
+                            nullable = true;
+                        }
+                        Some(Token::Identifier("counted")) => {
+                            self.consume();
+                            let alike = self.token() == Some(Token::Identifier("like"));
+                            if alike {
+                                self.consume();
+                            }
+                            let argument: u8 = self.match_uimm8("expected the parameter holding the length after `counted` in an `array_pointer` fact")?;
+                            let room = alike && self.token() == Some(Token::Identifier("with"));
+                            if room {
+                                self.consume();
+                                self.match_token(Token::Identifier("room"), "expected `room` after `with` in an `array_pointer` fact")?;
+                            }
+                            counted = Some(match (alike, room) {
+                                (true, true) => Counted::Grown(argument),
+                                (true, false) => Counted::ArrayAt(argument),
+                                (false, _) => Counted::Argument(argument),
+                            });
+                        }
+                        _ => return err!(self.loc, "expected `nullable` or `counted` after the comma in an `array_pointer` fact"),
+                    }
+                }
+                self.match_token(Token::RPar, "`array_pointer` fact needs a closing `)`")?;
+                Ok(Fact::ArrayPointer { layout, offset, nullable, counted })
             }
             Some(Token::Identifier("mem")) => {
                 self.consume();
@@ -2424,91 +2499,14 @@ impl<'a> Parser<'a> {
                     nullable,
                 })
             }
-            Some(Token::Identifier("dynamic_mem")) => {
-                self.consume();
-                self.match_token(Token::LPar, "expected a `(`")?;
-                let ty = self.match_mt("expected a memory type for `dynamic_mem` fact")?;
-                self.match_token(
-                    Token::Comma,
-                    "expected a comma after memory type in `dynamic_mem` fact",
-                )?;
-                let min = self.parse_expr()?;
-                self.match_token(
-                    Token::Comma,
-                    "expected a comma after offset in `dynamic_mem` fact",
-                )?;
-                let max = self.parse_expr()?;
-                let nullable = if self.token() == Some(Token::Comma) {
-                    self.consume();
-                    self.match_token(
-                        Token::Identifier("nullable"),
-                        "expected `nullable` in last optional field of `dynamic_mem`",
-                    )?;
-                    true
-                } else {
-                    false
-                };
-                self.match_token(Token::RPar, "expected a `)`")?;
-                Ok(Fact::DynamicMem {
-                    ty,
-                    min,
-                    max,
-                    nullable,
-                })
-            }
             Some(Token::Identifier("conflict")) => {
                 self.consume();
                 Ok(Fact::Conflict)
             }
             _ => Err(self.error(
-                "expected a `range`, 'dynamic_range', `mem`, `dynamic_mem` or `conflict` fact",
+                "expected a `range`, `mem`, `array_pointer` or `conflict` fact",
             )),
         }
-    }
-
-    fn parse_expr(&mut self) -> ParseResult<Expr> {
-        let mut scale = 1u32;
-        if let Some(Token::Integer(_)) = self.token() {
-            let constant: i64 = self.match_imm64("expected imm64 for dynamic expression")?.into();
-            if self.token() != Some(Token::Multiply) {
-                return Ok(Expr::constant(constant));
-            }
-            self.consume();
-            scale = u32::try_from(constant).map_err(|_| self.error("the scale of a dynamic expression is out of range"))?;
-        }
-        let base = self.match_value("expected a value in a dynamic expression")?;
-        let offset: i64 = match self.token() {
-            Some(Token::Plus) => {
-                self.consume();
-                let offset: u64 = self
-                    .match_uimm64("expected uimm64 in imm64 range for offset in dynamic expression")?
-                    .into();
-                i64::try_from(offset).map_err(|_| self.error("integer offset in dynamic expression is out of range"))?
-            }
-            Some(Token::Minus) => {
-                self.consume();
-                let offset: u64 = self
-                    .match_uimm64("expected uimm64 in imm64 range for offset in dynamic expression")?
-                    .into();
-                i64::try_from(offset)
-                    .map(|offset| -offset)
-                    .map_err(|_| self.error("integer offset in dynamic expression is out of range"))?
-            }
-            Some(Token::Integer(x)) if x.starts_with('-') || x.starts_with('+') => {
-                let unsigned = x.trim_start_matches('+');
-                self.consume();
-                unsigned
-                    .parse::<Imm64>()
-                    .map_err(|e| self.error(&e))?
-                    .into()
-            }
-            _ => 0,
-        };
-        Ok(Expr {
-            base: Some(base),
-            scale,
-            offset,
-        })
     }
 
     // Parse instruction results and return them.

@@ -71,7 +71,7 @@ pub trait FuncWriter {
                 func,
                 gv.into(),
                 &gv_data.display(&func.dfg.mem_flags),
-                None,
+                func.global_value_facts[gv].as_ref(),
             )?;
         }
 

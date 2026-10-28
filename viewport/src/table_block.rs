@@ -14,21 +14,22 @@ use crate::block::{Block, BlockCommand, LayeredView, ViewCtx};
 use crate::oklab;
 use crate::palette;
 use crate::selection::{BlockId, InnerPath};
-use crate::fonts::TEXT_FONT;
+use crate::fonts::{self, TEXT_FONT};
+use crate::spacing::Spacing;
 
 const MIN_COL_WIDTH: f32 = 60.0;
 const DEFAULT_COL_WIDTH: f32 = 120.0;
 const AUTO_FIT_MAX: f32 = 600.0;
-const APPROX_CHAR_W: f32 = 7.8;
+const RESULT_FIT_MAX: f32 = 300.0;
 const CELL_PADDING: Padding = Padding {
     top: 2.0,
     right: 8.0,
     bottom: 2.0,
     left: 8.0,
 };
+const CELL_BORDERS: f32 = 2.0;
 const ROW_NUMBER_WIDTH: f32 = 26.0;
 const PLUS_BUTTON_THICKNESS: f32 = 14.0;
-const ROW_HEIGHT_ESTIMATE: f32 = 23.0;
 const MIN_ROW_HEIGHT: f32 = 18.0;
 const ROW_RESIZE_HANDLE_HEIGHT: f32 = 3.0;
 const CELL_GAP_Y: f32 = 2.0;
@@ -36,7 +37,25 @@ const CELL_GAP_Y: f32 = 2.0;
 #[derive(Debug, Clone, Copy)]
 pub enum ReorderDrag {
     Column { from: usize, target: usize, start_x: f32 },
-    Row { from: usize, target: usize, start_y: f32 },
+    Row { from: usize, target: usize, start_y: f32, row_h: f32 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RowResize {
+    pub row: usize,
+    pub anchor_y: Option<f32>,
+    pub drawn: f32,
+}
+
+pub fn cell_font(is_header: bool) -> Font {
+    match is_header {
+        true => Font { weight: iced_wgpu::core::font::Weight::Bold, ..TEXT_FONT },
+        false => TEXT_FONT,
+    }
+}
+
+pub fn row_height(font_size: f32) -> f32 {
+    Spacing::of(font_size).line() + CELL_PADDING.top + CELL_PADDING.bottom + CELL_BORDERS
 }
 
 /// modifier-derived operation applied to the selection on click or drag.
@@ -80,9 +99,9 @@ pub enum TableMessage {
     DeleteCol,
     CursorMove(f32, f32),
     BeginColResize(usize),
-    BeginRowResize(usize),
+    BeginRowResize(usize, f32),
     ColHeaderPress(usize),
-    RowHeaderPress(usize),
+    RowHeaderPress(usize, f32),
     EndDrag,
     /// double-click auto-fits column width to content at given font_size.
     AutoFitCol(usize, f32),
@@ -197,7 +216,7 @@ pub struct TableBlock {
     pub read_only: bool,
     pub is_eval_result: bool,
     pub resize_drag: Option<(usize, Option<f32>)>,
-    pub row_resize_drag: Option<(usize, Option<f32>)>,
+    pub row_resize_drag: Option<RowResize>,
     pub reorder_drag: Option<ReorderDrag>,
     pub selection: std::collections::HashSet<(usize, usize)>,
     pub selection_anchor: Option<(usize, usize)>,
@@ -235,26 +254,12 @@ impl TableBlock {
         col_widths_override: Option<Vec<f32>>,
     ) -> Self {
         let col_count = rows.iter().map(|r| r.len()).max().unwrap_or(0);
+        let (least, most) = match is_eval_result {
+            true => (MIN_COL_WIDTH, RESULT_FIT_MAX),
+            false => (DEFAULT_COL_WIDTH, AUTO_FIT_MAX),
+        };
         let col_widths = col_widths_override.unwrap_or_else(|| {
-            if is_eval_result {
-                (0..col_count)
-                    .map(|ci| {
-                        let max_len = rows
-                            .iter()
-                            .map(|r| r.get(ci).map(|s| s.len()).unwrap_or(0))
-                            .max()
-                            .unwrap_or(0);
-                        ((max_len as f32) * 9.0).clamp(MIN_COL_WIDTH, 300.0)
-                    })
-                    .collect()
-            } else {
-                (0..col_count)
-                    .map(|ci| {
-                        fit_width(&rows, ci, APPROX_CHAR_W)
-                            .clamp(DEFAULT_COL_WIDTH, AUTO_FIT_MAX)
-                    })
-                    .collect()
-            }
+            (0..col_count).map(|ci| fit_width(&rows, ci, Spacing::DEFAULT_SIZE).clamp(least, most)).collect()
         });
         let row_count = rows.len();
         Self {
@@ -464,7 +469,7 @@ impl TableBlock {
     /// resizes column to fit widest cell content at the given font_size.
     pub fn auto_fit_col(&mut self, col: usize, font_size: f32) {
         if col >= self.col_widths.len() { return; }
-        self.col_widths[col] = fit_width(&self.rows, col, font_size * 0.6)
+        self.col_widths[col] = fit_width(&self.rows, col, font_size)
             .clamp(MIN_COL_WIDTH, AUTO_FIT_MAX);
     }
 
@@ -845,15 +850,16 @@ impl TableBlock {
                     }
                     self.resize_drag = Some((col, Some(x)));
                 }
-                if let Some((row, anchor_y)) = self.row_resize_drag {
-                    if let Some(prev_y) = anchor_y && row < self.rows.len() {
+                if let Some(resize) = self.row_resize_drag {
+                    let row = resize.row;
+                    if let Some(prev_y) = resize.anchor_y && row < self.rows.len() {
                         if self.row_heights.len() <= row {
                             self.row_heights.resize(row + 1, None);
                         }
-                        let base = self.row_heights[row].unwrap_or(ROW_HEIGHT_ESTIMATE);
+                        let base = self.row_heights[row].unwrap_or(resize.drawn);
                         self.row_heights[row] = Some((base + (y - prev_y)).max(MIN_ROW_HEIGHT));
                     }
-                    self.row_resize_drag = Some((row, Some(y)));
+                    self.row_resize_drag = Some(RowResize { anchor_y: Some(y), ..resize });
                 }
                 if let Some(drag) = self.reorder_drag {
                     match drag {
@@ -861,9 +867,9 @@ impl TableBlock {
                             let target = self.target_column_for_drag(from, x - start_x);
                             self.reorder_drag = Some(ReorderDrag::Column { from, target, start_x });
                         }
-                        ReorderDrag::Row { from, start_y, .. } => {
-                            let target = self.target_row_for_drag(from, y - start_y);
-                            self.reorder_drag = Some(ReorderDrag::Row { from, target, start_y });
+                        ReorderDrag::Row { from, start_y, row_h, .. } => {
+                            let target = self.target_row_for_drag(from, y - start_y, row_h);
+                            self.reorder_drag = Some(ReorderDrag::Row { from, target, start_y, row_h });
                         }
                     }
                 }
@@ -874,11 +880,11 @@ impl TableBlock {
                 }
                 self.resize_drag = Some((col, None));
             }
-            TableMessage::BeginRowResize(row) => {
+            TableMessage::BeginRowResize(row, drawn) => {
                 if self.read_only || row >= self.rows.len() {
                     return;
                 }
-                self.row_resize_drag = Some((row, None));
+                self.row_resize_drag = Some(RowResize { row, anchor_y: None, drawn });
             }
             TableMessage::ColHeaderPress(col) => {
                 if self.read_only || col >= self.col_widths.len() {
@@ -890,7 +896,7 @@ impl TableBlock {
                     start_x: self.last_cursor_x,
                 });
             }
-            TableMessage::RowHeaderPress(row) => {
+            TableMessage::RowHeaderPress(row, row_h) => {
                 if self.read_only || row == 0 || row >= self.rows.len() || self.rows.len() <= 2 {
                     return;
                 }
@@ -898,6 +904,7 @@ impl TableBlock {
                     from: row,
                     target: row,
                     start_y: self.last_cursor_y,
+                    row_h,
                 });
             }
             TableMessage::AutoFitCol(col, font_size) => {
@@ -992,12 +999,11 @@ impl TableBlock {
         }
     }
 
-    fn target_row_for_drag(&self, from: usize, delta_y: f32) -> usize {
+    fn target_row_for_drag(&self, from: usize, delta_y: f32, row_h: f32) -> usize {
         let n = self.rows.len();
         if n <= 2 || from == 0 {
             return from;
         }
-        let row_h = ROW_HEIGHT_ESTIMATE;
         let raw_steps = (delta_y / row_h).round() as i32;
         let target_signed = (from as i32) + raw_steps;
         target_signed.max(1).min(n as i32 - 1) as usize
@@ -1336,11 +1342,12 @@ where
     let mut col_elements: Vec<Element<'a, Message, Theme, iced_wgpu::Renderer>> = Vec::new();
     let read_only = block.read_only;
     let reserve_chrome = !read_only;
-    let chrome_font = font_size * 0.77;
-    let corner_font = font_size * 0.69;
-    let plus_font = font_size * 0.85;
-    let row_h = font_size * 1.3 + CELL_PADDING.top + CELL_PADDING.bottom + 2.0;
-    let header_h = chrome_font * 1.3;
+    let spacing = Spacing::of(font_size);
+    let chrome_font = spacing.table_chrome();
+    let corner_font = spacing.table_corner();
+    let plus_font = spacing.table_plus();
+    let row_h = row_height(font_size);
+    let header_h = Spacing::of(chrome_font).line();
     let chrome_active = !read_only
         && (block.focused_cell.is_some()
             || block.is_active
@@ -1504,7 +1511,7 @@ where
             let row_num_cell: Element<'a, Message, Theme, iced_wgpu::Renderer> =
                 if chrome_active {
                     MouseArea::new(row_num_container)
-                        .on_press(on_msg(TableMessage::RowHeaderPress(ri)))
+                        .on_press(on_msg(TableMessage::RowHeaderPress(ri, row_h)))
                         .into()
                 } else {
                     row_num_container.into()
@@ -1521,11 +1528,7 @@ where
                 let is_focused_this = block.selection.contains(&(ri, ci))
                 || block.table_selected;
 
-            let font = if is_header {
-                Font { weight: iced_wgpu::core::font::Weight::Bold, ..TEXT_FONT }
-            } else {
-                TEXT_FONT
-            };
+            let font = cell_font(is_header);
 
             let is_check_cell = checkbox_col && ci == 0;
             let row_is_checked = checkbox_col && !is_header && block.row_checked(ri);
@@ -1533,7 +1536,7 @@ where
             let cell_element: Element<'a, Message, Theme, iced_wgpu::Renderer> = if is_check_cell {
                 let checked = if is_header { block.all_checked() } else { block.row_checked(ri) };
                 let p = palette::current();
-                let side = (font_size * 0.82).floor().max(8.0);
+                let side = spacing.checkbox();
                 let edge = if checked { p.green } else { p.overlay2 };
                 let inner: Element<'a, Message, Theme, iced_wgpu::Renderer> = if checked {
                     container(text(" "))
@@ -1706,7 +1709,7 @@ where
                         .height(Length::Fixed(ROW_RESIZE_HANDLE_HEIGHT))
                 )
                 .interaction(Interaction::ResizingVertically)
-                .on_press(on_msg(TableMessage::BeginRowResize(resize_row)))
+                .on_press(on_msg(TableMessage::BeginRowResize(resize_row, row_h)))
                 .into();
             col_elements.push(band);
         }
@@ -1752,7 +1755,7 @@ where
 
     let outer: Element<'a, Message, Theme, iced_wgpu::Renderer> = if read_only {
         iced_widget::container(with_plus)
-            .padding(Padding { top: 6.0, right: 6.0, bottom: 6.0, left: 12.0 })
+            .padding(outer_padding(read_only))
             .width(Length::Shrink)
             .style(|_theme: &Theme| {
                 let ws = palette::widget_surface();
@@ -1771,7 +1774,7 @@ where
             .into()
     } else {
         let wrapper = iced_widget::container(with_plus)
-            .padding(Padding { top: 2.0, right: 0.0, bottom: 2.0, left: 8.0 })
+            .padding(outer_padding(read_only))
             .width(Length::Shrink)
             .style(|_theme: &Theme| container::Style {
                 background: None,
@@ -1790,13 +1793,49 @@ where
     outer
 }
 
-fn fit_width(rows: &[Vec<String>], col: usize, char_w: f32) -> f32 {
+fn outer_padding(read_only: bool) -> Padding {
+    match read_only {
+        true => Padding { top: 6.0, right: 6.0, bottom: 6.0, left: 12.0 },
+        false => Padding { top: 2.0, right: 0.0, bottom: 2.0, left: 8.0 },
+    }
+}
+
+impl TableBlock {
+    pub fn height(&self, font_size: f32) -> f32 {
+        let editable = !self.read_only;
+        let base = row_height(font_size);
+        let mut stacked: Vec<f32> = Vec::new();
+        if editable {
+            stacked.push(Spacing::of(Spacing::of(font_size).table_chrome()).line());
+        }
+        for (ri, row) in self.rows.iter().enumerate() {
+            stacked.push(compute_row_height(self, ri, row, font_size, base));
+            if editable {
+                stacked.push(ROW_RESIZE_HANDLE_HEIGHT);
+            }
+        }
+        let gaps = CELL_GAP_Y * stacked.len().saturating_sub(1) as f32;
+        let plus = if editable { CELL_GAP_Y + PLUS_BUTTON_THICKNESS } else { 0.0 };
+        let padding = outer_padding(self.read_only);
+        stacked.iter().sum::<f32>() + gaps + plus + padding.top + padding.bottom
+    }
+
+    pub fn width(&self) -> f32 {
+        let editable = !self.read_only;
+        let numbers = if editable { ROW_NUMBER_WIDTH } else { 0.0 };
+        let columns = self.col_widths.iter().sum::<f32>() + RESIZE_HANDLE_WIDTH * self.col_widths.len() as f32;
+        let plus = if editable { CELL_GAP_Y + PLUS_BUTTON_THICKNESS } else { 0.0 };
+        let padding = outer_padding(self.read_only);
+        numbers + columns + plus + padding.left + padding.right
+    }
+}
+
+fn fit_width(rows: &[Vec<String>], col: usize, font_size: f32) -> f32 {
     let widest = rows.iter()
-        .filter_map(|r| r.get(col))
-        .map(|s| s.chars().count())
-        .max()
-        .unwrap_or(0);
-    widest as f32 * char_w + CELL_PADDING.left + CELL_PADDING.right
+        .enumerate()
+        .filter_map(|(ri, r)| r.get(col).map(|cell| fonts::width(cell, cell_font(ri == 0), font_size)))
+        .fold(0.0_f32, f32::max);
+    widest + CELL_PADDING.left + CELL_PADDING.right
 }
 
 fn compute_row_height(
@@ -1812,26 +1851,16 @@ fn compute_row_height(
     if !block.wrap {
         return default_h;
     }
-    let line_h = font_size * 1.3;
-    let char_w = font_size * 0.6;
-    let pad_h = CELL_PADDING.top + CELL_PADDING.bottom + 2.0;
-    let max_lines = row.iter().enumerate()
+    let line_h = Spacing::of(font_size).line();
+    let pad_h = CELL_PADDING.top + CELL_PADDING.bottom + CELL_BORDERS;
+    let tallest = row.iter().enumerate()
         .map(|(ci, cell)| {
             let w = block.col_widths.get(ci).copied().unwrap_or(DEFAULT_COL_WIDTH);
             let usable_w = (w - CELL_PADDING.left - CELL_PADDING.right).max(1.0);
-            let chars_per_line = (usable_w / char_w).floor().max(1.0) as usize;
-            // Honor explicit \n in addition to wrap-driven breaks.
-            cell.lines()
-                .map(|line| {
-                    let n = line.chars().count().max(1);
-                    n.div_ceil(chars_per_line)
-                })
-                .sum::<usize>()
-                .max(1)
+            fonts::wrapped_height(cell, cell_font(ri == 0), font_size, line_h, usable_w).max(line_h)
         })
-        .max()
-        .unwrap_or(1);
-    (max_lines as f32 * line_h + pad_h).max(default_h)
+        .fold(line_h, f32::max);
+    (tallest + pad_h).max(default_h)
 }
 
 pub fn column_letter(mut idx: usize) -> String {
@@ -1996,6 +2025,26 @@ mod checkbox_tests {
         t.handle(TableMessage::ToggleCheckAll);
         assert_eq!(t.rows[1][0], "[ ]");
         assert_eq!(t.rows[2][0], "[x]");
+    }
+}
+
+#[cfg(test)]
+mod measure_tests {
+    use super::*;
+
+    fn column(cells: &[&str]) -> Vec<Vec<String>> {
+        std::iter::once("h").chain(cells.iter().copied()).map(|c| vec![c.to_string()]).collect()
+    }
+
+    #[test]
+    fn a_column_fits_its_widest_looking_cell_and_not_its_longest() {
+        let fit = |cells: &[&str]| fit_width(&column(cells), 0, Spacing::DEFAULT_SIZE);
+        let both = fit(&["iiiiiiiiii", "WWWW"]);
+        assert_eq!(
+            [both == fit(&["WWWW"]), both == fit(&["iiiiiiiiii"])],
+            [true, false],
+            "four Ws are wider than ten is, so a column holding both fits the Ws",
+        );
     }
 }
 

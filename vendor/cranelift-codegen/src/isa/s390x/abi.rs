@@ -334,7 +334,7 @@ impl ABIMachineSpec for S390xMachineDeps {
             None
         };
 
-        for mut param in params.into_iter().copied() {
+        for mut param in params.into_iter().cloned() {
             if let ir::ArgumentPurpose::StructArgument(_) = param.purpose {
                 panic!(
                     "StructArgument parameters are not supported on s390x. \
