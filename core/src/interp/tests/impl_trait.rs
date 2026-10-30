@@ -10,8 +10,8 @@ use super::helpers::*;
         let v = i.eval("Point::new(3, 4)").unwrap();
         match v {
             Value::Struct(s) => {
-                assert!(matches!(s.borrow().get("x"), Some(Value::Number(n)) if *n == 3.0));
-                assert!(matches!(s.borrow().get("y"), Some(Value::Number(n)) if *n == 4.0));
+                assert!(matches!(s.get("x"), Some(Value::Number(n)) if *n == 3.0));
+                assert!(matches!(s.get("y"), Some(Value::Number(n)) if *n == 4.0));
             }
             _ => panic!("expected struct"),
         }
@@ -35,8 +35,8 @@ use super::helpers::*;
         let v = i.eval("a.add(b)").unwrap();
         match v {
             Value::Struct(s) => {
-                assert!(matches!(s.borrow().get("x"), Some(Value::Number(n)) if *n == 4.0));
-                assert!(matches!(s.borrow().get("y"), Some(Value::Number(n)) if *n == 6.0));
+                assert!(matches!(s.get("x"), Some(Value::Number(n)) if *n == 4.0));
+                assert!(matches!(s.get("y"), Some(Value::Number(n)) if *n == 6.0));
             }
             _ => panic!("expected struct"),
         }
@@ -88,3 +88,32 @@ use super::helpers::*;
         let result = i.eval("p.length()");
         assert!(result.is_err());
     }
+
+const COUNTED: &str = "impl Tag {\n    fn new(id) {\n        return {__type: \"Tag\", id: id}\n    }\n    fn plus(self, n) {\n        return self.id + n\n    }\n    fn half(self) -> int {\n        return self.id / 2\n    }\n}";
+
+#[test]
+fn a_method_takes_the_arguments_it_declares_and_returns_what_it_states() {
+    let mut i = crate::interp::Interpreter::new();
+    i.exec(COUNTED).expect("the methods define");
+    assert_eq!(
+        [
+            "Tag::new(1).plus(2)",
+            "Tag::plus(Tag::new(1), 2)",
+            "Tag::new(1).plus(2, 3)",
+            "Tag::new(1).plus()",
+            "Tag::new()",
+            "Tag::new(4).half()",
+            "Tag::new(3).half()",
+        ]
+        .map(|e| i.eval(e).map(|v| v.display()).map_err(|e| e.to_string())),
+        [
+            Ok("3".to_string()),
+            Ok("3".to_string()),
+            Err("Tag::plus() expects 1 arguments, got 2".to_string()),
+            Err("Tag::plus() expects 1 arguments, got 0".to_string()),
+            Err("Tag::new() expects 1 arguments, got 0".to_string()),
+            Ok("2".to_string()),
+            Err("Tag::half() return: cannot coerce number 1.5 to int".to_string()),
+        ],
+    );
+}

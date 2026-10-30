@@ -101,3 +101,11 @@ use super::helpers::*;
         assert!(i.eval("sum()").is_err());
         assert!(i.eval("avg(1, 2)").is_err());
     }
+
+#[test]
+fn min_and_max_take_several_numbers_as_well_as_an_array_and_sum_still_takes_one() {
+    assert_eq!(eval_one("min(1, 5)"), "1");
+    assert_eq!(eval_one("max(1, 5, 3)"), "5");
+    assert_eq!(eval_one("min([4, 2])"), "2");
+    assert_eq!(eval_one("sum(1, 5)"), "error: sum() expects 1 argument");
+}

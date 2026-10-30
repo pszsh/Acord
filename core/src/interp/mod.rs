@@ -22,6 +22,7 @@ pub(crate) mod parse;
 pub mod powi;
 pub(crate) mod ring;
 pub(crate) mod spice;
+pub mod stack;
 pub(crate) mod tables;
 pub(crate) mod token;
 pub(crate) mod tree;
@@ -30,12 +31,12 @@ pub(crate) mod unparse;
 pub(crate) mod value;
 pub(crate) mod value_tower;
 
-pub use ast::{CellRefTarget, Doc, Expr, LambdaDef, Op, Stmt};
+pub use ast::{assigned_root, path_links, path_root, CellRefTarget, Doc, Expr, LambdaDef, Op, PathLink, Stmt};
 pub use builtins::{builtin_claims, seed_rng, sorted_by_keys};
 pub use diagnostic::{Diagnostic, Span};
-pub use eval::{assign_at, index_slot, is_complex_annotation, iteration_items, Frame};
+pub use eval::{index_slot, is_complex_annotation, iteration_items, write_path, write_through, Frame, Step};
 pub use docs::inner_doc;
-pub use types::{is_known_type, value_is_kind};
+pub use types::{held_annotation, is_known_type, value_is_kind};
 pub use value_tower::{big_integer, integer_of, make_complex, whole_number};
 pub use formulas::{parse_formula, parse_formula_with, FormulaRef, ParsedFormula};
 pub use hooks::{DisplayFormat, InterpreterHook};
@@ -51,7 +52,7 @@ pub use ring::RingBuf;
 pub use tables::{display_addr, parse_cell_address};
 pub use token::{lex_source, tokenize, InlineDoc, Lexed, Lexicon, Token, TokenKind};
 pub use tree::{Act, Lead, NodeAction, Role, Tree, TreeNode};
-pub use value::{display_value_with_type, format_number, ExternHandle, Notation, Value, Vars, TYPE_TAG};
+pub use value::{builtin_constant, display_value_with_type, format_number, ExternHandle, Notation, Value, Vars, TYPE_TAG};
 
 pub fn value_source(v: &Value) -> Option<String> {
     unparse::value_source(v).ok()
@@ -101,6 +102,8 @@ pub struct Interpreter {
     pub(crate) fns: HashMap<String, FnDef>,
     pub(crate) solved_fns: HashMap<String, SolvedFnDef>,
     pub(crate) return_slot: Option<Value>,
+    pub(crate) globals: Option<Frame>,
+    pub(crate) nested_fns: Vec<(String, Option<FnDef>)>,
     pub(crate) custom_builtins: HashMap<String, CustomBuiltin>,
     pub(crate) tables: HashMap<String, Vec<Vec<String>>>,
     pub(crate) current_table: Option<String>,
@@ -119,6 +122,8 @@ pub struct Interpreter {
     pub(crate) public: std::collections::HashSet<String>,
     pub(crate) module_docs: HashMap<String, crate::docgen::ModuleDoc>,
     pub(crate) limits: limits::Limits,
+    pub(crate) stops_at_error: bool,
+    pub(crate) document_dir: Option<std::path::PathBuf>,
     pub(crate) enables: Vec<bool>,
     pub(crate) consts: std::collections::HashSet<String>,
 }
@@ -137,6 +142,8 @@ impl Interpreter {
             fns: HashMap::new(),
             solved_fns: HashMap::new(),
             return_slot: None,
+            globals: None,
+            nested_fns: Vec::new(),
             custom_builtins: HashMap::new(),
             tables: HashMap::new(),
             current_table: None,
@@ -155,6 +162,8 @@ impl Interpreter {
             public: std::collections::HashSet::new(),
             module_docs: HashMap::new(),
             limits: limits::Limits::default(),
+            stops_at_error: false,
+            document_dir: None,
             enables: enables::defaults(),
             consts: std::collections::HashSet::new(),
         }
@@ -630,6 +639,18 @@ impl Interpreter {
     }
 
     /// value bound to a name.
+    pub fn set_document_dir(&mut self, dir: &std::path::Path) {
+        self.document_dir = Some(dir.to_path_buf());
+    }
+
+    pub fn stop_at_first_error(&mut self) {
+        self.stops_at_error = true;
+    }
+
+    pub fn has_var(&self, name: &str) -> bool {
+        self.vars.contains_key(name)
+    }
+
     pub fn get_var(&self, name: &str) -> Option<Value> {
         self.vars.get(name).cloned()
     }
@@ -659,6 +680,12 @@ pub struct InterpResult {
     pub value: Option<Value>,
     pub format: EvalFormat,
     pub span: Option<Span>,
+}
+
+impl InterpResult {
+    fn failed(&self) -> bool {
+        matches!(self.value, Some(Value::Error(_)))
+    }
 }
 
 fn resolve_error(base_line: usize, fragment: &str, frag_col_offset: usize, diag: &Diagnostic) -> (usize, Option<Span>) {
@@ -698,6 +725,9 @@ pub fn interpret_document_with(interp: &mut Interpreter, lines: &[(usize, &str, 
     let mut last_idx: usize = 0;
 
     for &(idx, content, is_eval) in lines {
+        if interp.stops_at_error && results.last().is_some_and(InterpResult::failed) {
+            break;
+        }
         if is_eval {
             if !block_acc.is_empty() {
                 let block_text = block_acc.join("\n");

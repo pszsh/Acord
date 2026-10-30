@@ -1,4 +1,3 @@
-use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
@@ -51,7 +50,6 @@ impl Interpreter {
                 name
             ));
         };
-        let given = given.borrow();
         for key in given.keys() {
             if key != TYPE_TAG && !declared.iter().any(|(f, _)| f == key) {
                 return Err(format!("{} has no field '{}'", name, key));
@@ -68,7 +66,7 @@ impl Interpreter {
             built.insert(field.clone(), v);
         }
         built.insert(TYPE_TAG.to_string(), Value::Str(name.to_string()));
-        Ok(Value::Struct(Rc::new(RefCell::new(built))))
+        Ok(Value::Struct(Rc::new(built)))
     }
 }
 

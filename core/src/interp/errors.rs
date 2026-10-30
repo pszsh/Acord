@@ -10,6 +10,14 @@ pub fn division_by_zero() -> String {
     "division by zero".to_string()
 }
 
+pub fn different_units(a: &str, b: &str) -> String {
+    format!("{a} and {b} are different units")
+}
+
+pub fn modulo_by_zero() -> String {
+    "modulo by zero".to_string()
+}
+
 pub fn index_out_of_bounds(index: i64, len: usize) -> String {
     format!("index {index} out of bounds (len {len})")
 }
@@ -38,6 +46,14 @@ pub fn ring_too_large(slots: u64) -> String {
     format!("ring too large ({slots} slots)")
 }
 
+pub fn index_not_whole(shown: &str) -> String {
+    format!("index must be a whole number, got {shown}")
+}
+
+pub fn range_bound_not_whole(shown: &str) -> String {
+    format!("range bounds must be whole numbers, got {shown}")
+}
+
 pub fn range_expects_numbers() -> String {
     "range() expects numbers".to_string()
 }
@@ -52,10 +68,6 @@ pub fn reduce_of_empty() -> String {
 
 pub fn not_iterable() -> String {
     "for loop requires an array or range".to_string()
-}
-
-pub fn variable_not_defined(name: &str) -> String {
-    format!("variable '{name}' not defined")
 }
 
 pub fn constant_assigned(name: &str) -> String {

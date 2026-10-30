@@ -1,8 +1,7 @@
 use iced_runtime::user_interface::{self, UserInterface};
 use iced_wgpu::core::renderer::Style;
 use iced_wgpu::core::time::Instant;
-use iced_wgpu::core::{keyboard, mouse, window, Color, Event, Point, Size, Theme};
-use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
+use iced_wgpu::core::{mouse, window, Color, Event, Pixels, Point, Size, Theme};
 
 use crate::gpu::Gpu;
 use crate::handle::{clipboard, flush_clipboard, focused_widget, route_keys, Routed};
@@ -21,16 +20,15 @@ pub struct PanesHandle {
 }
 
 impl PanesHandle {
-    pub unsafe fn create_native(
-        raw_display: RawDisplayHandle,
-        raw_window: RawWindowHandle,
+    pub fn new(
+        window: impl Into<wgpu::SurfaceTarget<'static>>,
         width: f32,
         height: f32,
         scale: f32,
         count: usize,
         layout: Layout,
     ) -> Option<PanesHandle> {
-        let gpu = unsafe { Gpu::create_native(raw_display, raw_window, width, height, scale)? };
+        let gpu = Gpu::new(window, width, height, scale, Pixels(16.0))?;
         let mut panes = Panes::new(count, layout);
         panes.resize(Size::new(width, height));
         Some(PanesHandle {
@@ -98,13 +96,8 @@ impl PanesHandle {
         self.needs_redraw = true;
     }
 
-    pub fn key(&mut self, keycode: u32, modifiers: u32, pressed: bool, text: Option<&str>) {
-        self.events.extend(crate::bridge::build_key_events(keycode, modifiers, pressed, text));
-        self.needs_redraw = true;
-    }
-
-    pub fn modifiers(&mut self, modifiers: keyboard::Modifiers) {
-        self.events.push(Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)));
+    pub fn key(&mut self, event: Event) {
+        self.events.push(event);
         self.needs_redraw = true;
     }
 
@@ -183,20 +176,20 @@ impl PanesHandle {
         let frames: Vec<String> = self.panes.editors.iter_mut().flat_map(|ed| ed.take_pending_frames()).collect();
         let ed = &mut self.panes.editors[focus];
         let pending_focus = ed.take_pending_focus();
-        let pending_scroll = ed.take_pending_scroll().map(|dy| (dy, ed.ids.scroll.clone()));
+        let outlines: Vec<_> = self.panes.editors.iter().map(|ed| ed.outline()).collect();
+        let mut viewings: Vec<_> = self.panes.editors.iter_mut().map(|ed| ed.take_viewing()).collect();
 
         let mut ui = UserInterface::build(self.panes.view(), size, cache, &mut self.gpu.renderer);
         if let Some(focus_id) = pending_focus {
             use iced_wgpu::core::widget::operation::focusable;
             ui.operate(&self.gpu.renderer, &mut focusable::focus(focus_id));
         }
-        if let Some((delta_y, id)) = pending_scroll {
-            use iced_wgpu::core::widget::operation::scrollable::{scroll_by, AbsoluteOffset};
-            let mut op = scroll_by::<()>(
-                iced_wgpu::core::widget::Id::from(id),
-                AbsoluteOffset { x: 0.0, y: delta_y },
-            );
-            ui.operate(&self.gpu.renderer, &mut op);
+        let mut moved = false;
+        for (viewing, outline) in viewings.iter_mut().zip(&outlines) {
+            moved |= viewing.settle(outline, &mut ui, &self.gpu.renderer);
+        }
+        if moved {
+            ui = ui.relayout(size, &mut self.gpu.renderer);
         }
 
         for id in &frames {
@@ -206,6 +199,9 @@ impl PanesHandle {
         let style = Style { text_color: Color::WHITE };
         ui.draw(&mut self.gpu.renderer, &Theme::Dark, &style, self.cursor);
         self.cache = ui.into_cache();
+        for (ed, viewing) in self.panes.editors.iter_mut().zip(viewings) {
+            ed.put_viewing(viewing);
+        }
 
         let gpu = &mut self.gpu;
         gpu.renderer.present(Some(palette::current().base), gpu.format, &view, &gpu.viewport);

@@ -79,6 +79,9 @@ pub const RANGE_EXPECTS_NUMBERS: i64 = 16;
 pub const RANGE_REQUIRES_TWO_NUMBERS: i64 = 17;
 pub const CRATE_BEFORE_PAST_EXACT: i64 = 18;
 pub const NOT_COMPILED: i64 = 19;
+pub const INDEX_NOT_WHOLE: i64 = 20;
+pub const RANGE_BOUND_NOT_WHOLE: i64 = 21;
+pub const MODULO_BY_ZERO: i64 = 22;
 
 pub enum Carried {
     Wide(i128),
@@ -162,6 +165,7 @@ pub fn take_failure() -> String {
 fn message(code: i64, a: f64, b: f64) -> String {
     match code {
         DIVISION_BY_ZERO => errors::division_by_zero(),
+        MODULO_BY_ZERO => errors::modulo_by_zero(),
         INDEX_OUT_OF_BOUNDS => errors::index_out_of_bounds(a as i64, b as usize),
         EMPTY_AVG => errors::empty_range("avg"),
         EMPTY_MIN => errors::empty_range("min"),
@@ -176,6 +180,8 @@ fn message(code: i64, a: f64, b: f64) -> String {
         RANGE_REQUIRES_TWO_NUMBERS => errors::range_requires_two_numbers(),
         CRATE_BEFORE_PAST_EXACT => crate_before_past_exact(),
         NOT_COMPILED => "this function did not compile".to_string(),
+        INDEX_NOT_WHOLE => errors::index_not_whole(&Value::Number(a).display()),
+        RANGE_BOUND_NOT_WHOLE => errors::range_bound_not_whole(&Value::Number(a).display()),
         other => unreachable!("the lowering emits no failure code {other}"),
     }
 }

@@ -153,6 +153,22 @@ use crate::interp::*;
     }
 
     #[test]
+    fn a_number_with_no_exact_value_is_refused_by_the_tower_and_never_read_as_zero() {
+        let mut i = tower_interp();
+        i.exec("let inf = 1e308f * 10f\nlet nan = inf - inf").expect("the floats are made");
+        assert_eq!(
+            [i.eval("sqrt(-inf)"), i.eval("sqrt(-4f)"), i.eval("distinct([0, nan, inf])"), i.eval("distinct([0, 0f])")]
+                .map(|v| v.map(|v| v.display()).map_err(|e| e.to_string())),
+            [
+                Err("-inf has no exact value and cannot enter the number tower".to_string()),
+                Ok("2i".to_string()),
+                Ok("[0, NaN, inf]".to_string()),
+                Ok("[0]".to_string()),
+            ],
+        );
+    }
+
+    #[test]
     fn oversized_int_literal_is_exact() {
         let mut i = tower_interp();
         assert_eq!(

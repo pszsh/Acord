@@ -2,7 +2,7 @@ use std::ops::Range;
 
 use iced_wgpu::core::text::highlighter::Highlighter;
 
-use crate::syntax::{SyntaxHighlight, SyntaxHighlighter, SyntaxSettings};
+use crate::syntax::{BlockHighlights, SyntaxHighlight, SyntaxHighlighter, SyntaxSettings};
 
 /// a single highlighted preview line with byte-range spans and a markdown heading level.
 #[derive(Debug, Clone)]
@@ -19,7 +19,7 @@ pub fn highlight_preview(source: &str) -> Vec<PreviewLine> {
         source: source.to_string(),
         user_idents: crate::syntax::scan_user_idents_in(source),
         rules: crate::syntax::SyntaxRules::cordial(),
-        heavy_token: 0,
+        highlights: std::sync::Arc::new(BlockHighlights::of(source, "rust", 0, &|_| acord_core::highlight::Choice::Auto)),
     };
     let mut highlighter = SyntaxHighlighter::new(&settings);
 

@@ -75,96 +75,50 @@ impl Interpreter {
                 args.len()
             ));
         }
-        let saved_vars = std::mem::replace(&mut self.vars, captured.clone());
-        let saved_types = self.var_types.clone();
-        if let Some(dispatch) = self.compiled.clone()
-            && let Some(ran) = dispatch.call_closure(self, depth, def, &args)
-        {
-            self.vars = saved_vars;
-            self.var_types = saved_types;
-            return ran;
-        }
-        for (pname, val) in def.params.iter().zip(args) {
-            self.var_types.remove(pname);
-            self.vars.insert(pname.clone(), val);
-        }
-        let mut result = Value::Void;
-        let mut failure = None;
-        for stmt in &def.body {
-            match self.exec_stmt(stmt, depth + 1) {
-                Ok(v) => result = v,
-                Err(e) if e == super::RETURNED => {
-                    result = self.return_slot.take().unwrap_or(Value::Void);
-                    break;
-                }
-                Err(e) => { failure = Some(e); break; }
+        self.in_function(|interp| {
+            interp.vars = captured.clone();
+            if let Some(dispatch) = interp.compiled.clone()
+                && let Some(ran) = dispatch.call_closure(interp, depth, def, &args)
+            {
+                return ran;
             }
-        }
-        self.vars = saved_vars;
-        self.var_types = saved_types;
-        match failure {
-            Some(e) => Err(e),
-            None => Ok(result),
-        }
+            for (pname, val) in def.params.iter().zip(args) {
+                interp.var_types.remove(pname);
+                interp.vars.insert(pname.clone(), val);
+            }
+            let mut result = Value::Void;
+            for stmt in &def.body {
+                match interp.exec_stmt(stmt, depth + 1) {
+                    Ok(v) => result = v,
+                    Err(e) if e == super::RETURNED => {
+                        result = interp.return_slot.take().unwrap_or(Value::Void);
+                        break;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(result)
+        })
     }
 
     pub(crate) fn call_user_fn(&mut self, name: &str, args: &[Expr], depth: u32) -> Result<Value, String> {
         let fdef = self.fns.get(name).cloned()
             .ok_or_else(|| format!("undefined function '{}'", name))?;
-
-        if args.len() != fdef.params.len() {
-            return Err(format!("{}() expects {} arguments, got {}", name, fdef.params.len(), args.len()));
-        }
+        takes(name, &fdef, args.len(), 0)?;
 
         let mut arg_vals = Vec::new();
         for arg in args {
             arg_vals.push(self.eval_expr(arg, depth)?);
         }
 
-        if let Some(dispatch) = self.compiled.clone()
-            && let Some(ran) = dispatch.call(self, depth, name, &arg_vals)
-        {
-            return ran;
-        }
-
-        let frame = self.save_frame();
-        for ((pname, pty), val) in fdef.params.iter().zip(arg_vals) {
-            let bound = match pty {
-                Some(t) => match self.bound_parameter(Some(name), pname, t, val) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        self.restore_frame(frame);
-                        return Err(e);
-                    }
-                },
-                None => val,
-            };
-            if let Some(t) = pty {
-                self.var_types.insert(pname.clone(), t.clone());
-            } else {
-                self.var_types.remove(pname);
+        self.in_function(|interp| {
+            if let Some(dispatch) = interp.compiled.clone()
+                && let Some(ran) = dispatch.call(interp, depth, name, &arg_vals)
+            {
+                return ran;
             }
-            self.vars.insert(pname.clone(), bound);
-        }
-
-        let mut result = Value::Void;
-        for stmt in &fdef.body {
-            match self.exec_stmt(stmt, depth + 1) {
-                Ok(v) => result = v,
-                Err(e) if e == super::RETURNED => {
-                    self.restore_frame(frame);
-                    let raw = self.return_slot.take().unwrap_or(Value::Void);
-                    return self.apply_return_annotation(&fdef.return_type, raw, name);
-                }
-                Err(e) => {
-                    self.restore_frame(frame);
-                    return Err(e);
-                }
-            }
-        }
-
-        self.restore_frame(frame);
-        self.apply_return_annotation(&fdef.return_type, result, name)
+            interp.call_fndef(name, &fdef, arg_vals, depth)
+        })
     }
 
     pub(crate) fn call_method(
@@ -173,31 +127,29 @@ impl Interpreter {
         method: &str,
         fndef: &FnDef,
         arg_vals: &[Value],
+        implicit: usize,
         depth: u32,
     ) -> Result<Value, String> {
-        if let Some(dispatch) = self.compiled.clone()
-            && let Some(ran) = dispatch.call(self, depth, &format!("{type_name}::{method}"), arg_vals)
-        {
-            return ran;
-        }
-        self.call_fndef(fndef, arg_vals, depth)
+        let name = format!("{type_name}::{method}");
+        takes(&name, fndef, arg_vals.len(), implicit)?;
+        self.in_function(|interp| {
+            if let Some(dispatch) = interp.compiled.clone()
+                && let Some(ran) = dispatch.call(interp, depth, &name, arg_vals)
+            {
+                return ran;
+            }
+            interp.call_fndef(&name, fndef, arg_vals.to_vec(), depth)
+        })
     }
 
-    fn call_fndef(&mut self, fndef: &FnDef, arg_vals: &[Value], depth: u32) -> Result<Value, String> {
+    fn call_fndef(&mut self, name: &str, fndef: &FnDef, arg_vals: Vec<Value>, depth: u32) -> Result<Value, String> {
         if self.limits.call_depth.is_some_and(|max| depth >= max) {
             return Err(crate::interp::errors::call_depth_exceeded());
         }
-        let frame = self.save_frame();
-        for ((pname, pty), val) in fndef.params.iter().zip(arg_vals.iter()) {
+        for ((pname, pty), val) in fndef.params.iter().zip(arg_vals) {
             let bound = match pty {
-                Some(t) => match self.bound_parameter(None, pname, t, val.clone()) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        self.restore_frame(frame);
-                        return Err(e);
-                    }
-                },
-                None => val.clone(),
+                Some(t) => self.bound_parameter(Some(name), pname, t, val)?,
+                None => val,
             };
             if let Some(t) = pty {
                 self.var_types.insert(pname.clone(), t.clone());
@@ -211,17 +163,13 @@ impl Interpreter {
             match self.exec_stmt(stmt, depth + 1) {
                 Ok(v) => result = v,
                 Err(e) if e == super::RETURNED => {
-                    self.restore_frame(frame);
-                    return Ok(self.return_slot.take().unwrap_or(Value::Void));
+                    result = self.return_slot.take().unwrap_or(Value::Void);
+                    break;
                 }
-                Err(e) => {
-                    self.restore_frame(frame);
-                    return Err(e);
-                }
+                Err(e) => return Err(e),
             }
         }
-        self.restore_frame(frame);
-        Ok(result)
+        self.apply_return_annotation(&fndef.return_type, result, name)
     }
 
     pub(crate) fn build_solved_fn_def(
@@ -433,5 +381,12 @@ impl Interpreter {
             "solve: '{}' must return a number, got {}",
             def.source_fn, raw.display()
         ))
+    }
+}
+
+fn takes(name: &str, fndef: &FnDef, given: usize, implicit: usize) -> Result<(), String> {
+    match given == fndef.params.len() {
+        true => Ok(()),
+        false => Err(format!("{}() expects {} arguments, got {}", name, fndef.params.len() - implicit.min(fndef.params.len()), given - implicit)),
     }
 }

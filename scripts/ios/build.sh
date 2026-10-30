@@ -17,12 +17,10 @@ case "$TARGET" in
     sim)
         RUST_TARGET="aarch64-apple-ios-sim"
         SDK_NAME="iphonesimulator"
-        SWIFT_TARGET="arm64-apple-ios17.0-simulator"
         ;;
     device)
         RUST_TARGET="aarch64-apple-ios"
         SDK_NAME="iphoneos"
-        SWIFT_TARGET="arm64-apple-ios17.0"
         ;;
     *)
         echo "usage: $0 [sim|device]" >&2
@@ -30,18 +28,15 @@ case "$TARGET" in
         ;;
 esac
 
-# ACORD_IOS_CONFIG=debug flips to dev profile + debug swiftc flags
 CONFIG="${ACORD_IOS_CONFIG:-release}"
 case "$CONFIG" in
     release)
         CARGO_FLAGS=(--release)
         CARGO_PROFILE_DIR="release"
-        SWIFT_OPT_FLAGS=(-O)
         ;;
     debug)
         CARGO_FLAGS=()
         CARGO_PROFILE_DIR="debug"
-        SWIFT_OPT_FLAGS=(-Onone -g -D DEBUG)
         ;;
     *)
         echo "ACORD_IOS_CONFIG must be release or debug (got '$CONFIG')" >&2
@@ -51,9 +46,7 @@ esac
 
 BUILD="$ROOT/build"
 APP="$BUILD/ios/Acord.app"
-RUST_LIB="$CARGO_TARGET_DIR/$RUST_TARGET/$CARGO_PROFILE_DIR"
-
-SDK="$(xcrun --sdk "$SDK_NAME" --show-sdk-path)"
+RUST_BIN="$CARGO_TARGET_DIR/$RUST_TARGET/$CARGO_PROFILE_DIR"
 
 # force apple clang over esp-clang on PATH
 export CC=/usr/bin/clang
@@ -61,12 +54,7 @@ export CXX=/usr/bin/clang++
 export IPHONEOS_DEPLOYMENT_TARGET=17.0
 
 echo "Building Rust workspace for $RUST_TARGET ($CONFIG)..."
-cargo build "${CARGO_FLAGS[@]}" --target "$RUST_TARGET" -p acord-viewport
-
-if [ ! -f "$RUST_LIB/libacord_viewport.a" ]; then
-    echo "ERROR: libacord_viewport.a not found at $RUST_LIB" >&2
-    exit 1
-fi
+cargo build "${CARGO_FLAGS[@]}" --target "$RUST_TARGET" -p acord-shell
 
 # build flat app bundle
 rm -rf "$APP"
@@ -94,26 +82,7 @@ if [ -f "$ACTOOL_PARTIAL" ]; then
     /usr/libexec/PlistBuddy -c "Merge $ACTOOL_PARTIAL" "$APP/Info.plist" 2>/dev/null || true
 fi
 
-RUST_FLAGS=(-import-objc-header "$ROOT/viewport/include/acord.h" -L "$RUST_LIB" -lacord_viewport)
-
-echo "Compiling Swift ($CONFIG)..."
-xcrun -sdk "$SDK_NAME" swiftc \
-    -target "$SWIFT_TARGET" \
-    -sdk "$SDK" \
-    "${RUST_FLAGS[@]}" \
-    -framework UIKit \
-    -framework SwiftUI \
-    -framework QuartzCore \
-    -framework Metal \
-    -framework MetalKit \
-    -framework CoreGraphics \
-    -framework CoreFoundation \
-    -framework Photos \
-    -framework AVFoundation \
-    -framework UniformTypeIdentifiers \
-    "${SWIFT_OPT_FLAGS[@]}" \
-    -o "$APP/Acord" \
-    "$ROOT"/ios/src/*.swift
+cp "$RUST_BIN/acord" "$APP/Acord"
 
 if [ "$TARGET" = "sim" ]; then
     codesign --force --sign - "$APP"

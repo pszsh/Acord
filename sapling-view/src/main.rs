@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition};
@@ -49,7 +50,7 @@ enum Shortcut {
 }
 
 struct Bench {
-    window: Option<Window>,
+    window: Option<Arc<Window>>,
     handle: Option<PanesHandle>,
     scale: f32,
     cursor: PhysicalPosition<f64>,
@@ -495,63 +496,6 @@ fn shortcut(mods: ModifiersState, key: &Key) -> Option<Shortcut> {
     }
 }
 
-fn key_code(key: &Key) -> u32 {
-    match key {
-        Key::Named(n) => match n {
-            NamedKey::Enter => 36,
-            NamedKey::Tab => 48,
-            NamedKey::Backspace => 51,
-            NamedKey::Escape => 53,
-            NamedKey::Delete => 117,
-            NamedKey::ArrowLeft => 123,
-            NamedKey::ArrowRight => 124,
-            NamedKey::ArrowDown => 125,
-            NamedKey::ArrowUp => 126,
-            NamedKey::Home => 115,
-            NamedKey::End => 119,
-            NamedKey::PageUp => 116,
-            NamedKey::PageDown => 121,
-            _ => 0,
-        },
-        _ => 0,
-    }
-}
-
-fn mod_flags(state: ModifiersState) -> u32 {
-    let mut flags = 0u32;
-    if state.shift_key() {
-        flags |= 1 << 17;
-    }
-    if state.control_key() {
-        flags |= 1 << 18;
-    }
-    if state.alt_key() {
-        flags |= 1 << 19;
-    }
-    if state.super_key() || state.control_key() {
-        flags |= 1 << 20;
-    }
-    flags
-}
-
-fn iced_modifiers(state: ModifiersState) -> iced_wgpu::core::keyboard::Modifiers {
-    use iced_wgpu::core::keyboard::Modifiers;
-    let mut m = Modifiers::empty();
-    if state.shift_key() {
-        m |= Modifiers::SHIFT;
-    }
-    if state.control_key() {
-        m |= Modifiers::CTRL;
-    }
-    if state.alt_key() {
-        m |= Modifiers::ALT;
-    }
-    if state.control_key() || state.super_key() {
-        m |= Modifiers::LOGO;
-    }
-    m
-}
-
 fn cursor_icon(interaction: mouse::Interaction) -> CursorIcon {
     use mouse::Interaction as I;
     match interaction {
@@ -602,18 +546,14 @@ impl ApplicationHandler for Bench {
         let attrs = WindowAttributes::default()
             .with_title("sapling")
             .with_inner_size(LogicalSize::new(1400.0, 900.0));
-        let window = event_loop.create_window(attrs).expect("create window");
+        let window = Arc::new(event_loop.create_window(attrs).expect("create window"));
         self.scale = window.scale_factor() as f32;
         let size = window.inner_size();
         let w = size.width as f32 / self.scale;
         let h = size.height as f32 / self.scale;
 
-        use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
-        let display = window.display_handle().expect("display handle").as_raw();
-        let win = window.window_handle().expect("window handle").as_raw();
-
         acord_viewport::set_palette_theme("kicad");
-        match unsafe { PanesHandle::create_native(display, win, w, h, self.scale, 1 + DOCS.len(), self.layout()) } {
+        match PanesHandle::new(window.clone(), w, h, self.scale, 1 + DOCS.len(), self.layout()) {
             Some(mut handle) => {
                 for ed in &mut handle.panes.editors {
                     ed.update(Message::SetRenderMode(RenderMode::Live));
@@ -677,21 +617,21 @@ impl ApplicationHandler for Bench {
                 }
                 self.settle();
             }
-            WindowEvent::KeyboardInput { event, .. } => {
-                let pressed = event.state == ElementState::Pressed;
-                if pressed && let Some(which) = shortcut(self.modifiers, &event.logical_key) {
-                    self.shortcut(which, event_loop);
-                    return;
-                }
-                let text = event.text.as_ref().map(|s| s.to_string());
-                if let Some(h) = &mut self.handle {
-                    h.key(key_code(&event.logical_key), mod_flags(self.modifiers), pressed, text.as_deref());
-                }
+            WindowEvent::KeyboardInput { event: ref pressed, .. }
+                if pressed.state == ElementState::Pressed
+                    && let Some(which) = shortcut(self.modifiers, &pressed.logical_key) =>
+            {
+                self.shortcut(which, event_loop);
+                return;
             }
-            WindowEvent::ModifiersChanged(mods) => {
-                self.modifiers = mods.state();
+            WindowEvent::KeyboardInput { .. } | WindowEvent::ModifiersChanged(_) => {
+                if let WindowEvent::ModifiersChanged(mods) = &event {
+                    self.modifiers = mods.state();
+                }
                 if let Some(h) = &mut self.handle {
-                    h.modifiers(iced_modifiers(mods.state()));
+                    for converted in acord_viewport::input::events(&event, scale, self.modifiers) {
+                        h.key(converted);
+                    }
                 }
             }
             _ => {}

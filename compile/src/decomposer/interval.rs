@@ -204,7 +204,8 @@ pub fn quotient(a: Interval, by: i64) -> Interval {
 }
 
 pub fn divided(a: Interval, by: Interval) -> Interval {
-    let (Some(lo), Some(hi), Some(near)) = (a.least, a.most, by.least.filter(|&d| d >= 1)) else {
+    let positive = by.least.filter(|&d| d >= 1 && by.most.is_none_or(|far| far >= d));
+    let (Some(lo), Some(hi), Some(near)) = (a.least, a.most, positive) else {
         return Interval::default();
     };
     let corners: Vec<(i64, i64)> = [(lo, near), (hi, near)].into_iter().chain(by.most.into_iter().flat_map(|far| [(lo, far), (hi, far)])).collect();

@@ -5,11 +5,12 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 source "$ROOT/scripts/_build-dirs.sh"
+source "$ROOT/scripts/macos/_bundle.sh"
 cd "$ROOT"
 
 case "$(uname -s)" in
     Darwin) ;;
-    *) echo "package.sh: macOS host only (need swiftc + codesign)" >&2; exit 1;;
+    *) echo "package.sh: macOS host only (need codesign)" >&2; exit 1;;
 esac
 
 # raise per-process file descriptor limit
@@ -48,7 +49,6 @@ done
 need() { command -v "$1" >/dev/null 2>&1 || { echo "ERROR: $1 not found. $2" >&2; exit 1; }; }
 
 need rustup "install rustup from https://rustup.rs"
-need swiftc "install Xcode Command Line Tools (xcode-select --install)"
 need zip "comes with macOS"
 
 NEEDS_ZIG=0
@@ -72,37 +72,6 @@ if [ ! -f "$ICON_PNG" ] || [ "$ROOT/assets/Acord.svg" -nt "$ICON_PNG" ]; then
     fi
 fi
 
-ensure_icns() {
-    local icns="$ROOT/build/AppIcon.icns"
-    if [ -f "$icns" ] && [ "$ROOT/assets/Acord.svg" -ot "$icns" ]; then return; fi
-    [ -f "$ROOT/assets/Acord.svg" ] || return 0
-    command -v rsvg-convert >/dev/null 2>&1 || return 0
-    command -v iconutil >/dev/null 2>&1 || return 0
-
-    local iconset="$ROOT/build/AppIcon.iconset"
-    rm -rf "$iconset"
-    mkdir -p "$iconset"
-    for size in 16 32 64 128 256 512 1024; do
-        rsvg-convert --width="$size" --height="$size" \
-            "$ROOT/assets/Acord.svg" -o "$iconset/icon_${size}.png"
-    done
-    cp "$iconset/icon_16.png"   "$iconset/icon_16x16.png"
-    cp "$iconset/icon_32.png"   "$iconset/icon_16x16@2x.png"
-    cp "$iconset/icon_32.png"   "$iconset/icon_32x32.png"
-    cp "$iconset/icon_64.png"   "$iconset/icon_32x32@2x.png"
-    cp "$iconset/icon_128.png"  "$iconset/icon_128x128.png"
-    cp "$iconset/icon_256.png"  "$iconset/icon_128x128@2x.png"
-    cp "$iconset/icon_256.png"  "$iconset/icon_256x256.png"
-    cp "$iconset/icon_512.png"  "$iconset/icon_256x256@2x.png"
-    cp "$iconset/icon_512.png"  "$iconset/icon_512x512.png"
-    cp "$iconset/icon_1024.png" "$iconset/icon_512x512@2x.png"
-    rm -f "$iconset"/icon_16.png "$iconset"/icon_32.png "$iconset"/icon_64.png \
-          "$iconset"/icon_128.png "$iconset"/icon_256.png "$iconset"/icon_512.png \
-          "$iconset"/icon_1024.png
-    iconutil -c icns "$iconset" -o "$icns"
-    rm -rf "$iconset"
-}
-
 zip_target() {
     local target="$1" path="$2"
     local out="$DIST/acord-${target}.zip"
@@ -112,47 +81,24 @@ zip_target() {
 }
 
 build_macos() {
-    local arch="$1" rust_target swift_target
+    local arch="$1" rust_target
     case "$arch" in
-        aarch64) rust_target=aarch64-apple-darwin; swift_target=arm64-apple-macosx14.0 ;;
-        x86_64)  rust_target=x86_64-apple-darwin;  swift_target=x86_64-apple-macosx14.0 ;;
+        aarch64) rust_target=aarch64-apple-darwin ;;
+        x86_64)  rust_target=x86_64-apple-darwin ;;
     esac
 
     rustup target add "$rust_target" >/dev/null 2>&1 || true
-    ensure_icns
 
-    echo "==> macOS $arch  ($rust_target / $swift_target)"
+    echo "==> macOS $arch  ($rust_target)"
 
     export MACOSX_DEPLOYMENT_TARGET=14.0
-    export ZERO_AR_DATE=0
-    cargo build --release -p acord-viewport --target "$rust_target"
-
-    local rust_lib="$CARGO_TARGET_DIR/$rust_target/release"
-    [ -f "$rust_lib/libacord_viewport.a" ] \
-        || { echo "ERROR: libacord_viewport.a missing for $rust_target" >&2; exit 1; }
+    cargo build --release -p acord-shell --target "$rust_target"
 
     local stage="$PKG/macos-${arch}"
     local app="$stage/Acord.app"
     rm -rf "$stage"
-    mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-    cp "$ROOT/macos/Info.plist" "$app/Contents/Info.plist"
-    [ -f "$ROOT/build/AppIcon.icns" ] && cp "$ROOT/build/AppIcon.icns" "$app/Contents/Resources/AppIcon.icns"
-
-    local sdk
-    sdk=$(xcrun --show-sdk-path)
-    swiftc \
-        -target "$swift_target" \
-        -sdk "$sdk" \
-        -import-objc-header "$ROOT/viewport/include/acord.h" \
-        -L "$rust_lib" -lacord_viewport -lcurl -liconv -framework Security \
-        -framework Cocoa -framework SwiftUI \
-        -framework Metal -framework MetalKit \
-        -framework QuartzCore -framework CoreGraphics -framework CoreFoundation \
-        -O \
-        -o "$app/Contents/MacOS/Acord" \
-        "$ROOT"/macos/src/*.swift
-
-    codesign --force --sign - "$app"
+    mkdir -p "$stage"
+    bundle_app "$CARGO_TARGET_DIR/$rust_target/release/acord" "$app"
     zip_target "macos-${arch}" "$app"
 }
 
@@ -167,7 +113,7 @@ build_windows() {
 
     echo "==> Windows $arch  ($rust_target via cargo-zigbuild)"
 
-    cargo zigbuild --release -p acord-windows --target "$rust_target"
+    cargo zigbuild --release -p acord-shell --target "$rust_target"
 
     local stage="$PKG/windows-${arch}/Acord"
     rm -rf "$stage"
@@ -193,7 +139,7 @@ build_linux() {
     echo "==> Linux $arch  (${rust_target}.2.17 via cargo-zigbuild — both x11+wayland linked)"
 
     # .2.17 suffix pins glibc 2.17 (CentOS 7 baseline)
-    cargo zigbuild --release -p acord-linux --target "${rust_target}.2.17"
+    cargo zigbuild --release -p acord-shell --target "${rust_target}.2.17"
 
     local stage="$PKG/linux-${arch}/acord"
     rm -rf "$stage"

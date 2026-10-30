@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::time::Instant;
 
 use iced_wgpu::core::widget::Id as WidgetId;
@@ -182,17 +183,31 @@ impl super::EditorState {
         &mut self.fallback_text
     }
 
-    pub(super) fn full_text(&self) -> String {
+    fn text_parts(&self) -> Vec<(crate::selection::BlockId, String)> {
         let mut parts = Vec::new();
         for &id in &self.layout {
             if let Some(block) = self.registry.get(&id) {
                 let md = block.to_md();
                 if block.kind_tag() == "text" || !md.is_empty() {
-                    parts.push(md);
+                    parts.push((id, md));
                 }
             }
         }
-        parts.join("\n")
+        parts
+    }
+
+    pub(super) fn full_text(&self) -> String {
+        self.text_parts().into_iter().map(|(_, md)| md).collect::<Vec<_>>().join("\n")
+    }
+
+    pub(super) fn block_offsets(&self) -> HashMap<crate::selection::BlockId, usize> {
+        let mut offset = 0;
+        let mut offsets = HashMap::new();
+        for (id, md) in self.text_parts() {
+            offsets.insert(id, offset);
+            offset += md.len() + 1;
+        }
+        offsets
     }
 
     /// moves the focused content's cursor to the target position, clamping line and column

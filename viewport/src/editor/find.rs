@@ -1,4 +1,5 @@
-use crate::text_widget::{Cursor, Position};
+use super::placement::{Placement, Row};
+use super::text_ops::position_for_byte;
 
 impl super::EditorState {
     pub(super) fn update_find_matches(&mut self) {
@@ -84,12 +85,12 @@ impl super::EditorState {
         if self.find.matches.is_empty() {
             return;
         }
-        let idx = self.find.current.min(self.find.matches.len() - 1);
-        let m = &self.find.matches[idx];
-        self.safe_move_to(Cursor {
-            position: Position { line: m.line, column: m.col },
-            selection: None,
-        });
+        let found = &self.find.matches[self.find.current.min(self.find.matches.len() - 1)];
+        let (start, end) = (found.byte_start, found.byte_end);
+        let text = self.get_clean_text();
+        let (from, to) = (position_for_byte(&text, start), position_for_byte(&text, end));
+        self.select_global(from, to, false);
+        self.viewing.placement = Some(Placement::Line { line: from.line, at: Row::Third });
     }
 }
 

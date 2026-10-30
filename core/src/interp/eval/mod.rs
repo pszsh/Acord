@@ -3,7 +3,7 @@ mod call;
 mod expr;
 mod stmt;
 
-pub use stmt::{assign_at, index_slot, is_complex_annotation, iteration_items, Frame};
+pub use stmt::{index_slot, is_complex_annotation, iteration_items, write_path, write_through, Frame, Step};
 
 use std::rc::Rc;
 
@@ -18,7 +18,7 @@ pub(crate) const RETURNED: &str = "\x00return";
 impl Interpreter {
     pub(crate) fn eval_call(&mut self, name: &str, args: &[Expr], depth: u32) -> Result<Value, String> {
         // grow the native stack on demand so deep recursion hits the depth guard, not a segfault.
-        stacker::maybe_grow(64 * 1024, 2 * 1024 * 1024, || self.eval_call_inner(name, args, depth))
+        crate::interp::stack::grown(|| self.eval_call_inner(name, args, depth))
     }
 
     pub(crate) fn expand_crate_alias(&self, segments: &[String]) -> Option<Vec<String>> {

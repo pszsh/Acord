@@ -272,11 +272,20 @@ fn shown(printed: Printed, call: &Call) -> u8 {
 
 pub fn run_file(path: &Path) -> Result<Printed, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    run_text(&path.display().to_string(), &text)
+    let mut interp = Interpreter::new();
+    let beside = path.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    interp.scan_module_dir(beside).map_err(|e| format!("{}: {e}", beside.display()))?;
+    interp.set_document_dir(beside);
+    run_in(&mut interp, &path.display().to_string(), &text)
 }
 
 pub fn run_text(name: &str, text: &str) -> Result<Printed, String> {
-    let ran = run_cord(&mut Interpreter::new(), text).map_err(|e| format!("{name}: {e}"))?;
+    run_in(&mut Interpreter::new(), name, text)
+}
+
+fn run_in(interp: &mut Interpreter, name: &str, text: &str) -> Result<Printed, String> {
+    interp.stop_at_first_error();
+    let ran = run_cord(interp, text).map_err(|e| format!("{name}: {e}"))?;
     Ok(printed(name, &ran))
 }
 

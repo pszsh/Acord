@@ -5,6 +5,8 @@ use dashu::rational::RBig;
 
 use super::diagnostic::{Diagnostic, Span};
 use super::spice::parse_spice_suffix;
+use super::value::{Num, Value};
+use super::value_tower::whole_big;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum TokenKind {
@@ -125,7 +127,7 @@ fn doc_comment_text(comment: &str) -> Option<String> {
     Some(rest.strip_prefix(' ').unwrap_or(rest).trim_end().to_string())
 }
 
-fn try_consume_exponent(chars: &[char], i: &mut usize) -> Option<i32> {
+fn try_consume_exponent(chars: &[char], i: &mut usize) -> Option<String> {
     let len = chars.len();
     if *i >= len { return None; }
     if chars[*i] != 'e' && chars[*i] != 'E' { return None; }
@@ -133,8 +135,7 @@ fn try_consume_exponent(chars: &[char], i: &mut usize) -> Option<i32> {
     if j < len && (chars[j] == '+' || chars[j] == '-') { j += 1; }
     if j >= len || !chars[j].is_ascii_digit() { return None; }
     while j < len && chars[j].is_ascii_digit() { j += 1; }
-    let exp: i32 = chars[*i + 1..j].iter().collect::<String>()
-        .parse().unwrap_or(0);
+    let exp = chars[*i + 1..j].iter().collect();
     *i = j;
     Some(exp)
 }
@@ -153,22 +154,23 @@ fn exact_literal(digits: &str, exp: i32) -> Option<TokenKind> {
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn finalize_number(
     tokens: &mut Vec<Token>,
-    mut value: f64,
     chars: &[char],
     i: &mut usize,
     spice: bool,
     exact: bool,
     num_start: usize,
     byte_offsets: &[usize],
-) {
+) -> Result<(), Diagnostic> {
     let digits: String = chars[num_start..*i].iter().collect();
     let exp_follows = *i < chars.len() && (chars[*i] == 'e' || chars[*i] == 'E');
 
     let exponent = try_consume_exponent(chars, i);
-    value *= 10f64.powi(exponent.unwrap_or(0));
+    let literal: String = chars[num_start..*i].iter().collect();
+    let literal_span = Span::new(byte_offsets[num_start], byte_offsets[*i]);
+    let out_of_range = || Diagnostic::spanned(format!("number out of range: {literal}"), literal_span);
+    let value: f64 = literal.parse().map_err(|_| Diagnostic::spanned(format!("invalid number: {literal}"), literal_span))?;
     let len = chars.len();
 
     let run_start = *i;
@@ -180,45 +182,54 @@ fn finalize_number(
     if spice && run_end > run_start {
         let run: String = chars[run_start..run_end].iter().collect();
         if let Some((scale, unit)) = parse_spice_suffix(&run) {
+            let scaled = value * scale;
+            if scaled.is_infinite() {
+                return Err(out_of_range());
+            }
             tokens.push(Token::new(
-                TokenKind::Spice(value * scale, unit),
+                TokenKind::Spice(scaled, unit),
                 Span::new(byte_offsets[num_start], byte_offsets[run_end]),
             ));
             *i = run_end;
-            return;
+            return Ok(());
         }
     }
     if !spice && run_end - run_start == 1 {
         let c = chars[run_start];
         if c == 'f' || c == 'F' {
+            if value.is_infinite() {
+                return Err(out_of_range());
+            }
             tokens.push(Token::new(
                 TokenKind::Number(value),
                 Span::new(byte_offsets[num_start], byte_offsets[run_end]),
             ));
             *i = run_end;
-            return;
+            return Ok(());
         }
     }
-    if exact && let Some(kind) = exact_literal(&digits, exponent.unwrap_or(0)) {
-        tokens.push(Token::new(kind, Span::new(byte_offsets[num_start], byte_offsets[*i])));
-        push_implicit_star(tokens, chars, *i, byte_offsets);
-        return;
+    if exact {
+        let exp: i32 = exponent.as_deref().map_or(Ok(0), str::parse).map_err(|_| out_of_range())?;
+        if let Some(kind) = exact_literal(&digits, exp) {
+            tokens.push(Token::new(kind, literal_span));
+            push_implicit_star(tokens, chars, *i, byte_offsets);
+            return Ok(());
+        }
     }
     if !exp_follows && !digits.contains('.') && value.abs() >= 2f64.powi(53)
         && let Ok(int_value) = IBig::from_str(&digits)
+        && let Value::Big(Num::Int(past)) = whole_big(int_value)
     {
-        tokens.push(Token::new(
-            TokenKind::BigInt(int_value),
-            Span::new(byte_offsets[num_start], byte_offsets[*i]),
-        ));
+        tokens.push(Token::new(TokenKind::BigInt(past), literal_span));
         push_implicit_star(tokens, chars, *i, byte_offsets);
-        return;
+        return Ok(());
     }
-    tokens.push(Token::new(
-        TokenKind::Number(value),
-        Span::new(byte_offsets[num_start], byte_offsets[*i]),
-    ));
+    if value.is_infinite() {
+        return Err(out_of_range());
+    }
+    tokens.push(Token::new(TokenKind::Number(value), literal_span));
     push_implicit_star(tokens, chars, *i, byte_offsets);
+    Ok(())
 }
 
 fn push_implicit_star(tokens: &mut Vec<Token>, chars: &[char], i: usize, byte_offsets: &[usize]) {
@@ -297,9 +308,7 @@ pub fn lex_source(input: &str, lex: Lexicon) -> Result<Lexed, Diagnostic> {
                         while i < len && (chars[i].is_ascii_digit() || (chars[i] == '.' && !(i + 1 < len && chars[i + 1] == '.'))) {
                             i += 1;
                         }
-                        let s: String = chars[start..i].iter().collect();
-                        let n: f64 = s.parse().map_err(|_| Diagnostic::spanned(format!("invalid number: {}", s), span(start, i)))?;
-                        finalize_number(&mut tokens, n, &chars, &mut i, spice, exact, start, &byte_offsets);
+                        finalize_number(&mut tokens, &chars, &mut i, spice, exact, start, &byte_offsets)?;
                     } else {
                         tokens.push(Token::new(TokenKind::Minus, span(start, start + 1)));
                         i += 1;
@@ -434,9 +443,7 @@ pub fn lex_source(input: &str, lex: Lexicon) -> Result<Lexed, Diagnostic> {
                 while i < len && (chars[i].is_ascii_digit() || (chars[i] == '.' && !(i + 1 < len && chars[i + 1] == '.'))) {
                     i += 1;
                 }
-                let s: String = chars[start..i].iter().collect();
-                let n: f64 = s.parse().map_err(|_| Diagnostic::spanned(format!("invalid number: {}", s), span(start, i)))?;
-                finalize_number(&mut tokens, n, &chars, &mut i, spice, exact, start, &byte_offsets);
+                finalize_number(&mut tokens, &chars, &mut i, spice, exact, start, &byte_offsets)?;
             }
             _ if c.is_alphabetic() || c == '_' => {
                 while i < len && (chars[i].is_alphanumeric() || chars[i] == '_') {
@@ -463,7 +470,7 @@ pub fn lex_source(input: &str, lex: Lexicon) -> Result<Lexed, Diagnostic> {
                     "use" => TokenKind::Use,
                     "impl" => TokenKind::Impl,
                     "trait" => TokenKind::Trait,
-                    "Struct" => TokenKind::Struct,
+                    "Struct" | "struct" => TokenKind::Struct,
                     "pub" => TokenKind::Pub,
                     _ => TokenKind::Ident(word),
                 };

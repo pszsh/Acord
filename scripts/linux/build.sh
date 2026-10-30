@@ -24,10 +24,10 @@ echo "build: XDG_CURRENT_DESKTOP=${XDG_CURRENT_DESKTOP:-<unset>}, WAYLAND_DISPLA
 
 if [ -n "$FEATURES" ]; then
     echo "build: forcing features = $FEATURES"
-    cargo build --release -p acord-linux --no-default-features --features "$FEATURES"
+    cargo build --release -p acord-shell --no-default-features --features "$FEATURES"
 else
     echo "build: linking both x11 and wayland backends"
-    cargo build --release -p acord-linux
+    cargo build --release -p acord-shell
 fi
 
 STAGE="$ROOT/build/bin"

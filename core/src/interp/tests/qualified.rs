@@ -12,7 +12,7 @@ fn parse_one(src: &str) -> Expr {
 
 #[test]
 fn parses_qualified_path() {
-    match parse_one("a::B") {
+    match &parse_one("a::B") {
         Expr::Qualified(base, seg) => {
             assert_eq!(base, "a");
             assert_eq!(seg, "B");
@@ -23,10 +23,10 @@ fn parses_qualified_path() {
 
 #[test]
 fn parses_qualified_field() {
-    match parse_one("a::B.c") {
+    match &parse_one("a::B.c") {
         Expr::Field(inner, field) => {
             assert_eq!(field, "c");
-            assert!(matches!(*inner, Expr::Qualified(ref b, ref s) if b == "a" && s == "B"));
+            assert!(matches!(**inner, Expr::Qualified(ref b, ref s) if b == "a" && s == "B"));
         }
         other => panic!("expected Field, got {:?}", other),
     }
@@ -34,11 +34,11 @@ fn parses_qualified_field() {
 
 #[test]
 fn parses_qualified_method_call() {
-    match parse_one("a::B.m(1)") {
+    match &parse_one("a::B.m(1)") {
         Expr::MethodCall(recv, method, args) => {
             assert_eq!(method, "m");
             assert_eq!(args.len(), 1);
-            assert!(matches!(*recv, Expr::Qualified(ref b, ref s) if b == "a" && s == "B"));
+            assert!(matches!(**recv, Expr::Qualified(ref b, ref s) if b == "a" && s == "B"));
         }
         other => panic!("expected MethodCall, got {:?}", other),
     }
@@ -46,7 +46,7 @@ fn parses_qualified_method_call() {
 
 #[test]
 fn static_call_still_parses_as_static_call() {
-    match parse_one("T::m(1)") {
+    match &parse_one("T::m(1)") {
         Expr::StaticCall(ty, method, args) => {
             assert_eq!(ty, "T");
             assert_eq!(method, "m");
@@ -144,9 +144,9 @@ fn qualified_without_hook_errors_unresolved() {
 
 #[test]
 fn parses_three_segment_path() {
-    match parse_one("a::b::c") {
+    match &parse_one("a::b::c") {
         Expr::Path { segments, args, .. } => {
-            assert_eq!(segments, vec!["a".to_string(), "b".to_string(), "c".to_string()]);
+            assert_eq!(*segments, vec!["a".to_string(), "b".to_string(), "c".to_string()]);
             assert!(args.is_none());
         }
         other => panic!("expected Path, got {:?}", other),
@@ -155,7 +155,7 @@ fn parses_three_segment_path() {
 
 #[test]
 fn parses_four_segment_path() {
-    match parse_one("a::b::c::d") {
+    match &parse_one("a::b::c::d") {
         Expr::Path { segments, .. } => assert_eq!(segments.len(), 4),
         other => panic!("expected Path, got {:?}", other),
     }
@@ -163,10 +163,10 @@ fn parses_four_segment_path() {
 
 #[test]
 fn parses_path_with_call_args() {
-    match parse_one("a::b::c(1, 2)") {
+    match &parse_one("a::b::c(1, 2)") {
         Expr::Path { segments, args, .. } => {
             assert_eq!(segments.len(), 3);
-            assert_eq!(args.expect("args").len(), 2);
+            assert_eq!(args.as_ref().expect("args").len(), 2);
         }
         other => panic!("expected Path, got {:?}", other),
     }
@@ -189,11 +189,11 @@ fn path_without_hook_errors_unresolved() {
 
 #[test]
 fn two_segment_stays_qualified_and_static() {
-    match parse_one("a::B") {
+    match &parse_one("a::B") {
         Expr::Qualified(_, _) => {}
         other => panic!("expected Qualified, got {:?}", other),
     }
-    match parse_one("T::m(1)") {
+    match &parse_one("T::m(1)") {
         Expr::StaticCall(_, _, _) => {}
         other => panic!("expected StaticCall, got {:?}", other),
     }

@@ -670,8 +670,16 @@ impl ShapeWord {
         // Fast path optimization: For simple ASCII words, skip expensive grapheme iteration
         let is_simple_ascii =
             word.is_ascii() && !word.chars().any(|c| c.is_ascii_control() && c != '\t');
+        let one_style = {
+            let mut overlapping = attrs_list.spans.overlapping(&word_range);
+            match (overlapping.next(), overlapping.next()) {
+                (None, _) => true,
+                (Some((range, _)), None) => range.start <= word_range.start && range.end >= word_range.end,
+                (Some(_), Some(_)) => false,
+            }
+        };
 
-        if is_simple_ascii && !word.is_empty() {
+        if is_simple_ascii && one_style && !word.is_empty() {
             let _attrs = attrs_list.defaults();
             shaping.run(
                 &mut glyphs,

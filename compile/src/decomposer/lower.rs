@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use acord_core::interp::limits::Limits;
-use acord_core::interp::{typed_higher, Expr, Op, Stmt, TypedHigher};
+use acord_core::interp::{builtin_constant, held_annotation, typed_higher, Expr, Op, Stmt, TypedHigher};
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::immediates::Ieee64;
 use cranelift_codegen::ir::pcc::Fact;
@@ -29,7 +29,7 @@ use super::imports::Imports;
 use super::inline::{marked_depth, INLINED_DEPTH};
 use super::callrt::{
     CALL_DEPTH, CRATE_BEFORE_PAST_EXACT, CALLED_CRATE_OFFSET, NOT_COMPILED, DEPTH_OFFSET, DIVISION_BY_ZERO, EMPTY_AVG, EMPTY_MAX, EMPTY_MIN, LOOP_EXCEEDED, PAST_EXACT_OFFSET, RANGE_EXPECTS_NUMBERS,
-    RANGE_REQUIRES_TWO_NUMBERS, RANGE_TOO_LARGE, SIGNED_ZERO_OFFSET, STATUS_OFFSET,
+    MODULO_BY_ZERO, RANGE_BOUND_NOT_WHOLE, RANGE_REQUIRES_TWO_NUMBERS, RANGE_TOO_LARGE, SIGNED_ZERO_OFFSET, STATUS_OFFSET,
 };
 use super::cut::{FrameShape, FrameSpec, Owner, Site};
 use super::integral::{nonzero_literal, whole_literal, Integrality, EXACT_INT_LIMIT};
@@ -461,6 +461,8 @@ fn lower_body(
         spill_room: ctx.spill_room,
         spans: HashMap::new(),
         hidden: HashMap::new(),
+        whole_seen: RefCell::new(HashMap::new()),
+        stepping: Vec::new(),
         assigned: HashSet::new(),
         unique: HashSet::new(),
         moving: HashSet::new(),
@@ -542,6 +544,8 @@ struct Lower<'a, 'b> {
     spill_room: Option<usize>,
     spans: HashMap<String, Span>,
     hidden: HashMap<String, Kind>,
+    whole_seen: RefCell<HashMap<usize, bool>>,
+    stepping: Vec<String>,
     assigned: HashSet<String>,
     unique: HashSet<String>,
     moving: HashSet<String>,
@@ -1352,7 +1356,7 @@ impl Lower<'_, '_> {
     fn lower_stmt(&mut self, s: &Stmt) -> Result<(), String> {
         match s {
             Stmt::Let(name, ann, e) => {
-                if ann.is_some() {
+                if ann.is_some() && held_annotation(ann.as_deref()).is_none() {
                     return Err("typed let is not lowered".into());
                 }
                 self.bind(name, e)?;
@@ -2428,9 +2432,34 @@ impl Lower<'_, '_> {
         }
     }
 
-    fn whole(&mut self, v: Value) -> Value {
-        let i = self.fb.ins().fcvt_to_sint_sat(types::I64, v);
-        self.fb.ins().fcvt_from_sint(F64, i)
+    pub(super) fn is_whole(&mut self, v: Value) -> Value {
+        let cut = self.fb.ins().trunc(v);
+        let fraction = self.fb.ins().fsub(v, cut);
+        let zero = self.f64c(0.0);
+        self.fb.ins().fcmp(FloatCC::Equal, fraction, zero)
+    }
+
+    pub(super) fn proved_whole(&self, e: &Expr) -> bool {
+        match e {
+            Expr::Num(n) => n.fract() == 0.0,
+            Expr::Ident(name) if self.stepping.iter().any(|s| s == name) => true,
+            Expr::BinOp(Op::Add | Op::Sub | Op::Mul, a, b) => self.proved_whole(a) && self.proved_whole(b),
+            _ => self.statically_integral(Some(e)) && !self.integral.uses_params(e, self.fn_name, self.fn_params),
+        }
+    }
+
+    pub(super) fn whole_or_fail(&mut self, e: &Expr, v: Value, code: i64) {
+        if self.proved_whole(e) {
+            return;
+        }
+        let whole = self.is_whole(v);
+        let none = self.f64c(0.0);
+        self.guard(whole, code, v, none);
+    }
+
+    pub(super) fn whole_slot(&mut self, e: &Expr, v: Value, code: i64) -> Value {
+        self.whole_or_fail(e, v, code);
+        self.fb.ins().fcvt_to_sint_sat(types::I64, v)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2458,8 +2487,8 @@ impl Lower<'_, '_> {
                 self.stop_past_exact(a, lo, spelling);
                 let hi = self.lower_num(b)?;
                 self.stop_past_exact(b, hi, spelling);
-                let lo = self.whole(lo);
-                let hi = self.whole(hi);
+                self.whole_or_fail(a, lo, RANGE_BOUND_NOT_WHOLE);
+                self.whole_or_fail(b, hi, RANGE_BOUND_NOT_WHOLE);
                 self.check_range_size(lo, hi);
                 (lo, hi)
             }
@@ -2494,7 +2523,15 @@ impl Lower<'_, '_> {
             shape: LiveShape::Range { counter, kind: var_kind, hi },
             before,
         });
-        self.within(0, |l| l.lower_seq(body))?;
+        let stepping = !assigned_names(body).contains(var);
+        if stepping {
+            self.stepping.push(var.to_string());
+        }
+        let ran = self.within(0, |l| l.lower_seq(body));
+        if stepping {
+            self.stepping.pop();
+        }
+        ran?;
         self.frames.pop();
         if !self.terminated {
             let cur = self.fb.use_var(counter);
@@ -2541,7 +2578,7 @@ impl Lower<'_, '_> {
             }
             Kind::Num => {
                 self.stop_past_exact(e, v, spelling);
-                let narrow = self.fb.ins().fcvt_to_sint_sat(types::I64, v);
+                let narrow = self.whole_slot(e, v, RANGE_BOUND_NOT_WHOLE);
                 Ok(self.widen(narrow))
             }
             other => Err(format!("a range bound of {other:?} is not lowered")),
@@ -2736,6 +2773,7 @@ impl Lower<'_, '_> {
             }
             None => {
                 let d = self.lower_num(den)?;
+                self.nonzero_or_fail(den, d, Kind::Num);
                 self.fb.ins().fdiv(x, d)
             }
         };
@@ -2851,6 +2889,9 @@ impl Lower<'_, '_> {
                 Ok((v, Kind::Bool))
             }
             Expr::Str(s) => Ok((self.lower_str_lit(s), Kind::Str)),
+            Expr::Ident(name) if !self.vars.contains_key(name) && let Some(acord_core::interp::Value::Number(k)) = builtin_constant(name) => {
+                Ok((self.f64c(k), Kind::Num))
+            }
             Expr::Ident(name) => {
                 let v = *self.vars.get(name).ok_or_else(|| format!("unknown var {name}"))?;
                 let k = self.kind_of(name);
@@ -2902,7 +2943,7 @@ impl Lower<'_, '_> {
                 let mangled = super::crate_shim::mangle_with(&segments[1..], type_args);
                 let id = *self.crate_ids.get(&mangled).ok_or_else(|| format!("crate call {mangled} not declared"))?;
                 let fref = self.import(id);
-                let ret = self.fn_ret.get(&mangled).copied().unwrap_or(Kind::Num);
+                let ret = *self.fn_ret.get(&mangled).ok_or_else(|| format!("{mangled}'s return kind is not known"))?;
                 if !matches!(
                     ret,
                     Kind::Num | Kind::Bool | Kind::Str | Kind::NumArray | Kind::Handle | Kind::Unit
@@ -3079,7 +3120,10 @@ impl Lower<'_, '_> {
                 (v, Kind::Num)
             }
             Op::Div => (self.checked_div(la, lb, b), Kind::Num),
-            Op::Mod => (self.trunc_rem(la, lb, Some(a), Some(b)), Kind::Num),
+            Op::Mod => {
+                self.nonzero_or_fail(b, lb, Kind::Num);
+                (self.trunc_rem(la, lb, Some(a), Some(b)), Kind::Num)
+            }
             _ if float_cc(&op).is_some() => {
                 let c = self.fb.ins().fcmp(float_cc(&op).unwrap(), la, lb);
                 (self.cond_to_bool(c), Kind::Bool)
@@ -3135,10 +3179,17 @@ impl Lower<'_, '_> {
     }
 
     fn statically_integral(&self, e: Option<&Expr>) -> bool {
-        match e {
-            Some(e) => self.integral.expr_is_integral(e, self.fn_name, self.fn_params),
-            None => false,
+        let Some(e) = e else { return false };
+        let at = e as *const Expr as usize;
+        if let Some(&whole) = self.whole_seen.borrow().get(&at) {
+            return whole;
         }
+        let whole = match e {
+            Expr::BinOp(Op::Add | Op::Sub | Op::Mul, a, b) => self.statically_integral(Some(a)) && self.statically_integral(Some(b)),
+            _ => self.integral.expr_is_integral(e, self.fn_name, self.fn_params),
+        };
+        self.whole_seen.borrow_mut().insert(at, whole);
+        whole
     }
 
     fn unsigned_zero(&mut self, v: Value) -> Value {
@@ -3289,12 +3340,12 @@ impl Lower<'_, '_> {
             let (v, k) = self.owned_array(fe)?;
             let (v, k) = self.float_operand(v, k);
             let slot = match k {
-                Kind::Num | Kind::Bool => v,
+                Kind::Num | Kind::Bool => self.fb.ins().bitcast(types::I64, MemFlagsData::new(), v),
                 Kind::Str => {
                     let _ = self.call_rt("acord_struct_keep", &[v]);
-                    self.fb.ins().fcvt_from_sint(F64, v)
+                    v
                 }
-                Kind::Struct(_) => self.fb.ins().fcvt_from_sint(F64, v),
+                Kind::Struct(_) => v,
                 _ => return Err(format!("struct field {name} of {k:?} is not lowered")),
             };
             entries.push((name.clone(), slot));
@@ -3320,19 +3371,31 @@ impl Lower<'_, '_> {
             .borrow()
             .field(lid, name)
             .ok_or_else(|| format!("struct layout has no field '{name}'"))?;
-        let idx = self.f64c(index as f64);
-        let raw = self.call_rt("acord_struct_get", &[tv, idx]);
+        let idx = self.fb.ins().iconst(types::I64, index as i64);
+        let word = self.call_rt("acord_struct_get", &[tv, idx]);
         Ok(match fkind {
-            Kind::Num => (raw, Kind::Num),
-            Kind::Bool => (raw, Kind::Bool),
+            Kind::Num => (self.fb.ins().bitcast(F64, MemFlagsData::new(), word), Kind::Num),
+            Kind::Bool => (self.fb.ins().bitcast(F64, MemFlagsData::new(), word), Kind::Bool),
             Kind::Str => {
-                let handle = self.fb.ins().fcvt_to_sint(types::I64, raw);
-                self.retain(handle);
-                (handle, Kind::Str)
+                self.retain(word);
+                (word, Kind::Str)
             }
-            Kind::Struct(_) => (self.fb.ins().fcvt_to_sint(types::I64, raw), fkind),
+            Kind::Struct(_) => (word, fkind),
             _ => return Err(format!("struct field '{name}' of {fkind:?} is not lowered")),
         })
+    }
+
+    fn least_or_most(&mut self, name: &str, a: &Expr, b: &Expr) -> Result<Value, String> {
+        let a = self.lower_num(a)?;
+        let b = self.lower_num(b)?;
+        let toward = match name {
+            "min" => FloatCC::LessThan,
+            _ => FloatCC::GreaterThan,
+        };
+        let b_wins = self.fb.ins().fcmp(toward, b, a);
+        let kept = self.fb.ins().select(b_wins, b, a);
+        let a_missing = self.fb.ins().fcmp(FloatCC::Unordered, a, a);
+        Ok(self.fb.ins().select(a_missing, b, kept))
     }
 
     fn lower_reduction(&mut self, name: &str, args: &[Expr]) -> Result<Option<(Value, Kind)>, String> {
@@ -3344,6 +3407,9 @@ impl Lower<'_, '_> {
             "count" | "len" => "",
             _ => return Ok(None),
         };
+        if let ("min" | "max", [a, b]) = (name, args) {
+            return Ok(Some((self.least_or_most(name, a, b)?, Kind::Num)));
+        }
         let [arg] = args else { return Ok(None) };
         let borrowed = match arg {
             Expr::Ident(n) if is_buffer(self.kind_of(n)) => self.borrow_array(arg)?,
@@ -3361,7 +3427,14 @@ impl Lower<'_, '_> {
             return Err(format!("{name}() on {:?} declines", borrowed.kind));
         }
         if sym.is_empty() {
-            let counted = self.count(borrowed.len);
+            let len = match borrowed.kind {
+                Kind::Str => {
+                    let handle = self.handle_of(&borrowed);
+                    self.char_count(&borrowed, handle, self.is_steady(arg)).1
+                }
+                _ => borrowed.len,
+            };
+            let counted = self.count(len);
             self.give_back(borrowed);
             return Ok(Some(counted));
         }

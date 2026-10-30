@@ -1,7 +1,8 @@
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
-use tree_sitter::Language;
+use tree_sitter::{CaptureQuantifier, Language, Node, Query, QueryCursor, StreamingIterator};
 use tree_sitter_highlight::{HighlightConfiguration, HighlightEvent, Highlighter};
 
 const HIGHLIGHT_NAMES: &[&str] = &[
@@ -31,11 +32,42 @@ const HIGHLIGHT_NAMES: &[&str] = &[
     "embedded",
 ];
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, Clone, Debug, PartialEq, Eq)]
 pub struct HighlightSpan {
     pub start: usize,
     pub end: usize,
     pub kind: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Choice {
+    None,
+    Auto,
+    Lang(&'static str),
+}
+
+impl Choice {
+    fn drawn(self, detected: &'static str) -> Option<&'static str> {
+        match self {
+            Choice::None => None,
+            Choice::Auto => Some(detected),
+            Choice::Lang(lang) => Some(lang),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Section {
+    pub start: usize,
+    pub detected: &'static str,
+    pub shown: Option<&'static str>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Highlighted {
+    pub spans: Vec<HighlightSpan>,
+    pub sections: Vec<Section>,
+    pub usage: Vec<(&'static str, usize)>,
 }
 
 const SEXP_VALUE_WORDS: &str = r#"
@@ -54,27 +86,87 @@ struct LangDef {
     locals: &'static str,
 }
 
-fn lang_def(lang_id: &str) -> Option<LangDef> {
-    let ld = match lang_id {
-        "rust" => LangDef {
-            language: tree_sitter_rust::LANGUAGE.into(),
-            highlights: &[tree_sitter_rust::HIGHLIGHTS_QUERY],
-            injections: tree_sitter_rust::INJECTIONS_QUERY,
+struct Grammar {
+    name: &'static str,
+    aliases: &'static [&'static str],
+    def: fn() -> LangDef,
+}
+
+const GRAMMARS: &[Grammar] = &[
+    Grammar {
+        name: "bash",
+        aliases: &["sh", "shell", "zsh"],
+        def: || LangDef {
+            language: tree_sitter_bash::LANGUAGE.into(),
+            highlights: &[tree_sitter_bash::HIGHLIGHT_QUERY],
+            injections: "",
             locals: "",
         },
-        "c" => LangDef {
+    },
+    Grammar {
+        name: "c",
+        aliases: &["h"],
+        def: || LangDef {
             language: tree_sitter_c::LANGUAGE.into(),
             highlights: &[tree_sitter_c::HIGHLIGHT_QUERY],
             injections: "",
             locals: "",
         },
-        "cpp" => LangDef {
+    },
+    Grammar {
+        name: "cpp",
+        aliases: &["c++", "cc", "cxx", "hpp", "hxx"],
+        def: || LangDef {
             language: tree_sitter_cpp::LANGUAGE.into(),
             highlights: &[tree_sitter_cpp::HIGHLIGHT_QUERY, tree_sitter_c::HIGHLIGHT_QUERY],
             injections: "",
             locals: "",
         },
-        "javascript" | "jsx" => LangDef {
+    },
+    Grammar {
+        name: "css",
+        aliases: &["scss", "less"],
+        def: || LangDef {
+            language: tree_sitter_css::LANGUAGE.into(),
+            highlights: &[tree_sitter_css::HIGHLIGHTS_QUERY],
+            injections: "",
+            locals: "",
+        },
+    },
+    Grammar {
+        name: "go",
+        aliases: &[],
+        def: || LangDef {
+            language: tree_sitter_go::LANGUAGE.into(),
+            highlights: &[tree_sitter_go::HIGHLIGHTS_QUERY],
+            injections: "",
+            locals: "",
+        },
+    },
+    Grammar {
+        name: "html",
+        aliases: &["htm"],
+        def: || LangDef {
+            language: tree_sitter_html::LANGUAGE.into(),
+            highlights: &[tree_sitter_html::HIGHLIGHTS_QUERY],
+            injections: tree_sitter_html::INJECTIONS_QUERY,
+            locals: "",
+        },
+    },
+    Grammar {
+        name: "java",
+        aliases: &[],
+        def: || LangDef {
+            language: tree_sitter_java::LANGUAGE.into(),
+            highlights: &[tree_sitter_java::HIGHLIGHTS_QUERY],
+            injections: "",
+            locals: "",
+        },
+    },
+    Grammar {
+        name: "javascript",
+        aliases: &["js", "jsx", "mjs", "cjs"],
+        def: || LangDef {
             language: tree_sitter_javascript::LANGUAGE.into(),
             highlights: &[
                 tree_sitter_javascript::JSX_HIGHLIGHT_QUERY,
@@ -83,16 +175,124 @@ fn lang_def(lang_id: &str) -> Option<LangDef> {
             injections: tree_sitter_javascript::INJECTIONS_QUERY,
             locals: tree_sitter_javascript::LOCALS_QUERY,
         },
-        "typescript" => LangDef {
-            language: tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
-            highlights: &[
-                tree_sitter_typescript::HIGHLIGHTS_QUERY,
-                tree_sitter_javascript::HIGHLIGHT_QUERY,
-            ],
+    },
+    Grammar {
+        name: "json",
+        aliases: &[],
+        def: || LangDef {
+            language: tree_sitter_json::LANGUAGE.into(),
+            highlights: &[tree_sitter_json::HIGHLIGHTS_QUERY],
             injections: "",
-            locals: tree_sitter_typescript::LOCALS_QUERY,
+            locals: "",
         },
-        "tsx" => LangDef {
+    },
+    Grammar {
+        name: "lua",
+        aliases: &[],
+        def: || LangDef {
+            language: tree_sitter_lua::LANGUAGE.into(),
+            highlights: &[tree_sitter_lua::HIGHLIGHTS_QUERY],
+            injections: tree_sitter_lua::INJECTIONS_QUERY,
+            locals: tree_sitter_lua::LOCALS_QUERY,
+        },
+    },
+    Grammar {
+        name: "make",
+        aliases: &["makefile", "mk"],
+        def: || LangDef {
+            language: tree_sitter_make::LANGUAGE.into(),
+            highlights: &[tree_sitter_make::HIGHLIGHTS_QUERY],
+            injections: "",
+            locals: "",
+        },
+    },
+    Grammar {
+        name: "php",
+        aliases: &[],
+        def: || LangDef {
+            language: tree_sitter_php::LANGUAGE_PHP.into(),
+            highlights: &[tree_sitter_php::HIGHLIGHTS_QUERY],
+            injections: tree_sitter_php::INJECTIONS_QUERY,
+            locals: "",
+        },
+    },
+    Grammar {
+        name: "python",
+        aliases: &["py"],
+        def: || LangDef {
+            language: tree_sitter_python::LANGUAGE.into(),
+            highlights: &[tree_sitter_python::HIGHLIGHTS_QUERY],
+            injections: "",
+            locals: "",
+        },
+    },
+    Grammar {
+        name: "ruby",
+        aliases: &["rb"],
+        def: || LangDef {
+            language: tree_sitter_ruby::LANGUAGE.into(),
+            highlights: &[tree_sitter_ruby::HIGHLIGHTS_QUERY],
+            injections: "",
+            locals: tree_sitter_ruby::LOCALS_QUERY,
+        },
+    },
+    Grammar {
+        name: "rust",
+        aliases: &["rs"],
+        def: || LangDef {
+            language: tree_sitter_rust::LANGUAGE.into(),
+            highlights: &[tree_sitter_rust::HIGHLIGHTS_QUERY],
+            injections: tree_sitter_rust::INJECTIONS_QUERY,
+            locals: "",
+        },
+    },
+    Grammar {
+        name: "sexp",
+        aliases: &[
+            "s-expression", "sexpr", "scheme", "scm", "ss", "sls",
+            "kicad", "kicad_mod", "kicad_pcb", "kicad_sch", "kicad_sym", "kicad_wks", "kicad_dru",
+        ],
+        def: || LangDef {
+            language: tree_sitter_scheme::LANGUAGE.into(),
+            highlights: &[tree_sitter_scheme::HIGHLIGHTS_QUERY, SEXP_VALUE_WORDS],
+            injections: "",
+            locals: "",
+        },
+    },
+    Grammar {
+        name: "sql",
+        aliases: &[],
+        def: || LangDef {
+            language: tree_sitter_sequel::LANGUAGE.into(),
+            highlights: &[tree_sitter_sequel::HIGHLIGHTS_QUERY],
+            injections: "",
+            locals: "",
+        },
+    },
+    Grammar {
+        name: "swift",
+        aliases: &[],
+        def: || LangDef {
+            language: tree_sitter_swift::LANGUAGE.into(),
+            highlights: &[tree_sitter_swift::HIGHLIGHTS_QUERY],
+            injections: "",
+            locals: "",
+        },
+    },
+    Grammar {
+        name: "toml",
+        aliases: &[],
+        def: || LangDef {
+            language: tree_sitter_toml_ng::LANGUAGE.into(),
+            highlights: &[tree_sitter_toml_ng::HIGHLIGHTS_QUERY],
+            injections: "",
+            locals: "",
+        },
+    },
+    Grammar {
+        name: "tsx",
+        aliases: &[],
+        def: || LangDef {
             language: tree_sitter_typescript::LANGUAGE_TSX.into(),
             highlights: &[
                 tree_sitter_typescript::HIGHLIGHTS_QUERY,
@@ -102,171 +302,347 @@ fn lang_def(lang_id: &str) -> Option<LangDef> {
             injections: "",
             locals: tree_sitter_typescript::LOCALS_QUERY,
         },
-        "python" => LangDef {
-            language: tree_sitter_python::LANGUAGE.into(),
-            highlights: &[tree_sitter_python::HIGHLIGHTS_QUERY],
+    },
+    Grammar {
+        name: "typescript",
+        aliases: &["ts", "mts", "cts"],
+        def: || LangDef {
+            language: tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+            highlights: &[
+                tree_sitter_typescript::HIGHLIGHTS_QUERY,
+                tree_sitter_javascript::HIGHLIGHT_QUERY,
+            ],
             injections: "",
-            locals: "",
+            locals: tree_sitter_typescript::LOCALS_QUERY,
         },
-        "go" => LangDef {
-            language: tree_sitter_go::LANGUAGE.into(),
-            highlights: &[tree_sitter_go::HIGHLIGHTS_QUERY],
-            injections: "",
-            locals: "",
-        },
-        "ruby" => LangDef {
-            language: tree_sitter_ruby::LANGUAGE.into(),
-            highlights: &[tree_sitter_ruby::HIGHLIGHTS_QUERY],
-            injections: "",
-            locals: tree_sitter_ruby::LOCALS_QUERY,
-        },
-        "bash" | "shell" => LangDef {
-            language: tree_sitter_bash::LANGUAGE.into(),
-            highlights: &[tree_sitter_bash::HIGHLIGHT_QUERY],
-            injections: "",
-            locals: "",
-        },
-        "java" => LangDef {
-            language: tree_sitter_java::LANGUAGE.into(),
-            highlights: &[tree_sitter_java::HIGHLIGHTS_QUERY],
-            injections: "",
-            locals: "",
-        },
-        "html" => LangDef {
-            language: tree_sitter_html::LANGUAGE.into(),
-            highlights: &[tree_sitter_html::HIGHLIGHTS_QUERY],
-            injections: tree_sitter_html::INJECTIONS_QUERY,
-            locals: "",
-        },
-        "css" | "scss" | "less" => LangDef {
-            language: tree_sitter_css::LANGUAGE.into(),
-            highlights: &[tree_sitter_css::HIGHLIGHTS_QUERY],
-            injections: "",
-            locals: "",
-        },
-        "json" => LangDef {
-            language: tree_sitter_json::LANGUAGE.into(),
-            highlights: &[tree_sitter_json::HIGHLIGHTS_QUERY],
-            injections: "",
-            locals: "",
-        },
-        "lua" => LangDef {
-            language: tree_sitter_lua::LANGUAGE.into(),
-            highlights: &[tree_sitter_lua::HIGHLIGHTS_QUERY],
-            injections: tree_sitter_lua::INJECTIONS_QUERY,
-            locals: tree_sitter_lua::LOCALS_QUERY,
-        },
-        "php" => LangDef {
-            language: tree_sitter_php::LANGUAGE_PHP.into(),
-            highlights: &[tree_sitter_php::HIGHLIGHTS_QUERY],
-            injections: tree_sitter_php::INJECTIONS_QUERY,
-            locals: "",
-        },
-        "toml" => LangDef {
-            language: tree_sitter_toml_ng::LANGUAGE.into(),
-            highlights: &[tree_sitter_toml_ng::HIGHLIGHTS_QUERY],
-            injections: "",
-            locals: "",
-        },
-        "yaml" => LangDef {
+    },
+    Grammar {
+        name: "yaml",
+        aliases: &["yml"],
+        def: || LangDef {
             language: tree_sitter_yaml::LANGUAGE.into(),
             highlights: &[tree_sitter_yaml::HIGHLIGHTS_QUERY],
             injections: "",
             locals: "",
         },
-        "swift" => LangDef {
-            language: tree_sitter_swift::LANGUAGE.into(),
-            highlights: &[tree_sitter_swift::HIGHLIGHTS_QUERY],
-            injections: "",
-            locals: "",
-        },
-        "zig" => LangDef {
+    },
+    Grammar {
+        name: "zig",
+        aliases: &[],
+        def: || LangDef {
             language: tree_sitter_zig::LANGUAGE.into(),
             highlights: &[tree_sitter_zig::HIGHLIGHTS_QUERY],
             injections: tree_sitter_zig::INJECTIONS_QUERY,
             locals: "",
         },
-        "sql" => LangDef {
-            language: tree_sitter_sequel::LANGUAGE.into(),
-            highlights: &[tree_sitter_sequel::HIGHLIGHTS_QUERY],
-            injections: "",
-            locals: "",
-        },
-        "sexp" | "kicad" | "scheme" => LangDef {
-            language: tree_sitter_scheme::LANGUAGE.into(),
-            highlights: &[tree_sitter_scheme::HIGHLIGHTS_QUERY, SEXP_VALUE_WORDS],
-            injections: "",
-            locals: "",
-        },
-        "make" | "makefile" => LangDef {
-            language: tree_sitter_make::LANGUAGE.into(),
-            highlights: &[tree_sitter_make::HIGHLIGHTS_QUERY],
-            injections: "",
-            locals: "",
-        },
-        _ => return None,
-    };
-    Some(ld)
+    },
+];
+
+fn grammar_named(label: &str) -> Option<&'static Grammar> {
+    GRAMMARS.iter().find(|g| g.name == label || g.aliases.contains(&label))
 }
 
-fn make_config(def: LangDef, name: &str) -> Option<HighlightConfiguration> {
-    let highlights = def.highlights.join("\n");
-    let mut config = HighlightConfiguration::new(
-        def.language,
-        name,
-        &highlights,
-        def.injections,
-        def.locals,
-    ).ok()?;
-    config.configure(HIGHLIGHT_NAMES);
-    Some(config)
-}
-
-type Compiled = Option<Arc<HighlightConfiguration>>;
-
-static COMPILED: LazyLock<Mutex<HashMap<String, Compiled>>> = LazyLock::new(Default::default);
-
-fn config(lang_id: &str) -> Compiled {
-    let def = lang_def(lang_id)?;
-    let mut compiled = COMPILED.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(found) = compiled.get(lang_id) {
-        return found.clone();
+pub fn resolve(label: &str) -> Option<&'static str> {
+    let label = label.trim().to_ascii_lowercase();
+    if let Some(grammar) = grammar_named(&label) {
+        return Some(grammar.name);
     }
-    let made = make_config(def, lang_id).map(Arc::new);
-    compiled.insert(lang_id.to_string(), made.clone());
-    made
+    let (_, extension) = label.rsplit_once('.')?;
+    resolve(extension)
+}
+
+pub fn names() -> impl Iterator<Item = &'static str> {
+    GRAMMARS.iter().map(|g| g.name)
+}
+
+struct Compiled {
+    highlights: HighlightConfiguration,
+    injections: Option<Query>,
+}
+
+fn embeddings(grammar: &Grammar, def: &LangDef) -> Option<Query> {
+    if def.injections.is_empty() {
+        return None;
+    }
+    let mut query = Query::new(&def.language, def.injections).expect("a bundled injection query compiles against its own grammar");
+    let content = query.capture_index_for_name("injection.content");
+    let mut kept = 0;
+    for pattern in 0..query.pattern_count() {
+        let names_content = content.is_some_and(|c| query.capture_quantifiers(pattern)[c as usize] != CaptureQuantifier::Zero);
+        let embeds_another = query.property_settings(pattern).iter().all(|property| match property.key.as_ref() {
+            "injection.self" => false,
+            "injection.language" => property.value.as_deref().and_then(resolve).is_some_and(|lang| lang != grammar.name),
+            _ => true,
+        });
+        match names_content && embeds_another {
+            true => kept += 1,
+            false => query.disable_pattern(pattern),
+        }
+    }
+    (kept > 0).then_some(query)
+}
+
+fn compile(grammar: &Grammar) -> Option<Compiled> {
+    let def = (grammar.def)();
+    let injections = embeddings(grammar, &def);
+    let mut highlights = HighlightConfiguration::new(
+        def.language,
+        grammar.name,
+        &def.highlights.join("\n"),
+        "",
+        def.locals,
+    )
+    .ok()?;
+    highlights.configure(HIGHLIGHT_NAMES);
+    Some(Compiled { highlights, injections })
+}
+
+type Loaded = Option<Arc<Compiled>>;
+
+static COMPILED: LazyLock<Mutex<HashMap<&'static str, Loaded>>> = LazyLock::new(Default::default);
+
+fn config(lang: &str) -> Option<Arc<Compiled>> {
+    let grammar = grammar_named(resolve(lang)?)?;
+    let mut compiled = COMPILED.lock().unwrap_or_else(PoisonError::into_inner);
+    compiled
+        .entry(grammar.name)
+        .or_insert_with(|| compile(grammar).map(Arc::new))
+        .clone()
 }
 
 pub fn highlight_source(source: &str, lang_id: &str) -> Vec<HighlightSpan> {
-    let Some(config) = config(lang_id) else { return Vec::new() };
+    highlight(source, lang_id, &|_| Choice::Auto).spans
+}
 
-    let mut highlighter = Highlighter::new();
-    let events = match highlighter.highlight(&config, source.as_bytes(), None, |_| None) {
-        Ok(e) => e,
-        Err(_) => return Vec::new(),
-    };
+pub fn highlight(source: &str, lang: &str, pick: &dyn Fn(usize) -> Choice) -> Highlighted {
+    let mut found = Highlighted::default();
+    let Some(name) = resolve(lang) else { return found };
+    let mut layers = Layers { highlighter: Highlighter::new(), pick, found: &mut found };
+    let spans = layers.layer(source, 0, source.len(), name, None);
+    found.spans = spans;
+    found.sections.sort_by_key(|s| s.start);
+    found
+}
 
-    let mut spans = Vec::new();
-    let mut stack: Vec<u8> = Vec::new();
+struct Injection {
+    lang: &'static str,
+    ranges: Vec<Range<usize>>,
+}
 
-    for event in events {
-        match event {
-            Ok(HighlightEvent::Source { start, end }) => {
-                if let Some(&kind) = stack.last() {
-                    spans.push(HighlightSpan { start, end, kind });
-                }
-            }
-            Ok(HighlightEvent::HighlightStart(h)) => {
-                stack.push(h.0 as u8);
-            }
-            Ok(HighlightEvent::HighlightEnd) => {
-                stack.pop();
-            }
-            Err(_) => break,
+struct Layers<'a> {
+    highlighter: Highlighter,
+    pick: &'a dyn Fn(usize) -> Choice,
+    found: &'a mut Highlighted,
+}
+
+impl Layers<'_> {
+    fn layer(
+        &mut self,
+        text: &str,
+        offset: usize,
+        own_bytes: usize,
+        lang: &'static str,
+        parent: Option<&'static str>,
+    ) -> Vec<HighlightSpan> {
+        let Some(compiled) = config(lang) else { return Vec::new() };
+        let mut spans: Vec<HighlightSpan> = self.host_spans(&compiled, text, offset);
+        let mut lent = 0;
+        for injection in self.injections(&compiled, text, lang, parent) {
+            let extent = injection.ranges[0].start..injection.ranges[injection.ranges.len() - 1].end;
+            let start = offset + extent.start;
+            let shown = (self.pick)(start).drawn(injection.lang);
+            self.found.sections.push(Section { start, detected: injection.lang, shown });
+            let Some(shown) = shown else { continue };
+            let inner_bytes: usize = injection.ranges.iter().map(|r| r.len()).sum();
+            lent += inner_bytes;
+            let inner = self.layer(&masked(text, &injection.ranges, &extent), start, inner_bytes, shown, Some(lang));
+            let within: Vec<Range<usize>> = injection.ranges.iter().map(|r| offset + r.start..offset + r.end).collect();
+            spans = overlay(spans, clipped(inner, &within));
         }
+        add_usage(&mut self.found.usage, lang, own_bytes.saturating_sub(lent));
+        spans
     }
 
+    fn host_spans(&mut self, compiled: &Compiled, text: &str, offset: usize) -> Vec<HighlightSpan> {
+        let Ok(events) = self.highlighter.highlight(&compiled.highlights, text.as_bytes(), None, |_| None) else {
+            return Vec::new();
+        };
+        let mut spans = Vec::new();
+        let mut stack: Vec<u8> = Vec::new();
+        for event in events {
+            match event {
+                Ok(HighlightEvent::Source { start, end }) => {
+                    if let Some(&kind) = stack.last()
+                        && start < end
+                    {
+                        spans.push(HighlightSpan { start: offset + start, end: offset + end, kind });
+                    }
+                }
+                Ok(HighlightEvent::HighlightStart(h)) => stack.push(h.0 as u8),
+                Ok(HighlightEvent::HighlightEnd) => {
+                    stack.pop();
+                }
+                Err(_) => break,
+            }
+        }
+        spans
+    }
+
+    fn injections(
+        &mut self,
+        compiled: &Compiled,
+        text: &str,
+        lang: &'static str,
+        parent: Option<&'static str>,
+    ) -> Vec<Injection> {
+        let Some(query) = compiled.injections.as_ref() else { return Vec::new() };
+        let parser = &mut self.highlighter.parser;
+        parser.set_language(&compiled.highlights.language).expect("a grammar's own language loads into its parser");
+        let Some(tree) = parser.parse(text, None) else { return Vec::new() };
+        let content_capture = query.capture_index_for_name("injection.content");
+        let language_capture = query.capture_index_for_name("injection.language");
+
+        let mut found: Vec<Injection> = Vec::new();
+        let mut combined: HashMap<(usize, usize), usize> = HashMap::new();
+        let mut cursor = QueryCursor::new();
+        let mut matches = cursor.matches(query, tree.root_node(), text.as_bytes());
+        while let Some(m) = matches.next() {
+            let mut name: Option<&str> = None;
+            let mut content: Option<Node> = None;
+            for capture in m.captures {
+                if Some(capture.index) == language_capture {
+                    name = capture.node.utf8_text(text.as_bytes()).ok();
+                } else if Some(capture.index) == content_capture {
+                    content = Some(capture.node);
+                }
+            }
+            let mut include_children = false;
+            let mut joins = false;
+            for property in query.property_settings(m.pattern_index) {
+                match property.key.as_ref() {
+                    "injection.language" if name.is_none() => name = property.value.as_deref(),
+                    "injection.parent" if name.is_none() => name = parent,
+                    "injection.include-children" => include_children = true,
+                    "injection.combined" => joins = true,
+                    _ => {}
+                }
+            }
+            let (Some(injected), Some(node)) = (name.and_then(resolve).filter(|&found| found != lang), content) else { continue };
+            let ranges = own_ranges(node, include_children);
+            if ranges.is_empty() {
+                continue;
+            }
+            let group = node.parent().map(|p| (m.pattern_index, p.id()));
+            match group.filter(|_| joins).and_then(|key| combined.get(&key)) {
+                Some(&at) => found[at].ranges.extend(ranges),
+                None => {
+                    if let Some(key) = group.filter(|_| joins) {
+                        combined.insert(key, found.len());
+                    }
+                    found.push(Injection { lang: injected, ranges });
+                }
+            }
+        }
+
+        let mut taken: Vec<Range<usize>> = Vec::new();
+        found
+            .into_iter()
+            .filter(|injection| {
+                let strictly_inside = injection.ranges[0].start > 0 || injection.ranges[injection.ranges.len() - 1].end < text.len();
+                let free = injection.ranges.iter().all(|r| !overlaps(&taken, r));
+                if strictly_inside && free {
+                    for r in &injection.ranges {
+                        let at = taken.partition_point(|t| t.start < r.start);
+                        taken.insert(at, r.clone());
+                    }
+                }
+                strictly_inside && free
+            })
+            .collect()
+    }
+}
+
+fn own_ranges(node: Node, include_children: bool) -> Vec<Range<usize>> {
+    if include_children {
+        return vec![node.byte_range()];
+    }
+    let mut ranges = Vec::new();
+    let mut from = node.start_byte();
+    let mut walk = node.walk();
+    for child in node.children(&mut walk) {
+        if child.start_byte() > from {
+            ranges.push(from..child.start_byte());
+        }
+        from = from.max(child.end_byte());
+    }
+    if node.end_byte() > from {
+        ranges.push(from..node.end_byte());
+    }
+    ranges
+}
+
+fn overlaps(taken: &[Range<usize>], r: &Range<usize>) -> bool {
+    let before = taken.partition_point(|t| t.start < r.end);
+    before > 0 && taken[before - 1].end > r.start
+}
+
+fn masked(text: &str, ranges: &[Range<usize>], extent: &Range<usize>) -> String {
+    let mut out = String::with_capacity(extent.len());
+    for (at, ch) in text[extent.clone()].char_indices() {
+        let byte = extent.start + at;
+        if ch == '\n' || ranges.iter().any(|r| r.contains(&byte)) {
+            out.push(ch);
+        } else {
+            out.extend(std::iter::repeat_n(' ', ch.len_utf8()));
+        }
+    }
+    out
+}
+
+fn clipped(spans: Vec<HighlightSpan>, within: &[Range<usize>]) -> Vec<HighlightSpan> {
     spans
+        .into_iter()
+        .flat_map(|span| {
+            within.iter().filter_map(move |r| {
+                let start = span.start.max(r.start);
+                let end = span.end.min(r.end);
+                (start < end).then_some(HighlightSpan { start, end, kind: span.kind })
+            })
+        })
+        .collect()
+}
+
+fn overlay(base: Vec<HighlightSpan>, top: Vec<HighlightSpan>) -> Vec<HighlightSpan> {
+    if top.is_empty() {
+        return base;
+    }
+    let mut out = Vec::with_capacity(base.len() + top.len());
+    let mut first = 0;
+    for span in base {
+        while first < top.len() && top[first].end <= span.start {
+            first += 1;
+        }
+        let mut from = span.start;
+        for cover in top[first..].iter().take_while(|cover| cover.start < span.end) {
+            if cover.start > from {
+                out.push(HighlightSpan { start: from, end: cover.start, kind: span.kind });
+            }
+            from = from.max(cover.end);
+        }
+        if from < span.end {
+            out.push(HighlightSpan { start: from, end: span.end, kind: span.kind });
+        }
+    }
+    out.extend(top);
+    out.sort_by_key(|s| s.start);
+    out
+}
+
+fn add_usage(usage: &mut Vec<(&'static str, usize)>, lang: &'static str, bytes: usize) {
+    match usage.iter_mut().find(|(name, _)| *name == lang) {
+        Some((_, total)) => *total += bytes,
+        None => usage.push((lang, bytes)),
+    }
 }
 
 #[cfg(test)]
@@ -324,14 +700,179 @@ mod tests {
             _ => false,
         };
         assert!(shared("rust", "rust"), "the second rust highlight reuses the configuration the first compiled");
+        assert!(shared("rust", "rs"), "a name the grammar goes by reaches the same configuration");
         assert!(!shared("rust", "c"), "rust and c are compiled apart, so sharing is told apart from it");
     }
 
     #[test]
     fn every_supported_language_has_a_definition() {
         for (lang, _) in SAMPLES {
-            assert!(lang_def(lang).is_some(), "no definition for {lang}");
+            assert!(resolve(lang).is_some(), "no definition for {lang}");
         }
+    }
+
+    fn is<T: PartialEq + std::fmt::Debug>(got: T, wanted: T, what: &str) -> Result<(), String> {
+        if got == wanted {
+            return Ok(());
+        }
+        Err(format!("{what}: got {got:?}, wanted {wanted:?}"))
+    }
+
+    fn ambiguous(table: &[Grammar]) -> Vec<&'static str> {
+        let mut seen: Vec<&'static str> = Vec::new();
+        let mut twice = Vec::new();
+        for name in table.iter().flat_map(|g| std::iter::once(g.name).chain(g.aliases.iter().copied())) {
+            match seen.contains(&name) {
+                true => twice.push(name),
+                false => seen.push(name),
+            }
+        }
+        twice
+    }
+
+    #[test]
+    fn every_name_belongs_to_one_grammar_so_a_menu_of_them_repeats_nothing() {
+        let rust = grammar_named("rust").expect("the rust grammar");
+        let table_with_a_shared_alias = [
+            Grammar { name: "rust", aliases: &["rs"], def: rust.def },
+            Grammar { name: "rustlang", aliases: &["rs"], def: rust.def },
+        ];
+        is(
+            (ambiguous(GRAMMARS), ambiguous(&table_with_a_shared_alias)),
+            (Vec::new(), vec!["rs"]),
+            "the names given more than once in the bundled table, then in one where two grammars claim rs",
+        )
+        .expect("no name or alias is given to two grammars, so every name finds one grammar and the list of names holds each once");
+    }
+
+    #[test]
+    fn a_label_finds_its_grammar_by_every_name_it_goes_by_and_by_its_extension() {
+        let found = |labels: &[&str]| labels.iter().map(|l| resolve(l)).collect::<Vec<_>>();
+        is(
+            found(&["sexp", "s-expression", "sexpr", "scheme", "scm", "SEXP", "kicad", "kicad_mod", "kicad_pcb", "KiCad"]),
+            vec![Some("sexp"); 10],
+            "every name the s-expression grammar goes by",
+        )
+        .expect("each of an s-expression's names, in any case, reaches the one s-expression grammar");
+        is(
+            found(&["main.rs", "styles.min.css", "sexpression", "markdown", ""]),
+            vec![Some("rust"), Some("css"), None, None, None],
+            "a file name, a dotted name, a near miss, a language with no grammar, and nothing",
+        )
+        .expect("a name with dots is found by what follows the last one, and a name no grammar goes by finds none");
+    }
+
+    fn kinds_of(spans: &[HighlightSpan], src: &str, needle: &str) -> Vec<Option<&'static str>> {
+        src.match_indices(needle)
+            .map(|(at, _)| {
+                spans
+                    .iter()
+                    .find(|s| s.start <= at && at < s.end)
+                    .map(|s| HIGHLIGHT_NAMES[s.kind as usize])
+            })
+            .collect()
+    }
+
+    fn auto(_: usize) -> Choice {
+        Choice::Auto
+    }
+
+    #[test]
+    fn a_style_element_is_coloured_as_css_and_the_same_words_outside_one_are_not() {
+        let src = "<style>a { color: red; }</style>\n<p>a { color: red; }</p>\n";
+        is(kinds_of(&highlight(src, "html", &auto).spans, src, "color"), vec![Some("property"), None], "color inside a style element, then inside a paragraph")
+            .expect("the style element's text is highlighted as CSS, and a paragraph's text is not CSS however it reads");
+    }
+
+    #[test]
+    fn a_section_is_named_where_its_text_starts_and_an_injection_with_no_grammar_is_not_a_section() {
+        let src = "<style>p{}</style><script>let r = /x/; // note\n</script>";
+        let script = src.find("let").expect("the script's text");
+        is(
+            highlight(src, "html", &auto).sections,
+            vec![
+                Section { start: 7, detected: "css", shown: Some("css") },
+                Section { start: script, detected: "javascript", shown: Some("javascript") },
+            ],
+            "the sections of a page with a style, and a script holding a regex and a comment",
+        )
+        .expect("the style and the script are sections, and the regex and the comment JavaScript would inject are not, having no grammar here");
+    }
+
+    #[test]
+    fn a_pick_draws_its_section_in_the_picked_language_and_leaves_the_others() {
+        let src = "<script>let a = 1;</script><script>let b = 2;</script>";
+        let second = src.rfind("let").expect("the second script's text");
+        let pick = move |start: usize| if start == second { Choice::Lang("css") } else { Choice::Auto };
+        let picked = highlight(src, "html", &pick);
+        is(
+            (kinds_of(&picked.spans, src, "let"), picked.sections.iter().map(|s| (s.detected, s.shown)).collect::<Vec<_>>()),
+            (vec![Some("keyword"), Some("tag")], vec![("javascript", Some("javascript")), ("javascript", Some("css"))]),
+            "let in each script, and each script's language as found and as drawn, with the second picked as CSS",
+        )
+        .expect("the picked script is drawn as CSS, where let is a tag name, and the other script stays JavaScript");
+    }
+
+    #[test]
+    fn a_tagged_template_is_one_section_across_its_interpolations_and_an_untagged_one_is_none() {
+        let tagged = "const s = css`a { color: ${c}; } b { color: red; }`;";
+        let found = highlight(tagged, "javascript", &auto);
+        is(
+            (kinds_of(&found.spans, tagged, "color"), found.sections.len()),
+            (vec![Some("property"), Some("property")], 1),
+            "color on each side of an interpolation in a css template, and how many sections it makes",
+        )
+        .expect("both halves of the template are one CSS section, so color is a property on both sides");
+        let untagged = "const s = `a { color: red; }`;";
+        let plain = highlight(untagged, "javascript", &auto);
+        is(
+            (kinds_of(&plain.spans, untagged, "color"), plain.sections.len()),
+            (vec![Some("string")], 0),
+            "color in a template with no tag, and how many sections it makes",
+        )
+        .expect("a template with no tag names no language, so it stays a string and is no section");
+    }
+
+    #[test]
+    fn a_section_set_to_none_is_drawn_as_its_host_draws_it() {
+        let tagged = "const s = css`a { color: red; }`;";
+        let drawn = |choice: Choice| {
+            let found = highlight(tagged, "javascript", &|_| choice);
+            (kinds_of(&found.spans, tagged, "color"), found.sections.iter().map(|s| s.shown).collect::<Vec<_>>(), found.usage)
+        };
+        let template = "a { color: red; }".len();
+        is(
+            (drawn(Choice::Auto), drawn(Choice::None)),
+            (
+                (vec![Some("property")], vec![Some("css")], vec![("css", template), ("javascript", tagged.len() - template)]),
+                (vec![Some("string")], vec![None], vec![("javascript", tagged.len())]),
+            ),
+            "color in a css template, the template's language as drawn, and the bytes in each language, left on auto and then set to none",
+        )
+        .expect("a section set to none is still a section, but is drawn in no language of its own, so JavaScript's string colour shows and its bytes count as JavaScript");
+    }
+
+    #[test]
+    fn only_a_grammar_that_can_hold_another_language_parses_twice() {
+        let looks = |lang: &str| config(lang).expect("a bundled grammar").injections.is_some();
+        is(
+            ["html", "javascript", "php", "lua", "rust", "zig", "css"].map(looks),
+            [true, true, true, true, false, false, false],
+            "whether each grammar looks for sections: HTML, JavaScript, PHP and Lua can hold another language, Rust injects only itself, Zig injects only comments, and CSS injects nothing",
+        )
+        .expect("a grammar whose injections name only itself or languages with no grammar here is never parsed a second time");
+    }
+
+    #[test]
+    fn the_bytes_of_each_language_are_counted_as_drawn() {
+        let src = "<style>p{}</style>";
+        let as_javascript = |_: usize| Choice::Lang("javascript");
+        is(
+            (highlight(src, "html", &auto).usage, highlight(src, "html", &as_javascript).usage),
+            (vec![("css", 3), ("html", 15)], vec![("javascript", 3), ("html", 15)]),
+            "the bytes in each language for a page with a three-byte style, as found, then drawn as JavaScript",
+        )
+        .expect("the style's three bytes count for the language they are drawn in, and the tags around them for HTML");
     }
 
     #[test]

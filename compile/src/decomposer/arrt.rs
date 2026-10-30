@@ -171,7 +171,7 @@ struct Pool {
 impl Drop for Pool {
     fn drop(&mut self) {
         for (class, blocks) in self.free.iter().enumerate() {
-            let shape = Layout::from_size_align((class + 1) * POOL_STEP, 8).expect("a pooled size fits in memory");
+            let shape = Layout::from_size_align((class + 1) * POOL_STEP, ALIGN).expect("a pooled size fits in memory");
             for &block in blocks {
                 unsafe { dealloc(block as *mut u8, shape) };
             }
@@ -651,6 +651,12 @@ mod tests {
         allocate, bits, constant_cell, empty, from_bits, from_handles, from_wholes, grow, header, into_floats, into_width, layout, live, payload, refs,
         release, retain, unshare, wholes, width_of, Stored, NEVER_FREED, POOL,
     };
+
+    #[test]
+    #[cfg_attr(not(miri), ignore = "a layout given back is checked by Miri: cargo miri test -p acord-compile --lib a_pooled_block")]
+    fn a_pooled_block_is_given_back_with_the_layout_it_was_taken_with() {
+        std::thread::spawn(|| release(from_wholes(&[1, 2, 3], Stored::I64))).join().expect("the thread frees its pool as it ends");
+    }
 
     #[test]
     fn a_buffer_whose_size_passes_the_address_space_is_refused_and_one_that_fits_is_laid_out_whole() {

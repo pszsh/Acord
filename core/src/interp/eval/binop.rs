@@ -1,3 +1,4 @@
+
 use crate::interp::ast::{Expr, Op};
 use crate::interp::spice::{
     combine_unit_additive, combine_unit_div, combine_unit_mul, combine_unit_pow,
@@ -29,8 +30,18 @@ impl Interpreter {
     }
 
     pub fn binop_values(&mut self, op: &Op, l_raw: Value, r_raw: Value, depth: u32) -> Result<Value, String> {
+        if let (Value::Number(a), Value::Number(b)) = (&l_raw, &r_raw)
+            && let Some(done) = self.numbers(*op, *a, *b)
+        {
+            return done;
+        }
         if let Some(res) = self.try_binop_overload(*op, &l_raw, &r_raw, depth) {
             return res;
+        }
+        let aggregates = matches!((&l_raw, &r_raw), (Value::Array(_), Value::Array(_)) | (Value::Struct(_), Value::Struct(_)));
+        if matches!(op, Op::Eq | Op::Neq) && aggregates {
+            let equal = self.equal(&l_raw, &r_raw, depth)?;
+            return Ok(Value::Bool(equal == matches!(op, Op::Eq)));
         }
 
         let (l, l_unit) = unwrap_spice(&l_raw);
@@ -38,6 +49,15 @@ impl Interpreter {
         let had_unit = l_unit.is_some() || r_unit.is_some();
         let la = l_unit.unwrap_or_default();
         let ra = r_unit.unwrap_or_default();
+        if !la.is_empty() && !ra.is_empty() && la != ra {
+            match op {
+                Op::Add | Op::Sub | Op::Mod | Op::Lt | Op::Gt | Op::Lte | Op::Gte => {
+                    return Err(crate::interp::errors::different_units(&la, &ra));
+                }
+                Op::Eq | Op::Neq => return Ok(Value::Bool(*op == Op::Neq)),
+                _ => {}
+            }
+        }
 
         if matches!(op, Op::Mul) {
             let affine = if la.is_empty() {
@@ -84,19 +104,7 @@ impl Interpreter {
         }
 
         let result = match (op, &l, &r) {
-            (Op::Add, Value::Number(a), Value::Number(b)) => Ok(self.number_result(*op, *a, *b, a + b)),
-            (Op::Sub, Value::Number(a), Value::Number(b)) => Ok(self.number_result(*op, *a, *b, a - b)),
-            (Op::Mul, Value::Number(a), Value::Number(b)) => Ok(self.number_result(*op, *a, *b, a * b)),
-            (Op::Div, Value::Number(_), Value::Number(b)) if *b == 0.0 => Err(crate::interp::errors::division_by_zero()),
-            (Op::Div, Value::Number(a), Value::Number(b)) => Ok(Value::Number(a / b)),
-            (Op::Mod, Value::Number(a), Value::Number(b)) => Ok(Value::Number(a % b)),
-            (Op::Pow, Value::Number(a), Value::Number(b)) => {
-                let base = match *a == 0.0 && !self.on(enables::F64) {
-                    true => 0.0,
-                    false => *a,
-                };
-                Ok(self.number_result(*op, base, *b, crate::interp::powi::pow_f64(base, *b)))
-            }
+            (_, Value::Number(a), Value::Number(b)) if let Some(done) = self.numbers(*op, *a, *b) => done,
 
             (Op::Add, Value::Str(a), Value::Str(b)) => Ok(Value::Str(format!("{}{}", a, b))),
             (Op::Add, Value::Str(a), Value::Number(b)) => Ok(Value::Str(format!("{}{}", a, format_number(*b)))),
@@ -121,17 +129,10 @@ impl Interpreter {
                 Ok(Value::Array(out))
             }
 
-            (Op::Lt, Value::Number(a), Value::Number(b)) => Ok(Value::Bool(a < b)),
-            (Op::Gt, Value::Number(a), Value::Number(b)) => Ok(Value::Bool(a > b)),
-            (Op::Lte, Value::Number(a), Value::Number(b)) => Ok(Value::Bool(a <= b)),
-            (Op::Gte, Value::Number(a), Value::Number(b)) => Ok(Value::Bool(a >= b)),
-
-            (Op::Eq, Value::Number(a), Value::Number(b)) => Ok(Value::Bool(a == b)),
             (Op::Eq, Value::Str(a), Value::Str(b)) => Ok(Value::Bool(a == b)),
             (Op::Eq, Value::Bool(a), Value::Bool(b)) => Ok(Value::Bool(a == b)),
             (Op::Eq, _, _) => Ok(Value::Bool(false)),
 
-            (Op::Neq, Value::Number(a), Value::Number(b)) => Ok(Value::Bool(a != b)),
             (Op::Neq, Value::Str(a), Value::Str(b)) => Ok(Value::Bool(a != b)),
             (Op::Neq, Value::Bool(a), Value::Bool(b)) => Ok(Value::Bool(a != b)),
             (Op::Neq, _, _) => Ok(Value::Bool(true)),
@@ -139,6 +140,63 @@ impl Interpreter {
             _ => Err(format!("type error: cannot apply {:?} to {:?} and {:?}", op, type_name(&l), type_name(&r))),
         };
         Ok(retag_spice(result?, unit_after))
+    }
+
+    fn equal(&mut self, a: &Value, b: &Value, depth: u32) -> Result<bool, String> {
+        match (a, b) {
+            (Value::Array(xs), Value::Array(ys)) => {
+                if xs.len() != ys.len() {
+                    return Ok(false);
+                }
+                for (x, y) in xs.iter().zip(ys) {
+                    if !self.equal(x, y, depth)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            (Value::Struct(x), Value::Struct(y)) => {
+                if let Some(decided) = self.try_binop_overload(Op::Eq, a, b, depth) {
+                    return decided.map(|v| v.truthy());
+                }
+                if !x.keys().eq(y.keys()) {
+                    return Ok(false);
+                }
+                for (x, y) in x.values().zip(y.values()) {
+                    if !self.equal(x, y, depth)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            _ => self.binop_values(&Op::Eq, a.clone(), b.clone(), depth).map(|v| v.truthy()),
+        }
+    }
+
+    fn numbers(&self, op: Op, a: f64, b: f64) -> Option<Result<Value, String>> {
+        Some(match op {
+            Op::Add => Ok(self.number_result(op, a, b, a + b)),
+            Op::Sub => Ok(self.number_result(op, a, b, a - b)),
+            Op::Mul => Ok(self.number_result(op, a, b, a * b)),
+            Op::Div if b == 0.0 => Err(crate::interp::errors::division_by_zero()),
+            Op::Div => Ok(Value::Number(a / b)),
+            Op::Mod if b == 0.0 => Err(crate::interp::errors::modulo_by_zero()),
+            Op::Mod => Ok(Value::Number(a % b)),
+            Op::Pow => {
+                let base = match a == 0.0 && !self.on(enables::F64) {
+                    true => 0.0,
+                    false => a,
+                };
+                Ok(self.number_result(op, base, b, crate::interp::powi::pow_f64(base, b)))
+            }
+            Op::Lt => Ok(Value::Bool(a < b)),
+            Op::Gt => Ok(Value::Bool(a > b)),
+            Op::Lte => Ok(Value::Bool(a <= b)),
+            Op::Gte => Ok(Value::Bool(a >= b)),
+            Op::Eq => Ok(Value::Bool(a == b)),
+            Op::Neq => Ok(Value::Bool(a != b)),
+            _ => return None,
+        })
     }
 
     fn number_result(&self, op: Op, a: f64, b: f64, rounded: f64) -> Value {
@@ -151,14 +209,14 @@ impl Interpreter {
         -> Option<Result<Value, String>>
     {
         if let Value::Struct(s) = left {
-            let tag = s.borrow().get(crate::interp::value::TYPE_TAG).and_then(|v| match v {
+            let tag = s.get(crate::interp::value::TYPE_TAG).and_then(|v| match v {
                 Value::Str(s) => Some(s.clone()),
                 _ => None,
             });
             if let (Some(tag), Some(method)) = (tag, op.overload_method())
                 && let Some(fndef) = self.methods.get(&(tag.clone(), method.to_string())).cloned()
             {
-                return Some(self.call_method(&tag, method, &fndef, &[left.clone(), right.clone()], depth));
+                return Some(self.call_method(&tag, method, &fndef, &[left.clone(), right.clone()], 0, depth));
             }
         }
         if matches!(left, Value::Extern(_)) || matches!(right, Value::Extern(_)) {
@@ -177,14 +235,14 @@ impl Interpreter {
         -> Option<Result<Value, String>>
     {
         if let Value::Struct(s) = operand {
-            let tag = s.borrow().get(crate::interp::value::TYPE_TAG).and_then(|v| match v {
+            let tag = s.get(crate::interp::value::TYPE_TAG).and_then(|v| match v {
                 Value::Str(s) => Some(s.clone()),
                 _ => None,
             });
             if let (Some(tag), Some(method)) = (tag, op.overload_method())
                 && let Some(fndef) = self.methods.get(&(tag.clone(), method.to_string())).cloned()
             {
-                return Some(self.call_method(&tag, method, &fndef, std::slice::from_ref(operand), depth));
+                return Some(self.call_method(&tag, method, &fndef, std::slice::from_ref(operand), 0, depth));
             }
         }
         if matches!(operand, Value::Extern(_)) {

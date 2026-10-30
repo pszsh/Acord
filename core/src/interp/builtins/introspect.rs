@@ -1,4 +1,3 @@
-use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
@@ -26,7 +25,7 @@ fn introspect_hooks(interp: &Interpreter) -> Value {
         let mut map: BTreeMap<String, Value> = BTreeMap::new();
         map.insert("name".to_string(), Value::Str(h.name().to_string()));
         map.insert("priority".to_string(), Value::Number(h.priority() as f64));
-        Value::Struct(Rc::new(RefCell::new(map)))
+        Value::Struct(Rc::new(map))
     }).collect();
     Value::Array(entries)
 }
@@ -36,7 +35,7 @@ fn introspect_module_paths(interp: &Interpreter) -> Value {
         let mut map: BTreeMap<String, Value> = BTreeMap::new();
         map.insert("name".to_string(), Value::Str(name));
         map.insert("path".to_string(), Value::Str(path.display().to_string()));
-        Value::Struct(Rc::new(RefCell::new(map)))
+        Value::Struct(Rc::new(map))
     }).collect();
     Value::Array(entries)
 }
@@ -47,7 +46,7 @@ fn introspect_module_subpaths(interp: &Interpreter) -> Value {
         map.insert("parent".to_string(), Value::Str(parent));
         map.insert("name".to_string(), Value::Str(name));
         map.insert("path".to_string(), Value::Str(path.display().to_string()));
-        Value::Struct(Rc::new(RefCell::new(map)))
+        Value::Struct(Rc::new(map))
     }).collect();
     Value::Array(entries)
 }

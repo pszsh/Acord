@@ -1,5 +1,7 @@
 use std::rc::Rc;
 
+use super::stack::grown;
+
 use dashu::integer::IBig;
 use dashu::rational::RBig;
 
@@ -35,7 +37,7 @@ impl Op {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Hash)]
 pub enum Stmt {
     Let(String, Option<String>, Expr),
     Const(String, Option<String>, Expr),
@@ -89,7 +91,7 @@ pub enum Stmt {
     },
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Hash)]
 pub struct Doc {
     pub text: Option<String>,
     pub members: Vec<(String, String)>,
@@ -203,14 +205,14 @@ impl Stmt {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Hash)]
 pub enum CellRefTarget {
     Whole,
     Cell(u32, u32),
     Range(u32, u32, u32, u32),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct LambdaDef {
     pub params: Vec<String>,
     pub body: Vec<Stmt>,
@@ -224,7 +226,7 @@ impl LambdaDef {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum Expr {
     Lambda(Rc<LambdaDef>),
     Num(f64),
@@ -261,6 +263,171 @@ pub enum Expr {
         type_args: Vec<String>,
         args: Option<Vec<Expr>>,
     },
+}
+
+impl Clone for Expr {
+    fn clone(&self) -> Self {
+        grown(|| match self {
+            Expr::Lambda(def) => Expr::Lambda(Rc::clone(def)),
+            Expr::Num(n) => Expr::Num(*n),
+            Expr::ComplexPair(a, b) => Expr::ComplexPair(a.clone(), b.clone()),
+            Expr::BigInt(n) => Expr::BigInt(n.clone()),
+            Expr::Rational(r) => Expr::Rational(r.clone()),
+            Expr::Spice(n, unit) => Expr::Spice(*n, unit.clone()),
+            Expr::Str(s) => Expr::Str(s.clone()),
+            Expr::Bool(b) => Expr::Bool(*b),
+            Expr::Ident(name) => Expr::Ident(name.clone()),
+            Expr::BinOp(op, a, b) => Expr::BinOp(*op, a.clone(), b.clone()),
+            Expr::UnaryOp(op, a) => Expr::UnaryOp(*op, a.clone()),
+            Expr::Call(name, args) => Expr::Call(name.clone(), args.clone()),
+            Expr::Array(items) => Expr::Array(items.clone()),
+            Expr::Index(a, b) => Expr::Index(a.clone(), b.clone()),
+            Expr::Range(a, b) => Expr::Range(a.clone(), b.clone()),
+            Expr::IsCheck(a, kind) => Expr::IsCheck(a.clone(), kind.clone()),
+            Expr::CellRef { block, table, target } => Expr::CellRef { block: block.clone(), table: table.clone(), target: target.clone() },
+            Expr::SolveMacro { var, source_fn } => Expr::SolveMacro { var: var.clone(), source_fn: source_fn.clone() },
+            Expr::Struct(fields) => Expr::Struct(fields.clone()),
+            Expr::Field(a, name) => Expr::Field(a.clone(), name.clone()),
+            Expr::MethodCall(receiver, name, args) => Expr::MethodCall(receiver.clone(), name.clone(), args.clone()),
+            Expr::StaticCall(owner, name, args) => Expr::StaticCall(owner.clone(), name.clone(), args.clone()),
+            Expr::Qualified(base, segment) => Expr::Qualified(base.clone(), segment.clone()),
+            Expr::Path { segments, type_args, args } => Expr::Path { segments: segments.clone(), type_args: type_args.clone(), args: args.clone() },
+        })
+    }
+}
+
+impl PartialEq for Expr {
+    fn eq(&self, other: &Self) -> bool {
+        grown(|| match (self, other) {
+            (Expr::Lambda(a), Expr::Lambda(b)) => a == b,
+            (Expr::Num(a), Expr::Num(b)) => a == b,
+            (Expr::ComplexPair(a, b), Expr::ComplexPair(c, d)) => a == c && b == d,
+            (Expr::BigInt(a), Expr::BigInt(b)) => a == b,
+            (Expr::Rational(a), Expr::Rational(b)) => a == b,
+            (Expr::Spice(a, u), Expr::Spice(b, v)) => a == b && u == v,
+            (Expr::Str(a), Expr::Str(b)) => a == b,
+            (Expr::Bool(a), Expr::Bool(b)) => a == b,
+            (Expr::Ident(a), Expr::Ident(b)) => a == b,
+            (Expr::BinOp(o, a, b), Expr::BinOp(p, c, d)) => o == p && a == c && b == d,
+            (Expr::UnaryOp(o, a), Expr::UnaryOp(p, b)) => o == p && a == b,
+            (Expr::Call(n, a), Expr::Call(m, b)) => n == m && a == b,
+            (Expr::Array(a), Expr::Array(b)) => a == b,
+            (Expr::Index(a, b), Expr::Index(c, d)) => a == c && b == d,
+            (Expr::Range(a, b), Expr::Range(c, d)) => a == c && b == d,
+            (Expr::IsCheck(a, k), Expr::IsCheck(b, l)) => a == b && k == l,
+            (Expr::CellRef { block: a, table: t, target: g }, Expr::CellRef { block: b, table: u, target: h }) => a == b && t == u && g == h,
+            (Expr::SolveMacro { var: a, source_fn: f }, Expr::SolveMacro { var: b, source_fn: g }) => a == b && f == g,
+            (Expr::Struct(a), Expr::Struct(b)) => a == b,
+            (Expr::Field(a, n), Expr::Field(b, m)) => a == b && n == m,
+            (Expr::MethodCall(r, n, a), Expr::MethodCall(s, m, b)) => r == s && n == m && a == b,
+            (Expr::StaticCall(o, n, a), Expr::StaticCall(p, m, b)) => o == p && n == m && a == b,
+            (Expr::Qualified(a, b), Expr::Qualified(c, d)) => a == c && b == d,
+            (Expr::Path { segments: s, type_args: t, args: a }, Expr::Path { segments: u, type_args: v, args: b }) => s == u && t == v && a == b,
+            _ => false,
+        })
+    }
+}
+
+impl std::hash::Hash for Expr {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        grown(|| {
+            std::mem::discriminant(self).hash(state);
+            match self {
+                Expr::Lambda(def) => {
+                    def.params.hash(state);
+                    def.body.hash(state);
+                }
+                Expr::Num(n) => n.to_bits().hash(state),
+                Expr::BigInt(n) => n.hash(state),
+                Expr::Rational(r) => r.hash(state),
+                Expr::Spice(n, unit) => {
+                    n.to_bits().hash(state);
+                    unit.hash(state);
+                }
+                Expr::Str(s) | Expr::Ident(s) => s.hash(state),
+                Expr::Bool(b) => b.hash(state),
+                Expr::ComplexPair(a, b) | Expr::Index(a, b) | Expr::Range(a, b) => {
+                    a.hash(state);
+                    b.hash(state);
+                }
+                Expr::BinOp(op, a, b) => {
+                    op.hash(state);
+                    a.hash(state);
+                    b.hash(state);
+                }
+                Expr::UnaryOp(op, a) => {
+                    op.hash(state);
+                    a.hash(state);
+                }
+                Expr::Call(name, args) => {
+                    name.hash(state);
+                    args.hash(state);
+                }
+                Expr::Array(items) => items.hash(state),
+                Expr::IsCheck(a, kind) => {
+                    a.hash(state);
+                    kind.hash(state);
+                }
+                Expr::CellRef { block, table, target } => {
+                    block.hash(state);
+                    table.hash(state);
+                    target.hash(state);
+                }
+                Expr::SolveMacro { var, source_fn } => {
+                    var.hash(state);
+                    source_fn.hash(state);
+                }
+                Expr::Struct(fields) => fields.hash(state),
+                Expr::Field(a, name) => {
+                    a.hash(state);
+                    name.hash(state);
+                }
+                Expr::MethodCall(receiver, name, args) => {
+                    receiver.hash(state);
+                    name.hash(state);
+                    args.hash(state);
+                }
+                Expr::StaticCall(owner, name, args) => {
+                    owner.hash(state);
+                    name.hash(state);
+                    args.hash(state);
+                }
+                Expr::Qualified(base, segment) => {
+                    base.hash(state);
+                    segment.hash(state);
+                }
+                Expr::Path { segments, type_args, args } => {
+                    segments.hash(state);
+                    type_args.hash(state);
+                    args.hash(state);
+                }
+            }
+        })
+    }
+}
+
+impl Drop for Expr {
+    fn drop(&mut self) {
+        grown(|| match self {
+            Expr::ComplexPair(a, b) | Expr::BinOp(_, a, b) | Expr::Index(a, b) | Expr::Range(a, b) => {
+                drop(emptied(a));
+                drop(emptied(b));
+            }
+            Expr::UnaryOp(_, a) | Expr::IsCheck(a, _) | Expr::Field(a, _) => drop(emptied(a)),
+            Expr::Call(_, items) | Expr::Array(items) | Expr::StaticCall(_, _, items) => drop(std::mem::take(items)),
+            Expr::MethodCall(receiver, _, args) => {
+                drop(emptied(receiver));
+                drop(std::mem::take(args));
+            }
+            Expr::Struct(fields) => drop(std::mem::take(fields)),
+            Expr::Path { args: Some(args), .. } => drop(std::mem::take(args)),
+            _ => {}
+        })
+    }
+}
+
+fn emptied(held: &mut Expr) -> Expr {
+    std::mem::replace(held, Expr::Bool(false))
 }
 
 impl Expr {
@@ -303,5 +470,44 @@ pub(crate) fn is_lvalue(expr: &Expr) -> bool {
         Expr::Index(inner, _) => is_lvalue(inner),
         _ => false,
     }
+}
+
+pub enum PathLink<'a> {
+    Field(&'a str),
+    Index(&'a Expr),
+}
+
+pub fn path_root(place: &Expr) -> &Expr {
+    match place {
+        Expr::Field(inner, _) | Expr::Index(inner, _) => path_root(inner),
+        root => root,
+    }
+}
+
+pub fn assigned_root(place: &Expr) -> Option<&str> {
+    match path_root(place) {
+        Expr::Ident(name) => Some(name),
+        _ => None,
+    }
+}
+
+pub fn path_links(place: &Expr) -> Vec<PathLink<'_>> {
+    let mut links = Vec::new();
+    let mut at = place;
+    loop {
+        at = match at {
+            Expr::Field(inner, name) => {
+                links.push(PathLink::Field(name));
+                inner
+            }
+            Expr::Index(inner, index) => {
+                links.push(PathLink::Index(index));
+                inner
+            }
+            _ => break,
+        };
+    }
+    links.reverse();
+    links
 }
 

@@ -1,7 +1,10 @@
+use std::rc::Rc;
+
 use crate::interp::*;
 
 #[allow(unused_imports)]
 use super::helpers::*;
+use crate::interp::tests::expectation::session;
 
     #[test]
     fn struct_literal_and_field_read() {
@@ -170,14 +173,168 @@ use super::helpers::*;
     }
 
 #[test]
-fn a_struct_holding_itself_shows_the_repeat_as_dots_and_one_holding_another_shows_it_whole() {
-    let shown = |src: &str| {
-        let mut i = Interpreter::new();
-        i.exec(src).expect("the program runs");
-        i.eval("s").expect("s answers").display()
-    };
+fn a_struct_given_itself_holds_a_copy_that_is_written_apart_from_it() {
+    session()
+        .given("let s = {a: 1}")
+        .given("s.b = s")
+        .eval("s")
+        .is("{a: 1, b: {a: 1}}")
+        .expect("s.b is the struct s was before the write");
+
+    session()
+        .given("let s = {a: 1}")
+        .given("s.b = s")
+        .given("s.b.a = 7")
+        .eval("s")
+        .is("{a: 1, b: {a: 7}}")
+        .expect("a write through s.b leaves s.a");
+}
+
+#[test]
+fn a_struct_bound_to_a_second_name_is_written_through_that_name_alone() {
+    session()
+        .given("let p = {x: 1}")
+        .given("let q = p")
+        .given("q.x = 2")
+        .eval("[p.x, q.x]")
+        .is("[1, 2]")
+        .expect("writing q leaves p");
+
+    session()
+        .given("let p = {x: 1}")
+        .given("let q = p")
+        .given("p.x = 2")
+        .eval("[p.x, q.x]")
+        .is("[2, 1]")
+        .expect("writing p leaves q");
+}
+
+#[test]
+fn an_array_of_structs_bound_to_a_second_name_is_written_through_that_name_alone() {
+    session()
+        .given("let nodes = [{r: 1}, {r: 2}]")
+        .given("let b = nodes")
+        .given("b[0].r = 5")
+        .eval("[nodes[0].r, b[0].r]")
+        .is("[1, 5]")
+        .expect("writing b's element leaves nodes");
+
+    session()
+        .given("let nodes = [{r: 1}, {r: 2}]")
+        .given("let b = nodes")
+        .given("nodes[0].r = 5")
+        .eval("[nodes[0].r, b[0].r]")
+        .is("[5, 1]")
+        .expect("writing nodes' element leaves b");
+}
+
+#[test]
+fn an_index_after_a_field_writes_the_array_the_field_holds() {
+    session()
+        .given("let p = {items: [1, 2]}")
+        .given("p.items[0] = 9")
+        .eval("p")
+        .is("{items: [9, 2]}")
+        .expect("the field's array takes the write");
+
+    session()
+        .given("let p = {items: 3}")
+        .given("p.items[0] = 9")
+        .eval("p")
+        .fails("setup `p.items[0] = 9` did not run: cannot index into number")
+        .expect("a field holding a number takes no index");
+}
+
+struct Scene {
+    fields: std::cell::RefCell<std::collections::BTreeMap<(u64, String), Value>>,
+}
+
+fn object(kind: &str, id: u64) -> Value {
+    Value::Extern(ExternHandle { kind: kind.into(), id })
+}
+
+impl InterpreterHook for Scene {
+    fn name(&self) -> &str { "scene" }
+    fn resolve_ident(&self, _i: &Interpreter, name: &str) -> Option<Result<Value, String>> {
+        (name == "ctl").then(|| Ok(object("body", 3)))
+    }
+    fn resolve_qualified(&self, _i: &Interpreter, base: &str, segment: &str) -> Option<Result<Value, String>> {
+        (base == "scene" && segment == "body").then(|| Ok(object("body", 1)))
+    }
+    fn extern_field_get(&self, h: &ExternHandle, field: &str) -> Option<Value> {
+        match (h.kind.as_str(), field) {
+            ("body", "mesh") => Some(object("mesh", h.id + 10)),
+            _ => self.fields.borrow().get(&(h.id, field.to_string())).cloned(),
+        }
+    }
+    fn extern_field_set(&self, h: &ExternHandle, field: &str, v: Value) -> Option<Result<(), String>> {
+        if field == "mesh" {
+            return Some(Err("mesh is not writable".to_string()));
+        }
+        self.fields.borrow_mut().insert((h.id, field.to_string()), v);
+        Some(Ok(()))
+    }
+}
+
+fn scene() -> Interpreter {
+    let mut i = Interpreter::new();
+    i.register_hook(Rc::new(Scene { fields: Default::default() })).expect("the scene hook registers");
+    i
+}
+
+#[test]
+fn a_scene_object_is_written_through_its_path_and_through_a_second_name() {
+    let mut i = scene();
+    i.exec("scene::body.x = 4").expect("a write through the path runs");
+    assert_eq!(i.eval("scene::body.x").map(|v| v.display()), Ok("4".to_string()));
+    i.exec("let m = scene::body\nm.x = 5").expect("a write through a second name runs");
+    assert_eq!(i.eval("scene::body.x").map(|v| v.display()), Ok("5".to_string()));
+}
+
+#[test]
+fn a_name_a_hook_declares_is_written_through_and_a_name_nothing_declares_is_not() {
+    let mut i = scene();
+    i.exec("ctl.n = 1\nfn bump() {\n    ctl.n = ctl.n + 1\n}\nbump()").expect("writes through a declared name run");
+    assert_eq!(i.eval("ctl.n").map(|v| v.display()), Ok("2".to_string()));
+    assert_eq!(i.exec("other.n = 1").map(|_| ()).map_err(|e| e.to_string()), Err("undefined variable 'other'".to_string()));
+}
+
+#[test]
+fn a_write_inside_an_object_held_by_an_object_goes_to_the_inner_one() {
+    let mut i = scene();
+    i.exec("scene::body.mesh.q = 8").expect("the inner object takes the write");
+    assert_eq!(i.eval("scene::body.mesh.q").map(|v| v.display()), Ok("8".to_string()));
     assert_eq!(
-        [shown("let s = {a: 1}\ns.b = s"), shown("let t = {c: 2}\nlet s = {a: 1}\ns.b = t")],
-        ["{a: 1, b: {...}}", "{a: 1, b: {c: 2}}"],
+        i.exec("scene::body.mesh = 8").map(|_| ()).map_err(|e| e.to_string()),
+        Err("mesh is not writable".to_string()),
     );
+}
+
+#[test]
+fn a_qualified_name_holding_a_value_takes_no_write() {
+    let mut i = Interpreter::new();
+    assert_eq!(i.exec("cord::pi.x = 1").map(|_| ()).map_err(|e| e.to_string()), Err("assignment must start at a variable".to_string()));
+}
+
+#[test]
+fn the_indices_of_an_assignment_are_evaluated_left_to_right() {
+    session()
+        .given("enable ring")
+        .given("let order = ring(4)")
+        .given("fn at(n) {\n    order.push(n)\n    return n\n}")
+        .given("let a = [[0, 0], [0, 0]]")
+        .given("a[at(1)][at(0)] = 5")
+        .eval("[history(order), a]")
+        .is("[[1, 0], [[0, 0], [5, 0]]]")
+        .expect("the outer index is evaluated first");
+
+    session()
+        .given("enable ring")
+        .given("let order = ring(4)")
+        .given("fn at(n) {\n    order.push(n)\n    return n\n}")
+        .given("let a = [[0, 0], [0, 0]]")
+        .given("a[at(0)][at(1)] = 5")
+        .eval("[history(order), a]")
+        .is("[[0, 1], [[0, 5], [0, 0]]]")
+        .expect("swapped indices are evaluated in their own order");
 }

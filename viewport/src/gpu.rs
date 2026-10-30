@@ -1,7 +1,6 @@
 use iced_graphics::{Shell, Viewport};
 use iced_wgpu::core::{Pixels, Size};
 use iced_wgpu::Engine;
-use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 
 pub(crate) struct Gpu {
     pub(crate) surface: wgpu::Surface<'static>,
@@ -14,13 +13,17 @@ pub(crate) struct Gpu {
     pub(crate) viewport: Viewport,
 }
 
+pub(crate) fn surface_format(formats: &[wgpu::TextureFormat]) -> Option<wgpu::TextureFormat> {
+    formats.iter().copied().find(|format| format.is_srgb() == iced_graphics::color::GAMMA_CORRECTION)
+}
+
 impl Gpu {
-    pub(crate) unsafe fn create_native(
-        raw_display: RawDisplayHandle,
-        raw_window: RawWindowHandle,
+    pub(crate) fn new(
+        window: impl Into<wgpu::SurfaceTarget<'static>>,
         width: f32,
         height: f32,
         scale: f32,
+        text_size: Pixels,
     ) -> Option<Gpu> {
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         let backends = wgpu::Backends::METAL;
@@ -34,12 +37,7 @@ impl Gpu {
             ..Default::default()
         });
 
-        let target = wgpu::SurfaceTargetUnsafe::RawHandle {
-            raw_display_handle: raw_display,
-            raw_window_handle: raw_window,
-        };
-
-        let surface = unsafe { instance.create_surface_unsafe(target).ok()? };
+        let surface = instance.create_surface(window).ok()?;
 
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
@@ -55,7 +53,7 @@ impl Gpu {
         let phys_h = (height * scale) as u32;
 
         let caps = surface.get_capabilities(&adapter);
-        let format = caps.formats.first().copied()?;
+        let format = surface_format(&caps.formats)?;
         let alpha_mode = caps.alpha_modes.first().copied().unwrap_or(wgpu::CompositeAlphaMode::Auto);
         crate::ios_dlog!(
             "surface formats={:?} chose={:?} alpha_modes={:?} chose={:?} adapter={}",
@@ -81,7 +79,7 @@ impl Gpu {
 
         crate::fonts::install();
         crate::ios_dlog!("renderer init font={:?}", crate::fonts::TEXT_FONT);
-        let renderer = iced_wgpu::Renderer::new(engine, crate::fonts::TEXT_FONT, Pixels(16.0));
+        let renderer = iced_wgpu::Renderer::new(engine, crate::fonts::TEXT_FONT, text_size);
 
         let viewport = Viewport::with_physical_size(Size::new(phys_w.max(1), phys_h.max(1)), scale);
 
@@ -122,6 +120,41 @@ impl Gpu {
                 view_formats: vec![],
                 desired_maximum_frame_latency: 2,
             },
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GLYPH_SHADER: &str = include_str!("../../vendor/cryoglyph/src/shader.wgsl");
+
+    fn validated(source: &str) -> Result<(), String> {
+        let module = naga::front::wgsl::parse_str(source).map_err(|e| e.emit_to_string(source))?;
+        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty())
+            .validate(&module)
+            .map(|_| ())
+            .map_err(|e| format!("{e:?}"))
+    }
+
+    #[test]
+    fn the_glyph_shader_validates_and_a_call_to_a_missing_correction_does_not() {
+        let broken = GLYPH_SHADER.replace("corrected_coverage(coverage,", "uncorrected_coverage(coverage,");
+        assert_eq!(
+            [validated(GLYPH_SHADER).is_ok(), validated(&broken).is_ok()],
+            [true, false],
+            "the vendored glyph shader is valid WGSL, and naga refuses it once the correction it calls is missing",
+        );
+    }
+
+    #[test]
+    fn the_surface_is_the_one_kind_the_colour_packing_writes() {
+        use wgpu::TextureFormat::{Bgra8Unorm, Bgra8UnormSrgb};
+        assert_eq!(
+            [surface_format(&[Bgra8UnormSrgb, Bgra8Unorm]), surface_format(&[Bgra8UnormSrgb])],
+            [Some(Bgra8Unorm), None],
+            "with gamma-space colours the surface is the first plain format, never an sRGB one",
         );
     }
 }

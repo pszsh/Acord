@@ -9,7 +9,7 @@ use cranelift_frontend::Variable;
 use super::bounds::{assigned_names, assigned_once};
 use super::{as_resolved, Kind, Lower, Spelling, Width, F64};
 use crate::decomposer::arrt::{constant_cell, empty_header, unit, Count, Stored, CAP, DATA, EVERY, HOLDS, LEN, REFS, TUPLE_SLOTS};
-use crate::decomposer::callrt::{ARRAY_INDEX_TOO_WIDE, INDEX_OUT_OF_BOUNDS, TEXT_INDEX_TOO_WIDE};
+use crate::decomposer::callrt::{ARRAY_INDEX_TOO_WIDE, INDEX_NOT_WHOLE, INDEX_OUT_OF_BOUNDS, TEXT_INDEX_TOO_WIDE};
 use crate::decomposer::integral::{address, whole_literal, EXACT_INT_LIMIT};
 use crate::decomposer::resolve::{array_of, constant_index, is_empty_array, kind_in};
 
@@ -1217,7 +1217,7 @@ impl Lower<'_, '_> {
             return match (k, self.width) {
                 (Kind::Int, Width::Wide) => Ok(self.fb.ins().ireduce(types::I64, v)),
                 (Kind::Int, _) => Ok(v),
-                (Kind::Num, _) => Ok(self.fb.ins().fcvt_to_sint_sat(types::I64, v)),
+                (Kind::Num, _) => Ok(self.whole_slot(index, v, INDEX_NOT_WHOLE)),
                 (other, _) => Err(format!("an index of {other:?} is not lowered")),
             };
         }
@@ -1246,7 +1246,7 @@ impl Lower<'_, '_> {
                 narrow
             }
             (Kind::Int, _) => v,
-            (Kind::Num, _) => self.fb.ins().fcvt_to_sint_sat(types::I64, v),
+            (Kind::Num, _) => self.whole_slot(index, v, INDEX_NOT_WHOLE),
             (other, _) => return Err(format!("an index of {other:?} is not lowered")),
         };
         let inside = self.fb.ins().icmp(IntCC::UnsignedLessThan, i, len);

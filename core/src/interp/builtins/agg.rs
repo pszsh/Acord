@@ -24,16 +24,26 @@ fn call_aggregate(
     args: &[Expr],
     depth: u32,
 ) -> Result<Value, String> {
-    if args.len() != 1 {
-        return Err(format!("{}() expects 1 argument", name));
+    let listed = match (name, args) {
+        ("min" | "max", [_, _, ..]) => Some(Value::Array(args.iter().map(|a| interp.eval_expr(a, depth)).collect::<Result<_, _>>()?)),
+        (_, [_]) => None,
+        _ => return Err(format!("{}() expects 1 argument", name)),
+    };
+    let rounds = interp.on(crate::interp::enables::F64);
+    let v = match listed {
+        Some(listed) => std::borrow::Cow::Owned(listed),
+        None => interp.evaluated(&args[0], depth)?,
+    };
+    if holds(&v, &|v| matches!(v, Value::Big(_) | Value::Spice(..))) && matches!(name, "sum" | "avg" | "min" | "max") {
+        let vals = numeric_values(name, &v)?;
+        return aggregate_values(interp, name, vals, depth);
     }
-    let v = interp.eval_expr(&args[0], depth)?;
-    if contains_big(&v) && matches!(name, "sum" | "avg" | "min" | "max") {
-        return aggregate_tower(name, &v);
+    if holds(&v, &|v| matches!(v, Value::Spice(..))) && matches!(name, "std_devp" | "std_devs") {
+        return spread_in_one_unit(name, &v);
     }
     let nums = flatten_numbers(&v);
     if matches!(name, "sum" | "avg")
-        && !interp.on(crate::interp::enables::F64)
+        && !rounds
         && let Some(total) = whole_total(&nums)
     {
         return match (name, nums.len()) {
@@ -49,17 +59,16 @@ fn whole_total(nums: &[f64]) -> Option<i128> {
     nums.iter().try_fold(0i128, |total, n| Some(total + value_tower::exact_integer(*n)?))
 }
 
-fn contains_big(v: &Value) -> bool {
+fn holds(v: &Value, wanted: &dyn Fn(&Value) -> bool) -> bool {
     match v {
-        Value::Big(_) => true,
-        Value::Array(items) => items.iter().any(contains_big),
-        _ => false,
+        Value::Array(items) => items.iter().any(|item| holds(item, wanted)),
+        other => wanted(other),
     }
 }
 
 fn collect_numeric(v: &Value, out: &mut Vec<Value>) {
     match v {
-        Value::Number(_) | Value::Big(_) => out.push(v.clone()),
+        Value::Number(_) | Value::Big(_) | Value::Spice(..) => out.push(v.clone()),
         Value::Array(items) => {
             for item in items {
                 collect_numeric(item, out);
@@ -74,33 +83,34 @@ fn collect_numeric(v: &Value, out: &mut Vec<Value>) {
     }
 }
 
-fn aggregate_tower(name: &str, v: &Value) -> Result<Value, String> {
-    let vals = {
-        let mut out = Vec::new();
-        collect_numeric(v, &mut out);
-        out
-    };
-    if vals.is_empty() {
-        return Err(crate::interp::errors::empty_range(name));
+fn numeric_values(name: &str, v: &Value) -> Result<Vec<Value>, String> {
+    let mut out = Vec::new();
+    collect_numeric(v, &mut out);
+    match out.is_empty() {
+        true => Err(crate::interp::errors::empty_range(name)),
+        false => Ok(out),
     }
+}
+
+fn aggregate_values(interp: &mut Interpreter, name: &str, vals: Vec<Value>, depth: u32) -> Result<Value, String> {
     match name {
         "sum" | "avg" => {
             let mut acc = vals[0].clone();
             for x in &vals[1..] {
-                acc = value_tower::eval_binop_tower(Op::Add, &acc, x)?;
+                acc = interp.binop_values(&Op::Add, acc, x.clone(), depth)?;
             }
             if name == "sum" {
                 Ok(acc)
             } else {
                 let count = Value::Number(vals.len() as f64);
-                value_tower::eval_binop_tower(Op::Div, &acc, &count)
+                interp.binop_values(&Op::Div, acc, count, depth)
             }
         }
         "min" | "max" => {
             let op = if name == "min" { Op::Lt } else { Op::Gt };
             let mut best = vals[0].clone();
             for x in &vals[1..] {
-                if let Value::Bool(true) = value_tower::eval_binop_tower(op, x, &best)? {
+                if let Value::Bool(true) = interp.binop_values(&op, x.clone(), best.clone(), depth)? {
                     best = x.clone();
                 }
             }
@@ -108,6 +118,23 @@ fn aggregate_tower(name: &str, v: &Value) -> Result<Value, String> {
         }
         _ => unreachable!(),
     }
+}
+
+fn spread_in_one_unit(name: &str, v: &Value) -> Result<Value, String> {
+    let vals = numeric_values(name, v)?;
+    let mut unit = None;
+    let mut magnitudes = Vec::with_capacity(vals.len());
+    for x in &vals {
+        let Value::Spice(mag, u) = x else {
+            return Err(format!("{}() needs every value in the same unit", name));
+        };
+        if unit.get_or_insert(u) != &u {
+            return Err(format!("{}() needs every value in the same unit", name));
+        }
+        magnitudes.push(mag.to_f64());
+    }
+    let spread = aggregate(name, &magnitudes)?;
+    Ok(crate::interp::spice::retag_spice(spread, unit.cloned()))
 }
 
 pub(crate) fn flatten_numbers(v: &Value) -> Vec<f64> {
@@ -119,6 +146,7 @@ pub(crate) fn flatten_numbers(v: &Value) -> Vec<f64> {
         match v {
             Value::Number(n) => out.push(*n),
             Value::Big(n) => out.push(n.to_f64()),
+            Value::Spice(mag, _) => out.push(mag.to_f64()),
             Value::Array(items) => {
                 for item in items {
                     walk(item, out);

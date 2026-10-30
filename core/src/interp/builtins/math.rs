@@ -53,7 +53,7 @@ fn call_transcendental(
         if unit.as_deref().is_some_and(|u| !u.is_empty()) {
             return Err(format!("cannot take {}() of a negative quantity with a unit", name));
         }
-        let big = value_to_num(&Value::Number(n));
+        let big = value_to_num(&Value::Number(n))?;
         return Ok(Value::Big(match name {
             "sqrt" => num_sqrt(&big),
             "ln" => num_ln(&big)?,
@@ -106,8 +106,8 @@ fn call_binary(
             }
             "log" => {
                 let base = second.unwrap_or(Value::Number(10.0));
-                let x_ln = Value::Big(num_ln(&value_to_num(&raw))?);
-                let base_ln = Value::Big(num_ln(&value_to_num(&base))?);
+                let x_ln = Value::Big(num_ln(&value_to_num(&raw)?)?);
+                let base_ln = Value::Big(num_ln(&value_to_num(&base)?)?);
                 value_tower::eval_binop_tower(Op::Div, &x_ln, &base_ln)
             }
             _ => Err(format!("{}() does not support {} values yet", name, type_name(&raw))),

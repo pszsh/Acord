@@ -360,6 +360,13 @@ impl Lower<'_, '_> {
         self.interval_in(e, &self.bounds)
     }
 
+    fn chained(&self, e: &Expr, bounds: &Bounds) -> Interval {
+        match e {
+            Expr::BinOp(op @ (Op::Add | Op::Sub), a, b) => combined(*op, self.chained(a, bounds), self.chained(b, bounds)),
+            other => self.interval_in(other, bounds),
+        }
+    }
+
     pub(super) fn interval_in(&self, e: &Expr, bounds: &Bounds) -> Interval {
         let found = self.interval_found(e, bounds);
         match self.width {
@@ -382,14 +389,14 @@ impl Lower<'_, '_> {
                 }
             }
             Expr::UnaryOp(Op::Neg, a) => negative(of(a)),
-            Expr::BinOp(Op::Add, a, b) => {
-                let summed = combined(Op::Add, of(a), of(b));
+            Expr::BinOp(op @ (Op::Add | Op::Sub), a, b) => {
+                let summed = combined(*op, self.chained(a, bounds), self.chained(b, bounds));
                 match blended(e, &mut |term| self.interval_in(term, bounds)) {
                     Some(blend) => summed.tightened(blend),
                     None => summed,
                 }
             }
-            Expr::BinOp(op @ (Op::Sub | Op::Mul), a, b) => combined(*op, of(a), of(b)),
+            Expr::BinOp(Op::Mul, a, b) => combined(Op::Mul, of(a), of(b)),
             Expr::BinOp(Op::Pow, a, b) => match exponent_literal(b).filter(|&n| n <= 63) {
                 Some(n) => power(of(a), n),
                 None if literal(a) == Some(2) => two_to(of(b)),

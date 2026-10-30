@@ -2,7 +2,9 @@ use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
 
 use acord_core::interp::limits::Limits;
-use acord_core::interp::{is_complex_annotation, Expr, LambdaDef, Op, Stmt};
+use acord_core::interp::{
+    assigned_root, held_annotation, is_complex_annotation, path_links, path_root, Expr, LambdaDef, Op, PathLink, Stmt,
+};
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::immediates::Ieee64;
 use cranelift_codegen::ir::{
@@ -17,6 +19,7 @@ use cranelift_module::{FuncId, Linkage, Module};
 
 use super::batch::Batch;
 use super::imports::Imports;
+use super::region::{loop_key, Region};
 use super::specialize::{Bound, Spec, Specializer};
 use super::callrt::{CALL_DEPTH, DEPTH_OFFSET, LOOP_EXCEEDED, STATUS_OFFSET};
 use super::dynrt::{op_code, Declared, INHERITED, UNTYPED};
@@ -45,6 +48,7 @@ pub struct DynPlan<'a> {
     pub body: &'a [Stmt],
     pub bound: &'a [Bound],
     pub specs: Option<&'a Specializer<'a>>,
+    pub regions: Option<&'a HashMap<String, Region>>,
 }
 
 #[derive(Clone)]
@@ -56,6 +60,22 @@ pub struct Annotations {
 impl Annotations {
     pub fn is_empty(&self) -> bool {
         self.returns.is_none() && self.params.iter().all(Option::is_none)
+    }
+
+    pub fn all_held(&self) -> bool {
+        self.returns.iter().chain(self.params.iter().flatten()).all(|t| held_annotation(Some(t)).is_some())
+    }
+
+    pub fn held_params(&self) -> Vec<Option<&'static str>> {
+        self.params.iter().map(|t| held_annotation(t.as_deref())).collect()
+    }
+
+    pub fn held_return(&self) -> Option<&'static str> {
+        held_annotation(self.returns.as_deref())
+    }
+
+    pub fn states(&self, held: &str) -> bool {
+        self.held_return() == Some(held) || self.held_params().contains(&Some(held))
     }
 }
 
@@ -156,6 +176,7 @@ fn lower_body(
         closures: Closures::of(plan.params, plan.body, plan.bound),
         own: HashMap::new(),
         specs: plan.specs,
+        regions: plan.regions,
         name: plan.name.to_string(),
         pool,
     };
@@ -201,19 +222,12 @@ struct DynLower<'a, 'b> {
     closures: Closures<'b>,
     own: HashMap<*const LambdaDef, Own>,
     specs: Option<&'b Specializer<'b>>,
+    regions: Option<&'b HashMap<String, Region>>,
     name: String,
     pool: &'b mut Pool,
 }
 
-fn assigned_root(lhs: &Expr) -> Option<&str> {
-    match lhs {
-        Expr::Ident(name) => Some(name),
-        Expr::Index(inner, _) => assigned_root(inner),
-        _ => None,
-    }
-}
-
-fn local_names(params: &[String], body: &[Stmt]) -> Vec<String> {
+pub(crate) fn local_names(params: &[String], body: &[Stmt]) -> Vec<String> {
     fn walk(stmts: &[Stmt], out: &mut Vec<String>) {
         for s in stmts {
             match s {
@@ -737,6 +751,11 @@ impl DynLower<'_, '_> {
                 self.fallible("acord_dyn_write_cell", &[self.state, at, v]);
                 Ok(())
             }
+            Stmt::Assign(name, e @ Expr::Call(f, args))
+                if f == "push" && self.locals.contains_key(name) && matches!(args.as_slice(), [Expr::Ident(target), _] if target == name) =>
+            {
+                self.push_into(name, e, &args[1])
+            }
             Stmt::Assign(name, e) => self.reassign(name, e),
             Stmt::Return(e) => {
                 let h = self.expr(e)?;
@@ -753,9 +772,73 @@ impl DynLower<'_, '_> {
                 Ok(())
             }
             Stmt::IfElse(c, then, els) => self.if_else(c, then, els.as_deref(), false).map(|_| ()),
+            Stmt::While(..) | Stmt::ForLoop(..)
+                if let Some(region) = self.regions.and_then(|r| r.get(&loop_key(s))).filter(|r| !r.returns || self.returning.is_none()) =>
+            {
+                self.region_loop(region, s)
+            }
             Stmt::While(c, body) => self.while_loop(c, body),
             Stmt::ForLoop(var, iter, body) => self.for_loop(var, iter, body, false).map(|_| ()),
         }
+    }
+
+    fn region_loop(&mut self, region: &Region, s: &Stmt) -> Result<(), String> {
+        let mut handles = Vec::with_capacity(region.inputs.len());
+        for name in &region.inputs {
+            let handle = match self.locals.get(name) {
+                Some(local) => self.fb.use_var(local.value),
+                None => self.null(),
+            };
+            handles.push(handle);
+        }
+        let (p, l) = self.text(&region.name);
+        let (ptr, n) = self.stored(&handles);
+        let ran = self.call_rt("acord_dyn_region", &[self.state, p, l, ptr, n]);
+        let unpack = self.fb.create_block();
+        let checked = self.fb.create_block();
+        let fallback = self.fb.create_block();
+        let done = self.fb.create_block();
+        let entered = self.fb.ins().icmp_imm_s(IntCC::NotEqual, ran, 0);
+        self.fb.ins().brif(entered, unpack, &[], checked, &[]);
+
+        self.fb.switch_to_block(checked);
+        self.fb.seal_block(checked);
+        self.fail_if_status();
+        self.fb.ins().jump(fallback, &[]);
+
+        self.fb.switch_to_block(fallback);
+        self.fb.seal_block(fallback);
+        match s {
+            Stmt::While(c, body) => self.while_loop(c, body)?,
+            Stmt::ForLoop(var, iter, body) => {
+                self.for_loop(var, iter, body, false)?;
+            }
+            _ => unreachable!("a region is a loop"),
+        }
+        self.fb.ins().jump(done, &[]);
+
+        self.fb.switch_to_block(unpack);
+        self.fb.seal_block(unpack);
+        let skipped = match region.returns {
+            false => 0,
+            true => {
+                self.return_from_region(ran);
+                2
+            }
+        };
+        for (at, name) in region.outputs.iter().enumerate() {
+            let at = self.fb.ins().iconst(I64, (at + skipped) as i64);
+            let h = self.call_rt("acord_dyn_item", &[ran, at]);
+            let local = self.locals[name];
+            self.assign_local(local, h);
+            self.bound.insert(name.clone());
+        }
+        self.call_rt("acord_dyn_drop", &[ran]);
+        self.fb.ins().jump(done, &[]);
+
+        self.fb.switch_to_block(done);
+        self.fb.seal_block(done);
+        Ok(())
     }
 
     fn statement(&mut self, s: &Stmt) -> Value {
@@ -801,46 +884,50 @@ impl DynLower<'_, '_> {
                 self.bound.insert(name.clone());
                 Ok(())
             }
-            Expr::Field(target, field) => {
-                let h = self.expr(e)?;
-                let v = self.keep_live(h);
-                let t = self.expr(target)?;
-                let (p, l) = self.text(field);
-                self.forget(v);
-                self.fallible("acord_dyn_set_field", &[self.state, t.v, p, l, v]);
-                self.release(t);
-                Ok(())
-            }
-            Expr::Index(..) => {
-                let Some(root) = assigned_root(lhs) else {
-                    return Err("an indexed assignment that does not start at a variable is not lowered".into());
-                };
-                let h = self.expr(e)?;
-                let v = self.keep_live(h);
-                let mut indices = Vec::new();
-                let mut at = lhs;
-                while let Expr::Index(inner, index) = at {
+            Expr::Field(..) | Expr::Index(..) => self.store_path(lhs, e),
+            other => Err(format!("assignment to {other:?} is not lowered")),
+        }
+    }
+
+    fn store_path(&mut self, lhs: &Expr, e: &Expr) -> Result<(), String> {
+        let h = self.expr(e)?;
+        let v = self.keep_live(h);
+        let mut shape = Vec::new();
+        let mut slots = Vec::new();
+        for link in path_links(lhs) {
+            match link {
+                PathLink::Field(name) => shape.push(name),
+                PathLink::Index(index) => {
                     let i = self.expr(index)?;
                     let slot = self.call_rt("acord_dyn_slot", &[self.state, i.v]);
                     self.fail_if_status();
                     self.release(i);
-                    indices.push(slot);
-                    at = inner;
+                    slots.push(slot);
+                    shape.push("");
                 }
-                indices.reverse();
-                let local = self.locals[root];
-                let current = self.fb.use_var(local.value);
-                let (p, l) = self.text(root);
-                let owned = self.fallible("acord_dyn_own_root", &[self.state, current, p, l]);
-                self.fb.def_var(local.value, owned);
-                self.bound.insert(root.to_string());
-                let (ptr, n) = self.stored(&indices);
-                self.forget(v);
-                self.fallible("acord_dyn_store_at", &[self.state, owned, ptr, n, v]);
-                Ok(())
             }
-            other => Err(format!("assignment to {other:?} is not lowered")),
         }
+        let (p, l) = self.text(&shape.join("\0"));
+        let (at, _) = self.stored(&slots);
+        match path_root(lhs) {
+            Expr::Ident(root) => {
+                let local = self.locals[root.as_str()];
+                let current = self.fb.use_var(local.value);
+                let (rp, rl) = self.text(root);
+                let owned = self.fallible("acord_dyn_own_root", &[self.state, current, rp, rl]);
+                self.fb.def_var(local.value, owned);
+                self.bound.insert(root.clone());
+                self.forget(v);
+                self.fallible("acord_dyn_store_path", &[self.state, owned, p, l, at, v]);
+            }
+            temporary => {
+                let t = self.expr(temporary)?;
+                self.forget(v);
+                self.fallible("acord_dyn_store_through", &[self.state, t.v, p, l, at, v]);
+                self.release(t);
+            }
+        }
+        Ok(())
     }
 
     fn fail_if_status(&mut self) {
@@ -865,6 +952,55 @@ impl DynLower<'_, '_> {
         self.fb.def_var(local.decl, decl);
         self.bound.insert(name.to_string());
         Ok(())
+    }
+
+    fn push_into(&mut self, name: &str, e: &Expr, pushed: &Expr) -> Result<(), String> {
+        let local = self.locals[name];
+        let held = self.fb.use_var(local.value);
+        let decl = self.fb.use_var(local.decl);
+        let in_place = self.call_rt("acord_dyn_pushes", &[self.state, held, decl]);
+        let inside = self.fb.create_block();
+        let general = self.fb.create_block();
+        let done = self.fb.create_block();
+        self.fb.ins().brif(in_place, inside, &[], general, &[]);
+
+        self.fb.switch_to_block(inside);
+        self.fb.seal_block(inside);
+        let h = self.expr(pushed)?;
+        let v = self.claim(h);
+        let array = self.fb.use_var(local.value);
+        self.call_rt("acord_dyn_array_push", &[array, v]);
+        self.fb.ins().jump(done, &[]);
+
+        self.fb.switch_to_block(general);
+        self.fb.seal_block(general);
+        self.reassign(name, e)?;
+        self.fb.ins().jump(done, &[]);
+
+        self.fb.switch_to_block(done);
+        self.fb.seal_block(done);
+        Ok(())
+    }
+
+    fn return_from_region(&mut self, ran: Value) {
+        let zero = self.fb.ins().iconst(I64, 0);
+        let flag = self.call_rt("acord_dyn_item", &[ran, zero]);
+        let returned = self.call_rt("acord_dyn_truthy", &[flag]);
+        self.call_rt("acord_dyn_drop", &[flag]);
+        let leaving = self.fb.create_block();
+        let staying = self.fb.create_block();
+        self.fb.ins().brif(returned, leaving, &[], staying, &[]);
+
+        self.fb.switch_to_block(leaving);
+        self.fb.seal_block(leaving);
+        let one = self.fb.ins().iconst(I64, 1);
+        let value = self.call_rt("acord_dyn_item", &[ran, one]);
+        self.call_rt("acord_dyn_drop", &[ran]);
+        self.fb.def_var(self.retval, value);
+        self.fb.ins().jump(self.exit, &[]);
+
+        self.fb.switch_to_block(staying);
+        self.fb.seal_block(staying);
     }
 
     fn reassign(&mut self, name: &str, e: &Expr) -> Result<(), String> {

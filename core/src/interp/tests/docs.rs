@@ -133,6 +133,13 @@ mod pub_marks_a_definition_public {
     }
 
     #[test]
+    fn a_struct_declared_in_lowercase_is_the_same_struct_and_one_misspelled_is_not() {
+        shows("struct P { x }\n/= P", "Struct P { x }\n\nFields\n  x  any").expect("struct declares a struct as Struct does");
+        shows("let s = {x: 1}\n/= s is struct", "true").expect("struct names the kind after is");
+        fails("strukt P { x }\n/= P", "undefined variable 'P'").expect("a misspelled keyword declares nothing");
+    }
+
+    #[test]
     fn a_public_method_inside_impl_is_public() {
         shows(
             "Struct P { x }\nimpl P {\n    pub fn get(self) {\n        self.x\n    }\n}\n/= P::get",
@@ -676,7 +683,7 @@ mod a_trait_and_its_implementations {
 
     #[test]
     fn a_builtin_of_that_name_keeps_its_doc() {
-        shows("Struct Sq { side }\nimpl Sq {\n    fn len(self) {\n        self.side\n    }\n}\n/= len", "Number of elements, or bytes in a string: `len(xs)`")
+        shows("Struct Sq { side }\nimpl Sq {\n    fn len(self) {\n        self.side\n    }\n}\n/= len", "Number of elements, or characters in a string: `len(xs)`")
             .expect("a call to len reaches the builtin, so its doc is the one shown");
     }
 }

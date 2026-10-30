@@ -4,8 +4,9 @@ use std::rc::Rc;
 
 use acord_core::interp::enables;
 use acord_core::interp::limits::Limits;
+use acord_core::interp::stack::deep;
 use acord_core::interp::{
-    fn_identity, is_pure_numeric_body, whole_number, CompiledDispatch, CompiledTypes, ExternHandle, Expr,
+    builtin_constant, fn_identity, held_annotation, is_pure_numeric_body, whole_number, CompiledDispatch, CompiledTypes, ExternHandle, Expr,
     Interpreter, LambdaDef, Stmt, Value,
 };
 use cranelift_codegen::ir::AbiParam;
@@ -21,12 +22,13 @@ use super::ranges::{escaping, FnBody, Ranges};
 use super::callrt::{take_failure, CallState};
 use super::cut::{Owner, Site, Target};
 use super::dynlower::{assumed_calls, lower_dyn_function, lower_dyn_into, Annotations, DynPlan, Pool};
+use super::region::{regions_of, Region};
 use super::specialize::{Source, Specializer};
 use super::lower::{
     declare_libm, declare_runtime, define_entry, entry_signature, lending, lent_params, lower_function, signature_with,
     FnPlan, Lending, Lent, LowerCtx, Width,
 };
-use super::resolve::{self, variant_name, Call, Kind, LayoutRegistry};
+use super::resolve::{self, variant_name, variant_source, Call, Kind, LayoutRegistry};
 
 mod whole;
 
@@ -49,6 +51,11 @@ struct CandInfo {
     annotations: Annotations,
     body: Vec<Stmt>,
     typed: bool,
+    region: bool,
+    states_float: bool,
+    states_int: bool,
+    constants: Vec<String>,
+    whole_params: Vec<bool>,
     method: bool,
     assumed: Vec<String>,
     callees: Vec<String>,
@@ -56,6 +63,7 @@ struct CandInfo {
 
 struct Closure {
     entry: *const u8,
+    def: Rc<LambdaDef>,
     assumed: Vec<String>,
     callees: Vec<String>,
 }
@@ -268,6 +276,7 @@ fn definitions(stmts: &[Stmt]) -> Vec<Definition<'_>> {
 }
 
 type SpecKey = (String, Vec<Kind>);
+type CallGraph = HashMap<String, HashSet<String>>;
 
 #[derive(Clone, Copy)]
 struct Compiled {
@@ -311,6 +320,17 @@ pub struct Decomposer {
     optimizer: RefCell<Optimizer>,
     noted_floats: bool,
     wide: RefCell<Option<Rc<HashMap<String, FuncId>>>>,
+    grown: RefCell<Grown>,
+    regions: HashMap<String, HashMap<String, Region>>,
+}
+
+#[derive(Default)]
+struct Grown {
+    ids: HashMap<String, FuncId>,
+    ret: HashMap<String, Kind>,
+    lent: HashMap<String, Vec<bool>>,
+    relies: HashMap<String, Vec<String>>,
+    types: HashMap<SpecKey, (HashMap<String, Kind>, Kind)>,
 }
 
 impl Decomposer {
@@ -328,7 +348,7 @@ impl Decomposer {
 
     pub fn disassemble_checked(stmts: Vec<Stmt>, limits: Limits, checks: bool) -> Result<String, String> {
         let sink: RefCell<Vec<(String, String)>> = RefCell::new(Vec::new());
-        Self::compile_stmts(stmts, &[], None, limits, Some(&sink), checks)?;
+        deep(|| Self::compile_stmts(stmts, &[], None, limits, Some(&sink), checks))?;
         let mut out = String::new();
         for (name, text) in sink.borrow().iter() {
             out.push_str(&format!("== {name} ==\n{text}\n"));
@@ -342,7 +362,7 @@ impl Decomposer {
         lib: Option<std::sync::Arc<libloading::Library>>,
         limits: Limits,
     ) -> Result<Self, String> {
-        Self::compile_stmts(stmts, crate_symbols, lib, limits, None, checks_facts())
+        deep(|| Self::compile_stmts(stmts, crate_symbols, lib, limits, None, checks_facts()))
     }
 
     fn compile_stmts(
@@ -397,6 +417,8 @@ impl Decomposer {
             optimizer: RefCell::new(optimizer),
             noted_floats: !source_enables_f64(&stmts),
             wide: RefCell::new(None),
+            grown: RefCell::new(Grown::default()),
+            regions: HashMap::new(),
         };
 
         let exact_numbers = source_enables_bignum(&stmts);
@@ -431,29 +453,44 @@ impl Decomposer {
                 params: d.params.iter().map(|(p, _)| p.clone()).collect(),
                 annotations: Annotations {
                     params: d.params.iter().map(|(_, t)| t.clone()).collect(),
-                    returns: d.return_type.filter(|_| !d.method).map(str::to_string),
+                    returns: d.return_type.map(str::to_string),
                 },
                 body: Rc::new(d.body.to_vec()),
                 callees,
                 method: d.method,
             });
         }
-        let (candidates, untyped): (Vec<Candidate>, Vec<Candidate>) = candidates.into_iter().partition(|c| {
+        let (mut candidates, mut untyped): (Vec<Candidate>, Vec<Candidate>) = candidates.into_iter().partition(|c| {
             !exact_numbers
                 && !c.method
-                && c.annotations.is_empty()
+                && c.annotations.all_held()
                 && is_pure_numeric_body(&c.body, &c.name, &is_user_fn)
         });
+        loop {
+            let unproved: HashSet<String> = {
+                let view: Vec<(&str, &[String], &[Stmt])> =
+                    candidates.iter().map(|c| (c.name.as_str(), c.params.as_slice(), c.body.as_slice())).collect();
+                let facts = Integrality::analyze(&view);
+                candidates.iter().filter(|c| !stated_ints_proved(c, &facts)).map(|c| c.name.clone()).collect()
+            };
+            if unproved.is_empty() {
+                break;
+            }
+            let (refused, kept): (Vec<Candidate>, Vec<Candidate>) = candidates.into_iter().partition(|c| unproved.contains(&c.name));
+            candidates = kept;
+            untyped.extend(refused);
+        }
         let leaf_view: Vec<(&str, &[String], &[Stmt])> =
             candidates.iter().map(|c| (c.name.as_str(), c.params.as_slice(), c.body.as_slice())).collect();
-        let inline::Inlined { bodies, leaves } = inline::inline_leaves(&leaf_view, &all_fns, limits.call_depth.is_some());
+        let stated: HashSet<&str> = candidates.iter().filter(|c| !c.annotations.is_empty()).map(|c| c.name.as_str()).collect();
+        let inline::Inlined { bodies, leaves } = inline::inline_leaves(&leaf_view, &all_fns, &stated, limits.call_depth.is_some());
         let inlined: HashMap<String, Rc<Vec<Stmt>>> = bodies.into_iter().map(|(name, body)| (name, Rc::new(body))).collect();
         let mut reaches = reachable_from(candidates.iter().chain(&untyped), |_| true);
         let mut embeds = reachable_from(candidates.iter().chain(&untyped), |g| leaves.contains(g));
         let body_of = |c: &Candidate| inlined.get(&c.name).cloned().unwrap_or_else(|| Rc::clone(&c.body));
 
         let crate_calls = super::crate_shim::collect_crate_calls(&stmts);
-        let crate_kinds = query_crate_kinds(&crate_calls, &jit._lib);
+        let crate_kinds = query_crate_kinds(&crate_calls, &crate_symbols, &jit._lib);
 
         let bodies: Vec<Rc<Vec<Stmt>>> = candidates.iter().map(body_of).collect();
         let integral_view: Vec<(&str, &[String], &[Stmt])> = candidates
@@ -594,6 +631,18 @@ impl Decomposer {
                 })?),
             };
 
+            jit.regions = candidates
+                .iter()
+                .filter(|c| c.is_source())
+                .chain(&untyped)
+                .filter(|c| !c.method)
+                .map(|c| {
+                    let stated: Vec<String> =
+                        c.params.iter().zip(&c.annotations.params).filter(|(_, a)| a.is_some()).map(|(p, _)| p.clone()).collect();
+                    (c.name.clone(), regions_of(&c.name, &c.params, &stated, &c.body, &is_user_fn))
+                })
+                .filter(|(_, found)| !found.is_empty())
+                .collect();
             let dynamic: Vec<&Candidate> =
                 candidates.iter().filter(|c| c.is_source() && !clean.contains(&c.name)).chain(&untyped).collect();
             let specializer = Specializer::new(
@@ -607,7 +656,7 @@ impl Decomposer {
             );
             let mut dynamic_ids: Vec<(String, FuncId, FuncId)> = Vec::new();
             for c in &dynamic {
-                let plan = DynPlan { specs: Some(&specializer), ..c.plan() };
+                let plan = DynPlan { specs: Some(&specializer), regions: jit.regions.get(&c.name), ..c.plan() };
                 match define_dynamic(&mut module, &jit.rt, jit.limits, &plan, &mut pool, &jit.layouts.borrow(), &mut batch) {
                     Ok((function, entry)) => dynamic_ids.push((c.name.clone(), function, entry)),
                     Err(_) => {
@@ -627,6 +676,7 @@ impl Decomposer {
                     body: &def.body,
                     bound: &[],
                     specs: Some(&specializer),
+                    regions: None,
                 };
                 if let Ok((_, entry)) = define_dynamic(&mut module, &jit.rt, jit.limits, &plan, &mut pool, &jit.layouts.borrow(), &mut batch) {
                     closure_ids.push((def.clone(), entry));
@@ -644,6 +694,7 @@ impl Decomposer {
                     body: source.body,
                     bound: &spec.bound,
                     specs: Some(&specializer),
+                    regions: jit.regions.get(&spec.of),
                 };
                 lower_dyn_into(&mut module, spec.id, &jit.rt, jit.limits, &plan, &mut pool, &mut batch)?;
             }
@@ -654,7 +705,7 @@ impl Decomposer {
             module.finalize_definitions().map_err(|e| e.to_string())?;
             for (def, entry) in closure_ids {
                 let Reached { assumed, callees } = reached(&specializer, &closure_name(&def), &def.params, &def.body);
-                let closure = Closure { entry: module.get_finalized_function(entry), assumed, callees };
+                let closure = Closure { entry: module.get_finalized_function(entry), def: Rc::clone(&def), assumed, callees };
                 jit.closures.insert(def.identity, closure);
             }
 
@@ -718,11 +769,38 @@ impl Decomposer {
                 CandInfo {
                     assumed,
                     callees,
+                    states_float: c.annotations.states("float") || !stated_lets(&c.body, "float").is_empty(),
+                    constants: read_constants(&c.params, &c.body),
+                    states_int: c.annotations.states("int") || !stated_lets(&c.body, "int").is_empty(),
+                    whole_params: c.annotations.held_params().iter().map(|held| *held == Some("int")).collect(),
                     params: c.params,
                     annotations: c.annotations,
                     body: Rc::unwrap_or_clone(c.body),
                     typed,
+                    region: false,
                     method: c.method,
+                },
+            );
+        }
+        let regions: Vec<Region> = jit.regions.values().flat_map(|found| found.values().cloned()).collect();
+        for region in regions {
+            let callees: Vec<String> =
+                super::dynlower::mentioned_names(&region.body).into_iter().filter(|n| all_fns.contains(n)).collect();
+            jit.candidates.insert(
+                region.name.clone(),
+                CandInfo {
+                    assumed: assumed_natively(&region.inputs, &region.body, &all_fns),
+                    callees,
+                    states_float: false,
+                    states_int: false,
+                    constants: read_constants(&region.inputs, &region.body),
+                    whole_params: vec![false; region.inputs.len()],
+                    annotations: Annotations { params: vec![None; region.inputs.len()], returns: None },
+                    params: region.inputs,
+                    body: region.body,
+                    typed: true,
+                    region: true,
+                    method: false,
                 },
             );
         }
@@ -753,30 +831,52 @@ impl Decomposer {
     }
 
     fn compile_variant(&self, name: &str, arg_kinds: &[Kind]) -> Option<(CompiledSlot, HashMap<String, Kind>)> {
+        deep(|| self.compile_variant_here(name, arg_kinds))
+    }
+
+    fn compile_variant_here(&self, name: &str, arg_kinds: &[Kind]) -> Option<(CompiledSlot, HashMap<String, Kind>)> {
         let cand = self.candidates.get(name)?;
         if arg_kinds.len() != cand.params.len() {
             return None;
         }
-        let resolved =
-            resolve::resolve_with(name, &cand.params, arg_kinds, &cand.body, &self.fn_ret, &self.layouts, None)?;
+        let (fn_ret, variants, calls) = self.grown_from(name, arg_kinds);
+        let seed = variant_name(name, arg_kinds);
+        let resolved = resolve::resolve_with(name, &cand.params, arg_kinds, &cand.body, &fn_ret, &self.layouts, None)
+            .filter(|r| fn_ret.get(&seed) == Some(&r.ret_kind))?;
 
         let mut module = self.module.borrow_mut();
-        let symbol = {
-            let mut c = self.name_counter.borrow_mut();
-            *c += 1;
-            format!("{name}${}", *c)
-        };
-        let sig = signature_with(&module, arg_kinds, resolved.ret_kind, self.limits.call_depth.is_some(), &self.layouts.borrow(), &[]);
-        let id = module.declare_function(&symbol, Linkage::Export, &sig).ok()?;
+        let depth = self.limits.call_depth.is_some();
+        let mut fn_ids = self.base_fn_ids.clone();
+        let mut lent = self.lent.clone();
+        {
+            let grown = self.grown.borrow();
+            fn_ids.extend(grown.ids.iter().map(|(v, id)| (v.clone(), *id)));
+            lent.extend(grown.lent.iter().map(|(v, l)| (v.clone(), l.clone())));
+        }
+        let mut made: Vec<(String, String, Vec<Kind>, Kind, FuncId)> = Vec::new();
+        for (variant, (of, kinds)) in &variants {
+            let Some(&ret) = fn_ret.get(variant) else { continue };
+            let symbol = {
+                let mut c = self.name_counter.borrow_mut();
+                *c += 1;
+                format!("{variant}${}", *c)
+            };
+            let sig = signature_with(&module, kinds, ret, depth, &self.layouts.borrow(), &[]);
+            let id = module.declare_function(&symbol, Linkage::Export, &sig).ok()?;
+            let source = &self.candidates[of.as_str()];
+            fn_ids.insert(variant.clone(), id);
+            lent.insert(variant.clone(), lent_params(&source.params, kinds, &source.body, &self.lending));
+            made.push((variant.clone(), of.clone(), kinds.clone(), ret, id));
+        }
         let ctx = LowerCtx {
             libm: &self.libm,
             rt: &self.rt,
-            fn_ids: &self.base_fn_ids,
+            fn_ids: &fn_ids,
             crate_ids: &self.crate_ids,
             crate_flat_ids: &self.crate_flat_ids,
-            fn_ret: &self.fn_ret,
+            fn_ret: &fn_ret,
             typed: &self.typed,
-            lent: &self.lent,
+            lent: &lent,
             lending: &self.lending,
             layouts: &self.layouts,
             integral: &self.integral,
@@ -790,39 +890,113 @@ impl Decomposer {
             notes: self.noted_floats,
             wide_ids: None,
         };
-        let plan = FnPlan {
-            name,
-            of: name,
-            var_kinds: &resolved.var_kinds,
-            ret_kind: resolved.ret_kind,
-            params: &cand.params,
-            body: &cand.body,
-            width: Width::Float,
-            buffered: false,
-            counts_depth: true,
-            owner: None,
-            accumulates: None,
-        };
         let mut batch = Batch::default();
-        let ok = lower_function(&mut module, &ctx, &plan, id, &mut batch).is_ok();
-        if !ok {
+        let mut lowered = true;
+        let mut types: Vec<(SpecKey, HashMap<String, Kind>, Kind)> = Vec::new();
+        for (variant, of, kinds, ret, id) in &made {
+            let source = &self.candidates[of.as_str()];
+            let found = resolve::resolve_with(of, &source.params, kinds, &source.body, &fn_ret, &self.layouts, None)
+                .filter(|r| r.ret_kind == *ret);
+            let Some(found) = found else {
+                lowered = false;
+                break;
+            };
+            let plan = FnPlan {
+                name: variant,
+                of,
+                var_kinds: &found.var_kinds,
+                ret_kind: *ret,
+                params: &source.params,
+                body: &source.body,
+                width: Width::Float,
+                buffered: false,
+                counts_depth: true,
+                owner: None,
+                accumulates: None,
+            };
+            if lower_function(&mut module, &ctx, &plan, *id, &mut batch).is_err() {
+                lowered = false;
+                break;
+            }
+            types.push(((of.clone(), kinds.clone()), found.var_kinds.clone(), *ret));
+        }
+        if !lowered {
             batch.define(&mut module, &mut self.optimizer.borrow_mut(), None).ok()?;
             module.finalize_definitions().ok()?;
             return None;
         }
-        let entry = declare_entry(&mut module, &symbol, arg_kinds, &self.layouts.borrow(), &[]).ok()?;
-        let depth = self.limits.call_depth.is_some();
-        let lends = lent_params(&cand.params, arg_kinds, &cand.body, &self.lending);
-        let lent = Lent { params: &lends, release: self.rt["acord_arr_release"] };
-        define_entry(&mut module, id, entry, arg_kinds, resolved.ret_kind, depth, Some(lent), &self.layouts.borrow(), &[], &mut batch).ok()?;
+        let id = fn_ids[&seed];
+        let entry_symbol = {
+            let mut c = self.name_counter.borrow_mut();
+            *c += 1;
+            format!("{seed}${}", *c)
+        };
+        let entry = declare_entry(&mut module, &entry_symbol, arg_kinds, &self.layouts.borrow(), &[]).ok()?;
+        let lends = Lent { params: &lent[&seed], release: self.rt["acord_arr_release"] };
+        define_entry(&mut module, id, entry, arg_kinds, resolved.ret_kind, depth, Some(lends), &self.layouts.borrow(), &[], &mut batch).ok()?;
         let whole = self.plan_variant_whole(&mut module, name, arg_kinds, &resolved, &mut batch);
         batch.define(&mut module, &mut self.optimizer.borrow_mut(), None).ok()?;
         module.finalize_definitions().ok()?;
+        {
+            let mut grown = self.grown.borrow_mut();
+            for (key, var_kinds, ret) in types {
+                grown.types.insert(key, (var_kinds, ret));
+            }
+            for (variant, _, _, ret, id) in made {
+                let relies = relied_on(&variant, &calls, &grown.relies);
+                grown.relies.insert(variant.clone(), relies);
+                grown.lent.insert(variant.clone(), lent[&variant].clone());
+                grown.ret.insert(variant.clone(), ret);
+                grown.ids.insert(variant, id);
+            }
+        }
         if let Some((whole_entry, owner)) = whole {
             let found = WholeEntry { entry: module.get_finalized_function(whole_entry), params: param_kinds(&owner), ret: owner.ret };
             self.made_whole.borrow_mut().insert(owner.name.clone(), (found, owner));
         }
         Some(((module.get_finalized_function(entry), resolved.ret_kind), resolved.var_kinds))
+    }
+
+    fn grown_from(&self, name: &str, arg_kinds: &[Kind]) -> (HashMap<String, Kind>, BTreeMap<String, Call>, CallGraph) {
+        let grown = self.grown.borrow();
+        let sources: HashMap<&str, Source> = self
+            .candidates
+            .iter()
+            .filter(|(_, c)| c.typed)
+            .map(|(n, c)| (n.as_str(), Source { params: &c.params, annotations: &c.annotations, body: &c.body }))
+            .collect();
+        let mut fn_ret = self.fn_ret.clone();
+        fn_ret.extend(grown.ret.iter().map(|(v, k)| (v.clone(), *k)));
+        let seed = variant_name(name, arg_kinds);
+        fn_ret.insert(seed.clone(), Kind::Num);
+        let mut variants = BTreeMap::from([(seed, (name.to_string(), arg_kinds.to_vec()))]);
+        let known = |v: &str| self.base_fn_ids.contains_key(v) || grown.ids.contains_key(v);
+        let calls = grow_variants(&sources, &mut variants, &mut fn_ret, &known, &self.layouts);
+        (fn_ret, variants, calls)
+    }
+
+    pub(super) fn call_region(&self, interp: &mut Interpreter, depth: u32, name: &str, args: &[Value]) -> Option<Result<Value, String>> {
+        if !self.region_serves(interp, name) {
+            return None;
+        }
+        self.call_typed(interp, depth, name, args)
+    }
+
+    fn still_compiled(&self, interp: &Interpreter, name: &str) -> bool {
+        self.compiled_as_defined(interp, name) || self.region_serves(interp, name)
+    }
+
+    fn region_serves(&self, interp: &Interpreter, name: &str) -> bool {
+        self.candidates.get(name).is_some_and(|region| {
+            region.region
+                && self.serves(interp, &region.assumed, &region.callees)
+                && region.constants.iter().all(|n| !interp.has_var(n))
+        })
+    }
+
+    fn relies_hold(&self, interp: &Interpreter, name: &str, kinds: &[Kind]) -> bool {
+        let grown = self.grown.borrow();
+        grown.relies.get(&variant_name(name, kinds)).is_none_or(|sources| sources.iter().all(|s| self.still_compiled(interp, s)))
     }
 
     fn value_kind(&self, v: &Value) -> Option<Kind> {
@@ -845,9 +1019,8 @@ impl Decomposer {
                 }
             }
             Value::Struct(map) => {
-                let m = map.borrow();
-                let mut layout = Vec::with_capacity(m.len());
-                for (name, fv) in m.iter() {
+                let mut layout = Vec::with_capacity(map.len());
+                for (name, fv) in map.iter() {
                     let k = self.value_kind(fv)?;
                     match k {
                         Kind::Num | Kind::Bool | Kind::Str | Kind::Struct(_) => {}
@@ -931,32 +1104,33 @@ impl Decomposer {
         Some(made)
     }
 
-    fn field_slot(&self, v: &Value) -> Option<f64> {
+    fn field_slot(&self, v: &Value) -> Option<i64> {
         Some(match v {
-            Value::Number(n) => *n,
-            Value::Bool(b) => truth(*b),
+            Value::Number(n) => n.to_bits() as i64,
+            Value::Bool(b) => truth(*b).to_bits() as i64,
             Value::Str(s) => {
                 let text = super::strrt::intern(s.clone());
                 super::structrt::keep(text);
-                text as f64
+                text
             }
-            Value::Struct(_) => self.intern_struct(v)? as f64,
+            Value::Struct(_) => self.intern_struct(v)?,
             _ => return None,
         })
     }
 
     fn intern_struct(&self, v: &Value) -> Option<i64> {
         let Value::Struct(map) = v else { return None };
-        let fields = map.borrow().values().map(|fv| self.field_slot(fv)).collect::<Option<Vec<f64>>>()?;
+        let fields = map.values().map(|fv| self.field_slot(fv)).collect::<Option<Vec<i64>>>()?;
         Some(super::structrt::intern(fields))
     }
 
-    fn rebuild_value(&self, k: Kind, slot: f64) -> Option<Value> {
+    fn rebuild_value(&self, k: Kind, word: i64) -> Option<Value> {
+        let number = f64::from_bits(word as u64);
         match k {
-            Kind::Num => Some(Value::Number(slot)),
-            Kind::Bool => Some(Value::Bool(slot != 0.0)),
-            Kind::Str => super::strrt::get(slot as i64).map(Value::Str),
-            Kind::Struct(lid) => self.rebuild_struct(lid, slot as i64),
+            Kind::Num => Some(Value::Number(number)),
+            Kind::Bool => Some(Value::Bool(number != 0.0)),
+            Kind::Str => super::strrt::get(word).map(Value::Str),
+            Kind::Struct(lid) => self.rebuild_struct(lid, word),
             _ => None,
         }
     }
@@ -971,7 +1145,7 @@ impl Decomposer {
         for ((name, k), slot) in layout.iter().zip(slots) {
             map.insert(name.clone(), self.rebuild_value(*k, slot)?);
         }
-        Some(Value::Struct(Rc::new(RefCell::new(map))))
+        Some(Value::Struct(Rc::new(map)))
     }
 
     fn reset_shim_call(&self) {
@@ -1207,11 +1381,8 @@ impl CompiledDispatch for Decomposer {
         def: &LambdaDef,
         args: &[Value],
     ) -> Option<Result<Value, String>> {
-        if args.len() != def.params.len() {
-            return None;
-        }
-        let closure = self.closures.get(&def.identity)?;
-        if !self.serves(interp, &closure.assumed, &closure.callees) {
+        let closure = self.closures.get(&def.identity).filter(|c| *c.def == *def)?;
+        if args.len() != closure.def.params.len() || !self.serves(interp, &closure.assumed, &closure.callees) {
             return None;
         }
         Some(self.run_dynamic(interp, depth, closure.entry, args))
@@ -1221,23 +1392,25 @@ impl CompiledDispatch for Decomposer {
         let Some(cand) = self.candidates.get(name) else {
             return Vec::new();
         };
-        if !self.compiled_as_defined(interp, name) {
+        if !self.still_compiled(interp, name) {
             return Vec::new();
         }
         let slots = self.slots.borrow();
         let var_kinds = self.var_kinds.borrow();
-        let mut variants: Vec<(Vec<&str>, CompiledTypes)> = slots
-            .iter()
-            .filter(|((owner, _), _)| owner == name)
-            .filter_map(|(key, &(_, ret))| {
-                let kinds = var_kinds.get(key)?;
+        let grown = self.grown.borrow();
+        let entered = slots.iter().filter_map(|(key, &(_, ret))| Some((key, var_kinds.get(key)?, ret)));
+        let reached = grown.types.iter().filter(|(key, _)| !slots.contains_key(*key)).map(|(key, (kinds, ret))| (key, kinds, *ret));
+        let mut variants: Vec<(Vec<&str>, CompiledTypes)> = entered
+            .chain(reached)
+            .filter(|((owner, _), _, _)| owner == name)
+            .map(|(_, kinds, ret)| {
                 let vars = kinds
                     .iter()
                     .filter(|(var, _)| !inline::is_inlined_local(var))
                     .map(|(var, kind)| (var.clone(), kind.word().to_string()))
                     .collect();
                 let order = cand.params.iter().filter_map(|p| kinds.get(p).map(|k| k.word())).collect();
-                Some((order, CompiledTypes { vars, returns: ret.word().to_string() }))
+                (order, CompiledTypes { vars, returns: ret.word().to_string() })
             })
             .collect();
         variants.sort_by(|a, b| a.0.cmp(&b.0));
@@ -1258,7 +1431,10 @@ impl Decomposer {
     }
 
     fn compiled_as_defined(&self, interp: &Interpreter, name: &str) -> bool {
-        let served = self.candidates.get(name).is_none_or(|c| self.serves(interp, &c.assumed, &c.callees));
+        let served = self
+            .candidates
+            .get(name)
+            .is_none_or(|c| self.serves(interp, &c.assumed, &c.callees) && c.constants.iter().all(|n| !interp.has_var(n)));
         self.defined_as_compiled(interp, name) && served
     }
 
@@ -1339,6 +1515,10 @@ impl Decomposer {
     }
 
     fn dynamic_entry(&self, name: &str) -> Option<*const u8> {
+        deep(|| self.dynamic_entry_here(name))
+    }
+
+    fn dynamic_entry_here(&self, name: &str) -> Option<*const u8> {
         if let Some(built) = self.dynamic.borrow().get(name) {
             return Some(built.entry);
         }
@@ -1352,12 +1532,13 @@ impl Decomposer {
             let mut pool = self.pool.borrow_mut();
             let plan = DynPlan {
                 name,
-                owner: (!cand.method).then_some(name),
+                owner: Some(name),
                 params: &cand.params,
                 annotations: &cand.annotations,
                 body: &cand.body,
                 bound: &[],
                 specs: None,
+                regions: self.regions.get(name),
             };
             define_dynamic(&mut module, &self.rt, self.limits, &plan, &mut pool, &self.layouts.borrow(), &mut batch)
         };
@@ -1407,12 +1588,13 @@ impl Candidate {
     fn plan(&self) -> DynPlan<'_> {
         DynPlan {
             name: &self.name,
-            owner: (!self.method).then_some(self.name.as_str()),
+            owner: Some(self.name.as_str()),
             params: &self.params,
             annotations: &self.annotations,
             body: &self.body,
             bound: &[],
             specs: None,
+            regions: None,
         }
     }
 }
@@ -1527,19 +1709,18 @@ fn kind_of_tag(tag: u16) -> Option<Kind> {
 
 fn query_crate_kinds(
     calls: &[super::crate_shim::CrateCall],
+    symbols: &[(String, *const u8)],
     lib: &Option<std::sync::Arc<libloading::Library>>,
 ) -> HashMap<String, Kind> {
     let mut out = HashMap::new();
-    let Some(lib) = lib else {
-        return out;
-    };
     for c in calls {
-        let sym = format!("{}__kind", c.mangled);
-        if let Ok(f) = unsafe { lib.get::<unsafe extern "C" fn() -> u16>(sym.as_bytes()) } {
-            let tag = unsafe { f() };
-            if let Some(k) = kind_of_tag(tag) {
-                out.insert(c.mangled.clone(), k);
-            }
+        let name = format!("{}__kind", c.mangled);
+        let given = symbols.iter().find(|(n, _)| *n == name).map(|&(_, at)| at);
+        let loaded = || lib.as_ref().and_then(|lib| unsafe { lib.get::<unsafe extern "C" fn() -> u16>(name.as_bytes()) }.ok().map(|f| *f as *const u8));
+        let Some(at) = given.or_else(loaded) else { continue };
+        let kind_of = unsafe { std::mem::transmute::<*const u8, unsafe extern "C" fn() -> u16>(at) };
+        if let Some(k) = kind_of_tag(unsafe { kind_of() }) {
+            out.insert(c.mangled.clone(), k);
         }
     }
     out
@@ -1547,60 +1728,65 @@ fn query_crate_kinds(
 
 const MOST_VARIANTS: usize = 256;
 
+fn read_constants(params: &[String], body: &[Stmt]) -> Vec<String> {
+    let locals = super::dynlower::local_names(params, body);
+    let mut read: Vec<String> =
+        super::dynlower::mentioned_names(body).into_iter().filter(|n| builtin_constant(n).is_some() && !locals.contains(n)).collect();
+    read.sort();
+    read
+}
+
+fn stated_lets(body: &[Stmt], held: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    collect_stated_lets(body, held, &mut out);
+    out
+}
+
+fn collect_stated_lets(body: &[Stmt], held: &str, out: &mut Vec<String>) {
+    for s in body {
+        match s {
+            Stmt::Let(name, ann, _) | Stmt::Const(name, ann, _) if held_annotation(ann.as_deref()) == Some(held) => out.push(name.clone()),
+            Stmt::While(_, b) | Stmt::ForLoop(_, _, b) => collect_stated_lets(b, held, out),
+            Stmt::IfElse(_, t, e) => {
+                collect_stated_lets(t, held, out);
+                if let Some(e) = e {
+                    collect_stated_lets(e, held, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn stated_ints_proved(c: &Candidate, facts: &Integrality) -> bool {
+    let whole = facts.whole_params(&c.name);
+    let params = c.annotations.held_params().iter().enumerate().all(|(i, held)| *held != Some("int") || whole.get(i).copied().unwrap_or(false));
+    let returns = c.annotations.held_return() != Some("int") || facts.returns_whole(&c.name);
+    params && returns && stated_lets(&c.body, "int").iter().all(|v| facts.local_is_whole(&c.name, v))
+}
+
+fn holds_stated(stated: &Annotations, kinds: &[Kind], returned: Kind) -> bool {
+    let params = stated.held_params().iter().zip(kinds).all(|(held, kind)| held.is_none_or(|h| Kind::held(h) == *kind));
+    params && stated.held_return().is_none_or(|h| Kind::held(h) == returned)
+}
+
 fn resolve_variants(
     sources: &[Candidate],
     crate_kinds: &HashMap<String, Kind>,
     layouts: &RefCell<LayoutRegistry>,
 ) -> (HashMap<String, Kind>, Vec<Candidate>) {
     let by_name: HashMap<&str, &Candidate> = sources.iter().map(|c| (c.name.as_str(), c)).collect();
+    let views: HashMap<&str, Source> = sources
+        .iter()
+        .map(|c| (c.name.as_str(), Source { params: &c.params, annotations: &c.annotations, body: &c.body }))
+        .collect();
     let mut variants: BTreeMap<String, Call> =
         sources.iter().map(|c| (c.name.clone(), (c.name.clone(), c.kinds.clone()))).collect();
     let mut fn_ret: HashMap<String, Kind> = crate_kinds.clone();
     for c in sources {
         fn_ret.insert(c.name.clone(), Kind::Num);
     }
-    let mut callees: HashMap<String, HashSet<String>> = HashMap::new();
-    let mut rounds = 0;
-    loop {
-        let mut changed = false;
-        let mut found: Vec<Call> = Vec::new();
-        for (name, (of, kinds)) in &variants {
-            let source = by_name[of.as_str()];
-            let reached = RefCell::new(HashSet::new());
-            match resolve::resolve_with(of, &source.params, kinds, &source.body, &fn_ret, layouts, Some(&reached)) {
-                Some(r) => {
-                    if fn_ret.get(name) != Some(&r.ret_kind) {
-                        fn_ret.insert(name.clone(), r.ret_kind);
-                        changed = true;
-                    }
-                }
-                None => {
-                    if fn_ret.remove(name).is_some() {
-                        changed = true;
-                    }
-                }
-            }
-            let calls: Vec<Call> = reached
-                .into_inner()
-                .into_iter()
-                .filter(|(callee, kinds)| by_name.get(callee.as_str()).is_some_and(|c| c.params.len() == kinds.len()))
-                .collect();
-            callees.insert(name.clone(), calls.iter().map(|(callee, kinds)| variant_name(callee, kinds)).collect());
-            found.extend(calls);
-        }
-        for (of, kinds) in found {
-            let name = variant_name(&of, &kinds);
-            if variants.len() < MOST_VARIANTS && !variants.contains_key(&name) {
-                fn_ret.insert(name.clone(), Kind::Num);
-                variants.insert(name, (of, kinds));
-                changed = true;
-            }
-        }
-        rounds += 1;
-        if !changed || rounds > variants.len() + 2 {
-            break;
-        }
-    }
+    let mut callees = grow_variants(&views, &mut variants, &mut fn_ret, &|_| false, layouts);
     let expanded = variants
         .into_iter()
         .map(|(name, (of, kinds))| {
@@ -1618,6 +1804,75 @@ fn resolve_variants(
         })
         .collect();
     (fn_ret, expanded)
+}
+
+fn relied_on(variant: &str, calls: &CallGraph, earlier: &HashMap<String, Vec<String>>) -> Vec<String> {
+    let mut sources: BTreeSet<String> = BTreeSet::from([variant_source(variant).to_string()]);
+    let mut seen: HashSet<&str> = HashSet::from([variant]);
+    let mut next: Vec<&str> = vec![variant];
+    while let Some(at) = next.pop() {
+        for callee in calls.get(at).into_iter().flatten() {
+            sources.insert(variant_source(callee).to_string());
+            sources.extend(earlier.get(callee).into_iter().flatten().cloned());
+            if seen.insert(callee) {
+                next.push(callee);
+            }
+        }
+    }
+    sources.into_iter().collect()
+}
+
+fn grow_variants(
+    sources: &HashMap<&str, Source>,
+    variants: &mut BTreeMap<String, Call>,
+    fn_ret: &mut HashMap<String, Kind>,
+    known: &dyn Fn(&str) -> bool,
+    layouts: &RefCell<LayoutRegistry>,
+) -> CallGraph {
+    let mut callees: CallGraph = HashMap::new();
+    let mut rounds = 0;
+    loop {
+        let mut changed = false;
+        let mut found: Vec<Call> = Vec::new();
+        for (name, (of, kinds)) in variants.iter() {
+            let source = &sources[of.as_str()];
+            let reached = RefCell::new(HashSet::new());
+            let resolved = resolve::resolve_with(of, source.params, kinds, source.body, fn_ret, layouts, Some(&reached));
+            match resolved.filter(|r| holds_stated(source.annotations, kinds, r.ret_kind)) {
+                Some(r) => {
+                    if fn_ret.get(name) != Some(&r.ret_kind) {
+                        fn_ret.insert(name.clone(), r.ret_kind);
+                        changed = true;
+                    }
+                }
+                None => {
+                    if fn_ret.remove(name).is_some() {
+                        changed = true;
+                    }
+                }
+            }
+            let calls: Vec<Call> = reached
+                .into_inner()
+                .into_iter()
+                .filter(|(callee, kinds)| sources.get(callee.as_str()).is_some_and(|c| c.params.len() == kinds.len()))
+                .collect();
+            callees.insert(name.clone(), calls.iter().map(|(callee, kinds)| variant_name(callee, kinds)).collect());
+            found.extend(calls);
+        }
+        for (of, kinds) in found {
+            let name = variant_name(&of, &kinds);
+            if variants.len() < MOST_VARIANTS && !variants.contains_key(&name) && !known(&name) {
+                fn_ret.insert(name.clone(), Kind::Num);
+                variants.insert(name, (of, kinds));
+                changed = true;
+            }
+        }
+        rounds += 1;
+        if !changed || rounds > variants.len() + 2 {
+            break;
+        }
+    }
+    callees
 }
 
 #[cfg(test)]
@@ -1792,6 +2047,10 @@ mod tests {
 
     const UNBUILT: &str = "use crate::libm\nfn s(x) {\n    return crate::libm::sqrt(x)\n}\nfn p(x) {\n    return x + 1\n}";
 
+    extern "C" fn stand_in_number_kind() -> u16 {
+        1
+    }
+
     extern "C" fn stand_in_sqrt(out: *mut u8, args: *const u8, _count: usize) {
         use crate::decomposer::crate_shim::{ABI_OFF_NUM, ABI_OFF_TAG};
         unsafe {
@@ -1821,7 +2080,10 @@ mod tests {
             "p computes, and s reports the crate call it cannot make yet"
         );
 
-        let symbols = vec![("acord__libm__sqrt".to_string(), stand_in_sqrt as *const u8)];
+        let symbols = vec![
+            ("acord__libm__sqrt".to_string(), stand_in_sqrt as *const u8),
+            ("acord__libm__sqrt__kind".to_string(), stand_in_number_kind as *const u8),
+        ];
         let built = build_with_crate(UNBUILT, &symbols, None).expect("the JIT builds the program once the symbol is there");
         assert_eq!(evaluated(built), ("2".to_string(), "4".to_string()), "with the crate call's symbol given, s calls it");
     }
@@ -2494,6 +2756,49 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "co-compiles a shim against a local crate returning nested vectors; run with --ignored"]
+    fn a_crate_function_returning_nested_vectors_is_never_read_as_a_number() {
+        let src = "use crate::nested\nfn grid_of(n) {\n    return crate::nested::grid(n)\n}\nfn row_of(n) {\n    return crate::nested::row(n)\n}";
+        let stmts = parse_program(src).unwrap();
+        let calls = crate::decomposer::crate_shim::collect_crate_calls(&stmts);
+        let shim_src = crate::decomposer::crate_shim::emit_shim(&calls);
+        let dir = std::env::temp_dir().join(format!("acord-nested-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(dir.join("nested").join("src")).unwrap();
+        std::fs::write(dir.join("nested").join("Cargo.toml"), "[package]\nname = \"nested\"\nversion = \"0.0.0\"\nedition = \"2021\"\n").unwrap();
+        std::fs::write(
+            dir.join("nested").join("src").join("lib.rs"),
+            "pub fn grid(n: f64) -> Vec<Vec<f64>> {\n    vec![vec![n, n + 1.0], vec![n + 2.0]]\n}\npub fn row(n: f64) -> Vec<f64> {\n    vec![n, n + 1.0]\n}\n",
+        )
+        .unwrap();
+        let manifest = "[package]\nname = \"shim\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n\n[dependencies]\nnested = { path = \"nested\" }\n";
+        std::fs::write(dir.join("Cargo.toml"), manifest).unwrap();
+        std::fs::write(dir.join("src").join("lib.rs"), &shim_src).unwrap();
+        let build = crate::decomposer::crate_shim::shim_cargo("cargo", &dir).args(["build", "--quiet"]).output().expect("cargo runs");
+        assert!(build.status.success(), "shim build failed:\n{}", String::from_utf8_lossy(&build.stderr));
+        let lib_path = std::fs::read_dir(dir.join("target").join("debug"))
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .find(|p| p.extension().and_then(|x| x.to_str()).is_some_and(|x| matches!(x, "dylib" | "so" | "dll")))
+            .expect("the shim builds a library");
+        let lib = unsafe { libloading::Library::new(&lib_path) }.expect("the shim loads");
+        let symbols: Vec<(String, *const u8)> = calls
+            .iter()
+            .map(|cc| {
+                let sym: libloading::Symbol<unsafe extern "C" fn()> = unsafe { lib.get(cc.mangled.as_bytes()).unwrap() };
+                (cc.mangled.clone(), *sym as *const u8)
+            })
+            .collect();
+        let mut jit = hold(src, build_with_crate(src, &symbols, Some(std::sync::Arc::new(lib))).unwrap());
+        let shown = |r: Option<Result<Value, String>>| r.map(|r| r.map(|v| v.display()));
+        assert_eq!(shown(jit.call("row_of", &[Value::Number(2.0)])), Some(Ok("[2, 3]".to_string())));
+        let refused = Err("call-on-path 'crate::nested::grid(...)' is not supported".to_string());
+        assert_eq!(shown(jit.call("grid_of", &[Value::Number(2.0)])), Some(refused));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     #[ignore = "co-compiles a shim against glam and returns a foreign object as Value::Extern; run with --ignored"]
     fn foreign_object_crate_return_is_extern_handle() {
         let src = "use crate::glam\nfn v(x) {\n    return crate::glam::Vec3::splat(x)\n}";
@@ -3079,6 +3384,298 @@ mod tests {
         (out, count.get(), dynamic_runs() - before)
     }
 
+    const SAME: &str = "fn listed(n) {\n    return [n, 5] == [3, 5]\n}\nfn fielded(n) {\n    return {a: n, b: [n]} == {a: 3, b: [3]}\n}";
+
+    #[test]
+    fn compiled_code_compares_arrays_and_structs_by_value_as_the_interpreter_does() {
+        let at = |x: f64| [Value::Number(x)];
+        let answer = |s: &str| Some(Ok(s.to_string()));
+        for name in ["listed", "fielded"] {
+            assert_eq!(interpreted(SAME, &format!("{name}(3)")), Ok("true".to_string()));
+            assert_eq!(compiled(SAME, name, &at(3.0)), answer("true"));
+            assert_eq!(interpreted(SAME, &format!("{name}(4)")), Ok("false".to_string()));
+            assert_eq!(compiled(SAME, name, &at(4.0)), answer("false"));
+        }
+    }
+
+    const SWEPT: &str = "fn gap(signal, lag) -> float {\n    let total: float = 0.0\n    let i = 0\n    while i + lag < len(signal) {\n        let d = signal[i] - signal[i + lag]\n        total = total + d * d\n        i = i + 1\n    }\n    return total\n}\nfn sweep(signal) {\n    let sum = 0\n    let lag = 1\n    while lag < 4 {\n        sum = sum + gap(signal, lag)\n        lag = lag + 1\n    }\n    return sum\n}";
+
+    fn tiered(src: &str, call: &str) -> (Result<String, String>, u32, u32) {
+        let before = dynamic_runs();
+        let (out, served) = served(src, call);
+        (out, served, dynamic_runs() - before)
+    }
+
+    #[test]
+    fn a_typed_call_with_an_array_reaches_a_typed_callee_built_on_first_call_and_one_the_typed_tier_refuses_runs_dynamic() {
+        assert_eq!(tiered(SWEPT, "sweep([1, 4, 2, 8])"), (Ok("115".to_string()), 1, 0));
+        let untyped = SWEPT.replace("    return total\n}", "    return total * len(sort([1]))\n}");
+        assert_eq!(tiered(&untyped, "sweep([1, 4, 2, 8])"), (Ok("115".to_string()), 1, 1));
+    }
+
+    #[test]
+    fn a_callee_built_on_first_call_shows_its_compiled_types_once_its_caller_has_run() {
+        let jit = Rc::new(build(SWEPT).unwrap());
+        let mut interp = Interpreter::new();
+        interp.exec(SWEPT).unwrap();
+        interp.set_compiled_dispatch(jit.clone());
+        assert_eq!(jit.compiled_types(&interp, "gap"), Vec::<CompiledTypes>::new());
+        interp.eval("sweep([1, 4, 2, 8])").unwrap();
+        let shown: Vec<(BTreeMap<String, String>, String)> = jit
+            .compiled_types(&interp, "gap")
+            .into_iter()
+            .map(|t| (t.vars.into_iter().filter(|(v, _)| v == "signal" || v == "total").collect(), t.returns))
+            .collect();
+        let vars = BTreeMap::from([("signal".to_string(), "array of a64".to_string()), ("total".to_string(), "a64".to_string())]);
+        assert_eq!(shown, vec![(vars, "a64".to_string())]);
+    }
+
+    const GROWN_DYNAMIC: &str = "fn grow(n) {\n    let unit = len(sort([1]))\n    let a = [7]\n    let k = 0\n    while k < n {\n        a = push(a, len(a) * unit)\n        k = k + 1\n    }\n    return a\n}";
+
+    #[test]
+    fn a_dynamic_push_into_its_own_array_reads_the_value_first_and_a_host_push_still_answers() {
+        assert_eq!(interpreted(GROWN_DYNAMIC, "grow(3)"), Ok("[7, 1, 2, 3]".to_string()));
+        assert_eq!(tiered(GROWN_DYNAMIC, "grow(3)"), (Ok("[7, 1, 2, 3]".to_string()), 1, 1));
+        let mut interp = Interpreter::new();
+        interp.register_builtin("push", |_, _| Ok(Value::Str("hosted".into())));
+        interp.exec(GROWN_DYNAMIC).unwrap();
+        let count = counting::count_dispatch(&mut interp, Rc::new(build(GROWN_DYNAMIC).unwrap()));
+        assert_eq!((interp.eval("grow(2)").map(|v| v.display()).map_err(|e| e.to_string()), count.get()), (Ok("hosted".to_string()), 1));
+    }
+
+    const SECOND_NAME: &str = "fn f() {\n    let p = {x: 1}\n    let q = p\n    q.x = 2\n    return [p.x, q.x]\n}";
+    const SECOND_ELEMENT: &str = "fn f() {\n    let nodes = [{r: 1}, {r: 2}]\n    let b = nodes\n    b[0].r = 5\n    return [nodes[0].r, b[0].r]\n}";
+    const HANDED_ON: &str = "fn bump(p) {\n    p.x = 5\n    return p.x\n}\nfn f() {\n    let a = {x: 1}\n    let b = bump(a)\n    return [a.x, b]\n}";
+
+    #[test]
+    fn a_dynamic_write_through_a_second_name_leaves_the_first() {
+        assert_eq!(
+            [SECOND_NAME, SECOND_ELEMENT, HANDED_ON].map(|src| tiered(src, "f()")),
+            [
+                (Ok("[1, 2]".to_string()), 1, 1),
+                (Ok("[1, 5]".to_string()), 1, 1),
+                (Ok("[1, 5]".to_string()), 1, 1),
+            ],
+        );
+        let first = |src: &str| src.replace("    q.x = 2", "    p.x = 2").replace("    b[0].r = 5", "    nodes[0].r = 5");
+        assert_eq!(
+            [first(SECOND_NAME), first(SECOND_ELEMENT)].map(|src| tiered(&src, "f()")),
+            [(Ok("[2, 1]".to_string()), 1, 1), (Ok("[5, 1]".to_string()), 1, 1)],
+        );
+    }
+
+    struct Controller(RefCell<HashMap<String, Value>>);
+
+    impl acord_core::interp::InterpreterHook for Controller {
+        fn name(&self) -> &str { "controller" }
+        fn resolve_ident(&self, _i: &Interpreter, name: &str) -> Option<Result<Value, String>> {
+            (name == "ctl").then(|| Ok(Value::Extern(ExternHandle { kind: "ctl".into(), id: 1 })))
+        }
+        fn extern_field_get(&self, _h: &ExternHandle, field: &str) -> Option<Value> {
+            self.0.borrow().get(field).cloned()
+        }
+        fn extern_field_set(&self, _h: &ExternHandle, field: &str, v: Value) -> Option<Result<(), String>> {
+            self.0.borrow_mut().insert(field.to_string(), v);
+            Some(Ok(()))
+        }
+    }
+
+    const BUMPED: &str = "fn bump(by) {\n    ctl.n = ctl.n + by\n    return ctl.n\n}";
+
+    #[test]
+    fn a_dynamic_write_to_a_name_a_hook_declares_goes_through_to_the_hook() {
+        let run = |src: &str| {
+            let mut interp = Interpreter::new();
+            interp.register_hook(Rc::new(Controller(RefCell::new(HashMap::new())))).expect("the hook registers");
+            interp.exec("ctl.n = 1").expect("the hook takes the first write");
+            interp.exec(src).expect("the source defines");
+            let count = counting::count_dispatch(&mut interp, Rc::new(build(src).expect("the source builds")));
+            let ran = interp.eval("bump(2)").map(|v| v.display()).map_err(|e| e.to_string());
+            (ran, interp.eval("ctl.n").map(|v| v.display()).map_err(|e| e.to_string()), count.get())
+        };
+        assert_eq!(
+            [run(BUMPED), run(&BUMPED.replace("ctl", "other"))],
+            [
+                (Ok("3".to_string()), Ok("3".to_string()), 1),
+                (Err("undefined variable 'other'".to_string()), Ok("1".to_string()), 1),
+            ],
+        );
+    }
+
+    const LAST_LETTER: &str = "fn last(s) {\n    return s[len(s) - 1]\n}";
+
+    #[test]
+    fn compiled_text_counts_the_characters_its_index_reaches() {
+        assert_eq!(
+            [served(LAST_LETTER, "last(\"héllo\")"), served(LAST_LETTER, "last(\"hello\")")],
+            [(Ok("o".to_string()), 1), (Ok("o".to_string()), 1)],
+        );
+        assert_eq!(interpreted(LAST_LETTER, "last(\"héllo\")"), Ok("o".to_string()));
+    }
+
+    const NOT_WHOLE: &str = "fn at(xs, i) {\n    return xs[i]\n}\nfn spanned(a) {\n    return len(range(a, 3))\n}\nfn looped(a) {\n    let s = 0\n    for i in a..3 {\n        s = s + 1\n    }\n    return s\n}\nfn fill(k) {\n    let xs = [0, 0, 0]\n    while k < 3 {\n        xs[k] = 1\n        k = k + 1\n    }\n    return xs\n}";
+
+    #[test]
+    fn compiled_code_refuses_an_index_or_a_range_bound_that_is_not_whole_as_the_interpreter_does() {
+        let calls = [
+            "at([10, 20, 30], 1)",
+            "at([10, 20, 30], 1.7)",
+            "spanned(0)",
+            "spanned(0.5)",
+            "looped(0)",
+            "looped(0.5)",
+            "fill(0)",
+            "fill(0.5)",
+            "fill(3.5)",
+        ];
+        let wanted = [
+            Ok("20".to_string()),
+            Err("index must be a whole number, got 1.7".to_string()),
+            Ok("3".to_string()),
+            Err("range bounds must be whole numbers, got 0.5".to_string()),
+            Ok("3".to_string()),
+            Err("range bounds must be whole numbers, got 0.5".to_string()),
+            Ok("[1, 1, 1]".to_string()),
+            Err("index must be a whole number, got 0.5".to_string()),
+            Ok("[0, 0, 0]".to_string()),
+        ];
+        assert_eq!(calls.map(|call| interpreted(NOT_WHOLE, call)), wanted);
+        assert_eq!(calls.map(|call| served(NOT_WHOLE, call).0), wanted);
+        assert_eq!(calls.map(|call| served(NOT_WHOLE, call).1), [1; 9]);
+    }
+
+    const BY_ZERO: &str = "fn rem(a, b) {\n    return a % b\n}\nfn divides(a, b) {\n    if (a % b == 0) {\n        return 1\n    }\n    return 0\n}";
+
+    #[test]
+    fn compiled_code_fails_a_remainder_by_zero_as_the_interpreter_does() {
+        let calls = ["rem(7, 2)", "rem(7, 0)", "rem(7.5, 0)", "divides(6, 3)", "divides(6, 0)", "divides(6.5, 0)", "divides(7, 2)"];
+        let modulo = Err("modulo by zero".to_string());
+        let wanted = [Ok("1".to_string()), modulo.clone(), modulo.clone(), Ok("1".to_string()), modulo.clone(), modulo, Ok("0".to_string())];
+        assert_eq!(calls.map(|call| interpreted(BY_ZERO, call)), wanted);
+        assert_eq!(calls.map(|call| served(BY_ZERO, call)), wanted.map(|answer| (answer, 1)));
+    }
+
+    const CALLERS: &str = "let g = 1\nfn show() {\n    return x + g\n}\nfn outer() {\n    let x = 5\n    return show()\n}";
+
+    #[test]
+    fn a_function_reads_the_globals_and_never_its_callers_variables_in_either_tier() {
+        let unseen = Err("undefined variable 'x'".to_string());
+        assert_eq!([interpreted(CALLERS, "outer()"), served(CALLERS, "outer()").0], [unseen.clone(), unseen]);
+        let global = format!("{CALLERS}\nlet x = 3");
+        assert_eq!([interpreted(&global, "outer()"), served(&global, "outer()").0], [Ok("4".to_string()), Ok("4".to_string())]);
+    }
+
+    const FIELD_THEN_INDEX: &str = "fn f(items) {\n    let p = {items: items}\n    p.items[0] = 9\n    return p\n}";
+
+    #[test]
+    fn a_dynamic_index_after_a_field_writes_the_array_the_field_holds() {
+        assert_eq!(
+            [tiered(FIELD_THEN_INDEX, "f([1, 2])"), tiered(FIELD_THEN_INDEX, "f(3)")],
+            [(Ok("{items: [9, 2]}".to_string()), 1, 1), (Err("cannot index into number".to_string()), 1, 1)],
+        );
+        assert_eq!(interpreted(FIELD_THEN_INDEX, "f(3)"), Err("cannot index into number".to_string()));
+    }
+
+    const ORDERED: &str = "fn at(order, n) {\n    order.push(n)\n    return n\n}\nfn f(order) {\n    let a = [[0, 0], [0, 0]]\n    a[at(order, 1)][at(order, 0)] = 5\n    return [history(order), a]\n}";
+
+    #[test]
+    fn a_dynamic_assignment_evaluates_its_indices_left_to_right() {
+        let run = |src: &str| {
+            let mut interp = Interpreter::new();
+            interp.exec("enable ring").expect("rings enable");
+            interp.exec(src).expect("the source defines");
+            let count = counting::count_dispatch(&mut interp, Rc::new(build(src).expect("the source builds")));
+            let out = interp.eval("f(ring(4))").map(|v| v.display()).map_err(|e| e.to_string());
+            (out, count.get())
+        };
+        let swapped = ORDERED.replace("a[at(order, 1)][at(order, 0)]", "a[at(order, 0)][at(order, 1)]");
+        assert_eq!(
+            [run(ORDERED), run(&swapped)],
+            [(Ok("[[1, 0], [[0, 0], [5, 0]]]".to_string()), 1), (Ok("[[0, 1], [[0, 5], [0, 0]]]".to_string()), 1)],
+        );
+    }
+
+    const LOOPED_DYNAMIC: &str = "fn total(xs) {\n    let unit = len(sort([1]))\n    let s = 0\n    let i = 0\n    while i < len(xs) {\n        let d = xs[i] * unit\n        s = s + d\n        i = i + 1\n    }\n    return s\n}";
+
+    fn region_run(src: &str, call: &str, region: &str) -> (Result<String, String>, usize) {
+        let jit = Rc::new(build(src).unwrap());
+        let mut interp = Interpreter::new();
+        interp.exec(src).unwrap();
+        interp.set_compiled_dispatch(jit.clone());
+        let out = interp.eval(call).map(|v| v.display()).map_err(|e| e.to_string());
+        assert_eq!(out, interpreted(src, call), "{call} answers as the interpreter does");
+        (out, jit.compiled_types(&interp, region).len())
+    }
+
+    #[test]
+    fn a_loop_in_a_dynamic_function_runs_typed_and_one_whose_values_are_not_typed_runs_dynamic() {
+        assert_eq!(region_run(LOOPED_DYNAMIC, "total([1, 2, 3])", "total$loop0"), (Ok("6".to_string()), 1));
+        let refused = Err("type error: cannot apply Mul to \"str\" and \"number\"".to_string());
+        assert_eq!(region_run(LOOPED_DYNAMIC, "total([\"a\"])", "total$loop0"), (refused, 0));
+    }
+
+    #[test]
+    fn a_loop_in_a_dynamic_function_past_two_to_the_53_hands_back_and_stays_exact() {
+        let big = 2f64.powi(52);
+        let call = format!("total([{big}, {big}, {big}])");
+        assert_eq!(region_run(LOOPED_DYNAMIC, &call, "total$loop0"), (Ok("13510798882111488".to_string()), 1));
+    }
+
+    const FOUND_DYNAMIC: &str = "fn find(xs, want) {\n    let unit = len(sort([1]))\n    let i = 0\n    while i < len(xs) {\n        if xs[i] * unit == want {\n            return i\n        }\n        i = i + 1\n    }\n    return 0 - 1\n}\nfn first(xs, want) {\n    let unit = len(sort([1]))\n    for x in xs {\n        if x * unit == want {\n            return x * 10\n        }\n    }\n    return 0\n}";
+
+    #[test]
+    fn a_loop_that_returns_from_a_dynamic_function_runs_typed_and_one_returning_text_runs_dynamic() {
+        assert_eq!(region_run(FOUND_DYNAMIC, "find([5, 7, 9], 7)", "find$loop0"), (Ok("1".to_string()), 1));
+        assert_eq!(region_run(FOUND_DYNAMIC, "find([5, 7, 9], 4)", "find$loop0"), (Ok("-1".to_string()), 1));
+        assert_eq!(region_run(FOUND_DYNAMIC, "first([5, 7, 9], 9)", "first$loop0"), (Ok("90".to_string()), 1));
+        let worded = FOUND_DYNAMIC.replace("            return i\n", "            return \"at \" + i\n");
+        assert_eq!(region_run(&worded, "find([5, 7, 9], 7)", "find$loop0"), (Ok("at 1".to_string()), 0));
+    }
+
+    #[test]
+    fn a_loop_whose_fresh_local_is_read_after_it_is_not_a_region() {
+        let read_after = LOOPED_DYNAMIC.replace("    return s\n}", "    return s + d\n}");
+        assert_eq!(region_run(&read_after, "total([1, 2, 3])", "total$loop0"), (Ok("9".to_string()), 0));
+    }
+
+    #[test]
+    fn a_local_lent_to_the_interpreter_for_a_call_holds_its_value_after_it_and_a_shadowed_global_comes_back() {
+        let src = "let xs = [9]\nfn f(xs) {\n    let unit = len(sort([1]))\n    let n = len(xs) * unit\n    return [n, xs]\n}";
+        assert_eq!(tiered(src, "f([1, 2, 3])"), (Ok("[3, [1, 2, 3]]".to_string()), 1, 1));
+        assert_eq!(tiered(src, "[f([1, 2, 3]), xs]"), (Ok("[[3, [1, 2, 3]], [9]]".to_string()), 1, 1));
+    }
+
+    #[test]
+    fn a_closure_whose_hash_matches_a_compiled_one_runs_compiled_only_when_its_definition_does_too() {
+        let src = "fn f(xs) {\n    return map(xs, |x| x + 1)\n}";
+        let jit = build(src).unwrap();
+        let mut interp = Interpreter::new();
+        interp.exec(src).unwrap();
+        let compiled = closures_in(&parse_program(src).unwrap()).into_iter().next().expect("f holds one closure");
+        let answer = |def: &LambdaDef, interp: &mut Interpreter| jit.call_closure(interp, 0, def, &[Value::Number(4.0)]).map(|r| r.map(|v| v.display()));
+        assert_eq!(answer(&compiled, &mut interp), Some(Ok("5".to_string())));
+        let forged = LambdaDef { params: vec!["x".to_string(), "y".to_string()], body: compiled.body.clone(), identity: compiled.identity };
+        assert_eq!(answer(&forged, &mut interp), None);
+        let other_body = parse_program("fn g(xs) {\n    return map(xs, |x| x + 2)\n}").unwrap();
+        let other = closures_in(&other_body).into_iter().next().expect("g holds one closure");
+        let collided = LambdaDef { identity: compiled.identity, ..(*other).clone() };
+        assert_eq!(answer(&collided, &mut interp), None);
+    }
+
+    #[test]
+    fn a_struct_built_and_read_in_compiled_code_keeps_its_number_text_and_struct_fields() {
+        let src = "fn made(n) {\n    let p = {at: n, name: \"pluck\", inner: {depth: n * 2}}\n    return [p.at, p.name, p.inner.depth]\n}";
+        assert_eq!(interpreted(src, "made(0 - 0)"), Ok("[0, \"pluck\", 0]".to_string()));
+        assert_eq!(compiled(src, "made", &[Value::Number(-0.0)]), Some(interpreted(src, "made(0 - 0)")));
+        assert_eq!(compiled(src, "made", &[Value::Number(2.5)]), Some(Ok("[2.5, \"pluck\", 5]".to_string())));
+    }
+
+    #[test]
+    fn a_function_returning_a_chain_five_thousand_deep_compiles_and_answers_on_a_test_threads_stack() {
+        let src = format!("fn long(x) {{\n    return x{}\n}}", "+0.5".repeat(5_000));
+        assert_eq!(compiled(&src, "long", &[Value::Number(2.0)]), Some(Ok("2502".to_string())));
+    }
+
     const PICK: &str = "fn pick(i) {\n    let a = [10, 20, 30]\n    return a[i]\n}";
 
     #[test]
@@ -3134,10 +3731,10 @@ mod tests {
     }
 
     #[test]
-    fn a_remainder_by_zero_is_a_number_not_an_error() {
+    fn a_remainder_by_zero_is_an_error_as_a_division_by_zero_is() {
         let src = "fn rem(x) {\n    return 7 % x\n}";
-        assert_eq!(interpreted(src, "rem(0)"), Ok("NaN".to_string()));
-        assert_eq!(compiled(src, "rem", &[Value::Number(0.0)]), Some(Ok("NaN".to_string())));
+        assert_eq!(interpreted(src, "rem(0)"), Err("modulo by zero".to_string()));
+        assert_eq!(compiled(src, "rem", &[Value::Number(0.0)]), Some(Err("modulo by zero".to_string())));
     }
 
     #[test]
@@ -3845,9 +4442,10 @@ mod tests {
     const SPAN: &str = "fn span(n) {\n    let s = 0\n    for i in 0..n {\n        s = s + i\n    }\n    s\n}";
 
     #[test]
-    fn a_fractional_range_bound_is_cut_to_a_whole_number_as_the_interpreter_does() {
-        assert_eq!(interpreted(SPAN, "span(3.7)"), Ok("3".to_string()));
-        assert_eq!(compiled(SPAN, "span", &[Value::Number(3.7)]), Some(Ok("3".to_string())));
+    fn a_fractional_range_bound_is_refused_as_the_interpreter_refuses_it() {
+        let refused = Err("range bounds must be whole numbers, got 3.7".to_string());
+        assert_eq!(interpreted(SPAN, "span(3.7)"), refused);
+        assert_eq!(compiled(SPAN, "span", &[Value::Number(3.7)]), Some(refused));
     }
 
     #[test]
@@ -4045,7 +4643,6 @@ mod tests {
         let mut jit = held("fn mk(x) {\n    return {x: x, y: x * 2}\n}");
         match jit.call("mk", &[Value::Number(3.0)]) {
             Some(Ok(Value::Struct(m))) => {
-                let m = m.borrow();
                 assert!(matches!(m.get("x"), Some(Value::Number(n)) if *n == 3.0));
                 assert!(matches!(m.get("y"), Some(Value::Number(n)) if *n == 6.0));
             }
@@ -4429,7 +5026,7 @@ mod tests {
             assert_eq!(answers, [("11009".to_string(), 2), ("16009".to_string(), 1), ("11061".to_string(), 1)]);
         }
 
-        const REDEFINED_UNDER_DYNAMIC: &str = "fn f(n) {\n    return n * 2\n}\nfn k(n: int) {\n    return n\n}\nfn g(n) {\n    let a = f(n)\n    return a + k(n)\n}";
+        const REDEFINED_UNDER_DYNAMIC: &str = "fn f(n) {\n    return n * 2\n}\nfn k(n) {\n    return n * len(sort([1]))\n}\nfn g(n) {\n    let a = f(n)\n    return a + k(n)\n}";
 
         #[test]
         fn redefining_a_leaf_inlined_into_a_dynamic_caller_sends_the_caller_back_and_redefining_anything_else_does_not() {
@@ -4731,8 +5328,9 @@ mod tests {
 
         #[test]
         fn a_parameter_every_compiled_caller_passes_the_same_value_carries_that_value_as_a_contract() {
-            let fixed = SUMMED.replace("fn caller(n) {\n    return total([1, 2, 3], n)\n}", "fn caller() {\n    return total([1, 2, 3], 2)\n}");
-            assert_eq!(parameters_of(&fixed, "total<NumArray,Num>"), "(i64, i64 ! array_pointer(32 + 8 * len at 8 cap at 16 up to 0xffffffffffffff6, 0), i64 ! dynamic_range(64, 0x2, 0x2))");
+            let called = "fn caller() {\n    return total([1, 2, 3], 2)\n}\nfn zero(k) {\n    if (k > 0) { return zero(k - 1) }\n    return 0\n}";
+            let fixed = SUMMED.replace("fn caller(n) {\n    return total([1, 2, 3], n)\n}", called).replace("        s = s + v[i]\n", "        s = s + v[i] + zero(0)\n");
+            assert_eq!(parameters_of(&fixed, "total<NumArray,Num>"), "(i64, i64 ! array_pointer(32 + 1 * len at 8 cap at 16 up to 0x7fffffffffffffb0, 0), i64 ! dynamic_range(64, 0x2, 0x2))");
             assert_eq!(answered(&fixed, "caller", "caller()"), ok("3"));
         }
 
@@ -4766,7 +5364,7 @@ mod tests {
             let doubled = "fn doubled(a, b) {\n    return map(range(a, b), |k| k * 2)\n}\nfn caller(n) {\n    return doubled(1, n)\n}";
             assert_eq!(answered(doubled, "doubled", "doubled(1, 4)"), ok("[2, 4, 6]"));
             assert_eq!(answered(doubled, "doubled", "doubled(4, 1)"), ok("[]"));
-            assert_eq!(answered(doubled, "doubled", "doubled(0.5, 3.7)"), ok("[0, 2, 4]"));
+            assert_eq!(answered(doubled, "doubled", "doubled(0.5, 3.7)"), Err("range bounds must be whole numbers, got 0.5".to_string()));
             let summed = "fn summed(n) {\n    return reduce(range(1, n), |a, b| a + b)\n}";
             assert_eq!(answered(summed, "summed", "summed(5)"), ok("10"));
             let odd = "fn odd(n) {\n    return filter(range(0, n), |k| k % 2 == 1)\n}";
@@ -5880,10 +6478,10 @@ mod tests {
         const REMAINDER: &str = "fn scaled(a, b) {\n    let r = a % b\n    return r * 1000000007 * 1000000007\n}";
 
         #[test]
-        fn a_remainder_by_a_variable_is_whole_past_two_to_the_fifty_third_and_a_zero_divisor_leaves_for_nan() {
+        fn a_remainder_by_a_variable_is_whole_past_two_to_the_fifty_third_and_a_zero_divisor_fails() {
             assert_eq!(answered(REMAINDER, "scaled", "scaled(5, 3)"), ok("2000000028000000098"));
             assert_eq!(answered(REMAINDER, "scaled", "scaled(0 - 5, 3)"), ok("-2000000028000000098"));
-            assert_eq!(answered(REMAINDER, "scaled", "scaled(5, 0)"), ok("NaN"));
+            assert_eq!(answered(REMAINDER, "scaled", "scaled(5, 0)"), Err("modulo by zero".to_string()));
         }
 
         const POWERED: &str = "fn powered(b, e) {\n    return b ^ e\n}\nfn doubled(e) {\n    return 2 ^ e\n}";
@@ -5914,7 +6512,7 @@ mod tests {
         #[test]
         fn a_whole_local_carried_past_two_slots_is_the_number_the_interpreter_holds() {
             assert_eq!(answered(AFTER_OVERFLOW, "after", "after(1073741824, 5)"), ok("2"));
-            assert_eq!(answered(AFTER_OVERFLOW, "after", "after(1073741824, 0)"), ok("NaN"));
+            assert_eq!(answered(AFTER_OVERFLOW, "after", "after(1073741824, 0)"), Err("modulo by zero".to_string()));
         }
 
         const CLAMPED: &str = "fn clamped(n) {\n    let big = 1\n    let i = 0\n    let v = 5\n    while (i < n) {\n        big = big * 1000\n        v = v - 1\n        if (v < 0) { v = 0 }\n        i = i + 1\n    }\n    return big + v\n}";
@@ -5934,6 +6532,112 @@ mod tests {
             assert_eq!(answered(DIVIDED, "divided", "divided(0 - 7, 0 - 3, 7)"), Ok(format!("[2, 3, -1, -334, 1, 21, {power}]")));
             let past = DIVIDED.replace("2^(n * 18)", "2^(n * 19)");
             assert_eq!(answered(&past, "divided", "divided(0 - 7, 0 - 3, 7)"), Ok(format!("[2, 3, -1, -334, 1, 21, {}]", "10889035741470030830827987437816582766592")));
+        }
+
+        const SCALED: &str = "fn scaled(values) {\n    let running = 0.0\n    let k = 1\n    while k < len(values) {\n        if running > 0 {\n            return k / running\n        }\n        k = k + 1\n    }\n    return 0\n}";
+
+        #[test]
+        fn a_division_under_a_guard_that_cannot_hold_builds_and_one_under_a_guard_that_holds_divides() {
+            assert_eq!(answered(SCALED, "scaled", "scaled([1, 2, 3])"), ok("0"));
+            let held = SCALED.replace("let running = 0.0", "let running = 2.0");
+            assert_eq!(answered(&held, "scaled", "scaled([1, 2, 3])"), ok("0.5"));
+        }
+
+        fn typed_on(src: &str, name: &str, call: &str) -> (Result<String, String>, bool) {
+            let jit = Rc::new(build(src).expect("the program builds"));
+            let mut interp = Interpreter::new();
+            interp.exec(src).expect("the program runs");
+            interp.set_compiled_dispatch(jit.clone());
+            let through = interp.eval(call).map(|v| v.display()).map_err(|e| e.to_string());
+            assert_eq!(through, interpreted(src, call), "{call} answers as the interpreter does");
+            (through, !jit.compiled_types(&interp, name).is_empty())
+        }
+
+        const STATED_FLOAT: &str = "fn difference(signal, lag: float) -> float {\n    let total: float = 0.0\n    let i = 0\n    while i + lag < len(signal) {\n        let d = signal[i] - signal[i + lag]\n        total = total + d * d\n        i = i + 1\n    }\n    return total\n}";
+
+        #[test]
+        fn a_function_whose_stated_types_are_all_float_is_compiled_with_types_and_one_stated_str_is_not() {
+            assert_eq!(answered(STATED_FLOAT, "difference", "difference([1, 4, 2, 8], 1)"), ok("49"));
+            let numbered = STATED_FLOAT.replace("-> float", "-> number");
+            assert_eq!(answered(&numbered, "difference", "difference([1, 4, 2, 8], 1)"), ok("49"));
+            let text = STATED_FLOAT.replace("-> float", "-> str");
+            assert_eq!(typed_on(&text, "difference", "difference([1, 4, 2, 8], 1)"), (ok("49"), false));
+        }
+
+        const GROWN: &str = "fn grow(n) {\n    let s: float = 9007199254740990\n    let i = 0\n    while i < n {\n        s = s + 1\n        i = i + 1\n    }\n    return s\n}";
+
+        #[test]
+        fn a_local_stated_float_refuses_a_whole_number_past_two_to_the_53_and_an_untyped_one_holds_it() {
+            let refused = Err("cannot assign 9007199254740993 to 's' (declared float); value left unchanged".to_string());
+            assert_eq!(answered(GROWN, "grow", "grow(5)"), refused);
+            assert_eq!(answered(GROWN, "grow", "grow(2)"), ok("9007199254740992"));
+            let untyped = GROWN.replace("let s: float", "let s");
+            assert_eq!(answered(&untyped, "grow", "grow(5)"), ok("9007199254740995"));
+        }
+
+        const CIRCLED: &str = "fn circle(r) {\n    return 2 * pi * r + e\n}\nfn own(r) {\n    let pi = 3\n    return pi * r\n}";
+
+        #[test]
+        fn a_function_reading_pi_and_e_is_compiled_with_types_and_a_variable_named_pi_sends_the_call_back() {
+            assert_eq!(answered(CIRCLED, "circle", "circle(1)"), ok("9.0014671356"));
+            assert_eq!(answered(CIRCLED, "own", "own(2)"), ok("6"));
+            let shadowed = format!("let pi = 3\n{CIRCLED}");
+            assert_eq!(typed_on(&shadowed, "circle", "circle(1)"), (ok("8.7182818285"), false));
+        }
+
+        const CLAMPED_TO_ONE: &str = "fn clamp(x) {\n    return min(1, max(0, x))\n}";
+
+        #[test]
+        fn min_and_max_of_two_numbers_compile_with_types_and_a_nan_loses_to_the_number() {
+            assert_eq!(answered(CLAMPED_TO_ONE, "clamp", "clamp(0.5)"), ok("0.5"));
+            assert_eq!(answered(CLAMPED_TO_ONE, "clamp", "clamp(3)"), ok("1"));
+            assert_eq!(answered(CLAMPED_TO_ONE, "clamp", "clamp(0 - 3)"), ok("0"));
+            assert_eq!(compiled(CLAMPED_TO_ONE, "clamp", &[Value::Number(f64::NAN)]), Some(ok("0")));
+        }
+
+        const COUNTED: &str = "fn count(n: int) -> int {\n    let total: int = 0\n    let i: int = 0\n    while i < n {\n        total = total + i\n        i = i + 1\n    }\n    return total\n}";
+
+        #[test]
+        fn a_function_whose_stated_ints_are_proved_whole_is_compiled_with_types_and_one_halving_its_int_is_not() {
+            assert_eq!(answered(COUNTED, "count", "count(10)"), ok("45"));
+            let halved = COUNTED.replace("total = total + i", "total = total + i / 2");
+            let refused = Err("cannot assign 0.5 to 'total' (declared int); value left unchanged".to_string());
+            assert_eq!(typed_on(&halved, "count", "count(10)"), (refused, false));
+        }
+
+        const TOTALLED: &str = "fn total(xs) -> int {\n    let s: int = 0\n    for x in xs {\n        s = s + x\n    }\n    return s\n}";
+
+        #[test]
+        fn a_stated_int_proved_through_a_whole_array_given_a_fraction_raises_the_interpreters_error() {
+            let refused = Err("cannot assign 1.5 to 's' (declared int); value left unchanged".to_string());
+            assert_eq!(typed_on(TOTALLED, "total", "total([1.5, 2])"), (refused, true));
+            assert_eq!(typed_on(TOTALLED, "total", "total([1, 2])"), (ok("3"), true));
+        }
+
+        #[test]
+        fn a_stated_int_given_a_fraction_raises_the_interpreters_error_and_given_a_whole_number_runs_typed() {
+            let refused = Err("count(): parameter 'n': cannot coerce number 2.5 to int".to_string());
+            assert_eq!(typed_on(COUNTED, "count", "count(2.5)"), (interpreted(COUNTED, "count(2.5)"), true));
+            assert_eq!(interpreted(COUNTED, "count(2.5)"), refused);
+            assert_eq!(typed_on(COUNTED, "count", "count(3)"), (ok("3"), true));
+        }
+
+        const LABELLED: &str = "fn label(on: bool, name: str) -> str {\n    if on {\n        return name + \"!\"\n    }\n    return name\n}";
+
+        #[test]
+        fn a_function_stated_bool_and_str_is_compiled_with_types_and_given_a_number_for_the_bool_runs_dynamic() {
+            assert_eq!(answered(LABELLED, "label", "label(true, \"a\")"), ok("a!"));
+            assert_eq!(typed_on(LABELLED, "label", "label(false, \"a\")"), (ok("a"), true));
+            assert_eq!(typed_on(LABELLED, "label", "label(1, \"a\")"), (ok("a!"), false));
+        }
+
+        #[test]
+        fn a_stated_float_given_a_bool_or_text_is_converted_as_the_interpreter_converts_it() {
+            let flag = "fn one() {\n    let x: float = true\n    return x + 1\n}";
+            assert_eq!(typed_on(flag, "one", "one()"), (ok("2"), false));
+            let half = "fn half(x: float) {\n    return x / 2\n}";
+            assert_eq!(typed_on(half, "half", "half(\"3\")"), (ok("1.5"), true));
+            assert_eq!(typed_on(half, "half", "half(3)"), (ok("1.5"), true));
         }
 
         const WINDOW: &str = "fn step(state, at) {\n    state[at] = state[at] % 2^62 * 5 + at + 1\n    return state\n}\nfn run(n) {\n    let state = map(range(0, 2), |k| 5)\n    let c = 0\n    while (c < n) {\n        state = step(state, c % 2)\n        c = c + 1\n    }\n    return state[0] % 1000 + state[1]\n}";
@@ -6067,9 +6771,9 @@ mod tests {
         }
 
         #[test]
-        fn a_remainder_by_zero_is_never_a_multiple() {
+        fn a_remainder_by_zero_fails_a_test_of_being_a_multiple() {
             let src = "fn divides(n, d) {\n    if (n % d == 0) { return 1 }\n    return 0\n}";
-            assert_eq!(shown(src, "divides(6, 0)"), "0");
+            assert_eq!(answered(src, "divides", "divides(6, 0)"), Err("modulo by zero".to_string()));
             assert_eq!(shown(src, "divides(6, 3)"), "1");
         }
 
@@ -6078,7 +6782,7 @@ mod tests {
             let by_variable = "fn odd(n, d) {\n    if (n % d != 0) { return 1 }\n    return 0\n}";
             assert_eq!(shown(by_variable, "odd(7, 2)"), "1");
             assert_eq!(shown(by_variable, "odd(8, 2)"), "0");
-            assert_eq!(shown(by_variable, "odd(8, 0)"), "1");
+            assert_eq!(answered(by_variable, "odd", "odd(8, 0)"), Err("modulo by zero".to_string()));
             let by_literal = "fn odd(n) {\n    if (n % 3 != 0) { return 1 }\n    return 0\n}";
             assert_eq!(shown(by_literal, "odd(7)"), "1");
             assert_eq!(shown(by_literal, "odd(9)"), "0");
@@ -6129,7 +6833,8 @@ mod tests {
             let method = "fn size(xs) {\n    return xs.len()\n}";
             assert_eq!(served(method, "size([1, 2, 3])"), (Ok("3".to_string()), 1));
             let unlowered = "fn twice(xs) {\n    fn each() {\n        return xs.len() * 2\n    }\n    return each()\n}";
-            assert_eq!(served(unlowered, "twice([1, 2])"), (Ok("4".to_string()), 0));
+            let refused = Err("fn 'each' cannot read 'xs' from the function around it; use a closure, which captures it".to_string());
+            assert_eq!(served(unlowered, "twice([1, 2])"), (refused, 0));
         }
 
         #[test]
@@ -6309,7 +7014,7 @@ mod tests {
                 let calls = ["f([7, 8, 9])", "g"];
                 assert_eq!(session(src, &calls), (vec![ok("[3, 2]"), ok("[1, 2]")], 1));
                 let missing = "fn f(xs) {\n    h[0] = xs.len()\n    return h\n}";
-                assert_eq!(session(missing, &["f([1])"]), (vec![err("variable 'h' not defined")], 1));
+                assert_eq!(session(missing, &["f([1])"]), (vec![err("undefined variable 'h'")], 1));
             }
 
             #[test]
@@ -6364,11 +7069,12 @@ mod tests {
             }
 
             #[test]
-            fn a_nested_fn_is_defined_unless_it_names_a_local_of_its_maker() {
+            fn a_nested_fn_is_defined_and_one_naming_a_local_of_its_maker_is_refused() {
                 let apart = "fn outer(xs) {\n    fn twice(v) {\n        return v * 2\n    }\n    return twice(xs.len())\n}";
                 assert_eq!(session(apart, &["outer([1, 2])"]), (vec![ok("4")], 1));
                 let sharing = "fn outer(xs) {\n    fn twice() {\n        return xs.len() * 2\n    }\n    return twice()\n}";
-                assert_eq!(session(sharing, &["outer([1, 2])"]), (vec![ok("4")], 0));
+                let refused = Err("fn 'twice' cannot read 'xs' from the function around it; use a closure, which captures it".to_string());
+                assert_eq!(session(sharing, &["outer([1, 2])"]), (vec![refused], 0));
             }
 
             #[test]
@@ -6383,11 +7089,11 @@ mod tests {
             }
 
             #[test]
-            fn a_nested_fn_redefining_a_compiled_function_replaces_it() {
-                let src = "fn helper() {\n    return 1\n}\nfn setup(xs) {\n    fn helper() {\n        return 2\n    }\n    return xs.len()\n}";
+            fn a_nested_fn_shadowing_a_compiled_function_ends_with_its_maker() {
+                let src = "fn helper() {\n    return 1\n}\nfn setup(xs) {\n    fn helper() {\n        return 2\n    }\n    return xs.len() + helper()\n}";
                 let calls = ["helper()", "setup([1])", "helper()"];
-                assert_eq!(session(src, &calls), (vec![ok("1"), ok("1"), ok("2")], 2));
-                assert_eq!(reference(src, &calls), vec![ok("1"), ok("1"), ok("2")]);
+                assert_eq!(session(src, &calls), (vec![ok("1"), ok("3"), ok("1")], 3));
+                assert_eq!(reference(src, &calls), vec![ok("1"), ok("3"), ok("1")]);
             }
 
             #[test]
@@ -6500,7 +7206,8 @@ mod tests {
                 let src = format!("{VEC2}fn f(xs) {{\n    return Vec2::new(3, xs.len()).length()\n}}");
                 assert_eq!(served(&src, "f([1, 2, 3, 4])"), (Ok("5".to_string()), 3));
                 let unlowered = "impl Vec2 {\n    fn new(x, y) {\n        return {__type: \"Vec2\", x: x, y: y}\n    }\n    fn length(self) {\n        fn size() {\n            return sqrt(self.x^2 + self.y^2)\n        }\n        return size()\n    }\n}\nfn f(xs) {\n    return Vec2::new(3, xs.len()).length()\n}";
-                assert_eq!(served(unlowered, "f([1, 2, 3, 4])"), (Ok("5".to_string()), 2));
+                let refused = Err("fn 'size' cannot read 'self' from the function around it; use a closure, which captures it".to_string());
+                assert_eq!(served(unlowered, "f([1, 2, 3, 4])"), (refused, 2));
             }
 
             #[test]
@@ -6513,9 +7220,9 @@ mod tests {
             }
 
             #[test]
-            fn a_method_parameter_refuses_without_naming_the_method() {
+            fn a_method_parameter_refuses_naming_the_method_as_a_function_does() {
                 let src = "impl P {\n    fn scale(self, k: int) {\n        return self.x * k\n    }\n}\nfn f(xs) {\n    let p = {__type: \"P\", x: xs.len()}\n    return p.scale(2.5)\n}";
-                let refused = Err("parameter 'k': cannot coerce number 2.5 to int".to_string());
+                let refused = Err("P::scale(): parameter 'k': cannot coerce number 2.5 to int".to_string());
                 assert_eq!(interpreted(src, "f([1])"), refused);
                 assert_eq!(served(src, "f([1])"), (refused, 2));
                 let fits = src.replace("2.5", "2");
@@ -6523,10 +7230,11 @@ mod tests {
             }
 
             #[test]
-            fn a_method_return_type_is_not_applied() {
+            fn a_method_return_type_is_applied_as_a_function_does() {
                 let src = "impl P {\n    fn half(self) -> int {\n        return self.x / 2\n    }\n}\nfn f(xs) {\n    let p = {__type: \"P\", x: xs.len()}\n    return p.half()\n}";
-                assert_eq!(interpreted(src, "f([1])"), Ok("0.5".to_string()));
-                assert_eq!(served(src, "f([1])"), (Ok("0.5".to_string()), 2));
+                let refused = Err("P::half() return: cannot coerce number 0.5 to int".to_string());
+                assert_eq!(interpreted(src, "f([1])"), refused);
+                assert_eq!(served(src, "f([1])"), (refused, 2));
                 let function = "fn half(x) -> int {\n    return x.len() / 2\n}";
                 let refused = Err("half() return: cannot coerce number 0.5 to int".to_string());
                 assert_eq!(served(function, "half([1])"), (refused, 1));

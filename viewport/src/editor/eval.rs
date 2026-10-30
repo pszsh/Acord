@@ -355,8 +355,9 @@ impl super::EditorState {
     }
 
     pub fn tick(&mut self) {
+        self.refresh_highlights(super::sections::Refresh::Missing);
         if self.heavy_pending && self.last_edit.elapsed().as_millis() >= 300 {
-            self.heavy_token = self.heavy_token.wrapping_add(1);
+            self.refresh_highlights(super::sections::Refresh::Changed);
             self.heavy_pending = false;
             self.maybe_trigger_compile();
         }

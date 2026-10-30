@@ -15,9 +15,9 @@ esac
 export RUST_BACKTRACE=1
 
 if [ -n "${ACORD_FEATURES:-}" ]; then
-    cargo build -p acord-linux --no-default-features --features "$ACORD_FEATURES"
+    cargo build -p acord-shell --no-default-features --features "$ACORD_FEATURES"
 else
-    cargo build -p acord-linux
+    cargo build -p acord-shell
 fi
 
 EXE="$CARGO_TARGET_DIR/debug/acord"

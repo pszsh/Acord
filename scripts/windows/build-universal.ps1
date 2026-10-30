@@ -9,8 +9,8 @@ New-Item -ItemType Directory -Force -Path $buildDir | Out-Null
 Write-Host "Building Rust architectures..."
 rustup target add x86_64-pc-windows-msvc aarch64-pc-windows-msvc
 
-cargo build --release -p acord-windows --target x86_64-pc-windows-msvc
-cargo build --release -p acord-windows --target aarch64-pc-windows-msvc
+cargo build --release -p acord-shell --target x86_64-pc-windows-msvc
+cargo build --release -p acord-shell --target aarch64-pc-windows-msvc
 
 $exeX64 = Join-Path $root "target\x86_64-pc-windows-msvc\release\acord.exe"
 $exeArm64 = Join-Path $root "target\aarch64-pc-windows-msvc\release\acord.exe"

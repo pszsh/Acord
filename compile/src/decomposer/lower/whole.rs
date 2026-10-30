@@ -2,7 +2,7 @@ use acord_core::interp::{Expr, Op};
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{types, Block, InstBuilder, InstructionData, Opcode, StackSlotData, StackSlotKind, Value, ValueDef};
 
-use super::{float_cc, Kind, Lower, Width, DIVISION_BY_ZERO, EXACT_DIV, F64};
+use super::{float_cc, Kind, Lower, Width, DIVISION_BY_ZERO, EXACT_DIV, F64, MODULO_BY_ZERO};
 use crate::decomposer::integral::{exponent_literal, nonzero_literal};
 use crate::decomposer::interval::{literal, power, two_to};
 use crate::decomposer::widert::{CEIL, EXACT, FLOOR, REM};
@@ -378,12 +378,29 @@ impl Lower<'_, '_> {
         (zero, r)
     }
 
-    fn rem_whole(&mut self, a: Value, b: Value, divisor: &Expr) -> Value {
-        let span = self.interval_of(divisor);
-        if !(span.least.is_some_and(|k| k >= 1) || span.most.is_some_and(|k| k <= -1)) {
-            let zero = self.compare_const(IntCC::Equal, b, 0);
-            self.overflow(zero);
+    pub(super) fn nonzero_or_fail(&mut self, divisor: &Expr, d: Value, kind: Kind) {
+        if nonzero_literal(divisor).is_some() {
+            return;
         }
+        let nonzero = match kind {
+            Kind::Num => {
+                let zero = self.f64c(0.0);
+                self.fb.ins().fcmp(FloatCC::NotEqual, d, zero)
+            }
+            _ => {
+                let span = self.interval_of(divisor);
+                if span.least.is_some_and(|k| k >= 1) || span.most.is_some_and(|k| k <= -1) {
+                    return;
+                }
+                self.compare_const(IntCC::NotEqual, d, 0)
+            }
+        };
+        let none = self.f64c(0.0);
+        self.guard(nonzero, MODULO_BY_ZERO, none, none);
+    }
+
+    fn rem_whole(&mut self, a: Value, b: Value, divisor: &Expr) -> Value {
+        self.nonzero_or_fail(divisor, b, Kind::Int);
         match self.width {
             Width::Wide => self.wide_divide(REM, a, b),
             Width::Float | Width::Narrow => self.fb.ins().srem(a, b),
@@ -696,11 +713,7 @@ impl Lower<'_, '_> {
             let (multiple, otherwise) = if equal { (yes, no) } else { (no, yes) };
             let positive = self.positive(den);
             if !positive {
-                let test = self.fb.create_block();
-                let zero = self.fb.ins().icmp_imm_s(IntCC::Equal, vd, 0);
-                self.fb.ins().brif(zero, otherwise, &[], test, &[]);
-                self.fb.switch_to_block(test);
-                self.fb.seal_block(test);
+                self.nonzero_or_fail(den, vd, Kind::Int);
             }
             let r = match positive && self.nonnegative(num) {
                 true => self.fb.ins().urem(vx, vd),
@@ -736,10 +749,9 @@ impl Lower<'_, '_> {
                     self.compare_const(IntCC::Equal, r, 0)
                 }
                 (None, _) => {
+                    self.nonzero_or_fail(den, vd, Kind::Int);
                     let (_, r) = self.rem_var(vx, vd);
-                    let rz = self.compare_const(IntCC::Equal, r, 0);
-                    let nonzero = self.compare_const(IntCC::NotEqual, vd, 0);
-                    self.fb.ins().band(nonzero, rz)
+                    self.compare_const(IntCC::Equal, r, 0)
                 }
             };
             return Ok(match equal {
@@ -752,6 +764,7 @@ impl Lower<'_, '_> {
         if kx != Kind::Num || kd != Kind::Num {
             return Err(format!("remainder of {kx:?} by {kd:?} is not lowered"));
         }
+        self.nonzero_or_fail(den, fd, Kind::Num);
         let r = self.trunc_rem(fx, fd, Some(num), Some(den));
         let zero = self.f64c(0.0);
         let cc = if equal { FloatCC::Equal } else { FloatCC::NotEqual };

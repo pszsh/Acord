@@ -1,0 +1,63 @@
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+pub struct Config {
+    path: PathBuf,
+    data: BTreeMap<String, String>,
+}
+
+impl Config {
+    pub fn load() -> Config {
+        let dir = acord_dir();
+        let _ = std::fs::create_dir_all(dir.join("notes"));
+        let path = dir.join("config.json");
+        let data = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        Config { path, data }
+    }
+
+    pub fn set(&mut self, key: &str, value: &str) {
+        self.data.insert(key.to_string(), value.to_string());
+        if let Ok(json) = serde_json::to_string_pretty(&self.data) {
+            let _ = std::fs::write(&self.path, json);
+        }
+    }
+
+    fn get(&self, key: &str, default: &'static str) -> &str {
+        self.data.get(key).map(String::as_str).unwrap_or(default)
+    }
+
+    pub fn theme_mode(&self) -> &str {
+        self.get("themeMode", "auto")
+    }
+
+    pub fn line_indicator(&self) -> &str {
+        self.get("lineIndicatorMode", "on")
+    }
+
+    pub fn unsaved_on_quit(&self) -> &str {
+        self.get("unsavedOnQuit", "ask")
+    }
+
+    pub fn gutter_rainbow(&self) -> bool {
+        self.get("gutterRainbow", "true") != "false"
+    }
+
+    pub fn auto_pair_flags(&self) -> u8 {
+        self.get("autoPairFlags", "63").parse().unwrap_or(63)
+    }
+
+    pub fn notes_dir(&self) -> PathBuf {
+        let default = acord_dir().join("notes");
+        match self.data.get("autoSaveDirectory").map(|s| PathBuf::from(s.trim())) {
+            Some(dir) if dir.is_dir() => dir,
+            _ => default,
+        }
+    }
+}
+
+fn acord_dir() -> PathBuf {
+    acord_core::persist::acord_dir()
+}

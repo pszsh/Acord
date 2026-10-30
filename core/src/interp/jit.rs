@@ -3,26 +3,27 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
 use super::ast::{Expr, LambdaDef, Stmt};
+use super::types::held_annotation;
 use super::value::Value;
 use super::Interpreter;
 
 pub fn definition_hash(stmt: &Stmt) -> u64 {
     let mut h = DefaultHasher::new();
-    format!("{:?}", stmt.undocumented()).hash(&mut h);
+    stmt.undocumented().hash(&mut h);
     h.finish()
 }
 
 pub fn fn_identity(params: &[(String, Option<String>)], return_type: Option<&str>, body: &[Stmt]) -> u64 {
     let body: Vec<Stmt> = body.iter().map(Stmt::undocumented).collect();
     let mut h = DefaultHasher::new();
-    format!("{params:?}{return_type:?}{body:?}").hash(&mut h);
+    (params, return_type, body).hash(&mut h);
     h.finish()
 }
 
 pub fn closure_identity(params: &[String], body: &[Stmt]) -> u64 {
     let body: Vec<Stmt> = body.iter().map(Stmt::undocumented).collect();
     let mut h = DefaultHasher::new();
-    format!("{params:?}{body:?}").hash(&mut h);
+    (params, body).hash(&mut h);
     h.finish()
 }
 
@@ -150,7 +151,9 @@ pub fn is_pure_numeric_body(body: &[Stmt], self_name: &str, is_user_fn: &dyn Fn(
 
 fn stmt_is_pure(s: &Stmt, me: &str, is_user_fn: &dyn Fn(&str) -> bool) -> bool {
     match s {
-        Stmt::Let(_, ann, e) | Stmt::Const(_, ann, e) => ann.is_none() && expr_is_pure(e, me, is_user_fn),
+        Stmt::Let(_, ann, e) | Stmt::Const(_, ann, e) => {
+            (ann.is_none() || held_annotation(ann.as_deref()).is_some()) && expr_is_pure(e, me, is_user_fn)
+        }
         Stmt::Assign(_, e) | Stmt::Return(e) | Stmt::ExprStmt(e) => expr_is_pure(e, me, is_user_fn),
         Stmt::PathAssign(Expr::Index(root, at), e) => {
             matches!(**root, Expr::Ident(_)) && expr_is_pure(at, me, is_user_fn) && expr_is_pure(e, me, is_user_fn)

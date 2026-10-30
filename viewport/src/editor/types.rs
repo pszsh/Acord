@@ -71,6 +71,9 @@ pub enum Message {
     ToggleStrike,
     ToggleUnderline,
     ToggleBlockquote,
+    ClearStyle,
+    Wheel(iced_wgpu::core::mouse::ScrollDelta),
+    ShowTextContextMenu(usize),
     /// wraps the selection in matching delimiters, or unwraps an existing pair
     WrapWith(&'static str, &'static str),
     /// inserts paired brackets and places the cursor between them
@@ -189,10 +192,12 @@ pub enum MenuCategory {
     Render,
     Mode,
     View,
+    Held,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ShellAction {
+    NewWindow,
     NewNote,
     Open,
     Save,
@@ -208,9 +213,11 @@ pub enum ShellAction {
     PickAutoSaveDir,
     Resolved { choice: super::Choice, conflicted: bool },
     Review(super::ReviewStep),
+    Answered(usize),
+    Reopen(usize),
 }
 
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[cfg(not(target_os = "macos"))]
 pub(super) const MENU_CATS: [(MenuCategory, &str); 5] = [
     (MenuCategory::File,   "File"),
     (MenuCategory::Edit,   "Edit"),
@@ -581,6 +588,7 @@ pub enum CtxTarget {
     /// right-clicked block or image with pin and mode ops
     Object(FreeNodeId),
     Section { at: usize },
+    Text,
 }
 
 /// on-screen context menu state anchored at viewport coordinates

@@ -48,9 +48,9 @@ impl Parser {
                     self.advance();
                     let value = self.parse_expr()?;
                     self.skip_newlines();
-                    return match cref {
+                    return match &cref {
                         Expr::CellRef { block, table: Some(table), target: CellRefTarget::Cell(col, row) } => {
-                            Ok(Stmt::CellAssign { block, table, cell: (col, row), value })
+                            Ok(Stmt::CellAssign { block: block.clone(), table: table.clone(), cell: (*col, *row), value })
                         }
                         Expr::CellRef { target: CellRefTarget::Whole, .. } => {
                             Err("cannot assign to a whole table — use @Table:A1 = ... to write a single cell".into())
@@ -131,8 +131,8 @@ impl Parser {
                     self.skip_newlines();
                     let rhs = self.parse_expr()?;
                     self.skip_newlines();
-                    if let Expr::Ident(name) = expr {
-                        return Ok(Stmt::Assign(name, rhs));
+                    if let Expr::Ident(name) = &expr {
+                        return Ok(Stmt::Assign(name.clone(), rhs));
                     }
                     return Ok(Stmt::PathAssign(expr, rhs));
                 }
@@ -210,8 +210,8 @@ impl Parser {
 
         let is_where = matches!(self.peek(), TokenKind::Ident(w) if w == "where");
         if is_where {
-            let target_var = match rhs {
-                Expr::Ident(s) => s,
+            let target_var = match &rhs {
+                Expr::Ident(s) => s.clone(),
                 _ => return Err("expected a single target variable before 'where'".into()),
             };
             self.advance();

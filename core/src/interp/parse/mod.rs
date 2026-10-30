@@ -175,6 +175,7 @@ impl Parser {
     pub(super) fn parse_type_name(&mut self) -> Result<String, Diagnostic> {
         match self.advance() {
             TokenKind::Ident(t) => Ok(t),
+            TokenKind::Struct => Ok("struct".to_string()),
             TokenKind::Slash => Ok("/".to_string()),
             TokenKind::Minus if self.peek() == &TokenKind::Slash => {
                 self.advance();

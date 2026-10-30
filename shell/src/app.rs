@@ -1,0 +1,1026 @@
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use acord_viewport::browser::BrowserMessage;
+use acord_viewport::editor::{LayoutMode, Review, ReviewStep};
+use acord_viewport::{BrowserHandle, Message, RenderMode, ShellAction};
+use winit::application::ApplicationHandler;
+use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
+use winit::event::{ElementState, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
+use winit::keyboard::ModifiersState;
+use winit::window::{Theme, Window, WindowAttributes, WindowId};
+
+use crate::config::Config;
+use crate::editor::{Editor, Saved};
+use crate::files::Unread;
+use crate::prompt::{self, Ask, Prompt};
+use crate::{Action, Wake};
+
+#[cfg(not(target_os = "ios"))]
+use crate::dialog::{Asked, Dialogs};
+
+const TICK: Duration = Duration::from_millis(100);
+
+pub fn event_loop() -> EventLoop<Wake> {
+    let mut builder = EventLoop::<Wake>::with_user_event();
+    #[cfg(target_os = "macos")]
+    {
+        use winit::platform::macos::EventLoopBuilderExtMacOS;
+        builder.with_default_menu(false);
+    }
+    let event_loop = builder.build().expect("the system gives Acord an event loop");
+    #[cfg(target_os = "macos")]
+    crate::macos::install(event_loop.create_proxy());
+    event_loop
+}
+
+struct Browser {
+    window: Arc<Window>,
+    handle: BrowserHandle,
+    scale: f32,
+    modifiers: ModifiersState,
+    visible: bool,
+}
+
+#[derive(Default)]
+struct Reviewing {
+    windows: Vec<WindowId>,
+    index: usize,
+    saved: HashSet<WindowId>,
+    frame: Option<(PhysicalPosition<i32>, PhysicalSize<u32>)>,
+}
+
+pub struct App {
+    proxy: EventLoopProxy<Wake>,
+    config: Config,
+    editors: Vec<Editor>,
+    front: Option<WindowId>,
+    focused: Option<WindowId>,
+    browser: Option<Browser>,
+    held: Vec<WindowId>,
+    review: Reviewing,
+    prompts: HashMap<WindowId, Prompt>,
+    discarding: bool,
+    opening: Vec<PathBuf>,
+    started: bool,
+    next_tick: Instant,
+    #[cfg(not(target_os = "ios"))]
+    dialogs: Dialogs,
+}
+
+impl App {
+    pub fn new(proxy: EventLoopProxy<Wake>) -> App {
+        App {
+            #[cfg(not(target_os = "ios"))]
+            dialogs: Dialogs::new(proxy.clone()),
+            proxy,
+            config: Config::load(),
+            editors: Vec::new(),
+            front: None,
+            focused: None,
+            browser: None,
+            held: Vec::new(),
+            review: Reviewing::default(),
+            prompts: HashMap::new(),
+            discarding: false,
+            opening: std::env::args_os().skip(1).map(PathBuf::from).filter(|path| path.is_file()).collect(),
+            started: false,
+            next_tick: Instant::now(),
+        }
+    }
+
+    fn notes_dir(&self) -> PathBuf {
+        self.config.notes_dir()
+    }
+
+    fn editor(&mut self, id: WindowId) -> Option<&mut Editor> {
+        self.editors.iter_mut().find(|e| e.window.id() == id)
+    }
+
+    fn ids(&self) -> Vec<WindowId> {
+        self.editors.iter().map(|e| e.window.id()).collect()
+    }
+
+    fn front_editor(&mut self) -> Option<&mut Editor> {
+        let front = self.front;
+        let index = self
+            .editors
+            .iter()
+            .position(|e| Some(e.window.id()) == front && !e.held)
+            .or_else(|| self.editors.iter().position(|e| !e.held))?;
+        self.editors.get_mut(index)
+    }
+
+    fn browser_focused(&self) -> bool {
+        self.browser.as_ref().is_some_and(|b| b.visible && Some(b.window.id()) == self.focused)
+    }
+
+    fn spawn(&mut self, event_loop: &ActiveEventLoop, path: Option<&Path>, main: bool) {
+        let window = match event_loop.create_window(editor_attributes()) {
+            Ok(window) => Arc::new(window),
+            Err(why) => {
+                eprintln!("acord: no window: {why}");
+                return;
+            }
+        };
+        #[cfg(target_os = "macos")]
+        crate::macos::window::configure(&window, main.then_some("AcordMainWindow"));
+        #[cfg(not(target_os = "macos"))]
+        let _ = main;
+        let Some(editor) = Editor::new(window, &self.config) else {
+            eprintln!("acord: the window has no drawing surface");
+            return;
+        };
+        let id = editor.window.id();
+        self.editors.push(editor);
+        self.front = Some(id);
+        if let Some(path) = path {
+            self.load(id, path);
+        }
+        self.refresh_held();
+    }
+
+    fn load(&mut self, id: WindowId, path: &Path) {
+        let notes = self.notes_dir();
+        let Some(editor) = self.editor(id) else { return };
+        if let Err(Unread::NotText) = editor.load(path, &notes) {
+            let name = crate::files::display_name(path);
+            self.notice(id, Ask::notice(&format!("{name} is not UTF-8 text, so Acord did not open it."), None));
+        }
+    }
+
+    fn open_in_front(&mut self, event_loop: &ActiveEventLoop, path: &Path) {
+        let notes = self.notes_dir();
+        let front = match self.front_editor() {
+            Some(editor) => (!editor.has_unsaved(&notes)).then(|| editor.window.id()),
+            None => None,
+        };
+        match front {
+            Some(id) => {
+                self.show(id);
+                self.load(id, path);
+            }
+            None => self.spawn(event_loop, Some(path), false),
+        }
+    }
+
+    fn notice(&mut self, id: WindowId, ask: Ask) {
+        if self.prompts.contains_key(&id) {
+            return;
+        }
+        let Some(editor) = self.editor(id) else { return };
+        prompt::show(editor, ask);
+        self.prompts.insert(id, Prompt::Notice);
+    }
+
+    fn refuse(&mut self, id: WindowId, why: &str) {
+        self.notice(id, Ask::notice("Save failed", Some(why)));
+    }
+
+    fn settle(&mut self, id: WindowId, saved: Saved) -> bool {
+        match saved {
+            Saved::Written => true,
+            Saved::Held => false,
+            Saved::Refused(why) => {
+                self.refuse(id, &why);
+                false
+            }
+        }
+    }
+
+    fn save_all(&mut self, ids: &[WindowId]) -> bool {
+        let notes = self.notes_dir();
+        for &id in ids {
+            let Some(editor) = self.editor(id) else { continue };
+            let saved = editor.save(&notes);
+            if !self.settle(id, saved) {
+                self.show(id);
+                return false;
+            }
+        }
+        true
+    }
+
+    fn quit(&mut self, event_loop: &ActiveEventLoop) {
+        let discarding = std::mem::take(&mut self.discarding);
+        let notes = self.notes_dir();
+        if let Some(id) = self.editors.iter().find(|e| e.has_conflict()).map(|e| e.window.id()) {
+            self.show(id);
+            return;
+        }
+        let unsaved: Vec<WindowId> = self.editors.iter_mut().filter_map(|e| e.has_unsaved(&notes).then(|| e.window.id())).collect();
+        let policy = match discarding {
+            true => "discard".to_string(),
+            false => self.config.unsaved_on_quit().to_string(),
+        };
+        if !unsaved.is_empty() {
+            match policy.as_str() {
+                "save" if !self.save_all(&unsaved) => return,
+                "save" | "discard" => {}
+                _ => {
+                    self.ask(unsaved);
+                    return;
+                }
+            }
+        }
+        for id in self.ids() {
+            if policy == "discard" && unsaved.contains(&id) {
+                continue;
+            }
+            let Some(editor) = self.editor(id) else { continue };
+            let saved = editor.save_on_close(&notes);
+            if !self.settle(id, saved) {
+                self.show(id);
+                return;
+            }
+        }
+        event_loop.exit();
+    }
+
+    fn ask(&mut self, unsaved: Vec<WindowId>) {
+        let focused = self.focused;
+        let held = self.held.clone();
+        let shown = unsaved
+            .iter()
+            .copied()
+            .find(|id| Some(*id) == focused)
+            .or_else(|| unsaved.iter().copied().find(|id| !held.contains(id)))
+            .unwrap_or(unsaved[0]);
+        self.show(shown);
+        let others = unsaved.len() - 1;
+        let Some(editor) = self.editor(shown) else { return };
+        let message = format!("{} has unsaved changes.", editor.name());
+        let ask = match others {
+            0 => Ask {
+                message,
+                detail: None,
+                buttons: ["Save and quit", "Quit without saving", "Cancel"].map(String::from).to_vec(),
+            },
+            n => Ask {
+                message,
+                detail: Some(match n {
+                    1 => "1 other file has unsaved changes.".to_string(),
+                    n => format!("{n} other files have unsaved changes."),
+                }),
+                buttons: vec![
+                    "Save all and quit".to_string(),
+                    format!("Save ({n})"),
+                    "Review mode".to_string(),
+                    "Quit without saving".to_string(),
+                    "Cancel".to_string(),
+                ],
+            },
+        };
+        prompt::show(editor, ask);
+        self.prompts.insert(shown, Prompt::Unsaved { shown, unsaved });
+    }
+
+    fn answer(&mut self, event_loop: &ActiveEventLoop, id: WindowId, choice: usize) {
+        let Some(asked) = self.prompts.remove(&id) else { return };
+        match asked {
+            Prompt::Notice => {}
+            Prompt::Discard(id) if choice == 0 => self.leave_review(event_loop, id),
+            Prompt::Discard(_) => {}
+            Prompt::Unsaved { shown, unsaved } => {
+                let others: Vec<WindowId> = unsaved.iter().copied().filter(|w| *w != shown).collect();
+                match (others.is_empty(), choice) {
+                    (true, 0) if self.save_all(&[shown]) => self.quit(event_loop),
+                    (true, 1) | (false, 3) => {
+                        self.discarding = true;
+                        self.quit(event_loop);
+                    }
+                    (false, 0) if self.save_all(&unsaved) => self.quit(event_loop),
+                    (false, 1) if self.save_all(&[shown]) => {
+                        let notes = self.notes_dir();
+                        let remaining: Vec<WindowId> =
+                            others.into_iter().filter(|w| self.editor(*w).is_some_and(|e| e.has_unsaved(&notes))).collect();
+                        let Some(&next) = remaining.first() else {
+                            self.quit(event_loop);
+                            return;
+                        };
+                        self.show(next);
+                        self.remove(shown);
+                        self.ask(remaining);
+                    }
+                    (false, 2) => self.start_review(unsaved, shown),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn close_requested(&mut self, event_loop: &ActiveEventLoop, id: WindowId) {
+        let notes = self.notes_dir();
+        let Some(editor) = self.editor(id) else { return };
+        if editor.has_conflict() {
+            editor.close_after_resolving = true;
+            editor.window.focus_window();
+            return;
+        }
+        if editor.has_unsaved(&notes) {
+            self.hold(event_loop, id);
+            return;
+        }
+        match editor.save_on_close(&notes) {
+            Saved::Written => {
+                self.remove(id);
+                self.quit_when_nothing_shows(event_loop);
+            }
+            Saved::Held => editor.close_after_resolving = editor.has_conflict(),
+            Saved::Refused(why) => self.refuse(id, &why),
+        }
+    }
+
+    fn quit_when_nothing_shows(&mut self, event_loop: &ActiveEventLoop) {
+        let browser = self.browser.as_ref().is_some_and(|b| b.visible);
+        if !browser && self.editors.iter().all(|e| e.held) {
+            self.quit(event_loop);
+        }
+    }
+
+    fn remove(&mut self, id: WindowId) {
+        self.editors.retain(|e| e.window.id() != id);
+        self.held.retain(|w| *w != id);
+        self.review.windows.retain(|w| *w != id);
+        self.review.saved.remove(&id);
+        self.prompts.remove(&id);
+        if self.front == Some(id) {
+            self.front = self.editors.iter().find(|e| !e.held).map(|e| e.window.id());
+        }
+        self.refresh_held();
+    }
+
+    fn hold(&mut self, event_loop: &ActiveEventLoop, id: WindowId) {
+        let Some(editor) = self.editor(id) else { return };
+        hide(editor);
+        if !self.held.contains(&id) {
+            self.held.push(id);
+        }
+        if self.review.windows.contains(&id) {
+            self.review.windows.retain(|w| *w != id);
+            self.review.index = self.review.index.min(self.review.windows.len().saturating_sub(1));
+            self.show_review();
+        }
+        self.refresh_held();
+        self.quit_when_nothing_shows(event_loop);
+    }
+
+    fn show(&mut self, id: WindowId) {
+        self.held.retain(|w| *w != id);
+        if let Some(editor) = self.editor(id) {
+            show(editor);
+        }
+        self.front = Some(id);
+        self.refresh_held();
+    }
+
+    fn reopen(&mut self, index: usize) {
+        if let Some(&id) = self.held.get(index) {
+            self.show(id);
+        }
+    }
+
+    fn refresh_held(&mut self) {
+        let held = self.held.clone();
+        let names: Vec<String> = held.iter().filter_map(|id| self.editors.iter().find(|e| e.window.id() == *id)).map(|e| e.name()).collect();
+        for editor in self.editors.iter_mut().filter(|e| !e.held) {
+            #[cfg(target_os = "macos")]
+            editor.title.set_held(&names);
+            #[cfg(not(target_os = "macos"))]
+            editor.viewport.edit().set_held(names.clone());
+        }
+    }
+
+    fn start_review(&mut self, unsaved: Vec<WindowId>, shown: WindowId) {
+        let frame = self.editor(shown).map(|e| (e.window.outer_position().unwrap_or_default(), e.window.inner_size()));
+        self.review = Reviewing {
+            index: unsaved.iter().position(|w| *w == shown).unwrap_or(0),
+            windows: unsaved,
+            saved: HashSet::new(),
+            frame,
+        };
+        let reviewed = self.review.windows.clone();
+        self.held.retain(|w| !reviewed.contains(w));
+        self.show_review();
+        self.refresh_held();
+    }
+
+    fn show_review(&mut self) {
+        let Some(&current) = self.review.windows.get(self.review.index) else { return };
+        let count = self.review.windows.len();
+        let frame = self.review.frame;
+        for (position, id) in self.review.windows.clone().into_iter().enumerate() {
+            let saved = self.review.saved.contains(&id);
+            let Some(editor) = self.editor(id) else { continue };
+            editor.viewport.edit().set_review(Some(Review { position, count, saved }));
+            if id == current {
+                if let Some((at, size)) = frame {
+                    editor.window.set_outer_position(at);
+                    let _ = editor.window.request_inner_size(size);
+                }
+                show(editor);
+            } else {
+                hide(editor);
+            }
+        }
+        self.front = Some(current);
+    }
+
+    fn review_step(&mut self, event_loop: &ActiveEventLoop, id: WindowId, step: ReviewStep) {
+        if !self.review.windows.contains(&id) {
+            return;
+        }
+        let notes = self.notes_dir();
+        match step {
+            ReviewStep::Previous => {
+                self.review.index = self.review.index.saturating_sub(1);
+                self.show_review();
+            }
+            ReviewStep::Next => {
+                self.review.index = (self.review.index + 1).min(self.review.windows.len() - 1);
+                self.show_review();
+            }
+            ReviewStep::Save => {
+                let Some(editor) = self.editor(id) else { return };
+                let saved = editor.save(&notes);
+                if self.settle(id, saved) {
+                    self.review.saved.insert(id);
+                    self.show_review();
+                }
+            }
+            ReviewStep::Close => {
+                if self.editor(id).is_some_and(|e| e.has_unsaved(&notes)) {
+                    self.review.saved.remove(&id);
+                    self.show_review();
+                    return;
+                }
+                self.leave_review(event_loop, id);
+            }
+            ReviewStep::Discard => {
+                let Some(editor) = self.editor(id) else { return };
+                let ask = Ask {
+                    message: format!("Discard the changes to {}?", editor.name()),
+                    detail: None,
+                    buttons: vec!["Okay".to_string(), "Cancel".to_string()],
+                };
+                prompt::show(editor, ask);
+                self.prompts.insert(id, Prompt::Discard(id));
+            }
+        }
+    }
+
+    fn leave_review(&mut self, event_loop: &ActiveEventLoop, id: WindowId) {
+        self.review.windows.retain(|w| *w != id);
+        self.review.saved.remove(&id);
+        if self.review.windows.is_empty() {
+            self.remove(id);
+            self.discarding = true;
+            self.quit(event_loop);
+            return;
+        }
+        self.review.index = self.review.index.min(self.review.windows.len() - 1);
+        self.show_review();
+        self.remove(id);
+    }
+
+    fn edited(&mut self) {
+        let notes = self.notes_dir();
+        for id in self.review.saved.clone() {
+            if self.editor(id).is_some_and(|e| e.has_unsaved(&notes)) {
+                self.review.saved.remove(&id);
+                self.show_review();
+            }
+        }
+    }
+
+    fn apply_theme(&mut self) {
+        let mode = self.config.theme_mode().to_string();
+        let dark = match mode.as_str() {
+            "dark" => true,
+            "light" => false,
+            _ => self.editors.first().and_then(|e| e.window.theme()).is_none_or(|theme| theme == Theme::Dark),
+        };
+        acord_viewport::set_palette_theme(if dark { "kicad" } else { "latte" });
+        #[cfg(target_os = "macos")]
+        crate::macos::window::appearance(&mode);
+        for editor in &mut self.editors {
+            #[cfg(target_os = "macos")]
+            crate::macos::window::background(&editor.window);
+            editor.viewport.redraw();
+        }
+        if let Some(browser) = &mut self.browser {
+            #[cfg(target_os = "macos")]
+            crate::macos::window::background(&browser.window);
+            browser.handle.redraw();
+        }
+    }
+
+    fn apply_settings(&mut self) {
+        let config = &self.config;
+        for editor in &mut self.editors {
+            editor.apply(config);
+        }
+    }
+
+    fn toggle_browser(&mut self, event_loop: &ActiveEventLoop) {
+        if let Some(browser) = &mut self.browser {
+            browser.visible = !browser.visible;
+            browser.window.set_visible(browser.visible);
+            if browser.visible {
+                browser.handle.refresh();
+                browser.window.focus_window();
+            }
+            return;
+        }
+        let window = match event_loop.create_window(browser_attributes()) {
+            Ok(window) => Arc::new(window),
+            Err(_) => return,
+        };
+        #[cfg(target_os = "macos")]
+        crate::macos::window::configure_browser(&window);
+        let scale = window.scale_factor() as f32;
+        let size = window.inner_size().to_logical::<f32>(scale as f64);
+        let notes = self.notes_dir();
+        let _ = std::fs::create_dir_all(&notes);
+        let Some(handle) = BrowserHandle::new(window.clone(), size.width, size.height, scale, notes) else { return };
+        #[cfg(target_os = "macos")]
+        crate::macos::keys::browser_window(&window);
+        self.browser = Some(Browser { window, handle, scale, modifiers: ModifiersState::empty(), visible: true });
+    }
+
+    fn hide_browser(&mut self) {
+        if let Some(browser) = &mut self.browser {
+            browser.visible = false;
+            browser.window.set_visible(false);
+        }
+    }
+
+    fn act(&mut self, event_loop: &ActiveEventLoop, action: Action) {
+        let notes = self.notes_dir();
+        match action {
+            Action::NewWindow if self.browser_focused() => self.browse(BrowserMessage::NewDocument),
+            Action::NewWindow => self.spawn(event_loop, None, false),
+            Action::ToggleBrowser => self.toggle_browser(event_loop),
+            Action::Quit => self.quit(event_loop),
+            Action::OpenStorage => opener::reveal(&notes),
+            Action::Open => self.ask_open(),
+            Action::AutoPair(bit) => {
+                let flags = self.config.auto_pair_flags() ^ bit;
+                self.config.set("autoPairFlags", &flags.to_string());
+                acord_viewport::editor::auto_pair::set_flags(flags);
+                self.editors.iter_mut().for_each(|e| e.viewport.redraw());
+            }
+            Action::ZoomIn if self.browser_focused() => self.browse(BrowserMessage::ScaleUp),
+            Action::ZoomOut if self.browser_focused() => self.browse(BrowserMessage::ScaleDown),
+            Action::ZoomReset if self.browser_focused() => self.browse(BrowserMessage::ScaleReset),
+            Action::Settings => {
+                let config = &self.config;
+                let Some(editor) = self.editors.iter_mut().find(|e| Some(e.window.id()) == self.front && !e.held) else { return };
+                editor.apply(config);
+                let state = editor.viewport.edit();
+                state.settings_open = !state.settings_open;
+            }
+            _ => {
+                let Some(editor) = self.front_editor() else { return };
+                let id = editor.window.id();
+                match action {
+                    Action::NewNote => {
+                        let saved = editor.new_note(&notes);
+                        self.settle(id, saved);
+                    }
+                    Action::Save => {
+                        let saved = editor.save(&notes);
+                        self.settle(id, saved);
+                    }
+                    Action::SaveAs => self.ask_save_as(id),
+                    Action::Print => self.print(id),
+                    other => {
+                        if let Some(message) = message_for(other) {
+                            editor.viewport.update(message);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn browse(&mut self, message: BrowserMessage) {
+        if let Some(browser) = &mut self.browser {
+            browser.handle.update(message);
+        }
+    }
+
+    fn shell_action(&mut self, event_loop: &ActiveEventLoop, id: WindowId, action: ShellAction) {
+        match action {
+            ShellAction::NewNote => self.act(event_loop, Action::NewNote),
+            ShellAction::NewWindow => self.act(event_loop, Action::NewWindow),
+            ShellAction::Open => self.act(event_loop, Action::Open),
+            ShellAction::Save => self.act(event_loop, Action::Save),
+            ShellAction::SaveAs => self.act(event_loop, Action::SaveAs),
+            ShellAction::Print => self.act(event_loop, Action::Print),
+            ShellAction::Quit => self.quit(event_loop),
+            ShellAction::Settings => {}
+            ShellAction::ToggleBrowser => self.toggle_browser(event_loop),
+            ShellAction::SetThemeMode(mode) => {
+                self.config.set("themeMode", &mode);
+                self.apply_settings();
+                self.apply_theme();
+            }
+            ShellAction::SetLineIndicator(mode) => {
+                self.config.set("lineIndicatorMode", &mode);
+                self.apply_settings();
+            }
+            ShellAction::SetGutterRainbow(on) => {
+                self.config.set("gutterRainbow", if on { "true" } else { "false" });
+                self.apply_settings();
+            }
+            ShellAction::SetUnsavedOnQuit(policy) => {
+                self.config.set("unsavedOnQuit", &policy);
+                self.apply_settings();
+            }
+            ShellAction::PickAutoSaveDir => self.ask_auto_save_dir(id),
+            ShellAction::Resolved { choice, conflicted } => {
+                let notes = self.notes_dir();
+                let Some(editor) = self.editor(id) else { return };
+                if editor.resolve(choice, conflicted, &notes) {
+                    self.close_requested(event_loop, id);
+                }
+            }
+            ShellAction::Review(step) => self.review_step(event_loop, id, step),
+            ShellAction::Answered(choice) => {
+                if let Some(editor) = self.editor(id) {
+                    editor.viewport.edit().set_ask(None);
+                }
+                self.answer(event_loop, id, choice);
+            }
+            ShellAction::Reopen(index) => self.reopen(index),
+        }
+    }
+
+    fn tick(&mut self) {
+        let notes = self.notes_dir();
+        for editor in &mut self.editors {
+            if let Some(check) = editor.tick(&notes) {
+                crate::disk::spawn(check, self.proxy.clone());
+            }
+        }
+        self.edited();
+        if let Some(browser) = &self.browser
+            && browser.visible
+        {
+            browser.window.request_redraw();
+        }
+    }
+
+    fn editor_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        match &event {
+            WindowEvent::CloseRequested => return self.close_requested(event_loop, id),
+            WindowEvent::Focused(true) => {
+                self.front = Some(id);
+                self.focused = Some(id);
+            }
+            WindowEvent::ThemeChanged(_) => self.apply_theme(),
+            WindowEvent::RedrawRequested => {
+                let Some(editor) = self.editor(id) else { return };
+                editor.viewport.render();
+                if let Some(action) = editor.viewport.edit().take_pending_shell_action() {
+                    self.shell_action(event_loop, id, action);
+                }
+                return;
+            }
+            WindowEvent::KeyboardInput { event: key, .. } if key.state == ElementState::Pressed => {
+                #[cfg(any(target_os = "windows", target_os = "linux"))]
+                if let Some(action) = self.editor(id).and_then(|e| crate::keys::shortcut(e.modifiers, &key.logical_key)) {
+                    return self.act(event_loop, action);
+                }
+            }
+            _ => {}
+        }
+        let Some(editor) = self.editor(id) else { return };
+        match &event {
+            WindowEvent::Resized(size) => {
+                let logical = size.to_logical::<f32>(editor.scale as f64);
+                editor.viewport.resize(logical.width, logical.height, editor.scale);
+            }
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                editor.scale = *scale_factor as f32;
+                let logical = editor.window.inner_size().to_logical::<f32>(*scale_factor);
+                editor.viewport.resize(logical.width, logical.height, editor.scale);
+            }
+            WindowEvent::ModifiersChanged(modifiers) => editor.modifiers = modifiers.state(),
+            #[cfg(target_os = "ios")]
+            WindowEvent::Touch(touch) if touch.phase == winit::event::TouchPhase::Started => editor.window.set_ime_allowed(true),
+            _ => {}
+        }
+        for converted in acord_viewport::input::events(&event, editor.scale, editor.modifiers) {
+            editor.viewport.push(converted);
+        }
+    }
+
+    fn browser_event(&mut self, event_loop: &ActiveEventLoop, event: WindowEvent) {
+        if let WindowEvent::Focused(true) = event {
+            self.focused = self.browser.as_ref().map(|b| b.window.id());
+        }
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        if let WindowEvent::KeyboardInput { event: key, .. } = &event
+            && key.state == ElementState::Pressed
+            && let Some(action) = self.browser.as_ref().and_then(|b| crate::keys::shortcut(b.modifiers, &key.logical_key))
+        {
+            return self.act(event_loop, action);
+        }
+        let Some(browser) = &mut self.browser else { return };
+        match &event {
+            WindowEvent::CloseRequested => return self.hide_browser(),
+            WindowEvent::Resized(size) => {
+                let logical = size.to_logical::<f32>(browser.scale as f64);
+                browser.handle.resize(logical.width, logical.height, browser.scale);
+            }
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                browser.scale = *scale_factor as f32;
+                let logical = browser.window.inner_size().to_logical::<f32>(*scale_factor);
+                browser.handle.resize(logical.width, logical.height, browser.scale);
+            }
+            WindowEvent::RedrawRequested => {
+                browser.handle.render();
+                let opened = browser.handle.take_pending_open();
+                let moved = browser.handle.take_moved();
+                let notes = self.notes_dir();
+                for (from, to) in moved {
+                    self.editors.iter_mut().for_each(|e| e.follow_move(&from, &to, &notes));
+                }
+                if let Some(path) = opened {
+                    self.hide_browser();
+                    self.open_in_front(event_loop, &path);
+                }
+                return;
+            }
+            WindowEvent::ModifiersChanged(modifiers) => browser.modifiers = modifiers.state(),
+            _ => {}
+        }
+        for converted in acord_viewport::input::events(&event, browser.scale, browser.modifiers) {
+            browser.handle.push(converted);
+        }
+        if browser.handle.wants_frame() {
+            browser.window.request_redraw();
+        }
+    }
+}
+
+#[cfg(not(target_os = "ios"))]
+impl App {
+    fn parent(&self) -> Option<Arc<Window>> {
+        self.editors.iter().find(|e| Some(e.window.id()) == self.front && !e.held).map(|e| e.window.clone())
+    }
+
+    fn ask_open(&mut self) {
+        let mut dialog = rfd::AsyncFileDialog::new()
+            .add_filter("Markdown", &["md", "markdown", "mdown"])
+            .add_filter("All Files", &["*"]);
+        if let Some(parent) = self.parent() {
+            dialog = dialog.set_parent(&*parent);
+        }
+        self.dialogs.ask(Asked::Open, dialog.pick_file());
+    }
+
+    fn ask_save_as(&mut self, id: WindowId) {
+        let notes = self.notes_dir();
+        let Some(editor) = self.editor(id) else { return };
+        let directory = editor.file.as_deref().and_then(Path::parent).map(Path::to_path_buf).unwrap_or(notes);
+        let dialog = rfd::AsyncFileDialog::new()
+            .add_filter("Markdown", &["md", "markdown", "mdown"])
+            .add_filter("All Files", &["*"])
+            .set_directory(directory)
+            .set_file_name(editor.suggested_name())
+            .set_parent(&*editor.window);
+        self.dialogs.ask(Asked::SaveAs(id), dialog.save_file());
+    }
+
+    fn print(&mut self, id: WindowId) {
+        let Some(editor) = self.editor(id) else { return };
+        let (title, pdf) = editor.pdf();
+        if pdf.is_empty() {
+            return self.notice(id, Ask::notice("Print failed", Some("Could not render this document to PDF.")));
+        }
+        let dialog = rfd::AsyncFileDialog::new()
+            .set_title("Print to PDF")
+            .add_filter("PDF", &["pdf"])
+            .set_file_name(format!("{title}.pdf"))
+            .set_parent(&*editor.window);
+        self.dialogs.ask(Asked::Print(id, Arc::new(pdf)), dialog.save_file());
+    }
+
+    fn ask_auto_save_dir(&mut self, id: WindowId) {
+        let notes = self.notes_dir();
+        let Some(editor) = self.editor(id) else { return };
+        let dialog = rfd::AsyncFileDialog::new().set_directory(notes).set_parent(&*editor.window);
+        self.dialogs.ask(Asked::AutoSaveDir, dialog.pick_folder());
+    }
+
+    fn picked(&mut self, event_loop: &ActiveEventLoop) {
+        for (asked, path) in self.dialogs.answered() {
+            let Some(path) = path else { continue };
+            match asked {
+                Asked::Open => self.spawn(event_loop, Some(&path), false),
+                Asked::SaveAs(id) => {
+                    let notes = self.notes_dir();
+                    let Some(editor) = self.editor(id) else { continue };
+                    let saved = editor.save_as(&path, &notes);
+                    self.settle(id, saved);
+                }
+                Asked::Print(id, pdf) => match std::fs::write(&path, pdf.as_slice()) {
+                    Ok(()) => opener::open(&path),
+                    Err(why) => self.notice(id, Ask::notice("Print failed", Some(&why.to_string()))),
+                },
+                Asked::AutoSaveDir => {
+                    self.config.set("autoSaveDirectory", &path.to_string_lossy());
+                    self.apply_settings();
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "ios")]
+impl App {
+    fn ask_open(&mut self) {
+        let proxy = self.proxy.clone();
+        if let Some(editor) = self.front_editor() {
+            crate::ios::pick(&editor.window, proxy);
+        }
+    }
+
+    fn ask_save_as(&mut self, id: WindowId) {
+        let Some(editor) = self.editor(id) else { return };
+        let name = editor.suggested_name();
+        let text = editor.text();
+        crate::ios::export(&editor.window, &name, text.as_bytes());
+    }
+
+    fn print(&mut self, id: WindowId) {
+        let Some(editor) = self.editor(id) else { return };
+        let (title, pdf) = editor.pdf();
+        if !pdf.is_empty() {
+            crate::ios::export(&editor.window, &format!("{title}.pdf"), &pdf);
+        }
+    }
+
+    fn ask_auto_save_dir(&mut self, _id: WindowId) {}
+
+    fn picked(&mut self, _event_loop: &ActiveEventLoop) {}
+}
+
+fn message_for(action: Action) -> Option<Message> {
+    Some(match action {
+        Action::Bold => Message::ToggleBold,
+        Action::Italic => Message::ToggleItalic,
+        Action::InsertTable => Message::InsertTable,
+        Action::ClearStyle => Message::ClearStyle,
+        Action::SmartEval => Message::SmartEval,
+        Action::Live => Message::SetRenderMode(RenderMode::Live),
+        Action::Editor => Message::SetRenderMode(RenderMode::Editor),
+        Action::View => Message::SetRenderMode(RenderMode::View),
+        Action::Free => Message::SetLayoutMode(LayoutMode::Free),
+        Action::Relative => Message::SetLayoutMode(LayoutMode::Relative),
+        Action::Anchored => Message::SetLayoutMode(LayoutMode::Anchored),
+        Action::Snapping => Message::ToggleSnapping,
+        Action::ZoomIn => Message::ZoomIn,
+        Action::ZoomOut => Message::ZoomOut,
+        Action::ZoomReset => Message::ZoomReset,
+        _ => return None,
+    })
+}
+
+fn hide(editor: &mut Editor) {
+    editor.held = true;
+    editor.window.set_visible(false);
+    #[cfg(target_os = "macos")]
+    crate::macos::window::listed(&editor.window, false);
+}
+
+fn show(editor: &mut Editor) {
+    editor.held = false;
+    editor.window.set_visible(true);
+    editor.window.focus_window();
+    #[cfg(target_os = "macos")]
+    crate::macos::window::listed(&editor.window, true);
+}
+
+fn editor_attributes() -> WindowAttributes {
+    let attributes = WindowAttributes::default().with_title("Acord").with_inner_size(LogicalSize::new(1200.0, 800.0));
+    #[cfg(target_os = "macos")]
+    let attributes = {
+        use winit::platform::macos::WindowAttributesExtMacOS;
+        attributes.with_titlebar_transparent(true).with_title_hidden(true).with_fullsize_content_view(true)
+    };
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    let attributes = attributes.with_window_icon(icon::load());
+    attributes
+}
+
+fn browser_attributes() -> WindowAttributes {
+    let title = if cfg!(target_os = "macos") { "Documents" } else { "Documents - Acord" };
+    let attributes = WindowAttributes::default().with_title(title).with_inner_size(LogicalSize::new(900.0, 650.0));
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    let attributes = attributes.with_window_icon(icon::load());
+    attributes
+}
+
+impl ApplicationHandler<Wake> for App {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.started {
+            return;
+        }
+        self.started = true;
+        #[cfg(target_os = "macos")]
+        crate::macos::launched(&self.config);
+        acord_viewport::editor::auto_pair::set_flags(self.config.auto_pair_flags());
+        let opening = std::mem::take(&mut self.opening);
+        self.spawn(event_loop, opening.first().map(PathBuf::as_path), true);
+        for path in opening.iter().skip(1) {
+            self.spawn(event_loop, Some(path), false);
+        }
+        self.apply_theme();
+    }
+
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, wake: Wake) {
+        match wake {
+            Wake::Menu(action) => self.act(event_loop, action),
+            Wake::Opened(paths) if !self.started => self.opening.extend(paths),
+            #[cfg(target_os = "ios")]
+            Wake::Opened(paths) => paths.iter().for_each(|path| self.open_in_front(event_loop, path)),
+            #[cfg(not(target_os = "ios"))]
+            Wake::Opened(paths) => paths.iter().for_each(|path| self.spawn(event_loop, Some(path), false)),
+            Wake::Reopen(index) => self.reopen(index),
+            Wake::Answer(id, choice) => self.answer(event_loop, id, choice),
+            Wake::Dialog => self.picked(event_loop),
+            Wake::Disk(checked) => {
+                if let Some(editor) = self.editor(checked.window) {
+                    editor.checked(checked);
+                }
+            }
+        }
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        match self.browser.as_ref().is_some_and(|b| b.window.id() == id) {
+            true => self.browser_event(event_loop, event),
+            false => self.editor_event(event_loop, id, event),
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let now = Instant::now();
+        if now >= self.next_tick {
+            self.next_tick = now + TICK;
+            self.tick();
+        }
+        for editor in self.editors.iter().filter(|e| !e.held && e.viewport.wants_frame()) {
+            editor.window.request_redraw();
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(editor) = self.editors.iter().find(|e| Some(e.window.id()) == self.front) {
+            crate::macos::menu::reflect(editor.viewport.state(), self.config.auto_pair_flags());
+        }
+        event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_tick));
+    }
+}
+
+#[cfg(not(target_os = "ios"))]
+mod opener {
+    use std::path::Path;
+
+    #[cfg(target_os = "macos")]
+    pub fn open(path: &Path) {
+        crate::macos::window::open(path);
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn reveal(path: &Path) {
+        crate::macos::window::open(path);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn open(_path: &Path) {}
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn reveal(_path: &Path) {}
+}
+
+#[cfg(target_os = "ios")]
+mod opener {
+    pub fn reveal(_path: &std::path::Path) {}
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+mod icon {
+    pub fn load() -> Option<winit::window::Icon> {
+        let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+        let bytes = std::fs::read(exe_dir.join("icon.png")).ok()?;
+        let image = image::load_from_memory(&bytes).ok()?.into_rgba8();
+        let (width, height) = image.dimensions();
+        winit::window::Icon::from_rgba(image.into_raw(), width, height).ok()
+    }
+}

@@ -159,6 +159,14 @@ impl Integrality {
         out
     }
 
+    pub fn uses_params(&self, e: &Expr, name: &str, params: &[String]) -> bool {
+        let Some(facts) = self.fns.get(name) else { return true };
+        let ctx = Ctx { fns: self, params, facts, bound: &[] };
+        let mut used = HashSet::new();
+        params_used(e, &ctx, &mut used);
+        !used.is_empty()
+    }
+
     pub fn expr_is_integral(&self, e: &Expr, name: &str, params: &[String]) -> bool {
         match self.fns.get(name) {
             Some(facts) => {

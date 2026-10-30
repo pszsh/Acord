@@ -1,5 +1,8 @@
+use std::cmp::Ordering;
+
 use crate::interp::ast::Expr;
-use crate::interp::value::{scalar_of, values_equal, Value};
+use crate::interp::value::{scalar_of, Num, Value};
+use crate::interp::value_tower::compare_values;
 use crate::interp::Interpreter;
 
 use super::helpers::fn_arg;
@@ -45,44 +48,60 @@ fn call_sort_by(interp: &mut Interpreter, args: &[Expr], depth: u32) -> Result<V
 }
 
 pub fn sorted_by_keys(items: Vec<Value>, keys: Vec<Value>) -> Result<Vec<Value>, String> {
+    let order = order_of(&keys, "sort_by")?;
     let mut keyed: Vec<(Value, Value)> = keys.into_iter().zip(items).collect();
-    let mut keys: Vec<Value> = keyed.iter().map(|(k, _)| k.clone()).collect();
-    sort_values(&mut keys)?;
-    let mut out: Vec<Value> = Vec::with_capacity(keyed.len());
-    for k in keys {
-        let pos = keyed.iter().position(|(kk, _)| values_equal(kk, &k));
-        if let Some(p) = pos {
-            let (_, v) = keyed.remove(p);
-            out.push(v);
-        }
-    }
-    Ok(out)
+    keyed.sort_by(|(a, _), (b, _)| order(a, b));
+    Ok(keyed.into_iter().map(|(_, item)| item).collect())
 }
 
 pub(crate) fn sort_values(items: &mut [Value]) -> Result<(), String> {
+    let order = order_of(items, "sort")?;
+    items.sort_by(order);
+    Ok(())
+}
+
+type Order = fn(&Value, &Value) -> Ordering;
+
+fn order_of(items: &[Value], name: &str) -> Result<Order, String> {
+    if let Some(Value::Spice(_, unit)) = items.iter().find(|v| matches!(v, Value::Spice(..))) {
+        if !items.iter().all(|v| matches!(v, Value::Spice(_, u) if u == unit)) {
+            return Err(format!("{}() needs every value in the same unit", name));
+        }
+        return Ok(by_magnitude);
+    }
     let all_numeric = items.iter().all(|v| match v {
         Value::Number(_) | Value::Big(_) => true,
         Value::Array(a) if a.len() == 2 => matches!(&a[0], Value::Number(_) | Value::Big(_)),
         _ => false,
     });
     if !all_numeric {
-        items.sort_by_key(|a| a.display());
-        return Ok(());
+        return Ok(by_display);
     }
-    if items.iter().any(|v| matches!(v, Value::Big(_))) {
-        for v in items.iter() {
-            if matches!(v, Value::Big(crate::interp::value::Num::Complex(_, _))) {
-                return Err("cannot sort complex numbers".into());
-            }
-        }
-        items.sort_by(|a, b| {
-            crate::interp::value_tower::compare_values(a, b).unwrap_or_else(|| scalar_of(a).is_nan().cmp(&scalar_of(b).is_nan()))
-        });
-    } else {
-        items.sort_by(|a, b| {
-            let (x, y) = (scalar_of(a), scalar_of(b));
-            x.is_nan().cmp(&y.is_nan()).then(x.total_cmp(&y))
-        });
+    if items.iter().any(|v| matches!(v, Value::Big(Num::Complex(_, _)))) {
+        return Err("cannot sort complex numbers".into());
     }
-    Ok(())
+    match items.iter().any(|v| matches!(v, Value::Big(_))) {
+        true => Ok(by_exact_value),
+        false => Ok(by_float),
+    }
+}
+
+fn by_display(a: &Value, b: &Value) -> Ordering {
+    a.display().cmp(&b.display())
+}
+
+fn by_float(a: &Value, b: &Value) -> Ordering {
+    let (x, y) = (scalar_of(a), scalar_of(b));
+    x.is_nan().cmp(&y.is_nan()).then(x.total_cmp(&y))
+}
+
+fn by_exact_value(a: &Value, b: &Value) -> Ordering {
+    compare_values(a, b).unwrap_or_else(|| scalar_of(a).is_nan().cmp(&scalar_of(b).is_nan()))
+}
+
+fn by_magnitude(a: &Value, b: &Value) -> Ordering {
+    match (a, b) {
+        (Value::Spice(x, _), Value::Spice(y, _)) => by_exact_value(&x.value(), &y.value()),
+        _ => unreachable!("order_of chose by_magnitude for quantities only"),
+    }
 }

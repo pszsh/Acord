@@ -1,10 +1,9 @@
-use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use acord_core::interp::{
-    assign_at, index_slot, iteration_items, make_complex, sorted_by_keys, value_is_kind, Expr, Frame, Interpreter, Op,
-    Stmt, Value,
+    index_slot, iteration_items, make_complex, sorted_by_keys, value_is_kind, write_path, write_through, Expr, Frame,
+    Interpreter, Op, Step, Stmt, Value,
 };
 
 use super::callrt::{fail_with, CallState};
@@ -63,6 +62,10 @@ pub fn unboxed(h: i64) -> Value {
 
 fn held<'a>(h: i64) -> &'a Value {
     unsafe { &*(h as *const Value) }
+}
+
+fn held_mut<'a>(h: i64) -> &'a mut Value {
+    unsafe { &mut *(h as *mut Value) }
 }
 
 fn held_array<'a>(h: i64) -> &'a mut Vec<Value> {
@@ -200,7 +203,7 @@ extern "C" fn array(args: i64, n: i64) -> i64 {
 extern "C" fn structure(ptr: i64, len: i64, args: i64, n: i64) -> i64 {
     let fields: BTreeMap<String, Value> =
         text(ptr, len).split('\0').map(str::to_string).zip(values(args, n)).collect();
-    boxed(Value::Struct(Rc::new(RefCell::new(fields))))
+    boxed(Value::Struct(Rc::new(fields)))
 }
 
 extern "C" fn complex(ctx: *mut CallState, re: i64, im: i64) -> i64 {
@@ -251,7 +254,17 @@ extern "C" fn closure(ctx: *mut CallState, expr: i64, ptr: i64, len: i64, handle
 extern "C" fn through(ctx: *mut CallState, expr: i64, ptr: i64, len: i64, handles: i64, n: i64) -> i64 {
     let (interp, depth) = session(ctx);
     let expr = unsafe { &*(expr as *const Expr) };
-    settle(ctx, interp.eval_with_locals(expr, bound_locals(ptr, len, handles, n), depth))
+    let slots: &[i64] = match n {
+        0 => &[],
+        _ => unsafe { std::slice::from_raw_parts(handles as *const i64, n as usize) },
+    };
+    let lent: Vec<(String, i64)> = text(ptr, len).split('\0').zip(slots).filter(|(_, h)| **h != 0).map(|(name, &h)| (name.to_string(), h)).collect();
+    let locals = lent.iter().map(|(name, h)| (name.clone(), std::mem::replace(held_mut(*h), Value::Void))).collect();
+    let (ran, returned) = interp.eval_with_lent(expr, locals, depth);
+    for ((_, h), v) in lent.iter().zip(returned) {
+        *held_mut(*h) = v;
+    }
+    settle(ctx, ran)
 }
 
 extern "C" fn direct(ctx: *mut CallState, ptr: i64, len: i64, n: i64) -> i64 {
@@ -276,11 +289,6 @@ extern "C" fn restore_frame(ctx: *mut CallState, frame: i64) -> i64 {
     0
 }
 
-extern "C" fn set_field(ctx: *mut CallState, target: i64, ptr: i64, len: i64, val: i64) -> i64 {
-    let (interp, _) = session(ctx);
-    done(ctx, interp.set_field(held(target).clone(), text(ptr, len), unboxed(val)))
-}
-
 extern "C" fn slot(ctx: *mut CallState, h: i64) -> i64 {
     match index_slot(held(h)) {
         Ok(i) => i,
@@ -301,10 +309,29 @@ extern "C" fn own_root(ctx: *mut CallState, h: i64, ptr: i64, len: i64) -> i64 {
     }
 }
 
-extern "C" fn store_at(ctx: *mut CallState, root: i64, slots: i64, n: i64, val: i64) -> i64 {
-    let indices = unsafe { std::slice::from_raw_parts(slots as *const i64, n as usize) };
-    let root = unsafe { &mut *(root as *mut Value) };
-    done(ctx, assign_at(root, indices, unboxed(val)))
+fn steps(ptr: i64, len: i64, slots: i64) -> Vec<Step> {
+    let mut slots = slots as *const i64;
+    text(ptr, len)
+        .split('\0')
+        .map(|name| match name {
+            "" => {
+                let slot = unsafe { *slots };
+                slots = unsafe { slots.add(1) };
+                Step::Index(slot)
+            }
+            field => Step::Field(field.to_string()),
+        })
+        .collect()
+}
+
+extern "C" fn store_path(ctx: *mut CallState, root: i64, ptr: i64, len: i64, slots: i64, val: i64) -> i64 {
+    let (interp, _) = session(ctx);
+    done(ctx, write_path(held_mut(root), &steps(ptr, len, slots), unboxed(val), &interp.hooks_snapshot()))
+}
+
+extern "C" fn store_through(ctx: *mut CallState, target: i64, ptr: i64, len: i64, slots: i64, val: i64) -> i64 {
+    let (interp, _) = session(ctx);
+    done(ctx, write_through(held(target).clone(), &steps(ptr, len, slots), unboxed(val), &interp.hooks_snapshot()))
 }
 
 extern "C" fn write_cell(ctx: *mut CallState, stmt: i64, val: i64) -> i64 {
@@ -363,6 +390,32 @@ extern "C" fn array_len(ctx: *mut CallState, h: i64, ptr: i64, len: i64) -> i64 
 
 extern "C" fn array_new() -> i64 {
     boxed(Value::Array(Vec::new()))
+}
+
+extern "C" fn region(ctx: *mut CallState, ptr: i64, len: i64, handles: i64, n: i64) -> i64 {
+    let slots: &[i64] = match n {
+        0 => &[],
+        _ => unsafe { std::slice::from_raw_parts(handles as *const i64, n as usize) },
+    };
+    if slots.contains(&0) {
+        return 0;
+    }
+    let args: Vec<Value> = slots.iter().map(|&h| std::mem::replace(held_mut(h), Value::Void)).collect();
+    let state = unsafe { &*ctx };
+    let (jit, interp, depth) = unsafe { (&*state.jit, &mut *state.interp, state.depth as u32) };
+    let ran = jit.call_region(interp, depth, text(ptr, len), &args);
+    for (&h, v) in slots.iter().zip(args) {
+        *held_mut(h) = v;
+    }
+    match ran {
+        None => 0,
+        Some(ran) => settle(ctx, ran),
+    }
+}
+
+extern "C" fn pushes(ctx: *mut CallState, h: i64, decl: i64) -> i64 {
+    let (interp, _) = session(ctx);
+    i64::from(decl == UNTYPED && h != 0 && matches!(held(h), Value::Array(_)) && interp.reaches_builtin("push"))
 }
 
 extern "C" fn array_push(out: i64, v: i64) -> i64 {
@@ -435,10 +488,10 @@ pub fn symbols() -> Vec<RtSym> {
         int("acord_dyn_exec", exec as *const u8, 2),
         int("acord_dyn_save_frame", save_frame as *const u8, 1),
         int("acord_dyn_restore_frame", restore_frame as *const u8, 2),
-        int("acord_dyn_set_field", set_field as *const u8, 5),
         int("acord_dyn_slot", slot as *const u8, 2),
         int("acord_dyn_own_root", own_root as *const u8, 4),
-        int("acord_dyn_store_at", store_at as *const u8, 5),
+        int("acord_dyn_store_path", store_path as *const u8, 6),
+        int("acord_dyn_store_through", store_through as *const u8, 6),
         int("acord_dyn_write_cell", write_cell as *const u8, 3),
         int("acord_dyn_imaginary", imaginary as *const u8, 4),
         int("acord_dyn_param", param as *const u8, 5),
@@ -448,6 +501,8 @@ pub fn symbols() -> Vec<RtSym> {
         int("acord_dyn_array_len", array_len as *const u8, 4),
         int("acord_dyn_array_new", array_new as *const u8, 0),
         int("acord_dyn_array_push", array_push as *const u8, 2),
+        int("acord_dyn_pushes", pushes as *const u8, 3),
+        int("acord_dyn_region", region as *const u8, 5),
         int("acord_dyn_array_spread", array_spread as *const u8, 2),
         int("acord_dyn_snapshot", snapshot as *const u8, 1),
         int("acord_dyn_refuse", refuse as *const u8, 3),

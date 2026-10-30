@@ -39,6 +39,49 @@ fn an_error_goes_to_stderr_with_its_file_and_line() {
         .expect_err("call a function the Cord defines and nothing reaches stderr");
 }
 
+const NOTES: &str = "pub fn cents(x) {\n    return x * 2\n}";
+const USES_NOTES: &str = "use notes::cents\n/= cents(3)";
+
+#[test]
+fn a_cord_uses_a_cord_beside_it_by_name_and_one_with_nothing_beside_it_does_not_find_it() {
+    let dir = scratch_dir("cord-beside");
+    std::fs::write(dir.join("notes.cord"), NOTES).expect("notes.cord is written");
+    std::fs::write(dir.join("main.cord"), USES_NOTES).expect("main.cord is written");
+    let found = Printed { out: "6\n".to_string(), err: String::new() };
+    let main = dir.join("main.cord");
+    is(run_file(&main), Ok(found), "main.cord using cents from notes.cord").expect("a Cord beside it is a module by its name");
+
+    std::fs::remove_file(dir.join("notes.cord")).expect("notes.cord is removed");
+    let missing = Printed { out: String::new(), err: format!("{}:2: undefined function 'cents'\n", main.display()) };
+    is(run_file(&main), Ok(missing), "main.cord with nothing beside it").expect("with no notes.cord there is no cents");
+}
+
+const FAILS_FIRST: &str = "fn sq(x) {\n    return x * x\n}\n/= nope(2)\n/= sq(3)";
+
+#[test]
+fn a_run_stops_at_its_first_failing_line_and_one_with_no_failure_runs_every_line() {
+    let stopped = Printed { out: String::new(), err: "first.cord:4: undefined function 'nope'\n".to_string() };
+    is(run_text("first.cord", FAILS_FIRST), Ok(stopped), "a Cord whose first eval line fails").expect("nothing after the failing line runs");
+    let mended = FAILS_FIRST.replace("nope(2)", "sq(2)");
+    let every = Printed { out: "4\n9\n".to_string(), err: String::new() };
+    is(run_text("first.cord", &mended), Ok(every), "the same Cord with nothing failing").expect("every line runs when none fails");
+}
+
+#[test]
+fn a_cord_reads_a_file_beside_it_as_text_or_bytes_and_a_missing_one_names_the_path() {
+    let dir = scratch_dir("cord-reads");
+    std::fs::write(dir.join("data.txt"), "hi").expect("data.txt is written");
+    std::fs::write(dir.join("main.cord"), "/= read_to_string(\"data.txt\")\n/= read(\"data.txt\")").expect("main.cord is written");
+    let read = Printed { out: "hi\n[104, 105]\n".to_string(), err: String::new() };
+    is(run_file(&dir.join("main.cord")), Ok(read), "main.cord reading data.txt").expect("a path is read from beside the Cord");
+
+    std::fs::remove_file(dir.join("data.txt")).expect("data.txt is removed");
+    let main = dir.join("main.cord");
+    let wanted = format!("{}:1: {}: No such file or directory (os error 2)\n", main.display(), dir.join("data.txt").display());
+    let missing = Printed { out: String::new(), err: wanted };
+    is(run_file(&main), Ok(missing), "main.cord with no data.txt").expect("a missing file is an error naming where it was looked for");
+}
+
 #[test]
 fn a_name_that_is_not_on_disk_is_a_package_unless_it_is_spelled_like_a_file() {
     is(input(Some("geometry"), Path::new(".")), Input::Scope(Scope::Package("geometry".to_string())), "what `geometry` names")

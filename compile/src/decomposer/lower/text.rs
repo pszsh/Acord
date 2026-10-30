@@ -82,7 +82,7 @@ impl Lower<'_, '_> {
         self.fb.ins().band_imm_s(holds, ASCII as i64)
     }
 
-    fn is_steady(&self, e: &Expr) -> bool {
+    pub(super) fn is_steady(&self, e: &Expr) -> bool {
         matches!(e, Expr::Ident(name) if self.steady.contains(name))
     }
 
@@ -179,7 +179,13 @@ impl Lower<'_, '_> {
             let ascii = self.fb.ins().iconst(types::I64, 1);
             return Ok((s, handle, ascii, place));
         }
-        let ascii = self.ascii_of(handle, self.is_steady(base));
+        let (ascii, count) = self.char_count(&s, handle, self.is_steady(base));
+        let place = self.index_into(at, count, Indexed::Text)?;
+        Ok((s, handle, ascii, place))
+    }
+
+    pub(super) fn char_count(&mut self, s: &Borrowed, handle: Value, steady: bool) -> (Value, Value) {
+        let ascii = self.ascii_of(handle, steady);
         let plain = self.fb.create_block();
         let wide = self.fb.create_block();
         let counted = self.fb.create_block();
@@ -195,9 +201,7 @@ impl Lower<'_, '_> {
         self.fb.ins().jump(counted, &[chars.into()]);
         self.fb.switch_to_block(counted);
         self.fb.seal_block(counted);
-        let count = self.fb.block_params(counted)[0];
-        let place = self.index_into(at, count, Indexed::Text)?;
-        Ok((s, handle, ascii, place))
+        (ascii, self.fb.block_params(counted)[0])
     }
 
     fn prefix_char(&mut self, base: &Expr, at: &Expr, b: &Expr) -> Result<(Value, Kind), String> {

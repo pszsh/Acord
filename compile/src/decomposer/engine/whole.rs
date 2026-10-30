@@ -2,11 +2,11 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::Instant;
 
-use acord_core::interp::{integer_of, whole_number, Expr, Interpreter, Op, Stmt, Value};
+use acord_core::interp::{integer_of, value_is_kind, whole_number, Expr, Interpreter, Op, Stmt, Value};
 use cranelift_jit::JITModule;
 use cranelift_module::{FuncId, Linkage, Module};
 
-use super::{declare_entry, define_dynamic, is_buffer, Candidate, Decomposer};
+use super::{declare_entry, define_dynamic, is_buffer, is_whole, Candidate, Decomposer};
 use crate::decomposer::accumulate;
 use crate::decomposer::batch::Batch;
 use crate::decomposer::callrt::{self, carry, take_carried, take_failure, CallState, Carried, CarriedArray, CARRIED, PENDING};
@@ -407,10 +407,22 @@ impl Decomposer {
     }
 
     pub(super) fn call_typed(&self, interp: &mut Interpreter, depth: u32, name: &str, args: &[Value]) -> Option<Result<Value, String>> {
-        if !self.candidates.get(name)?.typed {
+        let candidate = self.candidates.get(name)?;
+        if !candidate.typed {
             return None;
         }
-        let target = match interp.enabled("i64") && self.within_proved_parameters(name, args) {
+        let kinds: Vec<Kind> = args.iter().map(|v| self.value_kind(v)).collect::<Option<_>>()?;
+        if self.variant(name, &kinds).is_some() && !self.relies_hold(interp, name, &kinds) {
+            return None;
+        }
+        if candidate.whole_params.iter().zip(args).any(|(whole, v)| *whole && !value_is_kind(v, "int")) {
+            return None;
+        }
+        if candidate.states_int && self.integral.whole_params(name).iter().zip(args).any(|(whole, v)| *whole && !is_whole(v)) {
+            return None;
+        }
+        let whole_allowed = interp.enabled("i64") && !candidate.states_float;
+        let target = match whole_allowed && self.within_proved_parameters(name, args) {
             true => self.whole_target(name, args),
             false => None,
         };
@@ -930,7 +942,7 @@ impl Decomposer {
         let cut = cut::cut(site, Target::Big);
         let annotations = Annotations { params: vec![None; cut.params.len()], returns: None };
         let name = format!("{}$big{id}", site.owner.name);
-        let plan = DynPlan { name: &name, owner: None, params: &cut.params, annotations: &annotations, body: &cut.body, bound: &[], specs: None };
+        let plan = DynPlan { name: &name, owner: None, params: &cut.params, annotations: &annotations, body: &cut.body, bound: &[], specs: None, regions: None };
         let mut module = self.module.borrow_mut();
         let mut batch = Batch::default();
         let defined = {

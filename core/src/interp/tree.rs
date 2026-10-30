@@ -257,7 +257,6 @@ fn node(v: &Value) -> TreeNode {
             .role(Role::Muted)
             .with_children(items.iter().map(node).collect()),
         Value::Struct(map) => {
-            let map = map.borrow();
             let heading = match map.get(TYPE_TAG) {
                 Some(Value::Str(name)) => TreeNode::new(name.clone()).role(Role::Name),
                 _ => TreeNode::new("{object}").role(Role::Muted),

@@ -1,7 +1,7 @@
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 
-use acord_core::interp::{Expr, Op, Stmt};
+use acord_core::interp::{assigned_root, Expr, Op, Stmt};
 
 pub const INLINED_DEPTH: &str = "inlined$depth";
 const RETURNED: &str = "returned$";
@@ -28,14 +28,14 @@ pub fn marked_depth(args: &[Expr]) -> Result<i64, String> {
     }
 }
 
-pub fn inline_leaves(fns: &[(&str, &[String], &[Stmt])], user: &HashSet<String>, depth: bool) -> Inlined {
+pub fn inline_leaves(fns: &[(&str, &[String], &[Stmt])], user: &HashSet<String>, stated: &HashSet<&str>, depth: bool) -> Inlined {
     let next = Cell::new(0);
     let mut leaves: HashMap<String, Leaf> = HashMap::new();
     let mut inlined: HashMap<String, Vec<Stmt>> = HashMap::new();
     loop {
         let found: Vec<(String, Leaf)> = fns
             .iter()
-            .filter(|(name, ..)| !leaves.contains_key(*name))
+            .filter(|(name, ..)| !leaves.contains_key(*name) && !stated.contains(name))
             .filter_map(|&(name, params, body)| Some((name.to_string(), leaf(params, current(&inlined, name, body), user)?)))
             .collect();
         if found.is_empty() {
@@ -71,20 +71,12 @@ fn plain_stmt(s: &Stmt, user: &HashSet<String>) -> bool {
     let block = |b: &[Stmt]| b.iter().all(|s| plain_stmt(s, user));
     match s {
         Stmt::Let(_, None, e) | Stmt::Assign(_, e) => plain_expr(e, user),
-        Stmt::PathAssign(target, e) => plain_expr(target, user) && plain_expr(e, user) && root(target).is_some(),
+        Stmt::PathAssign(target, e) => plain_expr(target, user) && plain_expr(e, user) && assigned_root(target).is_some(),
         Stmt::While(c, b) => plain_expr(c, user) && block(b),
         Stmt::IfElse(c, t, e) => plain_expr(c, user) && block(t) && e.as_deref().is_none_or(block),
         Stmt::ForLoop(_, iter, b) => plain_expr(iter, user) && block(b),
         Stmt::ExprStmt(Expr::Call(name, args)) => name == INLINED_DEPTH && marked_depth(args).is_ok(),
         _ => false,
-    }
-}
-
-fn root(target: &Expr) -> Option<&str> {
-    match target {
-        Expr::Ident(name) => Some(name),
-        Expr::Index(inner, _) => root(inner),
-        _ => None,
     }
 }
 
@@ -106,7 +98,7 @@ fn bindings(stmts: &[Stmt], whole: &mut HashSet<String>, written: &mut HashSet<S
                 whole.insert(name.clone());
             }
             Stmt::PathAssign(target, _) => {
-                if let Some(name) = root(target) {
+                if let Some(name) = assigned_root(target) {
                     written.insert(name.to_string());
                 }
             }

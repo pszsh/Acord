@@ -1,23 +1,134 @@
-use std::ffi::c_void;
-use std::ptr::NonNull;
-
 use iced_runtime::user_interface::{self, UserInterface};
 use iced_wgpu::core::renderer::Style;
 use iced_wgpu::core::time::Instant;
-use iced_wgpu::core::{clipboard, keyboard, mouse, window, Color, Event, Point, Size, Theme};
-use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
-#[cfg(target_os = "macos")]
-use raw_window_handle::{AppKitDisplayHandle, AppKitWindowHandle};
-#[cfg(target_os = "ios")]
-use raw_window_handle::{UiKitDisplayHandle, UiKitWindowHandle};
-#[cfg(target_os = "windows")]
-use raw_window_handle::{Win32WindowHandle, WindowsDisplayHandle};
+use iced_wgpu::core::{clipboard, keyboard, mouse, window, Color, Event, Pixels, Point, Size, Theme};
 
 use crate::editor::{EditorState, Message, RenderMode};
 use crate::gpu::Gpu;
 use crate::palette;
 use crate::table_block::TableMessage;
-use crate::ViewportHandle;
+
+pub struct ViewportHandle {
+    gpu: Gpu,
+    cache: user_interface::Cache,
+    state: EditorState,
+    events: Vec<Event>,
+    cursor: mouse::Cursor,
+    needs_redraw: bool,
+}
+
+impl ViewportHandle {
+    pub fn new(window: impl Into<wgpu::SurfaceTarget<'static>>, width: f32, height: f32, scale: f32) -> Option<ViewportHandle> {
+        install_panic_hook();
+        let gpu = Gpu::new(window, width, height, scale, Pixels(16.0))?;
+        let focus_point = Point::new(width / 2.0, height / 2.0);
+        let mut state = EditorState::new();
+        state.viewport_size = (width, height);
+        Some(ViewportHandle {
+            gpu,
+            cache: user_interface::Cache::new(),
+            state,
+            events: focusing_press(focus_point),
+            cursor: mouse::Cursor::Available(focus_point),
+            needs_redraw: true,
+        })
+    }
+
+    pub fn state(&self) -> &EditorState {
+        &self.state
+    }
+
+    pub fn edit(&mut self) -> &mut EditorState {
+        self.needs_redraw = true;
+        &mut self.state
+    }
+
+    pub fn update(&mut self, message: Message) {
+        self.edit().update(message);
+    }
+
+    pub fn redraw(&mut self) {
+        self.needs_redraw = true;
+    }
+
+    pub fn push(&mut self, event: Event) {
+        if let Event::Mouse(mouse::Event::CursorMoved { position }) = event {
+            self.cursor = mouse::Cursor::Available(position);
+        }
+        self.events.push(event);
+        self.needs_redraw = true;
+    }
+
+    pub fn resize(&mut self, width: f32, height: f32, scale: f32) {
+        self.gpu.resize(width, height, scale);
+        self.state.viewport_size = (width, height);
+        self.needs_redraw = true;
+    }
+
+    pub fn text(&mut self) -> String {
+        self.state.save_doc()
+    }
+
+    pub fn archive(&mut self) -> Option<Vec<u8>> {
+        self.state.save_sidecar_bytes()
+    }
+
+    pub fn wants_frame(&self) -> bool {
+        self.needs_redraw || !self.events.is_empty() || self.state.has_pending_eval()
+    }
+
+    pub fn pdf(&self, title: &str) -> Vec<u8> {
+        crate::print::render_pdf(&self.state, title)
+    }
+
+    pub fn render(&mut self) {
+        render(self);
+    }
+}
+
+fn install_panic_hook() {
+    use std::sync::Once;
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let prior = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            use std::io::Write;
+            let bt = std::backtrace::Backtrace::force_capture();
+            let header = "===== ACORD RUST PANIC =====";
+            let footer = "============================";
+            {
+                let mut err = std::io::stderr().lock();
+                let _ = writeln!(err, "{}", header);
+                let _ = writeln!(err, "{}", info);
+                let _ = writeln!(err, "{}", bt);
+                let _ = writeln!(err, "{}", footer);
+                let _ = err.flush();
+            }
+            if let Some(home) = dirs::home_dir() {
+                let dir = home.join(".acord");
+                let _ = std::fs::create_dir_all(&dir);
+                let path = dir.join("crash.log");
+                if let Ok(mut f) = std::fs::OpenOptions::new()
+                    .create(true).append(true).open(&path)
+                {
+                    let _ = writeln!(f, "{} {}", header, chrono_now());
+                    let _ = writeln!(f, "{}", info);
+                    let _ = writeln!(f, "{}", bt);
+                    let _ = writeln!(f, "{}", footer);
+                }
+            }
+            prior(info);
+        }));
+    });
+}
+
+fn chrono_now() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| format!("(epoch {}s)", d.as_secs()))
+        .unwrap_or_else(|_| String::from("(time unavailable)"))
+}
 
 #[cfg(all(not(target_os = "ios"), feature = "native-shell"))]
 struct AcordClipboard {
@@ -64,63 +175,6 @@ impl clipboard::Clipboard for AcordClipboard {
     fn write(&mut self, _kind: clipboard::Kind, _contents: String) {}
 }
 
-/// synthesizes platform display+window handles from a single native pointer.
-pub unsafe fn create(
-    native_handle: *mut c_void,
-    width: f32,
-    height: f32,
-    scale: f32,
-) -> Option<ViewportHandle> {
-    let ptr = NonNull::new(native_handle)?;
-
-    #[cfg(target_os = "macos")]
-    let (raw_window, raw_display) = (
-        RawWindowHandle::AppKit(AppKitWindowHandle::new(ptr)),
-        RawDisplayHandle::AppKit(AppKitDisplayHandle::new()),
-    );
-    #[cfg(target_os = "ios")]
-    let (raw_window, raw_display) = (
-        RawWindowHandle::UiKit(UiKitWindowHandle::new(ptr)),
-        RawDisplayHandle::UiKit(UiKitDisplayHandle::new()),
-    );
-    #[cfg(target_os = "windows")]
-    let (raw_window, raw_display) = {
-        let wh = Win32WindowHandle::new(std::num::NonZero::new(ptr.as_ptr() as isize).unwrap());
-        (
-            RawWindowHandle::Win32(wh),
-            RawDisplayHandle::Windows(WindowsDisplayHandle::new()),
-        )
-    };
-    #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "windows")))]
-    {
-        let _ = (ptr, width, height, scale);
-        None
-    }
-
-    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "windows"))]
-    unsafe { create_native(raw_display, raw_window, width, height, scale) }
-}
-
-/// creates the wgpu surface, device, queue, renderer, and viewport from typed handles.
-pub unsafe fn create_native(
-    raw_display: RawDisplayHandle,
-    raw_window: RawWindowHandle,
-    width: f32,
-    height: f32,
-    scale: f32,
-) -> Option<ViewportHandle> {
-    let gpu = unsafe { Gpu::create_native(raw_display, raw_window, width, height, scale)? };
-    let focus_point = Point::new(width / 2.0, height / 2.0);
-    Some(ViewportHandle {
-        gpu,
-        cache: user_interface::Cache::new(),
-        state: EditorState::new(),
-        events: focusing_press(focus_point),
-        cursor: mouse::Cursor::Available(focus_point),
-        needs_redraw: true,
-    })
-}
-
 pub(crate) fn focusing_press(at: Point) -> Vec<Event> {
     vec![
         Event::Mouse(mouse::Event::CursorMoved { position: at }),
@@ -150,6 +204,21 @@ pub(crate) fn route_keys(state: &EditorState, events: &[Event]) -> Routed {
         );
         if is_user_input {
             new_cmd_a_armed = Some(false);
+        }
+
+        if let (Some(count), Event::Keyboard(keys)) = (state.asked_buttons(), event) {
+            if let keyboard::Event::KeyPressed { key: keyboard::Key::Named(named), .. } = keys {
+                let answer = match named {
+                    keyboard::key::Named::Enter => Some(0),
+                    keyboard::key::Named::Escape => Some(count - 1),
+                    _ => None,
+                };
+                if let Some(answer) = answer {
+                    messages.push(Message::Shell(crate::editor::ShellAction::Answered(answer)));
+                }
+            }
+            consumed.push(ev_idx);
+            continue;
         }
 
         if state.render_mode == RenderMode::View {
@@ -268,7 +337,7 @@ pub(crate) fn route_keys(state: &EditorState, events: &[Event]) -> Routed {
                         }
                     }
                     "e" => {
-                        messages.push(Message::SmartEval);
+                        messages.push(Message::ClearStyle);
                         consumed.push(ev_idx);
                     }
                     "r" => {
@@ -590,7 +659,7 @@ pub(crate) fn flush_clipboard(state: &mut EditorState) {
     let _ = state.pending_clipboard.take();
 }
 
-pub fn render(handle: &mut ViewportHandle) {
+fn render(handle: &mut ViewportHandle) {
     let pending_events = !handle.events.is_empty();
     if !handle.needs_redraw && !handle.state.has_pending_eval() && !pending_events {
         return;
@@ -670,8 +739,9 @@ pub fn render(handle: &mut ViewportHandle) {
 
     state.tick();
     let pending_focus = state.take_pending_focus();
-    let pending_scroll = state.take_pending_scroll();
     let frames = state.take_pending_frames();
+    let outline = state.outline();
+    let mut viewing = state.take_viewing();
 
     let theme = Theme::Dark;
     let style = Style {
@@ -708,15 +778,8 @@ pub fn render(handle: &mut ViewportHandle) {
         ui.operate(&handle.gpu.renderer, &mut op);
     }
 
-    // forward accumulated wheel-scroll delta to the document scrollable
-    if let Some(delta_y) = pending_scroll {
-        use iced_wgpu::core::widget::operation::scrollable::{scroll_by, AbsoluteOffset};
-        use iced_wgpu::core::widget::Id as CoreId;
-        let mut op = scroll_by::<()>(
-            CoreId::from(state.ids.scroll.clone()),
-            AbsoluteOffset { x: 0.0, y: delta_y },
-        );
-        ui.operate(&handle.gpu.renderer, &mut op);
+    if viewing.settle(&outline, &mut ui, &handle.gpu.renderer) {
+        ui = ui.relayout(Size::new(logical_size.width, logical_size.height), &mut handle.gpu.renderer);
     }
 
     for id in &frames {
@@ -725,6 +788,7 @@ pub fn render(handle: &mut ViewportHandle) {
 
     ui.draw(&mut handle.gpu.renderer, &theme, &style, handle.cursor);
     handle.cache = ui.into_cache();
+    handle.state.put_viewing(viewing);
 
     let gpu = &mut handle.gpu;
     gpu.renderer.present(Some(palette::current().base), gpu.format, &view, &gpu.viewport);
@@ -734,8 +798,30 @@ pub fn render(handle: &mut ViewportHandle) {
     handle.needs_redraw = !frames.is_empty();
 }
 
-pub fn resize(handle: &mut ViewportHandle, width: f32, height: f32, scale: f32) {
-    handle.gpu.resize(width, height, scale);
+#[cfg(test)]
+mod command_keys {
+    use super::{route_keys, EditorState};
+    use iced_wgpu::core::keyboard::{self, key, Key, Modifiers};
+    use iced_wgpu::core::{Event, SmolStr};
+
+    fn routed(typed: &str, modifiers: Modifiers) -> String {
+        let press = Event::Keyboard(keyboard::Event::KeyPressed {
+            key: Key::Character(SmolStr::new(typed)),
+            modified_key: Key::Character(SmolStr::new(typed)),
+            physical_key: key::Physical::Unidentified(key::NativeCode::Unidentified),
+            location: keyboard::Location::Standard,
+            modifiers,
+            text: None,
+            repeat: false,
+        });
+        format!("{:?}", route_keys(&EditorState::new(), &[press]).messages)
+    }
+
+    #[test]
+    fn command_e_clears_the_style_and_e_alone_is_typed() {
+        assert_eq!(routed("e", Modifiers::LOGO), "[ClearStyle]", "Cmd+E, and Ctrl+E off macOS, where the shell sets logo with Ctrl");
+        assert_eq!(routed("e", Modifiers::empty()), "[]", "a plain e goes to the text, not to a command");
+    }
 }
 
 #[cfg(all(test, not(target_os = "ios"), feature = "native-shell"))]

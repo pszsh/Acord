@@ -1,4 +1,3 @@
-use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
@@ -22,10 +21,14 @@ fn fraction_part(name: &str, numerator: Value, denominator: dashu::integer::IBig
 
 pub(crate) fn integer_index(v: &Value) -> Option<i64> {
     match v {
-        Value::Number(n) => Some(*n as i64),
+        Value::Number(n) if n.fract() == 0.0 => Some(*n as i64),
         Value::Big(crate::interp::value::Num::Int(i)) => i64::try_from(i).ok(),
         _ => None,
     }
+}
+
+pub(crate) fn fractional_index(v: &Value) -> Option<String> {
+    matches!(v, Value::Number(_)).then(|| crate::interp::errors::index_not_whole(&v.display()))
 }
 
 pub(crate) fn element_at(index: i64, len: usize) -> Option<usize> {
@@ -42,7 +45,7 @@ fn counter_value(n: i64, exact: bool) -> Value {
 
 impl Interpreter {
     pub fn eval_expr(&mut self, expr: &Expr, depth: u32) -> Result<Value, String> {
-        stacker::maybe_grow(64 * 1024, 2 * 1024 * 1024, || self.eval_expr_inner(expr, depth))
+        crate::interp::stack::grown(|| self.eval_expr_inner(expr, depth))
     }
 
     fn eval_expr_inner(&mut self, expr: &Expr, depth: u32) -> Result<Value, String> {
@@ -145,7 +148,7 @@ impl Interpreter {
                     let v = self.eval_expr(expr, depth)?;
                     map.insert(k.clone(), v);
                 }
-                Ok(Value::Struct(Rc::new(RefCell::new(map))))
+                Ok(Value::Struct(Rc::new(map)))
             }
             Expr::Field(target, name) => {
                 let target_val = self.eval_expr(target, depth)?;
@@ -174,7 +177,7 @@ impl Interpreter {
                 for a in args {
                     eval_args.push(self.eval_expr(a, depth)?);
                 }
-                self.call_method(type_name_str, method, &fndef, &eval_args, depth)
+                self.call_method(type_name_str, method, &fndef, &eval_args, 0, depth)
             }
             Expr::Range(start, end) => {
                 let sv = self.eval_expr(start, depth)?;
@@ -185,6 +188,10 @@ impl Interpreter {
     }
 
     pub fn eval_with_locals(&mut self, expr: &Expr, locals: Vec<(String, Value)>, depth: u32) -> Result<Value, String> {
+        self.eval_with_lent(expr, locals, depth).0
+    }
+
+    pub fn eval_with_lent(&mut self, expr: &Expr, locals: Vec<(String, Value)>, depth: u32) -> (Result<Value, String>, Vec<Value>) {
         let shadowed: Vec<(String, Option<Value>)> = locals
             .into_iter()
             .map(|(name, v)| {
@@ -193,13 +200,28 @@ impl Interpreter {
             })
             .collect();
         let result = self.eval_expr(expr, depth);
-        for (name, previous) in shadowed.into_iter().rev() {
-            match previous {
-                Some(v) => { self.vars.insert(name, v); }
-                None => { self.vars.remove(&name); }
-            }
+        let mut returned: Vec<Value> = shadowed
+            .into_iter()
+            .rev()
+            .map(|(name, previous)| {
+                let lent = match previous {
+                    Some(v) => self.vars.insert(name, v),
+                    None => self.vars.remove(&name),
+                };
+                lent.unwrap_or(Value::Void)
+            })
+            .collect();
+        returned.reverse();
+        (result, returned)
+    }
+
+    pub(crate) fn evaluated(&mut self, e: &Expr, depth: u32) -> Result<std::borrow::Cow<'_, Value>, String> {
+        if let Expr::Ident(name) = e
+            && self.vars.contains_key(name)
+        {
+            return Ok(std::borrow::Cow::Borrowed(self.vars.get(name).expect("checked above")));
         }
-        result
+        self.eval_expr(e, depth).map(std::borrow::Cow::Owned)
     }
 
     fn is_number_arithmetic(&self, e: &Expr) -> bool {
@@ -278,7 +300,11 @@ impl Interpreter {
                 let exact = self.on(crate::interp::enables::BIGNUM);
                 Ok(Value::Array((a..b).map(|n| counter_value(n, exact)).collect()))
             }
-            _ => Err(crate::interp::errors::range_requires_two_numbers()),
+            _ => Err([start, end]
+                .into_iter()
+                .find(|bound| matches!(bound, Value::Number(_)) && integer_index(bound).is_none())
+                .map(|bound| crate::interp::errors::range_bound_not_whole(&bound.display()))
+                .unwrap_or_else(crate::interp::errors::range_requires_two_numbers)),
         }
     }
 
@@ -304,7 +330,8 @@ impl Interpreter {
                     _ => Err("cannot index a scalar complex number".into()),
                 }
             }
-            _ => Err(crate::interp::errors::cannot_index(type_name(target_val), type_name(index_val))),
+            _ => Err(fractional_index(index_val)
+                .unwrap_or_else(|| crate::interp::errors::cannot_index(type_name(target_val), type_name(index_val)))),
         }
     }
 
@@ -326,7 +353,7 @@ impl Interpreter {
             Value::Number(n) if is_fraction_field(name) && n.is_finite() && n == n.trunc() => {
                 fraction_part(name, Value::Number(n), dashu::integer::IBig::ONE, unit)
             }
-            Value::Struct(s) => s.borrow().get(name).cloned().ok_or_else(||
+            Value::Struct(s) => s.get(name).cloned().ok_or_else(||
                 format!("struct has no field '{}'", name)
             ),
             Value::Extern(h) => {

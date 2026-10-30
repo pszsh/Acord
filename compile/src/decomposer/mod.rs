@@ -17,6 +17,7 @@ mod program;
 #[cfg(test)]
 mod proof;
 mod ranges;
+mod region;
 pub mod foreign_hook;
 mod lower;
 mod resolve;

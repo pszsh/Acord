@@ -361,3 +361,50 @@ mod call_iter {
         }
     }
 }
+
+mod scope {
+    use crate::interp::Interpreter;
+
+    fn answers(src: &str, calls: &[&str]) -> Vec<Result<String, String>> {
+        let mut i = Interpreter::new();
+        i.exec(src).expect("the source defines");
+        calls.iter().map(|c| i.eval(c).map(|v| v.display()).map_err(|e| e.to_string())).collect()
+    }
+
+    const CALLED: &str = "let g = 1\nfn show() {\n    return x\n}\nfn outer() {\n    let x = 5\n    return show()\n}\nfn global() {\n    return g\n}\nfn shadowed() {\n    let g = 7\n    return global()\n}";
+
+    #[test]
+    fn a_function_sees_the_globals_and_never_its_callers_variables() {
+        assert_eq!(
+            answers(CALLED, &["outer()", "shadowed()", "global()"]),
+            [Err("undefined variable 'x'".to_string()), Ok("1".to_string()), Ok("1".to_string())],
+        );
+        assert_eq!(answers(&format!("{CALLED}\nlet x = 3"), &["show()", "outer()"]), [Ok("3".to_string()), Ok("3".to_string())]);
+    }
+
+    #[test]
+    fn a_nested_fn_is_gone_when_its_maker_returns_and_what_it_shadowed_comes_back() {
+        let src = "fn inner() {\n    return 1\n}\nfn maker() {\n    fn inner() {\n        return 2\n    }\n    return inner()\n}\nfn only() {\n    fn made() {\n        return 3\n    }\n    return made()\n}";
+        assert_eq!(
+            answers(src, &["maker()", "inner()", "only()", "made()"]),
+            [Ok("2".to_string()), Ok("1".to_string()), Ok("3".to_string()), Err("undefined function 'made'".to_string())],
+        );
+    }
+
+    #[test]
+    fn a_nested_fn_reading_its_makers_variable_is_refused_and_a_closure_captures_it() {
+        assert_eq!(
+            answers("fn maker(a) {\n    fn inner() {\n        return a\n    }\n    return inner()\n}", &["maker(1)"]),
+            [Err("fn 'inner' cannot read 'a' from the function around it; use a closure, which captures it".to_string())],
+        );
+        assert_eq!(
+            answers("fn maker(a) {\n    let inner = |k| a + k\n    return inner(0)\n}", &["maker(1)"]),
+            [Ok("1".to_string())],
+        );
+        assert_eq!(
+            answers("let g = 2\nfn maker(a) {\n    fn inner() {\n        return g\n    }\n    return inner()\n}", &["maker(1)"]),
+            [Ok("2".to_string())],
+        );
+    }
+}
+

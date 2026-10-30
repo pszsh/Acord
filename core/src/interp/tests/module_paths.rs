@@ -93,21 +93,19 @@ fn module_registry_is_shared_across_clones() {
 }
 
 #[test]
-fn scan_dir_registers_immediate_subdirs() {
+fn scan_dir_registers_folders_and_cord_files_by_name_and_nothing_hidden_or_of_another_kind() {
     let tmp = std::env::temp_dir().join(format!("acord-modtest-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(tmp.join("spice")).unwrap();
     std::fs::create_dir_all(tmp.join("ring")).unwrap();
     std::fs::create_dir_all(tmp.join(".hidden")).unwrap();
-    std::fs::write(tmp.join("not_a_dir.cord"), "// ignored").unwrap();
+    std::fs::write(tmp.join("notes.cord"), "pub fn cents(x) {\n    x\n}").unwrap();
+    std::fs::write(tmp.join("readme.md"), "not a module").unwrap();
 
     let i = Interpreter::new();
     let n = i.scan_module_dir(&tmp).unwrap();
-    assert_eq!(n, 2);
-    let paths = i.list_module_paths();
-    let names: Vec<String> = paths.iter().map(|(n, _)| n.clone()).collect();
-    assert!(names.contains(&"spice".to_string()));
-    assert!(names.contains(&"ring".to_string()));
+    let names: Vec<String> = i.list_module_paths().into_iter().map(|(n, _)| n).collect();
+    assert_eq!((n, names), (3, vec!["notes".to_string(), "ring".to_string(), "spice".to_string()]));
 
     std::fs::remove_dir_all(&tmp).ok();
 }

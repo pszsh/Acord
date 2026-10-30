@@ -216,6 +216,20 @@ fn fib(n) {
     }
 
 #[test]
+fn a_chain_fifty_thousand_deep_is_evaluated_defined_held_in_a_closure_and_dropped_on_a_test_threads_stack() {
+    let chain = format!("1{}", "+1".repeat(50_000));
+    let mut i = Interpreter::new();
+    let evaluated = i.eval(&chain).map(|v| v.display()).map_err(|e| e.to_string());
+    i.exec(&format!("fn long() {{\n    return {chain}\n}}\nlet held = |x| x + {chain}")).map_err(|e| e.to_string()).expect("the chain defines a function and a closure");
+    let called = i.eval("long() + held(1)").map(|v| v.display()).map_err(|e| e.to_string());
+    let program = crate::interp::parse_program(&format!("fn copy() {{\n    return {chain}\n}}")).expect("the chain parses");
+    let same = program.clone() == program;
+    drop(program);
+    drop(i);
+    assert_eq!((evaluated, called, same), (Ok("50001".to_string()), Ok("100003".to_string()), true));
+}
+
+#[test]
 fn an_expression_nested_two_thousand_deep_parses_and_evaluates_on_a_test_threads_stack() {
     let answer = |src: String| Interpreter::new().eval(&src).map(|v| v.display()).map_err(|e| e.to_string());
     let deep = 2000;

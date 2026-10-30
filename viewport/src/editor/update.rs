@@ -14,6 +14,7 @@ use super::types::{
 };
 use super::block_editor_id;
 use super::eval::parse_let_binding;
+use super::styles::Style;
 use super::text_ops::leading_whitespace;
 
 impl super::EditorState {
@@ -25,6 +26,7 @@ impl super::EditorState {
             Message::TogglePreview => true,
             Message::MarkdownLink(_) => true,
             Message::ZoomIn | Message::ZoomOut | Message::ZoomReset => true,
+            Message::Wheel(_) => true,
             Message::ToggleFind | Message::HideFind => true,
             Message::FindQueryChanged(_)
             | Message::FindNext
@@ -77,17 +79,8 @@ impl super::EditorState {
             self.maybe_snapshot(kind);
         }
 
-        if let Action::Scroll { lines } = &action {
-            let lh = self.line_height();
-            self.scroll_offset += *lines as f32 * lh;
-            self.scroll_offset = self.scroll_offset.max(0.0);
-            let focused_id = self.layout.get(self.focused_block).copied();
-            let items_h: f32 = focused_id
-                .map(|id| self.item_offsets(id).iter().map(|(_, h)| h).sum())
-                .unwrap_or(0.0);
-            let max = (self.content().line_count() as f32 - 1.0) * lh + items_h;
-            self.scroll_offset = self.scroll_offset.min(max.max(0.0));
-            self.pending_scroll += *lines as f32 * lh;
+        if matches!(&action, Action::Scroll { .. }) {
+            self.viewing.mark_scrolled();
         }
 
         let smart_backspace_count: Option<usize> =
@@ -346,12 +339,14 @@ impl super::EditorState {
         self.redo_stack.clear();
 
         let clean = self.get_clean_text();
+        let place = self.cursor_place();
 
         if self.find.regex_mode && let Ok(re) = regex::Regex::new(&self.find.query) {
             let result = re.replace_all(&clean, self.find.replacement.as_str()).into_owned();
             self.set_text(&result);
             self.run_eval();
             self.update_find_matches();
+            self.keep_place(place);
             return;
         }
 
@@ -368,6 +363,7 @@ impl super::EditorState {
         self.set_text(&result);
         self.run_eval();
         self.update_find_matches();
+        self.keep_place(place);
     }
 
     fn selection_mode(&self) -> table_block::SelectionMode {
@@ -546,6 +542,7 @@ impl super::EditorState {
             &message,
             Message::ShowContextMenu { .. }
             | Message::ShowObjectContextMenu { .. }
+            | Message::ShowTextContextMenu(_)
             | Message::OpenSectionMenu { .. }
             | Message::FocusedTableOp(..)
             | Message::TableMsg(_, TableMessage::CursorMove(_,_))
@@ -585,10 +582,12 @@ impl super::EditorState {
                 self.set_editing_cell(insert_at, 1, 0);
                 self.reparse();
             }
-            Message::ToggleBold => self.toggle_wrap("**", "**"),
-            Message::ToggleItalic => self.toggle_wrap("*", "*"),
-            Message::ToggleStrike => self.toggle_wrap("~~", "~~"),
-            Message::ToggleUnderline => self.toggle_wrap("<u>", "</u>"),
+            Message::ToggleBold => self.toggle_style(Style::Bold),
+            Message::ToggleItalic => self.toggle_style(Style::Italic),
+            Message::ToggleStrike => self.toggle_style(Style::Strike),
+            Message::ToggleUnderline => self.toggle_style(Style::Underline),
+            Message::ClearStyle => self.clear_style(),
+            Message::Wheel(delta) => self.turn_wheel(delta, Instant::now()),
             Message::WrapWith(open, close) => self.toggle_wrap(open, close),
             Message::ToggleBlockquote => self.toggle_blockquote(),
             Message::AutoPair(open, close) => self.auto_pair(open, close),
@@ -875,8 +874,11 @@ impl super::EditorState {
             }
             Message::SelectAllBlocks => {
                 self.enter_editor_mode();
+                self.content_mut().perform(text_widget::Action::Move(Motion::DocumentStart));
+                self.content_mut().perform(text_widget::Action::Select(Motion::DocumentEnd));
             }
             Message::SetRenderMode(mode) => {
+                let place = self.cursor_place();
                 match mode {
                     RenderMode::Live => {
                         if self.render_mode == RenderMode::Editor {
@@ -895,6 +897,10 @@ impl super::EditorState {
                         self.enter_view_mode();
                         self.run_eval_all();
                     }
+                }
+                if let Some(place) = place {
+                    self.restore_place(place);
+                    self.focus_cursor_block();
                 }
             }
             Message::ClearAllBlocks => {
@@ -918,6 +924,16 @@ impl super::EditorState {
             Message::ShowContextMenu { block_idx } => {
                 self.context_menu = Some(ContextMenuState {
                     target: CtxTarget::TableCell { block_idx },
+                    x: self.cursor_pos.x,
+                    y: self.cursor_pos.y,
+                });
+            }
+            Message::ShowTextContextMenu(block_idx) => {
+                if block_idx != self.focused_block && block_idx < self.block_count() {
+                    self.set_focused_block(block_idx);
+                }
+                self.context_menu = Some(ContextMenuState {
+                    target: CtxTarget::Text,
                     x: self.cursor_pos.x,
                     y: self.cursor_pos.y,
                 });
@@ -948,6 +964,10 @@ impl super::EditorState {
             }
             Message::PickSectionLanguage { at, choice } => {
                 self.pick_section_language(at, choice);
+            }
+            Message::ToggleMenu(super::MenuCategory::Held) if self.held.len() == 1 => {
+                self.menu_open = None;
+                self.pending_shell_action = Some(ShellAction::Reopen(0));
             }
             Message::ToggleMenu(cat) => {
                 self.menu_open = if self.menu_open == Some(cat) { None } else { Some(cat) };

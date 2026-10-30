@@ -5,7 +5,7 @@ Set-Location $root
 
 Write-Host "Building Rust workspace (debug)..."
 $env:RUST_BACKTRACE = "1"
-cargo build -p acord-windows
+cargo build -p acord-shell
 if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
 
 $exe = Join-Path $root "target\debug\acord.exe"

@@ -31,7 +31,6 @@ pub struct EditorState {
     pub lang: Option<String>,
     pub(super) lang_ext: Option<String>,
     pub source_file: bool,
-    pub(super) scroll_offset: f32,
     pub ids: crate::editor::types::EditorIds,
     pub(super) eval_dirty: bool,
     pub(super) last_edit: Instant,
@@ -63,8 +62,6 @@ pub struct EditorState {
     pub all_blocks_selected: bool,
     /// latest cursor position in viewport coordinates
     pub cursor_pos: Point,
-    /// pending pixel scroll delta forwarded to the document scrollable
-    pub pending_scroll: f32,
     /// active context menu state, if any
     pub context_menu: Option<ContextMenuState>,
 
@@ -74,6 +71,8 @@ pub struct EditorState {
     pub link_line: Option<usize>,
     pub(super) conflict: Option<super::conflict::Conflict>,
     pub(super) review: Option<super::review::Review>,
+    pub(super) ask: Option<super::ask::Ask>,
+    pub(super) held: Vec<String>,
     pub(super) expanded_errors: std::collections::HashSet<(crate::selection::BlockId, usize)>,
     pub(super) notices: Vec<crate::editor::types::Notice>,
     pub(super) cargo_output: HashMap<String, (bool, String)>,
@@ -148,6 +147,7 @@ pub struct EditorState {
     pub(super) heavy_pending: bool,
     /// setup applied to every interpreter the editor builds for eval.
     pub(super) interp_setup: Option<InterpSetup>,
+    pub(super) viewing: super::placement::Viewing,
 }
 
 impl Default for EditorState {
@@ -173,7 +173,6 @@ impl EditorState {
             lang: None,
             lang_ext: None,
             source_file: false,
-            scroll_offset: 0.0,
             ids: crate::editor::types::EditorIds::prefixed(""),
             eval_dirty: false,
             last_edit: Instant::now(),
@@ -194,13 +193,14 @@ impl EditorState {
             all_blocks_selected: false,
             cursor_pos: Point::ORIGIN,
             context_menu: None,
-            pending_scroll: 0.0,
             eval_results: Vec::new(),
             acts: Vec::new(),
             refused_act: None,
             link_line: None,
             conflict: None,
             review: None,
+            ask: None,
+            held: Vec::new(),
             expanded_errors: std::collections::HashSet::new(),
             notices: Vec::new(),
             cargo_output: HashMap::new(),
@@ -254,6 +254,7 @@ impl EditorState {
             heavy_pending: false,
             interp_setup: None,
             eval_highlight: None,
+            viewing: super::placement::Viewing::default(),
         }
     }
 
@@ -356,6 +357,7 @@ impl EditorState {
 
     pub fn scroll_to_line(&mut self, line: usize) {
         self.content_mut().jump_to_line(line);
+        self.viewing.mark_scrolled();
     }
 
     pub fn last_line(&self) -> usize {
@@ -377,17 +379,6 @@ impl EditorState {
                 self.acts.push(act);
             }
         }
-    }
-
-    /// drains the accumulated wheel-scroll delta
-    pub fn take_pending_scroll(&mut self) -> Option<f32> {
-        if self.pending_scroll.abs() < f32::EPSILON {
-            self.pending_scroll = 0.0;
-            return None;
-        }
-        let v = self.pending_scroll;
-        self.pending_scroll = 0.0;
-        Some(v)
     }
 
     pub fn set_lang_from_ext(&mut self, ext: &str) {

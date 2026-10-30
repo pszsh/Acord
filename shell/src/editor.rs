@@ -1,0 +1,365 @@
+use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use acord_core::persist;
+use acord_viewport::disk::{Conflict, DiskWatch};
+use acord_viewport::editor::{Choice, SettingsView};
+use acord_viewport::{Message, RenderMode, ViewportHandle};
+use winit::window::Window;
+
+use crate::config::Config;
+use crate::disk::{Check, Checked};
+use crate::files::{self, Unread};
+
+pub enum Saved {
+    Written,
+    Held,
+    Refused(String),
+}
+
+pub struct Editor {
+    pub window: Arc<Window>,
+    pub viewport: ViewportHandle,
+    pub file: Option<PathBuf>,
+    pub held: bool,
+    pub close_after_resolving: bool,
+    pub scale: f32,
+    pub modifiers: winit::keyboard::ModifiersState,
+    disk: DiskWatch,
+    doc_id: String,
+    clean: Option<String>,
+    autosaved: Option<u64>,
+    checking: bool,
+    #[cfg(target_os = "macos")]
+    pub title: crate::macos::title::TitleBar,
+}
+
+impl Editor {
+    pub fn new(window: Arc<Window>, config: &Config) -> Option<Editor> {
+        let scale = window.scale_factor() as f32;
+        let size = window.inner_size().to_logical::<f32>(scale as f64);
+        let viewport = ViewportHandle::new(window.clone(), size.width, size.height, scale)?;
+        #[cfg(target_os = "macos")]
+        let title = crate::macos::title::TitleBar::attach(&window);
+        let mut editor = Editor {
+            window,
+            viewport,
+            file: None,
+            held: false,
+            close_after_resolving: false,
+            scale,
+            modifiers: Default::default(),
+            disk: DiskWatch::default(),
+            doc_id: persist::new_document_id(),
+            clean: None,
+            autosaved: None,
+            checking: false,
+            #[cfg(target_os = "macos")]
+            title,
+        };
+        editor.apply(config);
+        editor.blank();
+        Some(editor)
+    }
+
+    pub fn apply(&mut self, config: &Config) {
+        let state = self.viewport.edit();
+        state.line_indicator = acord_viewport::editor::LineIndicator::from_name(config.line_indicator());
+        state.gutter_rainbow = config.gutter_rainbow();
+        state.settings_view = SettingsView {
+            theme_mode: config.theme_mode().to_string(),
+            line_indicator: config.line_indicator().to_string(),
+            gutter_rainbow: config.gutter_rainbow(),
+            auto_save_dir: config.notes_dir().to_string_lossy().into_owned(),
+            unsaved_on_quit: Some(config.unsaved_on_quit().to_string()),
+        };
+    }
+
+    fn blank(&mut self) {
+        self.viewport.update(Message::SetRenderMode(RenderMode::Editor));
+        let state = self.viewport.edit();
+        state.set_lang_from_ext("");
+        state.load_doc("# ");
+        self.file = None;
+        self.disk.forget();
+        self.doc_id = persist::new_document_id();
+        self.clean = None;
+        self.autosaved = None;
+        self.show_title();
+    }
+
+    pub fn new_note(&mut self, notes_dir: &Path) -> Saved {
+        if self.file.is_some() {
+            let saved = self.save(notes_dir);
+            if !matches!(saved, Saved::Written) {
+                return saved;
+            }
+        }
+        self.blank();
+        Saved::Written
+    }
+
+    pub fn text(&mut self) -> String {
+        self.viewport.text()
+    }
+
+    pub fn load(&mut self, path: &Path, notes_dir: &Path) -> Result<(), Unread> {
+        let loaded = files::read(path, notes_dir)?;
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        let state = self.viewport.edit();
+        state.set_lang_from_ext(ext);
+        state.load_doc(&loaded.text);
+        if let Some(archive) = &loaded.archive {
+            state.apply_sidecar_bytes(archive);
+        }
+        self.file = Some(path.to_path_buf());
+        self.disk.record(path, files::is_note(path, notes_dir));
+        self.doc_id = persist::new_document_id();
+        let text = self.text();
+        self.autosaved = Some(hash(&text));
+        self.clean = Some(text);
+        self.show_title();
+        self.window.focus_window();
+        Ok(())
+    }
+
+    pub fn save(&mut self, notes_dir: &Path) -> Saved {
+        let text = self.text();
+        let path = match &self.file {
+            Some(path) => path.clone(),
+            None => {
+                let _ = std::fs::create_dir_all(notes_dir);
+                persist::new_document_path(notes_dir, &text)
+            }
+        };
+        if let Some(conflict) = self.disk.conflict(&path, files::is_note(&path, notes_dir), &text) {
+            self.open_conflict(&conflict, &text);
+            return Saved::Held;
+        }
+        let path = match files::is_note(&path, notes_dir) {
+            true => match persist::follow_title(&path, persist::title_of(&text)) {
+                Ok(followed) => followed,
+                Err(refused) => return Saved::Refused(refused.to_string()),
+            },
+            false => path,
+        };
+        self.write_to(&path, text, notes_dir)
+    }
+
+    #[cfg(not(target_os = "ios"))]
+    pub fn save_as(&mut self, path: &Path, notes_dir: &Path) -> Saved {
+        let text = self.text();
+        self.write_to(path, text, notes_dir)
+    }
+
+    fn write_to(&mut self, path: &Path, text: String, notes_dir: &Path) -> Saved {
+        let archive = self.viewport.archive();
+        if let Err(refused) = files::write(path, &text, archive.as_deref(), notes_dir) {
+            return Saved::Refused(refused);
+        }
+        self.file = Some(path.to_path_buf());
+        self.disk.record(path, files::is_note(path, notes_dir));
+        let _ = persist::record_save(&self.doc_id, &text);
+        self.autosaved = Some(hash(&text));
+        self.clean = Some(text);
+        self.show_title();
+        Saved::Written
+    }
+
+    pub fn has_unsaved(&mut self, notes_dir: &Path) -> bool {
+        match self.file.clone() {
+            Some(path) if !files::is_note(&path, notes_dir) => Some(self.text()) != self.clean,
+            _ => false,
+        }
+    }
+
+    pub fn save_on_close(&mut self, notes_dir: &Path) -> Saved {
+        match self.file.clone() {
+            None => Saved::Written,
+            Some(path) if !files::is_note(&path, notes_dir) && !self.has_unsaved(notes_dir) => Saved::Written,
+            Some(_) => self.save(notes_dir),
+        }
+    }
+
+    pub fn has_conflict(&self) -> bool {
+        self.viewport.state().has_conflict()
+    }
+
+    fn open_conflict(&mut self, conflict: &Conflict, open: &str) {
+        self.viewport.edit().open_conflict(&conflict.base, open, &conflict.disk);
+        self.window.focus_window();
+    }
+
+    pub fn resolve(&mut self, choice: Choice, conflicted: bool, notes_dir: &Path) -> bool {
+        let Some(path) = self.file.clone() else { return false };
+        let in_library = files::is_note(&path, notes_dir);
+        let refused = match choice {
+            Choice::Merge | Choice::KeepDisk => {
+                self.disk.record(&path, in_library);
+                match (choice, conflicted) {
+                    (Choice::Merge, true) => {
+                        self.close_after_resolving = false;
+                        None
+                    }
+                    (Choice::Merge, false) => self.write_current(&path, notes_dir),
+                    _ => {
+                        self.clean = Some(self.text());
+                        None
+                    }
+                }
+            }
+            Choice::KeepAcord => self.write_current(&path, notes_dir),
+            Choice::KeepBoth => match acord_viewport::disk::keep_both(&path) {
+                Ok(acord) => self.write_current(&acord, notes_dir),
+                Err(why) => Some(why),
+            },
+        };
+        let settled = refused.is_none();
+        self.viewport.edit().settle_conflict(refused);
+        settled && std::mem::take(&mut self.close_after_resolving)
+    }
+
+    fn write_current(&mut self, path: &Path, notes_dir: &Path) -> Option<String> {
+        let text = self.text();
+        match self.write_to(path, text, notes_dir) {
+            Saved::Refused(why) => Some(why),
+            Saved::Written | Saved::Held => None,
+        }
+    }
+
+    pub fn tick(&mut self, notes_dir: &Path) -> Option<Check> {
+        let text = self.text();
+        if is_effectively_blank(&text) {
+            return None;
+        }
+        let hashed = hash(&text);
+        if Some(hashed) == self.autosaved {
+            return None;
+        }
+        let _ = persist::record_autosave(&self.doc_id, &text);
+        self.autosaved = Some(hashed);
+        self.show_title_of(&text);
+        let path = self.file.clone()?;
+        if self.has_conflict() || self.checking {
+            return None;
+        }
+        self.checking = true;
+        Some(Check {
+            window: self.window.id(),
+            in_library: files::is_note(&path, notes_dir),
+            path,
+            watch: self.disk.clone(),
+            open: text,
+        })
+    }
+
+    pub fn checked(&mut self, checked: Checked) {
+        self.checking = false;
+        let current = self.file.as_deref() == Some(checked.path.as_path()) && self.disk == checked.watch;
+        if let (true, false, Some(conflict)) = (current, self.has_conflict(), checked.conflict) {
+            self.open_conflict(&conflict, &checked.open);
+        }
+    }
+
+    pub fn follow_move(&mut self, from: &Path, to: &Path, notes_dir: &Path) {
+        let Some(current) = self.file.clone() else { return };
+        let Some(followed) = acord_viewport::browser::model::followed(&current, from, to) else { return };
+        let open = self.text();
+        if let Ok(loaded) = files::read(&followed, notes_dir)
+            && let Some(adopted) = persist::adopt_title(&open, &loaded.text)
+        {
+            self.viewport.edit().load_doc(&adopted);
+        }
+        self.disk.record(&followed, files::is_note(&followed, notes_dir));
+        self.file = Some(followed);
+        self.show_title();
+    }
+
+    pub fn pdf(&mut self) -> (String, Vec<u8>) {
+        let title = self
+            .file
+            .as_deref()
+            .and_then(|p| p.file_stem())
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Acord Document".to_string());
+        let bytes = self.viewport.pdf(&title);
+        (title, bytes)
+    }
+
+    pub fn suggested_name(&mut self) -> String {
+        match &self.file {
+            Some(path) => files::display_name(path),
+            None => {
+                let text = self.text();
+                let stem = persist::file_stem_for(persist::title_of(&text)).unwrap_or_else(|| "Untitled".to_string());
+                format!("{stem}.md")
+            }
+        }
+    }
+
+    pub fn name(&self) -> String {
+        self.file.as_deref().map(files::display_name).unwrap_or_else(|| "Untitled".to_string())
+    }
+
+    pub fn show_title(&mut self) {
+        let text = self.text();
+        self.show_title_of(&text);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn show_title_of(&mut self, text: &str) {
+        let first = text.lines().next().unwrap_or("").trim();
+        let heading = first.trim_start_matches('#').trim_start();
+        let window_title = match heading.is_empty() {
+            true => "Acord".to_string(),
+            false => heading.chars().take(60).collect(),
+        };
+        self.window.set_title(&window_title);
+        self.title.show(first);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn show_title_of(&mut self, _text: &str) {
+        let title = match &self.file {
+            Some(path) => format!("{} - Acord", files::display_name(path)),
+            None => "Acord".to_string(),
+        };
+        self.window.set_title(&title);
+    }
+}
+
+fn hash(text: &str) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn is_effectively_blank(text: &str) -> bool {
+    text.lines().map(str::trim).filter(|line| !line.is_empty()).all(|line| {
+        if !line.starts_with('|') {
+            return line.trim_start_matches('#').trim().is_empty();
+        }
+        let inner = line.trim_matches('|');
+        let cells: Vec<&str> = inner.split('|').map(str::trim).collect();
+        let separator = cells.iter().all(|c| !c.is_empty() && c.chars().all(|ch| matches!(ch, '-' | ':')));
+        let default_header = cells.iter().enumerate().all(|(i, c)| *c == format!("Header {}", i + 1));
+        separator || default_header || cells.iter().all(|c| c.is_empty())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_effectively_blank;
+
+    #[test]
+    fn a_note_of_only_an_empty_heading_or_an_untouched_table_is_blank_and_one_word_is_not() {
+        let blank = ["", "# ", "| Header 1 | Header 2 |\n| --- | --- |\n|  |  |"].map(is_effectively_blank);
+        let written = ["# Rent", "| Header 1 | Header 2 |\n| --- | --- |\n| rent |  |"].map(is_effectively_blank);
+        assert_eq!(
+            (blank, written),
+            ([true, true, true], [false, false]),
+            "an empty heading and an untouched table are never autosaved, and one word in either is",
+        );
+    }
+}

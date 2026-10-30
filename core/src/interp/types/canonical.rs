@@ -19,6 +19,17 @@ pub(crate) fn canonical_type(t: &str) -> &str {
     }
 }
 
+pub fn held_annotation(type_ann: Option<&str>) -> Option<&'static str> {
+    match canonical_type(type_ann?) {
+        "float" => Some("float"),
+        "int" => Some("int"),
+        "bool" => Some("bool"),
+        "str" => Some("str"),
+        "number" => Some("number"),
+        _ => None,
+    }
+}
+
 pub fn is_known_type(t: &str) -> bool {
     matches!(canonical_type(t),
         "int" | "float" | "bool" | "str" | "number"

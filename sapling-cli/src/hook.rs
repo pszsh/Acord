@@ -1,4 +1,3 @@
-use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
@@ -114,9 +113,9 @@ impl SaplingHook {
         }
         let mut out: BTreeMap<String, Value> = BTreeMap::new();
         for (seed, grown) in by_seed {
-            out.insert(seed, Value::Struct(Rc::new(RefCell::new(grown))));
+            out.insert(seed, Value::Struct(Rc::new(grown)));
         }
-        Value::Struct(Rc::new(RefCell::new(out)))
+        Value::Struct(Rc::new(out))
     }
 
     fn growth(&self, w: &Walked) -> TreeNode {

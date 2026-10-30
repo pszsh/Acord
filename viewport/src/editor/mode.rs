@@ -2,7 +2,6 @@ use crate::blocks;
 use crate::heading_block::HeadingBlock;
 use crate::hr_block::HrBlock;
 use crate::text_block::TextBlock;
-use crate::text_widget::{Action, Motion};
 
 use super::{block_editor_id, RenderMode};
 
@@ -52,8 +51,6 @@ impl super::EditorState {
         self.computed_trees.clear();
         self.tree_folds.clear();
         self.computed_cells.clear();
-        self.content_mut().perform(Action::Move(Motion::DocumentStart));
-        self.content_mut().perform(Action::Select(Motion::DocumentEnd));
         if let Some(tb) = self.text_block_at(0) {
             self.pending_focus = Some(block_editor_id(tb.id));
         }

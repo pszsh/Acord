@@ -47,12 +47,46 @@ fn struct_neg_overload_dispatches() {
 }
 
 #[test]
-fn untyped_struct_without_overload_keeps_default_behavior() {
+fn a_struct_without_an_eq_method_equals_one_with_the_same_fields_and_values() {
+    assert_eq!(eval_one("{a: 1} == {a: 1}"), "true");
+    assert_eq!(eval_one("{a: 1} != {a: 1}"), "false");
+    assert_eq!(eval_one("{a: 1} == {a: 2}"), "false");
+    assert_eq!(eval_one("{a: 1} == {b: 1}"), "false");
+    assert_eq!(eval_one("{a: 1} == {a: 1, b: 2}"), "false");
+    assert_eq!(eval_one("{a: [1, {b: 2}]} == {a: [1, {b: 2}]}"), "true");
+    assert_eq!(eval_one("{a: [1, {b: 2}]} == {a: [1, {b: 3}]}"), "false");
+}
+
+#[test]
+fn an_array_equals_one_of_the_same_length_with_equal_elements_in_order() {
+    assert_eq!(eval_one("[3, 5] == [3, 5]"), "true");
+    assert_eq!(eval_one("[1.5] == [1.5]"), "true");
+    assert_eq!(eval_one("[3, 5] != [3, 5]"), "false");
+    assert_eq!(eval_one("[3, 5] == [5, 3]"), "false");
+    assert_eq!(eval_one("[3, 5] == [3, 5, 7]"), "false");
+    assert_eq!(eval_one("[3, 5] != [3, 6]"), "true");
+    assert_eq!(eval_one("[[1, \"a\"], [true]] == [[1, \"a\"], [true]]"), "true");
+    assert_eq!(eval_one("[[1, \"a\"], [true]] == [[1, \"a\"], [false]]"), "false");
+    assert_eq!(eval_one("[3.0] == [3]"), "true");
+    assert_eq!(eval_one("[] == []"), "true");
+    assert_eq!(eval_one("[3] == 3"), "false");
+}
+
+#[test]
+fn structs_given_themselves_compare_by_the_copies_they_hold() {
     let mut i = Interpreter::new();
-    i.exec("let a = {x: 1}").unwrap();
-    i.exec("let b = {x: 1}").unwrap();
-    let v = i.eval("a == b").unwrap();
-    assert!(matches!(v, Value::Bool(false)));
+    i.exec("let a = {x: 1}\na.b = a\nlet c = {x: 1}\nc.b = c\nlet d = {x: 2}\nd.b = d").unwrap();
+    assert_eq!(i.eval("a == {x: 1, b: {x: 1}}").map(|v| v.display()), Ok("true".to_string()));
+    assert_eq!(i.eval("a == c").map(|v| v.display()), Ok("true".to_string()));
+    assert_eq!(i.eval("a == d").map(|v| v.display()), Ok("false".to_string()));
+}
+
+#[test]
+fn an_eq_method_decides_equality_of_its_type_inside_an_array() {
+    let mut i = Interpreter::new();
+    i.exec("impl Tag { fn new(id, note) { return {__type: \"Tag\", id: id, note: note} } fn eq(self, other) { return self.id == other.id } }").unwrap();
+    assert_eq!(i.eval("[Tag::new(7, \"x\")] == [Tag::new(7, \"y\")]").map(|v| v.display()), Ok("true".to_string()));
+    assert_eq!(i.eval("[Tag::new(7, \"x\")] == [Tag::new(8, \"x\")]").map(|v| v.display()), Ok("false".to_string()));
 }
 
 struct VecExtern;

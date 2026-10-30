@@ -2,7 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 
-use acord_core::interp::{typed_higher, Expr, LambdaDef, Op, Stmt, TypedHigher};
+use acord_core::interp::{builtin_constant, held_annotation, typed_higher, Expr, LambdaDef, Op, Stmt, TypedHigher};
 
 use super::arrt::Stored;
 use super::lower::is_numeric_builtin;
@@ -160,6 +160,20 @@ pub fn variant_name(of: &str, kinds: &[Kind]) -> String {
     format!("{of}<{}>", shown.join(","))
 }
 
+impl Kind {
+    pub fn held(held: &str) -> Kind {
+        match held {
+            "bool" => Kind::Bool,
+            "str" => Kind::Str,
+            _ => Kind::Num,
+        }
+    }
+}
+
+pub fn variant_source(variant: &str) -> &str {
+    variant.split_once('<').map_or(variant, |(of, _)| of)
+}
+
 pub struct Ctx<'a> {
     pub fn_ret: &'a HashMap<String, Kind>,
     pub layouts: &'a RefCell<LayoutRegistry>,
@@ -268,7 +282,7 @@ fn expr_kind(e: &Expr, vars: &HashMap<String, Kind>, ctx: &Ctx) -> Option<Kind> 
         Expr::Num(_) => Some(Kind::Num),
         Expr::Bool(_) => Some(Kind::Bool),
         Expr::Str(_) => Some(Kind::Str),
-        Expr::Ident(x) => vars.get(x).copied(),
+        Expr::Ident(x) => vars.get(x).copied().or_else(|| builtin_constant(x).map(|_| Kind::Num)),
         Expr::UnaryOp(Op::Neg, a) => (expr_kind(a, vars, ctx)? == Kind::Num).then_some(Kind::Num),
         Expr::UnaryOp(Op::Not, a) => {
             matches!(expr_kind(a, vars, ctx)?, Kind::Num | Kind::Bool).then_some(Kind::Bool)
@@ -352,7 +366,7 @@ fn expr_kind(e: &Expr, vars: &HashMap<String, Kind>, ctx: &Ctx) -> Option<Kind> 
                 expr_kind(a, vars, ctx)?;
             }
             let m = super::crate_shim::mangle_with(&segments[1..], type_args);
-            Some(ctx.fn_ret.get(&m).copied().unwrap_or(Kind::Num))
+            ctx.fn_ret.get(&m).copied()
         }
         _ => None,
     }
@@ -491,7 +505,7 @@ fn learn_stmts(
         }
         match s {
             Stmt::Let(x, ann, e) => {
-                if ann.is_some() {
+                if ann.is_some() && held_annotation(ann.as_deref()).is_none() {
                     *conflict = true;
                     return;
                 }
@@ -688,10 +702,10 @@ fn validate_stmts(stmts: &[Stmt], vars: &HashMap<String, Kind>, ctx: &Ctx) -> Op
     for s in stmts {
         match s {
             Stmt::Let(_, ann, e) => {
-                if ann.is_some() {
+                let kind = expr_kind(e, vars, ctx)?;
+                if ann.is_some() && held_annotation(ann.as_deref()).map(Kind::held) != Some(kind) {
                     return None;
                 }
-                expr_kind(e, vars, ctx)?;
             }
             Stmt::Assign(_, e) | Stmt::Return(e) | Stmt::ExprStmt(e) => {
                 expr_kind(e, vars, ctx)?;

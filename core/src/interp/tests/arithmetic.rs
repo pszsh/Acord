@@ -142,6 +142,68 @@ use super::helpers::*;
     }
 
     #[test]
+    fn a_literal_with_an_exponent_is_rounded_once() {
+        let mut i = Interpreter::new();
+        assert_eq!(
+            [i.eval("2.2e-5 == 0.000022"), i.eval("2.2e-5 == 0.0000220001")].map(|v| v.map(|v| v.display()).map_err(|e| e.to_string())),
+            [Ok("true".to_string()), Ok("false".to_string())],
+        );
+    }
+
+    #[test]
+    fn a_literal_past_the_largest_number_is_refused() {
+        let mut i = Interpreter::new();
+        assert_eq!(
+            [i.eval("1e99999999999"), i.eval("1e400"), i.eval("1e308 > 1e307")].map(|v| v.map(|v| v.display()).map_err(|e| e.to_string())),
+            [
+                Err("number out of range: 1e99999999999".to_string()),
+                Err("number out of range: 1e400".to_string()),
+                Ok("true".to_string()),
+            ],
+        );
+        assert_eq!(i.eval("1e-99999999999").map(|v| v.display()).map_err(|e| e.to_string()), Ok("0".to_string()));
+    }
+
+    #[test]
+    fn an_exact_literal_with_an_exponent_past_reading_is_refused() {
+        let mut i = Interpreter::new();
+        i.switch(crate::interp::enables::BIGNUM, true);
+        assert_eq!(
+            [i.eval("1e99999999999"), i.eval("1e30")].map(|v| v.map(|v| v.display()).map_err(|e| e.to_string())),
+            [Err("number out of range: 1e99999999999".to_string()), Ok("1000000000000000000000000000000".to_string())],
+        );
+    }
+
+    #[test]
+    fn a_whole_literal_is_a_bignum_exactly_where_a_computed_whole_number_is() {
+        let mut i = Interpreter::new();
+        assert_eq!(
+            [i.eval("9007199254740992 / 3"), i.eval("2^53 / 3"), i.eval("9007199254740993 / 3")]
+                .map(|v| v.map(|v| v.display()).map_err(|e| e.to_string())),
+            [Ok("3002399751580330.5".to_string()), Ok("3002399751580330.5".to_string()), Ok("3002399751580331".to_string())],
+        );
+    }
+
+    #[test]
+    fn a_remainder_by_zero_fails_as_a_division_by_zero_does() {
+        let shown = |exact: bool, e: &str| {
+            let mut i = Interpreter::new();
+            i.switch(crate::interp::enables::BIGNUM, exact);
+            i.eval(e).map(|v| v.display()).map_err(|e| e.to_string())
+        };
+        assert_eq!(
+            [shown(false, "7 % 0"), shown(false, "7.5 % 0"), shown(true, "7 % 0"), shown(false, "7 % 2"), shown(false, "7 / 0")],
+            [
+                Err("modulo by zero".to_string()),
+                Err("modulo by zero".to_string()),
+                Err("modulo by zero".to_string()),
+                Ok("1".to_string()),
+                Err("division by zero".to_string()),
+            ],
+        );
+    }
+
+    #[test]
     fn add_str_plus_array_stringifies() {
         let mut i = Interpreter::new();
         let v = i.eval(r#""Diff: " + [1, 2]"#).unwrap();

@@ -38,7 +38,7 @@ impl Interpreter {
                 self.invoke_free_fn_with_values(method, recv, args, depth)
             }
             Value::Struct(s) => {
-                let type_tag = s.borrow().get(crate::interp::value::TYPE_TAG).and_then(|v| match v {
+                let type_tag = s.get(crate::interp::value::TYPE_TAG).and_then(|v| match v {
                     Value::Str(s) => Some(s.clone()),
                     _ => None,
                 });
@@ -50,7 +50,7 @@ impl Interpreter {
                 };
                 let mut with_self = vec![recv];
                 with_self.extend(args);
-                self.call_method(&tag, method, &fndef, &with_self, depth)
+                self.call_method(&tag, method, &fndef, &with_self, 1, depth)
             }
             _ => self.invoke_free_fn_with_values(method, recv, args, depth),
         }

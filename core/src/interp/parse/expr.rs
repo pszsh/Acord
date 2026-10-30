@@ -9,7 +9,7 @@ use super::Parser;
 
 impl Parser {
     pub fn parse_expr(&mut self) -> Result<Expr, Diagnostic> {
-        stacker::maybe_grow(64 * 1024, 2 * 1024 * 1024, || self.parse_expr_inner())
+        crate::interp::stack::grown(|| self.parse_expr_inner())
     }
 
     fn parse_expr_inner(&mut self) -> Result<Expr, Diagnostic> {
@@ -93,6 +93,7 @@ impl Parser {
                 self.skip_newlines();
                 let type_name = match self.advance() {
                     TokenKind::Ident(t) => t,
+                    TokenKind::Struct => "struct".to_string(),
                     t => {
                         return self.err_prev(format!("expected type name after 'is', got {:?}", t));
                     }

@@ -5,6 +5,7 @@ use std::rc::Rc;
 use acord_core::interp::{typed_higher, Expr, LambdaDef, Op, Stmt, TypedHigher};
 
 use super::arrt::Stored;
+use super::resolve::variant_source;
 use super::dynlower::mentioned_names;
 use super::lower::bounds::{assigned_names, assignment_sites, growth, moved, multiplied, reads, Growth};
 use super::lower::idioms::halved;
@@ -512,8 +513,12 @@ impl Ranges {
         given.iter().map(|v| v.filter(|_| !self.escaped[at]).unwrap_or_default()).collect()
     }
 
+    fn at(&self, of: &str) -> Option<usize> {
+        self.index.get(variant_source(of)).copied()
+    }
+
     pub fn parameters(&self, of: &str) -> Vec<Interval> {
-        self.index.get(of).map(|&at| self.parameter_values(at)).unwrap_or_default()
+        self.at(of).map(|at| self.parameter_values(at)).unwrap_or_default()
     }
 
     fn record_arguments(&self, callee: usize, seen: &[Seen]) {
@@ -550,7 +555,7 @@ impl Ranges {
     }
 
     pub fn parameter_class(&self, of: &str, at: usize) -> Option<usize> {
-        let param = self.fns[*self.index.get(of)?].params.get(at)?;
+        let param = self.fns[self.at(of)?].params.get(at)?;
         self.class(of, param)
     }
 
@@ -559,14 +564,14 @@ impl Ranges {
     }
 
     pub fn class(&self, of: &str, name: &str) -> Option<usize> {
-        let &at = self.index.get(of)?;
+        let at = self.at(of)?;
         let mut classes = self.classes.borrow_mut();
         let node = classes.names[at].get(name).copied()?;
         Some(classes.root(node))
     }
 
     pub fn result_class(&self, of: &str) -> Option<usize> {
-        let &at = self.index.get(of)?;
+        let at = self.at(of)?;
         let mut classes = self.classes.borrow_mut();
         let node = classes.results[at]?;
         Some(classes.root(node))
@@ -613,7 +618,7 @@ impl Ranges {
     }
 
     pub fn returns(&self, integral: &Integrality, of: &str, args: &[Interval]) -> Interval {
-        let Some(&at) = self.index.get(of) else { return Interval::default() };
+        let Some(at) = self.at(of) else { return Interval::default() };
         self.returned_by(integral, at, args.iter().map(|&a| Some(a)).collect()).unwrap_or_default()
     }
 
@@ -1312,11 +1317,11 @@ impl<'r> Walk<'r> {
             Expr::Ident(name) => Seen { values: known(env, name), node: Some(self.named(name)) },
             Expr::UnaryOp(Op::Neg, a) => Seen::number(self.expr(a, env).values.map(negative)),
             Expr::UnaryOp(Op::Not, a) => Seen::number(self.expr(a, env).values.map(|_| Interval::between(0, 1))),
-            Expr::BinOp(Op::Add, a, b) => {
-                let summed = self.binary(Op::Add, a, b, env);
+            Expr::BinOp(op @ (Op::Add | Op::Sub), a, b) => {
+                let summed = self.chained(a, env).zip(self.chained(b, env)).map(|(x, y)| combined(*op, x, y));
                 match blended(e, &mut |term| self.expr(term, env).values.unwrap_or_default()) {
-                    Some(blend) => Seen::number(summed.values.map(|v| v.tightened(blend))),
-                    None => summed,
+                    Some(blend) => Seen::number(summed.map(|v| v.tightened(blend))),
+                    None => Seen::number(summed),
                 }
             }
             Expr::BinOp(op, a, b) => self.binary(*op, a, b, env),
@@ -1369,6 +1374,13 @@ impl<'r> Walk<'r> {
                 self.expr(a, env);
             }),
             _ => {}
+        }
+    }
+
+    fn chained(&mut self, e: &'r Expr, env: &Env<'r>) -> Option<Interval> {
+        match e {
+            Expr::BinOp(op @ (Op::Add | Op::Sub), a, b) => self.chained(a, env).zip(self.chained(b, env)).map(|(x, y)| combined(*op, x, y)),
+            other => self.expr(other, env).values,
         }
     }
 

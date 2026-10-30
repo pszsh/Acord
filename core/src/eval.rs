@@ -45,7 +45,7 @@ fn render_result(interp: &interp::Interpreter, v: &interp::Value, format: &inter
 fn data_fields(val: &interp::Value) -> Option<Vec<(String, interp::Value)>> {
     match val {
         interp::Value::Struct(map) => Some(
-            map.borrow()
+            map
                 .iter()
                 .filter(|(k, _)| k.as_str() != interp::TYPE_TAG)
                 .map(|(k, v)| (k.clone(), v.clone()))
@@ -124,20 +124,6 @@ fn value_to_table_json(val: &interp::Value, notation: interp::Notation) -> Strin
         },
     };
     serde_json::to_string(&table).unwrap_or_else(|_| val.shown(notation))
-}
-
-pub fn evaluate_line(text: &str) -> Result<String, String> {
-    let mut interp = interp::Interpreter::new();
-    interp.set_limits(interp::limits::Limits::EDITOR);
-    match interp.eval(text) {
-        Ok(v) => Ok(v.display()),
-        Err(_) => {
-            // cord-expr/cord-trig fallback path
-            let graph = cord_expr::parse_expr(text)?;
-            let val = cord_trig::eval::evaluate(&graph, 0.0, 0.0, 0.0);
-            Ok(interp::format_number(val))
-        }
-    }
 }
 
 // --- Module evaluation pipeline ---
@@ -376,12 +362,6 @@ mod tests {
     }
 
     #[test]
-    fn simple_eval() {
-        let result = evaluate_line("2 + 3").unwrap();
-        assert_eq!(result, "5");
-    }
-
-    #[test]
     fn eval_with_variables() {
         let doc = "let a = 5\nlet b = 3\n/= a + b";
         let result = evaluate_document(doc);
@@ -396,12 +376,6 @@ mod tests {
         let result = evaluate_document(doc);
         assert_eq!(result.results.len(), 1);
         assert_eq!(result.results[0].result, "20");
-    }
-
-    #[test]
-    fn eval_trig() {
-        let result = evaluate_line("sin(0)").unwrap();
-        assert_eq!(result, "0");
     }
 
     #[test]

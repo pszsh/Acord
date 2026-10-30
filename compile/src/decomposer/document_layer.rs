@@ -260,13 +260,13 @@ mod tests {
         #[test]
         fn a_function_the_jit_never_compiles_says_any() {
             assert_eq!(
-                shown(&my_fun(" -> float")),
+                shown(&my_fun(" -> int")),
                 Ok(concat!(
-                    "pub fn myFun(rounds, base) -> float\n\nArguments\n",
+                    "pub fn myFun(rounds, base) -> int\n\nArguments\n",
                     "  rounds  any  how many iterations to run the loop for\n",
                     "  base    any  what number to use as the base multiplier\n",
                     "\nReturns\n",
-                    "  value  float  final value",
+                    "  value  int  final value",
                 )
                 .to_string()),
             );
@@ -299,8 +299,8 @@ mod tests {
         #[test]
         fn a_local_in_a_function_the_jit_never_compiles_says_any() {
             assert_eq!(
-                shown("fn split(n) -> float {\n    let half = n / 2 \\\\ half of n \\\\\n    half + 1\n}\n/= split"),
-                Ok("fn split(n) -> float\n\nArguments\n  n  any\n\nReturns\n  float\n\nLocals\n  half  any  half of n".to_string()),
+                shown("fn split(n) -> int {\n    let half = n / 2 \\\\ half of n \\\\\n    half + 1\n}\n/= split"),
+                Ok("fn split(n) -> int\n\nArguments\n  n  any\n\nReturns\n  int\n\nLocals\n  half  any  half of n".to_string()),
             );
         }
     }

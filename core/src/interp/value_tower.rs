@@ -180,17 +180,15 @@ pub(crate) fn is_numeric(v: &Value) -> bool {
     matches!(v, Value::Number(_) | Value::Big(_))
 }
 
-pub(crate) fn value_to_num(v: &Value) -> Num {
+pub(crate) fn value_to_num(v: &Value) -> Result<Num, String> {
     match v {
-        Value::Number(n) => {
-            if n.fract() == 0.0 && n.is_finite() {
-                Num::Int(IBig::try_from(*n).unwrap_or(IBig::ZERO))
-            } else {
-                Num::Real(f64_to_dbig(*n).unwrap_or(DBig::ZERO))
-            }
+        Value::Number(n) if !n.is_finite() => Err(format!("{} has no exact value and cannot enter the number tower", n)),
+        Value::Number(n) if n.fract() == 0.0 => {
+            IBig::try_from(*n).map(Num::Int).map_err(|_| format!("cannot represent {} as an integer", n))
         }
-        Value::Big(n) => n.clone(),
-        _ => Num::Int(IBig::ZERO),
+        Value::Number(n) => f64_to_dbig(*n).map(Num::Real),
+        Value::Big(n) => Ok(n.clone()),
+        other => Err(format!("{} cannot enter the number tower", type_name(other))),
     }
 }
 
@@ -248,8 +246,10 @@ pub(crate) fn num_eq(a: &Value, b: &Value) -> bool {
         let (br, bi) = complex_parts(b);
         return part_eq(&ar, &br) && part_eq(&ai, &bi);
     }
-    let (x, y) = promote_pair(value_to_num(a), value_to_num(b));
-    match (x, y) {
+    let (Ok(a), Ok(b)) = (value_to_num(a), value_to_num(b)) else {
+        return false;
+    };
+    match promote_pair(a, b) {
         (Num::Int(p), Num::Int(q)) => p == q,
         (Num::Ratio(p), Num::Ratio(q)) => p == q,
         (Num::Real(p), Num::Real(q)) => p == q,
@@ -341,7 +341,7 @@ fn complex_binop(op: Op, l: &Value, r: &Value) -> Result<Value, String> {
         }
         Op::Eq => Ok(Value::Bool(part_eq(&a, &c) && part_eq(&b, &d))),
         Op::Neq => Ok(Value::Bool(!(part_eq(&a, &c) && part_eq(&b, &d)))),
-        Op::Pow => num_pow(value_to_num(l), value_to_num(r)).map(Value::Big),
+        Op::Pow => num_pow(value_to_num(l)?, value_to_num(r)?).map(Value::Big),
         Op::Lt | Op::Gt | Op::Lte | Op::Gte => Err("complex numbers cannot be ordered".into()),
         Op::Mod => Err("modulo is not defined for complex numbers".into()),
         _ => Err("operator cannot apply to complex values".into()),
@@ -352,23 +352,12 @@ fn part_eq(a: &Value, b: &Value) -> bool {
     crate::interp::value::values_equal(a, b)
 }
 
-fn reject_non_finite(v: &Value) -> Result<(), String> {
-    match v {
-        Value::Number(n) if !n.is_finite() => {
-            Err(format!("{} has no exact value and cannot enter the number tower", n))
-        }
-        _ => Ok(()),
-    }
-}
-
 pub(crate) fn eval_binop_tower(op: Op, l: &Value, r: &Value) -> Result<Value, String> {
-    reject_non_finite(l)?;
-    reject_non_finite(r)?;
+    let a = value_to_num(l)?;
+    let b = value_to_num(r)?;
     if is_complex(l) || is_complex(r) {
         return complex_binop(op, l, r);
     }
-    let a = value_to_num(l);
-    let b = value_to_num(r);
     match op {
         Op::Eq => Ok(Value::Bool(num_eq(l, r))),
         Op::Neq => Ok(Value::Bool(!num_eq(l, r))),
@@ -441,7 +430,7 @@ fn num_div(x: Num, y: Num) -> Result<Num, String> {
 
 fn num_mod(x: Num, y: Num) -> Result<Num, String> {
     if y.is_zero() {
-        return Err("modulo by zero".into());
+        return Err(crate::interp::errors::modulo_by_zero());
     }
     Ok(normalize(match (x, y) {
         (Num::Int(a), Num::Int(b)) => Num::Int(a % b),
@@ -457,8 +446,21 @@ fn num_mod(x: Num, y: Num) -> Result<Num, String> {
     }))
 }
 
+fn unbounded(v: &Value) -> Option<f64> {
+    match v {
+        Value::Number(n) if !n.is_finite() => Some(*n),
+        _ => None,
+    }
+}
+
 pub(crate) fn compare_values(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
-    let (x, y) = promote_pair(value_to_num(a), value_to_num(b));
+    match (unbounded(a), unbounded(b)) {
+        (Some(x), Some(y)) => return x.partial_cmp(&y),
+        (Some(x), None) => return x.partial_cmp(&0.0),
+        (None, Some(y)) => return 0.0.partial_cmp(&y),
+        (None, None) => {}
+    }
+    let (x, y) = promote_pair(value_to_num(a).ok()?, value_to_num(b).ok()?);
     match (&x, &y) {
         (Num::Int(p), Num::Int(q)) => p.partial_cmp(q),
         (Num::Ratio(p), Num::Ratio(q)) => p.partial_cmp(q),

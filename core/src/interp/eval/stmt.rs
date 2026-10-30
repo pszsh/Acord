@@ -1,4 +1,9 @@
-use crate::interp::ast::{Expr, Stmt};
+use std::collections::HashSet;
+use std::rc::Rc;
+
+use crate::interp::ast::{path_links, path_root, Expr, PathLink, Stmt};
+use crate::interp::hooks::InterpreterHook;
+use crate::interp::builtins::collection::pushed;
 use crate::interp::value::{type_name, Value};
 use crate::interp::{FnDef, Interpreter, TableWrite};
 
@@ -9,6 +14,7 @@ pub fn iteration_items(iterable: &Value) -> Result<&[Value], String> {
     }
 }
 
+#[derive(Clone)]
 pub struct Frame {
     vars: crate::interp::Vars,
     var_types: crate::interp::VarTypes,
@@ -19,27 +25,93 @@ pub fn is_complex_annotation(type_ann: Option<&str>) -> bool {
 }
 
 pub fn index_slot(v: &Value) -> Result<i64, String> {
-    super::expr::integer_index(v).ok_or_else(|| format!("index must be a number, got {}", type_name(v)))
+    super::expr::integer_index(v)
+        .ok_or_else(|| super::expr::fractional_index(v).unwrap_or_else(|| format!("index must be a number, got {}", type_name(v))))
 }
 
-pub fn assign_at(root: &mut Value, indices: &[i64], value: Value) -> Result<(), String> {
-    let mut target = root;
-    for (step, &i) in indices.iter().enumerate() {
-        let last = step == indices.len() - 1;
-        match target {
-            Value::Array(vec) => {
-                let at = super::expr::element_at(i, vec.len())
-                    .ok_or_else(|| crate::interp::errors::index_out_of_bounds(i, vec.len()))?;
-                if last {
-                    vec[at] = value;
-                    return Ok(());
-                }
-                target = &mut vec[at];
-            }
-            other => return Err(format!("cannot index into {}", type_name(other))),
+pub enum Step {
+    Field(String),
+    Index(i64),
+}
+
+pub fn write_path(target: &mut Value, steps: &[Step], value: Value, hooks: &[Rc<dyn InterpreterHook>]) -> Result<(), String> {
+    let Some((step, rest)) = steps.split_first() else {
+        *target = value;
+        return Ok(());
+    };
+    match (step, target) {
+        (Step::Index(i), Value::Array(items)) => {
+            let at = super::expr::element_at(*i, items.len()).ok_or_else(|| crate::interp::errors::index_out_of_bounds(*i, items.len()))?;
+            write_path(&mut items[at], rest, value, hooks)
         }
+        (Step::Index(_), other) => Err(format!("cannot index into {}", type_name(other))),
+        (Step::Field(name), Value::Struct(fields)) => {
+            let fields = Rc::make_mut(fields);
+            if rest.is_empty() {
+                fields.insert(name.clone(), value);
+                return Ok(());
+            }
+            let held = fields.get_mut(name).ok_or_else(|| format!("struct has no field '{}'", name))?;
+            write_path(held, rest, value, hooks)
+        }
+        (Step::Field(name), Value::Extern(h)) => {
+            let set = match rest.is_empty() {
+                true => value,
+                false => {
+                    let mut inner = hooks
+                        .iter()
+                        .find_map(|hook| hook.extern_field_get(h, name))
+                        .ok_or_else(|| format!("no field '{}' on extern '{}'", name, h.kind))?;
+                    write_path(&mut inner, rest, value, hooks)?;
+                    if let Value::Extern(_) = inner {
+                        return Ok(());
+                    }
+                    inner
+                }
+            };
+            hooks
+                .iter()
+                .find_map(|hook| hook.extern_field_set(h, name, set.clone()))
+                .unwrap_or_else(|| Err(format!("no field '{}' on extern '{}'", name, h.kind)))
+        }
+        (Step::Field(name), other) => Err(format!("cannot assign field '{}' on {}", name, type_name(other))),
     }
-    Err("empty index chain".into())
+}
+
+pub fn reference(target: Value) -> Result<Value, String> {
+    match target {
+        handle @ Value::Extern(_) => Ok(handle),
+        _ => Err("assignment must start at a variable".into()),
+    }
+}
+
+fn bound_in(stmts: &[Stmt], out: &mut HashSet<String>) {
+    for s in stmts {
+        match s {
+            Stmt::Let(n, _, _) | Stmt::Const(n, _, _) | Stmt::Assign(n, _) => {
+                out.insert(n.clone());
+            }
+            Stmt::ForLoop(var, _, inner) => {
+                out.insert(var.clone());
+                bound_in(inner, out);
+            }
+            Stmt::While(_, inner) => bound_in(inner, out),
+            Stmt::IfElse(_, then, els) => {
+                bound_in(then, out);
+                bound_in(els.as_deref().unwrap_or_default(), out);
+            }
+            _ => {}
+        }
+        s.visit_exprs(&mut |e| {
+            if let Expr::Lambda(def) = e {
+                out.extend(def.params.iter().cloned());
+            }
+        });
+    }
+}
+
+pub fn write_through(target: Value, steps: &[Step], value: Value, hooks: &[Rc<dyn InterpreterHook>]) -> Result<(), String> {
+    write_path(&mut reference(target)?, steps, value, hooks)
 }
 
 impl Interpreter {
@@ -63,6 +135,55 @@ impl Interpreter {
         self.var_types = frame.var_types;
     }
 
+    fn maker_variable_read(&self, params: &[(String, Option<String>)], body: &[Stmt]) -> Option<String> {
+        let globals = self.globals.as_ref()?;
+        let mut bound: HashSet<String> = params.iter().map(|(p, _)| p.clone()).collect();
+        bound_in(body, &mut bound);
+        let mut read = None;
+        for s in body {
+            s.visit_exprs(&mut |e| {
+                if read.is_none()
+                    && let Expr::Ident(n) = e
+                    && !bound.contains(n)
+                    && self.vars.contains_key(n)
+                    && !globals.vars.contains_key(n)
+                {
+                    read = Some(n.clone());
+                }
+            });
+        }
+        read
+    }
+
+    pub(crate) fn in_function<T>(&mut self, run: impl FnOnce(&mut Self) -> T) -> T {
+        let caller = self.save_frame();
+        let outermost = match &self.globals {
+            None => {
+                self.globals = Some(caller.clone());
+                true
+            }
+            Some(globals) => {
+                let globals = globals.clone();
+                self.restore_frame(globals);
+                false
+            }
+        };
+        let made = self.nested_fns.len();
+        let out = run(self);
+        while self.nested_fns.len() > made {
+            let (name, shadowed) = self.nested_fns.pop().expect("the loop runs while one is left");
+            match shadowed {
+                Some(def) => self.fns.insert(name, def),
+                None => self.fns.remove(&name),
+            };
+        }
+        self.restore_frame(caller);
+        if outermost {
+            self.globals = None;
+        }
+        out
+    }
+
     pub fn write_cell(&mut self, block: Option<&str>, table: &str, cell: (u32, u32), v: Value) -> Result<(), String> {
         let text = v.display();
         let key = self.resolve_table_key_lenient(block, Some(table))
@@ -82,35 +203,24 @@ impl Interpreter {
         Ok(())
     }
 
-    pub fn set_field(&mut self, target: Value, field: &str, value: Value) -> Result<(), String> {
-        match target {
-            Value::Struct(s) => {
-                s.borrow_mut().insert(field.to_string(), value);
-                Ok(())
-            }
-            Value::Extern(h) => {
-                let hooks_snapshot = self.hooks.hooks.clone();
-                for hook in &hooks_snapshot {
-                    if let Some(result) = hook.extern_field_set(&h, field, value.clone()) {
-                        return result;
-                    }
-                }
-                Err(format!("no field '{}' on extern '{}'", field, h.kind))
-            }
-            other => Err(format!(
-                "cannot assign field '{}' on {}",
-                field, type_name(&other)
-            )),
+    pub fn assignable_variable(&mut self, name: &str) -> Result<Value, String> {
+        match self.vars.get(name) {
+            Some(held) => Ok(held.clone()),
+            None => reference(self.ident_value(name)?),
         }
-    }
-
-    pub fn assignable_variable(&self, name: &str) -> Result<Value, String> {
-        self.vars.get(name).cloned().ok_or_else(|| crate::interp::errors::variable_not_defined(name))
     }
 
     pub fn imaginary_unit(&self) -> Option<Result<Value, String>> {
         self.on(crate::interp::enables::BIGNUM)
             .then(|| crate::interp::value_tower::make_complex(Value::Number(0.0), Value::Number(1.0)))
+    }
+
+    pub fn pushes_into(&self, name: &str, f: &str, args: &[Expr]) -> bool {
+        f == "push"
+            && matches!(args, [Expr::Ident(target), _] if target == name)
+            && !self.var_types.contains_key(name)
+            && matches!(self.vars.get(name), Some(Value::Array(_)))
+            && self.reaches_builtin("push")
     }
 
     pub fn assigned_value(&self, name: &str, val: Value) -> Result<Value, String> {
@@ -182,6 +292,17 @@ impl Interpreter {
                 }
                 Ok(Value::Void)
             }
+            Stmt::Assign(name, Expr::Call(f, args)) if self.pushes_into(name, f, args) => {
+                let val = self.eval_expr(&args[1], depth)?;
+                if let Some(Value::Array(items)) = self.vars.get_mut(name) {
+                    items.push(val);
+                    return Ok(Value::Void);
+                }
+                let target = self.eval_expr(&args[0], depth)?;
+                let grown = self.assigned_value(name, pushed(target, val)?)?;
+                self.vars.insert(name.clone(), grown);
+                Ok(Value::Void)
+            }
             Stmt::Assign(name, expr) => {
                 let val = self.eval_expr(expr, depth)?;
                 let val = self.assigned_value(name, val)?;
@@ -251,8 +372,14 @@ impl Interpreter {
                 Ok(last)
             }
             Stmt::FnDef { name, params, return_type, body, doc, public } => {
+                if let Some(var) = self.maker_variable_read(params, body) {
+                    return Err(format!("fn '{name}' cannot read '{var}' from the function around it; use a closure, which captures it"));
+                }
                 self.solved_fns.remove(name);
-                self.fns.insert(name.clone(), FnDef::new(params.clone(), return_type.clone(), body.clone()));
+                let shadowed = self.fns.insert(name.clone(), FnDef::new(params.clone(), return_type.clone(), body.clone()));
+                if self.globals.is_some() {
+                    self.nested_fns.push((name.clone(), shadowed));
+                }
                 self.record_doc(name.clone(), doc);
                 self.record_visibility(name.clone(), *public);
                 Ok(Value::Void)
@@ -366,38 +493,25 @@ impl Interpreter {
     }
 
     pub(crate) fn assign_path(&mut self, lhs: &Expr, value: Value, depth: u32) -> Result<(), String> {
-        match lhs {
-            Expr::Ident(name) => {
+        let mut steps = Vec::new();
+        for link in path_links(lhs) {
+            steps.push(match link {
+                PathLink::Field(name) => Step::Field(name.to_string()),
+                PathLink::Index(index) => Step::Index(index_slot(&self.eval_expr(index, depth)?)?),
+            });
+        }
+        let hooks = self.hooks.hooks.clone();
+        match path_root(lhs) {
+            Expr::Ident(name) if steps.is_empty() => {
                 self.vars.insert(name.clone(), value);
                 Ok(())
             }
-            Expr::Field(inner, field) => {
-                let target = self.eval_expr(inner, depth)?;
-                self.set_field(target, field, value)
-            }
-            Expr::Index(inner, idx_expr) => {
-                let idx = index_slot(&self.eval_expr(idx_expr, depth)?)?;
-                self.assign_index_slot(inner, idx, value, depth)
-            }
-            _ => Err("invalid assignment target".into()),
+            Expr::Ident(name) => match self.vars.get_mut(name) {
+                Some(held) => write_path(held, &steps, value, &hooks),
+                None => write_through(self.ident_value(name)?, &steps, value, &hooks),
+            },
+            _ if steps.is_empty() => Err("invalid assignment target".into()),
+            temporary => write_through(self.eval_expr(temporary, depth)?, &steps, value, &hooks),
         }
-    }
-
-    /// indexed lvalue chain assignment.
-    fn assign_index_slot(&mut self, inner: &Expr, idx: i64, value: Value, depth: u32) -> Result<(), String> {
-        let mut indices: Vec<i64> = vec![idx];
-        let mut cur = inner;
-        while let Expr::Index(parent, parent_idx) = cur {
-            indices.push(index_slot(&self.eval_expr(parent_idx, depth)?)?);
-            cur = parent;
-        }
-        let root_name = match cur {
-            Expr::Ident(name) => name.clone(),
-            _ => return Err("indexed assignment must root at a variable".into()),
-        };
-        indices.reverse();
-        let root = self.vars.get_mut(&root_name)
-            .ok_or_else(|| crate::interp::errors::variable_not_defined(&root_name))?;
-        assign_at(root, &indices, value)
     }
 }

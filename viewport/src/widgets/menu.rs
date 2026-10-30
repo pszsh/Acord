@@ -97,6 +97,7 @@ pub fn dropdown_size<Message: Clone + 'static>(rows: &[Row<Message>], spacing: S
 /// renders the horizontal category bar with active-state highlighting.
 pub fn strip<'a, K, Message, F>(
     categories: Vec<Category<K>>,
+    trailing: Option<Category<K>>,
     is_active: impl Fn(&K) -> bool,
     spacing: Spacing,
     mut on_toggle: F,
@@ -107,26 +108,28 @@ where
     F: FnMut(K) -> Message + 'a,
 {
     let p = palette::current();
-
-    let mut row_items: Vec<Element<'a, Message, Theme, Renderer>> = Vec::new();
-    for cat in categories {
+    let mut category_button = |cat: Category<K>| -> Element<'a, Message, Theme, Renderer> {
         let active = is_active(&cat.key);
         let on_press = on_toggle(cat.key.clone());
         let width = category_button_width(&cat.label, spacing);
-        row_items.push(
-            button(text(cat.label).size(spacing.label()).font(TEXT_FONT))
-                .width(Length::Fixed(width))
-                .padding(spacing.strip_padding())
-                .style(move |_t: &Theme, _s| button::Style {
-                    background: if active { Some(Background::Color(p.surface1)) } else { None },
-                    text_color: p.text,
-                    border: Border::default(),
-                    shadow: Shadow::default(),
-                    snap: false,
-                })
-                .on_press(on_press)
-                .into(),
-        );
+        button(text(cat.label).size(spacing.label()).font(TEXT_FONT))
+            .width(Length::Fixed(width))
+            .padding(spacing.strip_padding())
+            .style(move |_t: &Theme, _s| button::Style {
+                background: if active { Some(Background::Color(p.surface1)) } else { None },
+                text_color: p.text,
+                border: Border::default(),
+                shadow: Shadow::default(),
+                snap: false,
+            })
+            .on_press(on_press)
+            .into()
+    };
+
+    let mut row_items: Vec<Element<'a, Message, Theme, Renderer>> = categories.into_iter().map(&mut category_button).collect();
+    if let Some(cat) = trailing {
+        row_items.push(iced_widget::Space::new().width(Length::Fill).height(Length::Shrink).into());
+        row_items.push(category_button(cat));
     }
 
     container(row(row_items).spacing(0.0))

@@ -47,3 +47,25 @@ use super::helpers::*;
         assert_eq!(i.exec("arr[-4] = 7").map(|_| ()).map_err(|e| e.to_string()), Err("index -4 out of bounds (len 3)".to_string()));
         assert_eq!(i.eval("arr").unwrap().display(), "[1, 2, 42]");
     }
+
+#[test]
+fn an_index_or_a_range_bound_that_is_not_whole_is_refused() {
+    let mut i = crate::interp::Interpreter::new();
+    i.exec("let xs = [10, 20, 30]\nlet nan = sqrt(-1)").expect("the values are made");
+    let shown = |i: &mut crate::interp::Interpreter, e: &str| i.eval(e).map(|v| v.display()).map_err(|e| e.to_string());
+    assert_eq!(
+        ["xs[1]", "xs[1.7]", "xs[nan]", "range(0, 2)", "range(0.5, 2)", "0..2.5"].map(|e| shown(&mut i, e)),
+        [
+            Ok("20".to_string()),
+            Err("index must be a whole number, got 1.7".to_string()),
+            Err("index must be a whole number, got NaN".to_string()),
+            Ok("[0, 1]".to_string()),
+            Err("range bounds must be whole numbers, got 0.5".to_string()),
+            Err("range bounds must be whole numbers, got 2.5".to_string()),
+        ],
+    );
+    assert_eq!(
+        i.exec("xs[0.5] = 1").map(|_| ()).map_err(|e| e.to_string()),
+        Err("index must be a whole number, got 0.5".to_string()),
+    );
+}

@@ -6,6 +6,7 @@ use crate::ir::types::*;
 use crate::isa::x64::inst::Inst;
 use crate::isa::x64::inst::args::{Amode, CC, Gpr, RegMem, SyntheticAmode, ToWritableReg, WritableGpr};
 use crate::isa::x64::inst::external::{AsmInst, PairedGpr};
+use alloc::collections::BTreeMap;
 use alloc::vec;
 use alloc::vec::Vec;
 use cranelift_assembler_x64 as asm;
@@ -30,6 +31,38 @@ fn undefined_result(
 #[derive(Clone, Debug, Default)]
 pub(crate) struct FactFlowState {
     compare: Option<(Operand, Operand)>,
+    tested: Option<u32>,
+    copied: BTreeMap<u32, u32>,
+    inverted: BTreeMap<u32, u32>,
+}
+
+fn original(state: &FactFlowState, reg: u32) -> u32 {
+    state.copied.get(&reg).copied().unwrap_or(reg)
+}
+
+fn note_set(ctx: &FactContext, vcode: &VCode<Inst>, inst_idx: InsnIndex, dst: &asm::GprMem<WritableGpr, Gpr>, cc: CC, compare: Option<(Operand, Operand)>) -> PccResult<()> {
+    defines_no_facts(vcode, inst_idx)?;
+    if let (asm::GprMem::Gpr(dst), Some(cc), Some((lhs, rhs))) = (dst, condition_code(cc), compare)
+        && let Some(out) = index_of(dst.to_reg().to_reg())
+    {
+        ctx.compared(out, vec![Condition::Compare { cc, lhs, rhs }]);
+    }
+    Ok(())
+}
+
+fn note_test(ctx: &FactContext, inst_idx: InsnIndex, state: &mut FactFlowState, left: &asm::GprMem<Gpr, Gpr>, right: Reg) {
+    let asm::GprMem::Gpr(left) = left else { return };
+    let (Some(a), Some(b)) = (index_of(left.to_reg()), index_of(right)) else { return };
+    if a == b {
+        state.compare = Some((Operand::Reg(a), Operand::Imm(0)));
+        return;
+    }
+    if let (Some(mut both), Some(other)) = (ctx.conditions(a), ctx.conditions(b)) {
+        both.extend(other);
+        let key = u32::MAX - inst_idx.index() as u32;
+        ctx.compared(key, both);
+        state.tested = Some(key);
+    }
 }
 
 fn condition_code(cc: CC) -> Option<IntCC> {
@@ -84,6 +117,7 @@ pub(crate) fn check(
     // the `cmp_state` here and perhaps use it below but don't let it
     // remain.
     let compare = state.compare.take();
+    let tested = state.tested.take();
 
     match vcode[inst_idx] {
         Inst::Args { .. } => {
@@ -157,8 +191,14 @@ pub(crate) fn check(
             taken,
             not_taken,
         } => {
-            if let (Some(cc), Some((lhs, rhs))) = (condition_code(cc), compare) {
-                ctx.branch_on(taken.block(), not_taken.block(), Condition::Compare { cc, lhs, rhs });
+            match (tested, cc) {
+                (Some(key), CC::NZ) => ctx.branch_on(taken.block(), not_taken.block(), Condition::Holds(key)),
+                (Some(key), CC::Z) => ctx.branch_on(taken.block(), not_taken.block(), Condition::Fails(key)),
+                _ => {
+                    if let (Some(cc), Some((lhs, rhs))) = (condition_code(cc), compare) {
+                        ctx.branch_on(taken.block(), not_taken.block(), Condition::Compare { cc, lhs, rhs });
+                    }
+                }
             }
             Ok(())
         }
@@ -243,7 +283,7 @@ pub(crate) fn check(
 
         Inst::External { ref inst } => {
             let inst = inst.clone();
-            check_external(ctx, vcode, inst_idx, &inst, state)
+            check_external(ctx, vcode, inst_idx, &inst, state, compare)
         }
     }
 }
@@ -254,6 +294,7 @@ fn check_external(
     inst_idx: InsnIndex,
     inst: &AsmInst,
     state: &mut FactFlowState,
+    compare: Option<(Operand, Operand)>,
 ) -> PccResult<()> {
     let loaded = check_access(ctx, vcode, inst)?;
     match inst {
@@ -262,7 +303,48 @@ fn check_external(
             fill(ctx, vcode, dst, &i.rm64, 64, loaded)?;
             if let asm::GprMem::Gpr(src) = &i.rm64 {
                 equate(ctx, dst.to_reg(), src.to_reg(), 0);
+                if let (Some(out), Some(input)) = (index_of(dst.to_reg()), index_of(src.to_reg())) {
+                    let root = original(state, input);
+                    state.copied.insert(out, root);
+                }
             }
+            Ok(())
+        }
+        AsmInst::setl_m(i) => note_set(ctx, vcode, inst_idx, &i.rm8, CC::L, compare),
+        AsmInst::setle_m(i) => note_set(ctx, vcode, inst_idx, &i.rm8, CC::LE, compare),
+        AsmInst::setg_m(i) => note_set(ctx, vcode, inst_idx, &i.rm8, CC::NLE, compare),
+        AsmInst::setge_m(i) => note_set(ctx, vcode, inst_idx, &i.rm8, CC::NL, compare),
+        AsmInst::sete_m(i) => note_set(ctx, vcode, inst_idx, &i.rm8, CC::Z, compare),
+        AsmInst::setne_m(i) => note_set(ctx, vcode, inst_idx, &i.rm8, CC::NZ, compare),
+        AsmInst::setb_m(i) => note_set(ctx, vcode, inst_idx, &i.rm8, CC::B, compare),
+        AsmInst::setbe_m(i) => note_set(ctx, vcode, inst_idx, &i.rm8, CC::BE, compare),
+        AsmInst::seta_m(i) => note_set(ctx, vcode, inst_idx, &i.rm8, CC::NBE, compare),
+        AsmInst::setae_m(i) => note_set(ctx, vcode, inst_idx, &i.rm8, CC::NB, compare),
+        AsmInst::notq_m(i) => {
+            defines_no_facts(vcode, inst_idx)?;
+            if let asm::GprMem::Gpr(paired) = &i.rm64
+                && let (Some(out), Some(input)) = (index_of(paired.write.to_writable_reg().to_reg()), index_of(paired.read.to_reg()))
+            {
+                let root = original(state, input);
+                state.inverted.insert(out, root);
+            }
+            Ok(())
+        }
+        AsmInst::shrq_mi(i) if i.imm8.value() == 63 => {
+            defines_no_facts(vcode, inst_idx)?;
+            if let asm::GprMem::Gpr(paired) = &i.rm64
+                && let (Some(out), Some(input)) = (index_of(paired.write.to_writable_reg().to_reg()), index_of(paired.read.to_reg()))
+            {
+                let condition = match state.inverted.get(&input) {
+                    Some(&x) => Condition::Compare { cc: IntCC::SignedGreaterThanOrEqual, lhs: Operand::Reg(x), rhs: Operand::Imm(0) },
+                    None => Condition::Compare { cc: IntCC::SignedLessThan, lhs: Operand::Reg(original(state, input)), rhs: Operand::Imm(0) },
+                };
+                ctx.compared(out, vec![condition]);
+            }
+            Ok(())
+        }
+        AsmInst::testb_mr(i) => {
+            note_test(ctx, inst_idx, state, &i.rm8, i.r8.as_ref().to_reg());
             Ok(())
         }
         AsmInst::movl_rm(i) => fill(ctx, vcode, i.r32.as_ref().to_writable_reg(), &i.rm32, 32, loaded),
@@ -340,8 +422,7 @@ fn check_external(
             Ok(())
         }
         AsmInst::testq_mr(i) => {
-            let same = matches!(&i.rm64, asm::GprMem::Gpr(reg) if reg.to_reg() == i.r64.as_ref().to_reg());
-            state.compare = register(&i.rm64).filter(|_| same).map(|lhs| (lhs, Operand::Imm(0)));
+            note_test(ctx, inst_idx, state, &i.rm64, i.r64.as_ref().to_reg());
             Ok(())
         }
 

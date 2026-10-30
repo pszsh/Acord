@@ -3,3 +3,4 @@
 pub mod dialog;
 pub mod menu;
 pub mod style;
+pub mod wheel;

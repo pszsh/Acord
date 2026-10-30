@@ -68,13 +68,13 @@ impl ModuleRegistry {
         let mut count = 0;
         for entry in std::fs::read_dir(dir)? {
             let entry = entry?;
-            let ft = entry.file_type()?;
-            if !ft.is_dir() { continue; }
-            if let Some(name) = entry.file_name().to_str() {
-                if name.starts_with('.') { continue; }
-                self.add(name, entry.path());
-                count += 1;
-            }
+            let path = entry.path();
+            let is_cord = path.extension().and_then(|e| e.to_str()) == Some("cord");
+            if !entry.file_type()?.is_dir() && !is_cord { continue; }
+            let Some(name) = path.file_stem().and_then(|n| n.to_str()) else { continue };
+            if name.starts_with('.') { continue; }
+            self.add(name, dir.join(name));
+            count += 1;
         }
         Ok(count)
     }

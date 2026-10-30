@@ -4,6 +4,7 @@ use cranelift_codegen::ir::{types, InstBuilder, Value};
 
 use super::arrays::{is_array, is_buffer};
 use super::bounds::rising_step;
+use crate::decomposer::callrt::INDEX_NOT_WHOLE;
 use super::{Kind, Lower, Width, EXACT_DIV, F64};
 use crate::decomposer::callrt::LOOP_EXCEEDED;
 use crate::decomposer::interval::{combined, literal, Interval};
@@ -216,6 +217,12 @@ impl Lower<'_, '_> {
                 let span = self.fb.ins().fmax(span, none);
                 let first = self.fb.ins().fcvt_to_sint_sat(types::I64, k);
                 let count = self.fb.ins().fcvt_to_sint_sat(types::I64, span);
+                if !self.proved_whole(&at) {
+                    let whole = self.is_whole(k);
+                    let idle = self.fb.ins().icmp_imm_s(IntCC::Equal, count, 0);
+                    let ok = self.fb.ins().bor(whole, idle);
+                    self.guard(ok, INDEX_NOT_WHOLE, k, none);
+                }
                 Some(Passes { counter: k, kind, first, count, known: None })
             }
             _ => None,

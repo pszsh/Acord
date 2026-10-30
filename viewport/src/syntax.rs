@@ -1,10 +1,11 @@
 use std::collections::HashMap;
 use std::ops::Range;
+use std::sync::{Arc, LazyLock};
 
 use iced_wgpu::core::text::highlighter;
 use iced_wgpu::core::{Color, Font};
 use iced_wgpu::core::font::{Weight, Style as FontStyle};
-use acord_core::highlight::{highlight_source, HighlightSpan};
+use acord_core::highlight::{self, HighlightSpan};
 use acord_core::doc::{classify_document, LineKind};
 use crate::editor::{RESULT_PREFIX, ERROR_PREFIX};
 use crate::fonts::{CODE_FONT, HEADING_FONT, TEXT_FONT};
@@ -31,6 +32,8 @@ const COR_COMMENT: u8 = 61;
 const COR_OPERATOR: u8 = 62;
 const COR_BRACKET: u8 = 63;
 const COR_TYPE_ANN: u8 = 64;
+const COR_DEFINITION: u8 = 65;
+const COR_TYPE_NAME: u8 = 66;
 
 // per-identifier rainbow: 8 palette slots, hop-of-3 stride to separate adjacent names.
 const USER_IDENT_BASE: u8 = 70;
@@ -70,7 +73,7 @@ const MD_TASK_DONE: u8 = 43;
 const MD_BOLD_ITALIC: u8 = 44;
 const MD_TASK_TEXT_DONE: u8 = 45;
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone)]
 pub struct SyntaxSettings {
     pub lang: String,
     pub source: String,
@@ -78,8 +81,126 @@ pub struct SyntaxSettings {
     pub user_idents: HashMap<String, u8>,
     /// optional extra keywords/builtins layered on top of Cordial.
     pub rules: SyntaxRules,
-    /// rebuild gate; tree-sitter re-runs only when this changes.
-    pub heavy_token: u64,
+    pub highlights: Arc<BlockHighlights>,
+}
+
+impl PartialEq for SyntaxSettings {
+    fn eq(&self, other: &Self) -> bool {
+        self.lang == other.lang
+            && self.source == other.source
+            && self.user_idents == other.user_idents
+            && self.rules == other.rules
+            && Arc::ptr_eq(&self.highlights, &other.highlights)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlockSection {
+    pub start: usize,
+    pub line: usize,
+    pub detected: &'static str,
+    pub shown: Option<&'static str>,
+}
+
+#[derive(Debug, Default)]
+pub struct BlockHighlights {
+    pub source: String,
+    pub lang: String,
+    pub pick_generation: u64,
+    lines: Vec<Vec<(Range<usize>, SyntaxHighlight)>>,
+    pub sections: Vec<BlockSection>,
+    pub usage: Vec<(&'static str, usize)>,
+}
+
+impl BlockHighlights {
+    pub fn none() -> Arc<BlockHighlights> {
+        static NONE: LazyLock<Arc<BlockHighlights>> = LazyLock::new(Default::default);
+        NONE.clone()
+    }
+
+    pub fn of(source: &str, lang: &str, pick_generation: u64, pick: &dyn Fn(usize) -> highlight::Choice) -> BlockHighlights {
+        let starts = line_starts(source);
+        let mut found = highlight::Highlighted::default();
+        match lang.is_empty() {
+            false => found = highlight::highlight(source, lang, pick),
+            true => {
+                for (body, fence_lang) in fenced_bodies(source, &starts) {
+                    let inner = highlight::highlight(&source[body.clone()], fence_lang, &|start| pick(body.start + start));
+                    found.spans.extend(inner.spans.into_iter().map(|s| HighlightSpan { start: body.start + s.start, end: body.start + s.end, kind: s.kind }));
+                    found.sections.extend(inner.sections.into_iter().map(|s| highlight::Section { start: body.start + s.start, ..s }));
+                    for (name, bytes) in inner.usage {
+                        match found.usage.iter_mut().find(|(have, _)| *have == name) {
+                            Some((_, total)) => *total += bytes,
+                            None => found.usage.push((name, bytes)),
+                        }
+                    }
+                }
+            }
+        }
+        let line_of = |byte: usize| starts.partition_point(|&s| s <= byte) - 1;
+        BlockHighlights {
+            source: source.to_string(),
+            lang: lang.to_string(),
+            pick_generation,
+            lines: by_line(source, &starts, &found.spans),
+            sections: found
+                .sections
+                .into_iter()
+                .map(|s| BlockSection { start: s.start, line: line_of(s.start), detected: s.detected, shown: s.shown })
+                .collect(),
+            usage: found.usage,
+        }
+    }
+
+    fn line(&self, line: usize) -> &[(Range<usize>, SyntaxHighlight)] {
+        self.lines.get(line).map(Vec::as_slice).unwrap_or_default()
+    }
+}
+
+fn line_starts(source: &str) -> Vec<usize> {
+    std::iter::once(0).chain(source.match_indices('\n').map(|(at, _)| at + 1)).collect()
+}
+
+fn by_line(source: &str, starts: &[usize], spans: &[HighlightSpan]) -> Vec<Vec<(Range<usize>, SyntaxHighlight)>> {
+    let mut lines = vec![Vec::new(); starts.len()];
+    for span in spans {
+        let mut line = starts.partition_point(|&s| s <= span.start) - 1;
+        while line < starts.len() && starts[line] < span.end {
+            let line_end = starts.get(line + 1).map_or(source.len(), |&next| next - 1);
+            let start = span.start.max(starts[line]);
+            let end = span.end.min(line_end);
+            if start < end {
+                lines[line].push((start - starts[line]..end - starts[line], SyntaxHighlight { kind: span.kind }));
+            }
+            line += 1;
+        }
+    }
+    lines
+}
+
+fn fenced_bodies(source: &str, starts: &[usize]) -> Vec<(Range<usize>, &'static str)> {
+    let kinds: Vec<LineKind> = classify_document(source).into_iter().map(|cl| cl.kind).collect();
+    let lines: Vec<&str> = source.split('\n').collect();
+    let is_fence = |i: usize| kinds.get(i) == Some(&LineKind::Markdown) && lines[i].trim_start().starts_with("```");
+    let mut bodies = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        if !is_fence(i) {
+            i += 1;
+            continue;
+        }
+        let label = lines[i].trim_start().trim_start_matches('`').trim();
+        let close = (i + 1..lines.len()).find(|&j| is_fence(j)).unwrap_or(lines.len());
+        let body_start = starts.get(i + 1).copied().unwrap_or(source.len());
+        let body_end = starts.get(close).map_or(source.len(), |&s| s - 1).max(body_start);
+        if let Some(lang) = highlight::resolve(label)
+            && body_end > body_start
+        {
+            bodies.push((body_start..body_end, lang));
+        }
+        i = close + 1;
+    }
+    bodies
 }
 
 /// extensible token table for languages built on top of Cordial.
@@ -173,27 +294,17 @@ pub enum LineDecor {
 
 pub struct SyntaxHighlighter {
     lang: String,
-    spans: Vec<HighlightSpan>,
-    line_offsets: Vec<usize>,
     line_kinds: Vec<LineKind>,
     in_fenced_code: bool,
     current_line: usize,
     line_decors: Vec<LineDecor>,
     user_idents: HashMap<String, u8>,
-    /// per-line tree-sitter spans for fenced code body lines, keyed by absolute line index.
-    code_block_spans: HashMap<usize, Vec<(Range<usize>, SyntaxHighlight)>>,
+    highlights: Arc<BlockHighlights>,
     rules: SyntaxRules,
-    last_heavy_token: Option<u64>,
 }
 
 impl SyntaxHighlighter {
-    fn rebuild(&mut self, source: &str, heavy_token: u64) {
-        self.line_offsets.clear();
-        let mut offset = 0;
-        for line in source.split('\n') {
-            self.line_offsets.push(offset);
-            offset += line.len() + 1;
-        }
+    fn rebuild(&mut self, source: &str) {
         let classified = classify_document(source);
         self.line_kinds = classified.into_iter().map(|cl| cl.kind).collect();
 
@@ -223,87 +334,18 @@ impl SyntaxHighlighter {
 
         self.in_fenced_code = false;
         self.current_line = 0;
-
-        if self.last_heavy_token != Some(heavy_token) {
-            self.spans = highlight_source(source, &self.lang);
-            self.scan_fenced_code_blocks(source);
-            self.last_heavy_token = Some(heavy_token);
-        }
     }
 
-    /// highlights language-tagged fenced blocks via tree-sitter, stashing per-line spans.
-    fn scan_fenced_code_blocks(&mut self, source: &str) {
-        self.code_block_spans.clear();
-        let lines: Vec<&str> = source.split('\n').collect();
-        let mut i = 0;
-        while i < lines.len() {
-            let is_md = i < self.line_kinds.len()
-                && self.line_kinds[i] == LineKind::Markdown;
-            if !is_md {
-                i += 1;
-                continue;
-            }
-            let trimmed = lines[i].trim_start();
-            if !trimmed.starts_with("```") {
-                i += 1;
-                continue;
-            }
-            let lang_label = trimmed.strip_prefix("```").unwrap_or("").trim();
-
-            let mut j = i + 1;
-            while j < lines.len() {
-                let jis_md = j < self.line_kinds.len()
-                    && self.line_kinds[j] == LineKind::Markdown;
-                if jis_md && lines[j].trim_start().starts_with("```") {
-                    break;
-                }
-                j += 1;
-            }
-
-            let body_start_line = i + 1;
-            let body_end_line = j; // exclusive
-            if body_end_line > body_start_line
-                && let Some(canonical) = canonical_code_lang(lang_label)
-            {
-                let body_start_byte = self.line_offsets[body_start_line];
-                let body_end_byte = if body_end_line < self.line_offsets.len() {
-                    self.line_offsets[body_end_line].saturating_sub(1)
-                } else {
-                    source.len()
-                };
-                let body_end_byte = body_end_byte.min(source.len());
-                if body_end_byte > body_start_byte {
-                    let body = &source[body_start_byte..body_end_byte];
-                    let spans = highlight_source(body, &canonical);
-                    for span in spans {
-                        let abs_start = body_start_byte + span.start;
-                        let abs_end = body_start_byte + span.end;
-                        for line_idx in body_start_line..body_end_line {
-                            let line_byte_start = self.line_offsets[line_idx];
-                            let line_byte_end = if line_idx + 1 < self.line_offsets.len() {
-                                self.line_offsets[line_idx + 1].saturating_sub(1)
-                            } else {
-                                source.len()
-                            };
-                            if abs_start >= line_byte_end { continue; }
-                            if abs_end <= line_byte_start { break; }
-                            let local_start = abs_start.saturating_sub(line_byte_start);
-                            let local_end = abs_end.min(line_byte_end) - line_byte_start;
-                            if local_end > local_start {
-                                self.code_block_spans
-                                    .entry(line_idx)
-                                    .or_default()
-                                    .push((
-                                        local_start..local_end,
-                                        SyntaxHighlight { kind: span.kind },
-                                    ));
-                            }
-                        }
-                    }
-                }
-            }
-            i = j + 1; // skip past closing fence (or break out if unclosed)
-        }
+    fn spans_on(&self, ln: usize, line: &str) -> Vec<(Range<usize>, SyntaxHighlight)> {
+        self.highlights
+            .line(ln)
+            .iter()
+            .filter_map(|(range, highlight)| {
+                let end = range.end.min(line.len());
+                let whole_chars = line.is_char_boundary(range.start) && line.is_char_boundary(end);
+                (range.start < end && whole_chars).then_some((range.start..end, *highlight))
+            })
+            .collect()
     }
 
 
@@ -467,6 +509,7 @@ fn leading_ident(rest: &str) -> (&str, &str) {
 fn assign_user_ident(map: &mut HashMap<String, u8>, slot: &mut u32, name: &str) {
     if name.is_empty()
         || is_cordial_keyword(name)
+        || is_cordial_definition(name)
         || is_cordial_builtin(name)
         || is_cordial_type_annotation(name)
         || name == "pi"
@@ -523,6 +566,7 @@ fn highlight_cordial(line: &str, user_idents: &HashMap<String, u8>, rules: &Synt
     let len = bytes.len();
     let mut spans: Vec<(Range<usize>, SyntaxHighlight)> = Vec::new();
     let mut i = 0;
+    let mut naming = Naming::Nothing;
 
     // /= sigil green, | table suffix yellow, \ tree suffix red.
     let leading = line.len() - line.trim_start().len();
@@ -648,8 +692,19 @@ fn highlight_cordial(line: &str, user_idents: &HashMap<String, u8>, rules: &Synt
                 || rules.extra_builtins.contains(word);
             let is_ty = (rules.include_cordial && is_cordial_type_annotation(word))
                 || rules.extra_types.contains(word);
-            if is_kw {
+            if rules.include_cordial && is_cordial_definition(word) {
+                spans.push((start..i, SyntaxHighlight { kind: COR_DEFINITION }));
+                naming = match word {
+                    "impl" => Naming::UntilBrace,
+                    _ => Naming::One,
+                };
+            } else if is_kw {
                 spans.push((start..i, SyntaxHighlight { kind: COR_KEYWORD }));
+            } else if naming != Naming::Nothing {
+                spans.push((start..i, SyntaxHighlight { kind: COR_TYPE_NAME }));
+                if naming == Naming::One {
+                    naming = Naming::Nothing;
+                }
             } else if is_bi {
                 spans.push((start..i, SyntaxHighlight { kind: COR_BUILTIN_FN }));
             } else if is_ty && last_token_is_colon(&spans) {
@@ -676,6 +731,9 @@ fn highlight_cordial(line: &str, user_idents: &HashMap<String, u8>, rules: &Synt
 
         // brackets / parens / commas
         if matches!(c, b'(' | b')' | b'{' | b'}' | b'[' | b']' | b',') {
+            if c == b'{' {
+                naming = Naming::Nothing;
+            }
             spans.push((i..i + 1, SyntaxHighlight { kind: COR_BRACKET }));
             i += 1;
             continue;
@@ -719,10 +777,21 @@ fn is_operator_byte(b: u8) -> bool {
         | b'=' | b'<' | b'>' | b'!' | b'~' | b'&' | b'|' | b'.')
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Naming {
+    Nothing,
+    One,
+    UntilBrace,
+}
+
 fn is_cordial_keyword(w: &str) -> bool {
     matches!(w, "let" | "const" | "fn" | "if" | "else" | "while" | "for" | "in"
         | "return" | "use" | "enable" | "disable" | "is" | "true" | "false" | "and" | "or" | "not"
-        | "solve" | "where" | "from" | "impl" | "trait" | "pub")
+        | "solve" | "where" | "from" | "pub")
+}
+
+fn is_cordial_definition(w: &str) -> bool {
+    matches!(w, "Struct" | "struct" | "trait" | "impl")
 }
 
 fn is_cordial_builtin(w: &str) -> bool {
@@ -769,7 +838,7 @@ fn last_token_is_colon(spans: &[(Range<usize>, SyntaxHighlight)]) -> bool {
     matches!(spans.last(), Some((_, h)) if h.kind == COR_REF_COLON)
 }
 
-fn heading_level(trimmed: &str) -> Option<usize> {
+pub(crate) fn heading_level(trimmed: &str) -> Option<usize> {
     let bytes = trimmed.as_bytes();
     if bytes.is_empty() || bytes[0] != b'#' { return None; }
     let mut level = 0;
@@ -1076,18 +1145,15 @@ impl highlighter::Highlighter for SyntaxHighlighter {
     fn new(settings: &Self::Settings) -> Self {
         let mut h = SyntaxHighlighter {
             lang: settings.lang.clone(),
-            spans: Vec::new(),
-            line_offsets: Vec::new(),
             line_kinds: Vec::new(),
             in_fenced_code: false,
             current_line: 0,
             line_decors: Vec::new(),
             user_idents: settings.user_idents.clone(),
-            code_block_spans: HashMap::new(),
+            highlights: settings.highlights.clone(),
             rules: settings.rules.clone(),
-            last_heavy_token: None,
         };
-        h.rebuild(&settings.source, settings.heavy_token);
+        h.rebuild(&settings.source);
         h
     }
 
@@ -1095,7 +1161,8 @@ impl highlighter::Highlighter for SyntaxHighlighter {
         self.lang = new_settings.lang.clone();
         self.user_idents = new_settings.user_idents.clone();
         self.rules = new_settings.rules.clone();
-        self.rebuild(&new_settings.source, new_settings.heavy_token);
+        self.highlights = new_settings.highlights.clone();
+        self.rebuild(&new_settings.source);
     }
 
     fn change_line(&mut self, line: usize) {
@@ -1145,8 +1212,9 @@ impl highlighter::Highlighter for SyntaxHighlighter {
             }
 
             if self.in_fenced_code {
-                if let Some(spans) = self.code_block_spans.get(&ln) {
-                    return spans.clone().into_iter();
+                let spans = self.spans_on(ln, line);
+                if !spans.is_empty() {
+                    return spans.into_iter();
                 }
                 return vec![(0..line.len(), SyntaxHighlight { kind: MD_CODE_BLOCK })].into_iter();
             }
@@ -1156,29 +1224,7 @@ impl highlighter::Highlighter for SyntaxHighlighter {
             self.in_fenced_code = false;
         }
 
-        if ln >= self.line_offsets.len() {
-            return Vec::new().into_iter();
-        }
-
-        let line_start = self.line_offsets[ln];
-        let line_end = if ln + 1 < self.line_offsets.len() {
-            self.line_offsets[ln + 1] - 1
-        } else {
-            line_start + line.len()
-        };
-
-        let mut result = Vec::new();
-        for span in &self.spans {
-            if span.end <= line_start || span.start >= line_end {
-                continue;
-            }
-            let start = span.start.max(line_start) - line_start;
-            let end = span.end.min(line_end) - line_start;
-            if start < end {
-                result.push((start..end, SyntaxHighlight { kind: span.kind }));
-            }
-        }
-        result.into_iter()
+        self.spans_on(ln, line).into_iter()
     }
 
     fn current_line(&self) -> usize {
@@ -1245,6 +1291,8 @@ pub fn highlight_color(kind: u8) -> Color {
         COR_OPERATOR => p.overlay2,
         COR_BRACKET => p.overlay2,
         COR_TYPE_ANN => p.yellow,
+        COR_DEFINITION => p.sapphire,
+        COR_TYPE_NAME => p.yellow,
         MD_HEADING_MARKER => p.overlay0,
         MD_H1 => p.rosewater,
         MD_H2 => p.peach,
@@ -1289,51 +1337,6 @@ pub fn highlight_font(kind: u8, base: Font) -> Option<Font> {
     }
 }
 
-/// maps a fenced-code label to a tree-sitter language id.
-fn canonical_code_lang(label: &str) -> Option<String> {
-    let label = label.trim().to_ascii_lowercase();
-    if label.is_empty() {
-        return None;
-    }
-    let direct = match label.as_str() {
-        "rust" | "rs" => Some("rust"),
-        "py" | "python" => Some("python"),
-        "js" | "javascript" | "mjs" | "cjs" => Some("javascript"),
-        "ts" | "typescript" => Some("typescript"),
-        "tsx" => Some("tsx"),
-        "jsx" => Some("javascript"),
-        "c" | "h" => Some("c"),
-        "cpp" | "c++" | "cc" | "cxx" | "hpp" => Some("cpp"),
-        "go" => Some("go"),
-        "rb" | "ruby" => Some("ruby"),
-        "sh" | "bash" | "shell" | "zsh" => Some("bash"),
-        "java" => Some("java"),
-        "html" | "htm" => Some("html"),
-        "css" => Some("css"),
-        "scss" => Some("scss"),
-        "json" => Some("json"),
-        "lua" => Some("lua"),
-        "php" => Some("php"),
-        "toml" => Some("toml"),
-        "yaml" | "yml" => Some("yaml"),
-        "swift" => Some("swift"),
-        "zig" => Some("zig"),
-        "sql" => Some("sql"),
-        "make" | "makefile" => Some("make"),
-        "sexp" | "s-expression" | "sexpr" | "scheme" | "scm" => Some("sexp"),
-        "kicad" | "kicad_mod" | "kicad_pcb" | "kicad_sch" | "kicad_sym" => Some("kicad"),
-        "md" | "markdown" => Some("markdown"),
-        _ => None,
-    };
-    if let Some(d) = direct {
-        return Some(d.to_string());
-    }
-    if let Some(idx) = label.rfind('.') {
-        return canonical_code_lang(&label[idx + 1..]);
-    }
-    None
-}
-
 pub fn compute_line_decors(source: &str) -> Vec<LineDecor> {
     let classified = classify_document(source);
     let line_kinds: Vec<LineKind> = classified.into_iter().map(|cl| cl.kind).collect();
@@ -1361,6 +1364,144 @@ pub fn compute_line_decors(source: &str) -> Vec<LineDecor> {
         }
     }
     decors
+}
+
+#[cfg(test)]
+mod definitions {
+    use super::*;
+    use iced_wgpu::core::text::highlighter::Highlighter as _;
+
+    const NOTE: &str = "trait Speed {\n}\nStruct Specs {\n}\nimpl table for Specs {\n}\nfor x in xs {\n}\npub Struct P {\n}";
+
+    fn drawn(source: &str) -> Vec<Vec<(Range<usize>, u8)>> {
+        let settings = SyntaxSettings {
+            lang: String::new(),
+            source: source.to_string(),
+            user_idents: Default::default(),
+            rules: SyntaxRules::cordial(),
+            highlights: BlockHighlights::none(),
+        };
+        let mut highlighter = SyntaxHighlighter::new(&settings);
+        source.split('\n').map(|line| highlighter.highlight_line(line).map(|(range, h)| (range, h.kind)).collect()).collect()
+    }
+
+    fn is<T: PartialEq + std::fmt::Debug>(got: T, wanted: T, what: &str) -> Result<(), String> {
+        if got == wanted {
+            return Ok(());
+        }
+        Err(format!("{what}: got {got:?}, wanted {wanted:?}"))
+    }
+
+    #[test]
+    fn a_definition_keyword_and_the_names_it_brings_have_colours_of_their_own() {
+        let lines = drawn(NOTE);
+        is(lines[0].clone(), vec![(0..5, COR_DEFINITION), (6..11, COR_TYPE_NAME), (12..13, COR_BRACKET)], "trait Speed {")
+            .expect("trait is a definition and Speed the type it names");
+        is(lines[2].clone(), vec![(0..6, COR_DEFINITION), (7..12, COR_TYPE_NAME), (13..14, COR_BRACKET)], "Struct Specs {")
+            .expect("Struct is a definition and Specs the type it names");
+        is(
+            lines[4].clone(),
+            vec![(0..4, COR_DEFINITION), (5..10, COR_TYPE_NAME), (11..14, COR_KEYWORD), (15..20, COR_TYPE_NAME), (21..22, COR_BRACKET)],
+            "impl table for Specs {",
+        )
+        .expect("impl is a definition, both names are types, and for keeps the keyword colour");
+        is(lines[8].clone(), vec![(0..3, COR_KEYWORD), (4..10, COR_DEFINITION), (11..12, COR_TYPE_NAME), (13..14, COR_BRACKET)], "pub Struct P {")
+            .expect("pub keeps the keyword colour in front of a definition");
+        is(drawn("struct Specs {\n}")[0].clone(), vec![(0..6, COR_DEFINITION), (7..12, COR_TYPE_NAME), (13..14, COR_BRACKET)], "struct Specs {")
+            .expect("struct in lowercase is the same definition");
+    }
+
+    #[test]
+    fn for_in_a_loop_keeps_the_keyword_colour_and_names_no_type() {
+        is(drawn(NOTE)[6].clone(), vec![(0..3, COR_KEYWORD), (6..8, COR_KEYWORD), (12..13, COR_BRACKET)], "for x in xs {")
+            .expect("a loop's for is a keyword and the names in a loop are not types");
+    }
+}
+
+#[cfg(test)]
+mod italics {
+    use super::*;
+    use iced_wgpu::core::text::highlighter::Highlighter as _;
+
+    fn italic_glyphs(line: &str) -> Vec<usize> {
+        let settings = SyntaxSettings {
+            lang: String::new(),
+            source: line.to_string(),
+            user_idents: Default::default(),
+            rules: SyntaxRules::cordial(),
+            highlights: BlockHighlights::none(),
+        };
+        let mut highlighter = SyntaxHighlighter::new(&settings);
+        let base = iced_graphics::text::to_attributes(TEXT_FONT);
+        let mut attrs = cosmic_text::AttrsList::new(&base);
+        for (range, highlight) in highlighter.highlight_line(line) {
+            if let Some(font) = highlight_font(highlight.kind, TEXT_FONT) {
+                attrs.add_span(range, &iced_graphics::text::to_attributes(font));
+            }
+        }
+        crate::fonts::install();
+        let mut system = iced_graphics::text::font_system().write().expect("the font system lock");
+        let system = system.raw();
+        let mut buffer = cosmic_text::Buffer::new(system, cosmic_text::Metrics::new(14.0, 18.2));
+        buffer.set_text(system, line, &base, cosmic_text::Shaping::Advanced, None);
+        buffer.lines[0].set_attrs_list(attrs);
+        buffer.shape_until_scroll(system, false);
+        let italic = |id| system.db().face(id).is_some_and(|face| face.style == cosmic_text::fontdb::Style::Italic);
+        buffer.layout_runs().flat_map(|run| run.glyphs.iter()).filter(|glyph| italic(glyph.font_id)).map(|glyph| glyph.start).collect()
+    }
+
+    fn is<T: PartialEq + std::fmt::Debug>(got: T, wanted: T, what: &str) -> Result<(), String> {
+        if got == wanted {
+            return Ok(());
+        }
+        Err(format!("{what}: got {got:?}, wanted {wanted:?}"))
+    }
+
+    #[test]
+    fn an_italic_word_inside_brackets_is_drawn_italic_and_its_brackets_are_not() {
+        is(italic_glyphs("world (*Wowzers!*) and w"), (7..17).collect(), "the glyphs set in the italic face, `(*Wowzers!*)` at byte 6")
+            .expect("everything from the opening star to the closing one is italic, and neither bracket is");
+        is(italic_glyphs("world (Wowzers!) and w"), Vec::new(), "the same line with no stars")
+            .expect("with no markers nothing is italic");
+    }
+}
+
+#[cfg(test)]
+mod block_highlight_tests {
+    use super::*;
+
+    const NOTE: &str = "text before\n```html\n<p>x</p>\n<style>/* a\nb */</style>\n```\n```markdown\n<style>p{}</style>\n```\n";
+
+    fn is<T: PartialEq + std::fmt::Debug>(got: T, wanted: T, what: &str) -> Result<(), String> {
+        if got == wanted {
+            return Ok(());
+        }
+        Err(format!("{what}: got {got:?}, wanted {wanted:?}"))
+    }
+
+    #[test]
+    fn a_section_in_a_fenced_block_is_found_on_its_line_of_the_note() {
+        let found = BlockHighlights::of(NOTE, "", 0, &|_| highlight::Choice::Auto);
+        is(
+            found.sections.iter().map(|s| (s.line, s.detected)).collect::<Vec<_>>(),
+            vec![(3, "css")],
+            "the sections of a note with a style in an html fence and another in a markdown fence",
+        )
+        .expect("the html fence's style is a section on the note's own line, and a fence in a language with no grammar finds none");
+    }
+
+    #[test]
+    fn a_span_across_lines_is_split_at_each_line_end() {
+        let found = BlockHighlights::of(NOTE, "", 0, &|_| highlight::Choice::Auto);
+        let comment = 10;
+        let kinds = |line: usize| found.line(line).iter().map(|(r, h)| (r.clone(), h.kind)).collect::<Vec<_>>();
+        is(
+            (kinds(3).last().cloned(), kinds(4).first().cloned()),
+            (Some((7..11, comment)), Some((0..4, comment))),
+            "the comment's piece at the end of its first line, then at the start of its second",
+        )
+        .expect("a comment over two lines is drawn on each line up to the line's end, never across the newline");
+    }
 }
 
 #[cfg(test)]
@@ -1515,7 +1656,7 @@ mod task_tests {
             source: String::new(),
             user_idents: HashMap::new(),
             rules: SyntaxRules::cordial(),
-            heavy_token: 0,
+            highlights: BlockHighlights::none(),
         })
     }
 
@@ -1539,27 +1680,6 @@ mod task_tests {
         assert!(done.iter().any(|(_, h)| h.kind == MD_TASK_DONE), "{done:?}");
         let open = highlighter().highlight_markdown("-[] open");
         assert!(open.iter().any(|(_, h)| h.kind == MD_TASK_OPEN), "{open:?}");
-    }
-}
-
-#[cfg(test)]
-mod fence_tests {
-    use super::*;
-
-    #[test]
-    fn an_s_expression_fence_finds_the_grammar_by_every_name_it_goes_by() {
-        for label in ["sexp", "s-expression", "sexpr", "scheme", "scm", "SEXP"] {
-            assert_eq!(canonical_code_lang(label).as_deref(), Some("sexp"), "{label:?}");
-        }
-        for label in ["kicad", "kicad_mod", "kicad_pcb", "KiCad"] {
-            assert_eq!(canonical_code_lang(label).as_deref(), Some("kicad"), "{label:?}");
-        }
-
-        assert_eq!(
-            canonical_code_lang("sexpression"),
-            None,
-            "a label that is not one of the names it goes by stays unknown"
-        );
     }
 }
 

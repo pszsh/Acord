@@ -167,7 +167,7 @@ pub enum Value {
     Bool(bool),
     Str(String),
     Array(Vec<Value>),
-    Struct(Rc<RefCell<BTreeMap<String, Value>>>),
+    Struct(Rc<BTreeMap<String, Value>>),
     Ring(Rc<RefCell<RingBuf>>),
     Fn(Rc<FnRef>),
     Extern(ExternHandle),
@@ -224,18 +224,11 @@ impl Value {
             }
             Value::Fn(f) => f.label(),
             Value::Extern(h) => format!("<{} #{}>", h.kind, h.id),
-            Value::Struct(s) => {
-                let at = Rc::as_ptr(s) as *const ();
-                if path.contains(&at) {
-                    return "{...}".to_string();
-                }
-                path.push(at);
-                let map = s.borrow();
+            Value::Struct(map) => {
                 let parts: Vec<String> = map.iter()
                     .filter(|(k, _)| k.as_str() != TYPE_TAG)
                     .map(|(k, v)| format!("{}: {}", k, v.element_on(notation, path)))
                     .collect();
-                path.pop();
                 let body = format!("{{{}}}", parts.join(", "));
                 match map.get(TYPE_TAG) {
                     Some(Value::Str(name)) => format!("{} {}", name, body),
@@ -261,7 +254,7 @@ impl Value {
             Value::Array(a) => !a.is_empty(),
             Value::Ring(r) => r.borrow().len > 0,
             Value::Fn(_) => true,
-            Value::Struct(s) => !s.borrow().is_empty(),
+            Value::Struct(s) => !s.is_empty(),
             Value::Extern(_) => true,
             Value::Void => false,
             Value::Error(_) => false,
@@ -363,7 +356,7 @@ pub(crate) fn type_name(v: &Value) -> &'static str {
     }
 }
 
-pub(crate) fn builtin_constant(name: &str) -> Option<Value> {
+pub fn builtin_constant(name: &str) -> Option<Value> {
     match name {
         "pi" => Some(Value::Number(std::f64::consts::PI)),
         "e" => Some(Value::Number(std::f64::consts::E)),

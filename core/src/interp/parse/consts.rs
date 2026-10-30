@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use crate::interp::ast::{Expr, Stmt};
+use crate::interp::ast::{assigned_root, Stmt};
 use crate::interp::errors::{constant_assigned, constant_bound_again};
 
 pub(super) struct Scopes(Vec<HashSet<String>>);
@@ -23,7 +23,7 @@ impl Scopes {
             }
             Stmt::Let(name, _, _) | Stmt::ForLoop(name, _, _) if self.constant(name) => Some(constant_bound_again(name)),
             Stmt::Assign(name, _) if self.constant(name) => Some(constant_assigned(name)),
-            Stmt::PathAssign(place, _) => root(place).filter(|name| self.constant(name)).map(constant_assigned),
+            Stmt::PathAssign(place, _) => assigned_root(place).filter(|name| self.constant(name)).map(constant_assigned),
             Stmt::While(_, body) | Stmt::ForLoop(_, _, body) => self.first_refused(body),
             Stmt::IfElse(_, then, other) => {
                 self.first_refused(then).or_else(|| other.as_deref().and_then(|other| self.first_refused(other)))
@@ -44,13 +44,5 @@ impl Scopes {
 
     fn first_refused(&mut self, body: &[Stmt]) -> Option<String> {
         body.iter().find_map(|s| self.refused(s))
-    }
-}
-
-fn root(place: &Expr) -> Option<&str> {
-    match place {
-        Expr::Ident(name) => Some(name),
-        Expr::Field(inner, _) | Expr::Index(inner, _) => root(inner),
-        _ => None,
     }
 }

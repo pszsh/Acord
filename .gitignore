@@ -5,3 +5,7 @@ build/
 *.xcassets
 *.pbxproj
 dist/
+.github/
+.cargo-ok
+.cargo_vcs_info.json
+Cargo.toml.orig

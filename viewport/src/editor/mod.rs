@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 
+mod ask;
 pub mod auto_pair;
 mod blocks_ops;
 mod conflict;
@@ -8,7 +9,9 @@ mod eval;
 mod find;
 mod free_layer;
 mod mode;
+mod placement;
 mod review;
+mod styles;
 mod sections;
 mod sidecar_io;
 mod state;
@@ -18,14 +21,16 @@ mod undo;
 mod update;
 pub use eval::Spore;
 pub use state::EditorState;
+pub use placement::{Outline, Viewing};
 #[cfg(all(not(target_os = "ios"), feature = "native-shell"))]
 pub use sidecar_io::write_clipboard_image_to_cache;
+pub use ask::Ask;
 pub use conflict::Choice;
 pub use review::{Review, ReviewStep};
 
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[cfg(not(target_os = "macos"))]
 pub(super) const TITLE_BAR_H: f32 = 0.0;
-#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+#[cfg(target_os = "macos")]
 pub(super) const TITLE_BAR_H: f32 = 38.0;
 pub(super) const TEXT_BOTTOM_PAD: f32 = 8.0;
 pub use types::{
@@ -40,7 +45,7 @@ use types::{
     IMAGE_VPAD,
     md_style,
 };
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[cfg(not(target_os = "macos"))]
 use types::MENU_CATS;
 
 use iced_wgpu::core::keyboard::{self};
@@ -67,7 +72,7 @@ use crate::syntax::{self, SyntaxHighlighter, SyntaxSettings, compute_line_decors
 use crate::table_block::{self, TableBlock, TableMessage};
 use crate::text_block::TextBlock;
 use crate::tree_block::TreeMessage;
-use crate::widgets::{dialog, menu, style};
+use crate::widgets::{dialog, menu, style, wheel};
 
 fn clamp_overlay(pos: f32, size: f32, viewport: f32) -> f32 {
     if viewport <= size {
@@ -78,6 +83,14 @@ fn clamp_overlay(pos: f32, size: f32, viewport: f32) -> f32 {
 
 impl EditorState {
     pub fn view(&self) -> Element<'_, Message, Theme, iced_wgpu::Renderer> {
+        let beneath = self.view_beneath_ask();
+        match self.ask_layer() {
+            Some(ask) => iced_widget::stack![beneath, ask].width(Length::Fill).height(Length::Fill).into(),
+            None => beneath,
+        }
+    }
+
+    fn view_beneath_ask(&self) -> Element<'_, Message, Theme, iced_wgpu::Renderer> {
         let main_content: Element<'_, Message, Theme, iced_wgpu::Renderer> = if self.preview {
             let settings = markdown::Settings::with_text_size(self.font_size, md_style());
             let preview = markdown::view(&self.parsed, settings)
@@ -168,7 +181,7 @@ impl EditorState {
 
         let mut col_items: Vec<Element<'_, Message, Theme, iced_wgpu::Renderer>> = Vec::new();
 
-        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        #[cfg(not(target_os = "macos"))]
         col_items.push(self.menu_strip());
 
         col_items.push(main_content);
@@ -191,7 +204,7 @@ impl EditorState {
                 .into();
         }
 
-        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        #[cfg(not(target_os = "macos"))]
         if let Some(cat) = self.menu_open {
             return iced_widget::stack![body, self.menu_dropdown(cat)]
                 .width(Length::Fill)
@@ -256,6 +269,7 @@ impl EditorState {
                         .on_action(move |action| Message::BlockAction(block_idx, action))
                         .font(self.text_font())
                         .size(self.font_size)
+                        .line_height(crate::spacing::Spacing::LINE_HEIGHT)
                         .height(Length::Fill)
                         .padding(Padding { top: title_bar_h, right: 8.0, bottom: TEXT_BOTTOM_PAD, left: 8.0 })
                         .wrapping(Wrapping::WordOrGlyph)
@@ -296,7 +310,8 @@ impl EditorState {
                         )
                         .into();
 
-                    block_elements.push(editor_el);
+                    let clickable = MouseArea::new(editor_el).on_right_press(Message::ShowTextContextMenu(block_idx));
+                    block_elements.push(wheel::catch(clickable, Message::Wheel).into());
                 } else {
                     let top_pad = if bi == 0 { title_bar_h } else { 0.0 };
                     let line_count = tb.content.line_count();
@@ -317,15 +332,16 @@ impl EditorState {
                     },
                     _ => None,
                 };
-                block_elements.push(
+                block_elements.push(block_frame(
+                    tab.id,
                     table_block::table_view(
                         tab,
                         editing_cell,
                         self.font_size,
                         &self.computed_cells,
                         move |tmsg| Message::TableMsg(block_idx, tmsg),
-                    )
-                );
+                    ),
+                ));
                 global_line += if tab.rows.is_empty() { 0 } else { tab.rows.len() + 1 };
                 continue;
             }
@@ -345,14 +361,14 @@ impl EditorState {
 
             if let Some(hb) = any.downcast_ref::<HeadingBlock>() {
                 let layered = <HeadingBlock as BlockTrait<Message>>::view(hb, &ctx);
-                block_elements.push(self.wrap_block_with_promote(layered.base, hb.id, Some(Message::OpenHeading(hb.id))));
+                block_elements.push(block_frame(hb.id, self.wrap_block_with_promote(layered.base, hb.id, Some(Message::OpenHeading(hb.id)))));
                 global_line += 1;
                 continue;
             }
 
             if let Some(hr) = any.downcast_ref::<HrBlock>() {
                 let layered = <HrBlock as BlockTrait<Message>>::view(hr, &ctx);
-                block_elements.push(self.wrap_block_with_promote(layered.base, hr.id, None));
+                block_elements.push(block_frame(hr.id, self.wrap_block_with_promote(layered.base, hr.id, None)));
                 global_line += 1;
                 continue;
             }
@@ -367,10 +383,10 @@ impl EditorState {
         } else if single_text_block {
             block_elements.remove(0)
         } else {
-            iced_widget::scrollable(
-                iced_widget::column(block_elements)
-                    .width(Length::Fill)
-            )
+            iced_widget::scrollable(wheel::catch(
+                iced_widget::column(block_elements).width(Length::Fill),
+                Message::Wheel,
+            ))
             .id(WidgetId::from(self.ids.scroll.clone()))
             .height(Length::Fill)
             .style(|theme, status| {
@@ -846,6 +862,7 @@ impl EditorState {
             .on_action(move |action| Message::BlockAction(block_idx, action))
             .font(self.text_font())
             .size(self.font_size)
+            .line_height(crate::spacing::Spacing::LINE_HEIGHT)
             .height(Length::Shrink)
             .padding(Padding { top: top_pad, right: 8.0, bottom: 4.0, left: 8.0 })
             .wrapping(Wrapping::WordOrGlyph)
@@ -875,7 +892,7 @@ impl EditorState {
             });
 
         let settings = self.syntax_settings(tb);
-        editor
+        let highlighted: Element<'a, Message, Theme, iced_wgpu::Renderer> = editor
             .highlight_with::<SyntaxHighlighter>(
                 settings,
                 |highlight, _theme, font| Format {
@@ -883,7 +900,8 @@ impl EditorState {
                     font: syntax::highlight_font(highlight.kind, font),
                 },
             )
-            .into()
+            .into();
+        MouseArea::new(highlighted).on_right_press(Message::ShowTextContextMenu(block_idx)).into()
     }
 
     fn syntax_settings(&self, tb: &TextBlock) -> SyntaxSettings {
@@ -1069,6 +1087,7 @@ impl EditorState {
                 ]
             }
             CtxTarget::Section { at } => self.section_menu_rows(*at),
+            CtxTarget::Text => vec![item("Clear Style", Message::ClearStyle)],
         };
 
         let size = menu::dropdown_size(&rows, spacing);
@@ -1089,14 +1108,15 @@ impl EditorState {
         .into()
     }
 
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[cfg(not(target_os = "macos"))]
     fn menu_strip(&self) -> Element<'_, Message, Theme, iced_wgpu::Renderer> {
         let categories = MENU_CATS.iter().map(|(cat, label)| menu::Category::new(*cat, *label)).collect();
-        menu::strip(categories, |cat| self.menu_open == Some(*cat), self.spacing(), Message::ToggleMenu)
+        let held = self.held_label().map(|label| menu::Category::new(MenuCategory::Held, label));
+        menu::strip(categories, held, |cat| self.menu_open == Some(*cat), self.spacing(), Message::ToggleMenu)
     }
 
     /// returns the dropdown panel for the open category, anchored under the strip button.
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[cfg(not(target_os = "macos"))]
     fn menu_dropdown(&self, cat: MenuCategory) -> Element<'_, Message, Theme, iced_wgpu::Renderer> {
         let spacing = self.spacing();
         let item = |label: &str, shortcut: &str, msg: Message| menu::Row::item(label, shortcut, msg);
@@ -1104,7 +1124,8 @@ impl EditorState {
 
         let rows: Vec<menu::Row<Message>> = match cat {
             MenuCategory::File => vec![
-                item("New Note",                "Ctrl+N",       Message::Shell(ShellAction::NewNote)),
+                item("New Window",              "Ctrl+N",       Message::Shell(ShellAction::NewWindow)),
+                item("New Note",                "Ctrl+Shift+N", Message::Shell(ShellAction::NewNote)),
                 item("Open...",                 "Ctrl+O",       Message::Shell(ShellAction::Open)),
                 item("Documents...",            "Alt+B",        Message::Shell(ShellAction::ToggleBrowser)),
                 sep(),
@@ -1122,6 +1143,7 @@ impl EditorState {
                 sep(),
                 item("Bold",                    "Ctrl+B",       Message::ToggleBold),
                 item("Italic",                  "Ctrl+I",       Message::ToggleItalic),
+                item("Clear Style",             "Ctrl+E",       Message::ClearStyle),
                 item("Insert Table",            "Ctrl+T",       Message::InsertTable),
                 sep(),
                 item("Find...",                 "Ctrl+F",       Message::ToggleFind),
@@ -1131,7 +1153,7 @@ impl EditorState {
                 item("Editor",                  "",             Message::SetRenderMode(RenderMode::Editor)),
                 item("View",                    "",             Message::SetRenderMode(RenderMode::View)),
                 sep(),
-                item("Evaluate",                "Ctrl+E",       Message::SmartEval),
+                item("Evaluate",                "",             Message::SmartEval),
             ],
             MenuCategory::Mode => vec![
                 item("Free",     if matches!(self.default_object_mode, LayoutMode::Free)     { "•" } else { "" }, Message::SetLayoutMode(LayoutMode::Free)),
@@ -1145,13 +1167,22 @@ impl EditorState {
                 item("Zoom Out",                "Ctrl+-",       Message::ZoomOut),
                 item("Reset Zoom",              "Ctrl+Shift+0", Message::ZoomReset),
             ],
+            MenuCategory::Held => self
+                .held
+                .iter()
+                .enumerate()
+                .map(|(index, name)| item(name, "", Message::Shell(ShellAction::Reopen(index))))
+                .collect(),
         };
 
-        let x_offset: f32 = MENU_CATS
-            .iter()
-            .take_while(|(c, _)| *c != cat)
-            .map(|(_, label)| menu::category_button_width(label, spacing))
-            .sum();
+        let x_offset: f32 = match cat {
+            MenuCategory::Held => self.viewport_size.0,
+            _ => MENU_CATS
+                .iter()
+                .take_while(|(c, _)| *c != cat)
+                .map(|(_, label)| menu::category_button_width(label, spacing))
+                .sum(),
+        };
         let width = menu::dropdown_size(&rows, spacing).width;
         let x = clamp_overlay(x_offset, width, self.viewport_size.0);
         iced_widget::column![
@@ -1326,19 +1357,20 @@ impl EditorState {
 
         let regex_label = if self.find.regex_mode { ".*" } else { "Aa" };
 
-        let row = iced_widget::row![
+        let mut row = iced_widget::row![
             btn(regex_label.into(), Message::ToggleRegex),
             search_input,
             label,
             btn("Prev".into(), Message::FindPrev),
             btn("Next".into(), Message::FindNext),
-            replace_input,
-            btn("Repl".into(), Message::ReplaceOne),
-            btn("All".into(), Message::ReplaceAll),
-            btn("X".into(), Message::HideFind),
-        ]
-        .spacing(spacing.button_gap())
-        .align_y(alignment::Vertical::Center);
+        ];
+        if self.render_mode != RenderMode::View {
+            row = row.push(replace_input).push(btn("Repl".into(), Message::ReplaceOne)).push(btn("All".into(), Message::ReplaceAll));
+        }
+        let row = row
+            .push(btn("X".into(), Message::HideFind))
+            .spacing(spacing.button_gap())
+            .align_y(alignment::Vertical::Center);
 
         iced_widget::container(row)
             .width(Length::Fill)
@@ -1374,6 +1406,17 @@ fn strip_result_lines(text: &str) -> String {
 
 fn block_editor_id(block_id: u64) -> WidgetId {
     WidgetId::from(format!("block_editor_{block_id}"))
+}
+
+fn block_frame_id(block_id: u64) -> WidgetId {
+    WidgetId::from(format!("block_frame_{block_id}"))
+}
+
+fn block_frame<'a>(
+    block_id: u64,
+    content: Element<'a, Message, Theme, iced_wgpu::Renderer>,
+) -> Element<'a, Message, Theme, iced_wgpu::Renderer> {
+    iced_widget::container(content).id(block_frame_id(block_id)).width(Length::Fill).into()
 }
 
 

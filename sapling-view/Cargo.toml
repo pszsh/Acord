@@ -9,7 +9,6 @@ path = "src/main.rs"
 
 [dependencies]
 sapling-cli = { path = "../sapling-cli" }
-acord-viewport = { path = "../viewport" }
+acord-viewport = { path = "../viewport", features = ["winit"] }
 winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
-raw-window-handle = "0.6"
 iced_wgpu = "0.14"

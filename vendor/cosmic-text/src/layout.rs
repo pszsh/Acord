@@ -9,6 +9,8 @@ use alloc::vec::Vec;
 #[cfg(not(feature = "std"))]
 use core_maths::CoreFloat;
 
+const UNHINTED_SCALE: f32 = 2.0;
+
 /// A laid out glyph
 #[derive(Clone, Debug)]
 pub struct LayoutGlyph {
@@ -74,19 +76,21 @@ impl LayoutGlyph {
     pub fn physical(&self, offset: (f32, f32), scale: f32) -> PhysicalGlyph {
         let x_offset = self.font_size * self.x_offset;
         let y_offset = self.font_size * self.y_offset;
-        let x = (self.x + x_offset).mul_add(scale, offset.0);
-        let hinted = !self.cache_key_flags.contains(CacheKeyFlags::DISABLE_HINTING);
+        let flags = match scale < UNHINTED_SCALE {
+            true => self.cache_key_flags,
+            false => self.cache_key_flags | CacheKeyFlags::DISABLE_HINTING,
+        };
 
         let (cache_key, x, y) = CacheKey::new(
             self.font_id,
             self.glyph_id,
             self.font_size * scale,
             (
-                if hinted { math::roundf(x) } else { x },
+                (self.x + x_offset).mul_add(scale, offset.0),
                 math::truncf((self.y - y_offset).mul_add(scale, offset.1)), // Hinting in Y axis
             ),
             self.font_weight,
-            self.cache_key_flags,
+            flags,
         );
 
         PhysicalGlyph { cache_key, x, y }

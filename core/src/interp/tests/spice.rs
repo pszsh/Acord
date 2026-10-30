@@ -201,11 +201,10 @@ use super::helpers::*;
     }
 
     #[test]
-    fn unit_add_mismatched_strips() {
+    fn unit_add_mismatched_is_refused() {
         let mut i = Interpreter::new();
         i.exec("enable spice").unwrap();
-        let v = i.eval("1F + 2H").unwrap();
-        assert!(matches!(v, Value::Number(n) if n == 3.0));
+        assert_eq!(i.eval("1F + 2H").map(|v| v.display()).map_err(|e| e.to_string()), Err("F and H are different units".to_string()));
     }
 
     #[test]
@@ -406,3 +405,43 @@ use super::helpers::*;
         assert!(approx(c, 233.15), "-40C -> {}", c);
         assert!(approx(f, 233.15), "-40F -> {}", f);
     }
+
+#[test]
+fn aggregates_of_quantities_keep_their_unit_and_count_them() {
+    let mut i = Interpreter::new();
+    i.exec("enable spice").expect("spice enables");
+    let shown = |i: &mut Interpreter, e: &str| i.eval(e).map(|v| v.display()).map_err(|e| e.to_string());
+    assert_eq!(
+        ["sum([1nF, 2nF])", "avg([1V, 3V])", "min([3V, 1V])", "max([3V, 1V])", "count([1V, 2V])", "std_devp([1V, 3V])", "std_devp([1V, 3nF])", "sum([1, 2])"]
+            .map(|e| shown(&mut i, e)),
+        [
+            Ok("3nF".to_string()),
+            Ok("2V".to_string()),
+            Ok("1V".to_string()),
+            Ok("3V".to_string()),
+            Ok("2".to_string()),
+            Ok("1V".to_string()),
+            Err("std_devp() needs every value in the same unit".to_string()),
+            Ok("3".to_string()),
+        ],
+    );
+}
+
+#[test]
+fn quantities_in_different_units_are_neither_added_nor_ordered_nor_equal() {
+    let mut i = Interpreter::new();
+    i.exec("enable spice").expect("spice enables");
+    let shown = |i: &mut Interpreter, e: &str| i.eval(e).map(|v| v.display()).map_err(|e| e.to_string());
+    assert_eq!(
+        ["1nF + 2V", "1nF < 2V", "2V - 1nF", "1nF + 2nF", "1V == 1F", "1nF + 2"].map(|e| shown(&mut i, e)),
+        [
+            Err("F and V are different units".to_string()),
+            Err("F and V are different units".to_string()),
+            Err("V and F are different units".to_string()),
+            Ok("3nF".to_string()),
+            Ok("false".to_string()),
+            Ok("2.000000001F".to_string()),
+        ],
+    );
+}
+

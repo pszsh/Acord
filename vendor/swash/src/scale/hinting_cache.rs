@@ -29,9 +29,9 @@ impl<'a> HintingKey<'a> {
         HintingOptions {
             engine: if self.interpreted { Engine::Interpreter } else { Engine::Auto(None) },
             target: Target::Smooth {
-                mode: SmoothMode::Normal,
+                mode: SmoothMode::Light,
                 symmetric_rendering: true,
-                preserve_linear_metrics: false,
+                preserve_linear_metrics: true,
             },
         }
     }

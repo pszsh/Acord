@@ -136,6 +136,7 @@ const SCROLLBAR_WIDTH: f32 = 6.0;
 const SCROLLBAR_MIN_THUMB: f32 = 24.0;
 const SCROLLBAR_REVEAL_MS: u128 = 900;
 const LINK_BAND_ALPHA: f32 = 0.16;
+const CURSOR_LINE_ALPHA: f32 = 0.14;
 const LINK_BAR_WIDTH: f32 = 3.0;
 
 pub fn wheel_lines(delta: mouse::ScrollDelta) -> f32 {
@@ -146,15 +147,64 @@ pub fn wheel_lines(delta: mouse::ScrollDelta) -> f32 {
     }
 }
 
-fn split_scroll(pixels: f32, tail: f32, cosmic_room: f32, below: f32) -> (f32, f32) {
-    if pixels >= 0.0 {
-        let allowed = pixels.min(below.max(0.0));
-        let to_cosmic = allowed.min(cosmic_room);
-        (to_cosmic, tail + allowed - to_cosmic)
-    } else {
-        let given_back = (-pixels).min(tail);
-        (pixels + given_back, tail - given_back)
+fn rows_of(buffer: &cosmic_text::Buffer, line: usize) -> usize {
+    buffer.lines[line].layout_opt().map(|rows| rows.len()).unwrap_or(1).max(1)
+}
+
+fn rows_to_line(buffer: &cosmic_text::Buffer, target: usize) -> i32 {
+    let current = buffer.scroll().line;
+    let target = target.min(buffer.lines.len().saturating_sub(1));
+    match target >= current {
+        true => (current..target).map(|line| rows_of(buffer, line) as i32).sum::<i32>(),
+        false => -(target..current).map(|line| rows_of(buffer, line) as i32).sum::<i32>(),
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ScrollPlan {
+    line: usize,
+    rows: i32,
+    tail: f32,
+}
+
+fn scroll_plan(tops: &[f32], offset: f32, vertical: f32, line_h: f32) -> ScrollPlan {
+    let whole = (vertical / line_h).floor();
+    let kept = vertical - whole * line_h;
+    let reach = offset - kept;
+    let line = tops.iter().rposition(|top| *top <= reach + 0.5).unwrap_or(0);
+    let top = tops.get(line).copied().unwrap_or(0.0);
+    match line == 0 && reach < top {
+        true => ScrollPlan { line, rows: -(whole as i32) - 1, tail: (offset - top).max(0.0) },
+        false => ScrollPlan { line, rows: -(whole as i32), tail: (reach - top).max(0.0) },
+    }
+}
+
+fn line_spans(
+    buffer: &cosmic_text::Buffer,
+    metrics: &[LineMetric],
+    scroll_line: usize,
+    children: &[(usize, f32)],
+    line_h: f32,
+    top: f32,
+) -> (Vec<crate::scroll::LineSpan>, f32) {
+    let mut y = top;
+    let mut child = 0;
+    let mut spans = Vec::with_capacity(buffer.lines.len());
+    for line in 0..buffer.lines.len() {
+        let rows = match line >= scroll_line {
+            true => metrics.get(line).map_or(1, |m| m.visual_rows),
+            false => rows_of(buffer, line),
+        };
+        let height = rows as f32 * line_h;
+        spans.push(crate::scroll::LineSpan { top: y, height });
+        y += height;
+        while child < children.len() && children[child].0 <= line {
+            y += children[child].1;
+            child += 1;
+        }
+    }
+    let trailing: f32 = children[child..].iter().map(|(_, height)| height).sum();
+    (spans, y + trailing)
 }
 
 fn scrollbar_rects(
@@ -1135,19 +1185,7 @@ impl Content {
 
     /// repositions cosmic-text's scroll to the given logical line.
     pub fn jump_to_line(&mut self, target: usize) {
-        let rows = {
-            let internal = self.0.borrow();
-            let buffer = internal.editor.buffer();
-            let current = buffer.scroll().line;
-            let target = target.min(buffer.lines.len().saturating_sub(1));
-            let rows_of = |i: usize| {
-                buffer.lines[i].layout_opt().map(|l| l.len()).unwrap_or(1).max(1) as i32
-            };
-            match target >= current {
-                true => (current..target).map(rows_of).sum::<i32>(),
-                false => -(target..current).map(rows_of).sum::<i32>(),
-            }
-        };
+        let rows = rows_to_line(self.0.borrow().editor.buffer(), target);
         if rows != 0 {
             self.perform(Action::Scroll { lines: rows });
         }
@@ -1184,9 +1222,7 @@ pub struct State<Highlighter: text::Highlighter> {
     preedit: Option<input_method::Preedit>,
     last_click: Option<mouse::Click>,
     drag_click: Option<mouse::click::Kind>,
-    partial_scroll: f32,
     tail: f32,
-    cosmic_room: f32,
     below: f32,
     last_theme: RefCell<Option<String>>,
     highlighter: RefCell<Highlighter>,
@@ -1201,6 +1237,17 @@ pub struct State<Highlighter: text::Highlighter> {
     scrollbar_hover: std::cell::Cell<bool>,
     scrollbar_drag: std::cell::Cell<Option<f32>>,
     scrollbar_shown_at: std::cell::Cell<Option<Instant>>,
+    geometry: Geometry,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Geometry {
+    pub lines: Vec<crate::scroll::LineSpan>,
+    pub offset: f32,
+    pub max: f32,
+    pub view: f32,
+    pub scrolls: bool,
+    pub requested: Option<f32>,
 }
 
 #[derive(Debug, Clone)]
@@ -1270,9 +1317,7 @@ where
             preedit: None,
             last_click: None,
             drag_click: None,
-            partial_scroll: 0.0,
             tail: 0.0,
-            cosmic_room: 0.0,
             below: 0.0,
             last_theme: RefCell::default(),
             highlighter: RefCell::new(Highlighter::new(
@@ -1288,6 +1333,7 @@ where
             scrollbar_hover: std::cell::Cell::new(false),
             scrollbar_drag: std::cell::Cell::new(None),
             scrollbar_shown_at: std::cell::Cell::new(None),
+            geometry: Geometry::default(),
         })
     }
 
@@ -1344,18 +1390,39 @@ where
             ..self.padding
         };
 
+        let text_limits = limits.shrink(effective_padding).max();
+        let font = self.font.unwrap_or_else(|| renderer.default_font());
+        let text_size = self.text_size.unwrap_or_else(|| renderer.default_size());
         internal.editor.update(
-            limits.shrink(effective_padding).max(),
-            self.font.unwrap_or_else(|| renderer.default_font()),
-            self.text_size.unwrap_or_else(|| renderer.default_size()),
+            text_limits,
+            font,
+            text_size,
             self.line_height,
             self.wrapping,
             state.highlighter.borrow_mut().deref_mut(),
         );
+        let line_h: f32 = self.line_height.to_absolute(text_size).into();
+        if let Some(offset) = state.geometry.requested.take() {
+            let tops: Vec<f32> = state.geometry.lines.iter().map(|span| span.top - self.padding.top).collect();
+            let buffer = internal.editor.buffer();
+            let plan = scroll_plan(&tops, offset, buffer.scroll().vertical, line_h);
+            let rows = rows_to_line(buffer, plan.line) + plan.rows;
+            let tail = plan.tail;
+            if rows != 0 {
+                internal.editor.perform(Action::Scroll { lines: rows });
+            }
+            state.tail = tail;
+            state.scrollbar_shown_at.set(Some(Instant::now()));
+            internal.editor.update(
+                text_limits,
+                font,
+                text_size,
+                self.line_height,
+                self.wrapping,
+                state.highlighter.borrow_mut().deref_mut(),
+            );
+        }
 
-        let line_h: f32 = self.line_height.to_absolute(
-            self.text_size.unwrap_or_else(|| renderer.default_size()),
-        ).into();
         let inline_gap = crate::spacing::Spacing::of(f32::from(self.text_size.unwrap_or_else(|| renderer.default_size()))).inline_gap();
 
         let mut child_nodes = Vec::with_capacity(self.anchored_children.len());
@@ -1497,11 +1564,28 @@ where
         );
         let extra = widget_y + tail - viewport_y;
         let view_h = limits.shrink(effective_padding).max().height;
-        state.cosmic_room = (viewport_y - view_h).max(0.0);
         state.below = widget_y - view_h;
         if state.below < 0.0 && tail > 0.0 {
             state.tail = (tail + state.below).max(0.0);
         }
+        let heights: Vec<(usize, f32)> = self.anchored_children.iter().map(|child| (child.after_line, child.height)).collect();
+        let (lines, end) = line_spans(buffer, &metrics, scroll.line, &heights, line_h, self.padding.top);
+        let scrolls = matches!(self.height, Length::Fill | Length::FillPortion(_) | Length::Fixed(_));
+        let bounds_h = limits.max().height;
+        state.geometry = Geometry {
+            offset: match scrolls {
+                true => lines.get(scroll.line).map_or(0.0, |span| span.top - self.padding.top) + scroll.vertical + state.tail,
+                false => 0.0,
+            },
+            max: match scrolls {
+                true => (end + self.padding.bottom - bounds_h).max(0.0),
+                false => 0.0,
+            },
+            view: bounds_h,
+            scrolls,
+            lines,
+            requested: None,
+        };
         *state.line_metrics.borrow_mut() = metrics;
 
         match self.height {
@@ -1719,36 +1803,6 @@ where
                 }
                 Update::Release => {
                     state.drag_click = None;
-                }
-                Update::Scroll(lines) => {
-                    let bounds = self.content.0.borrow().editor.bounds();
-
-                    if bounds.height >= i32::MAX as f32 {
-                        return;
-                    }
-
-                    let line_h: f32 = self
-                        .line_height
-                        .to_absolute(self.text_size.unwrap_or_else(|| renderer.default_size()))
-                        .into();
-                    let (cosmic_px, tail) =
-                        split_scroll(lines * line_h, state.tail, state.cosmic_room, state.below);
-                    if tail != state.tail {
-                        state.tail = tail;
-                        shell.invalidate_layout();
-                    }
-
-                    let lines = cosmic_px / line_h + state.partial_scroll;
-                    state.partial_scroll = lines.fract();
-
-                    if lines as i32 != 0 {
-                        shell.publish(on_edit(Action::Scroll {
-                            lines: lines as i32,
-                        }));
-                    }
-                    state.scrollbar_shown_at.set(Some(Instant::now()));
-                    shell.request_redraw();
-                    shell.capture_event();
                 }
                 Update::InputMethod(update) => match update {
                     Ime::Toggle(is_open) => {
@@ -2053,7 +2107,7 @@ where
                         && self.cursor_line == Some(line_i)
                         && self.line_indicator != crate::editor::LineIndicator::Off
                     {
-                        let band = Color { a: 0.06, ..p.text };
+                        let band = Color { a: CURSOR_LINE_ALPHA, ..p.text };
                         renderer.fill_quad(
                             renderer::Quad {
                                 bounds: Rectangle::new(
@@ -2357,7 +2411,8 @@ where
 
         let translation = text_bounds.position() - Point::ORIGIN;
 
-        if let Some(focus) = state.focus.as_ref() {
+        let focus = state.focus.as_ref();
+        if focus.is_some() || self.is_focused_block {
             let metrics_for_cursor = state.line_metrics.borrow();
             let plan_map = state.flow_plans.borrow();
             let adjust_y = |pos: Point| -> Point {
@@ -2390,7 +2445,7 @@ where
             });
 
             match internal.editor.selection() {
-                Selection::Caret(position) if focus.is_cursor_visible() => {
+                Selection::Caret(position) if focus.is_some_and(Focus::is_cursor_visible) => {
                     let position = reflow_caret.unwrap_or_else(|| adjust_y(position));
                     let cursor =
                         Rectangle::new(
@@ -2510,6 +2565,7 @@ where
         let state = tree.state.downcast_mut::<State<Highlighter>>();
 
         operation.focusable(self.id.as_ref(), layout.bounds(), state);
+        operation.custom(self.id.as_ref(), layout.bounds(), &mut state.geometry);
         operation.traverse(&mut |operation| {
             for ((child, child_tree), child_layout) in self
                 .anchored_children
@@ -2682,7 +2738,6 @@ enum Update<Message> {
     Click(mouse::Click),
     Drag(Point),
     Release,
-    Scroll(f32),
     InputMethod(Ime),
     Binding(Binding<Message>),
 }
@@ -2739,11 +2794,6 @@ impl<Message> Update<Message> {
                     }
                     _ => None,
                 },
-                mouse::Event::WheelScrolled { delta }
-                    if cursor.is_over(bounds) =>
-                {
-                    Some(Update::Scroll(wheel_lines(*delta)))
-                }
                 _ => None,
             },
             Event::InputMethod(event) => match event {
@@ -3009,7 +3059,9 @@ mod anchor_slot_tests {
 
 #[cfg(test)]
 mod scrolling_past_the_text {
-    use super::split_scroll;
+    use super::{scroll_plan, ScrollPlan};
+
+    const TOPS: [f32; 4] = [0.0, 20.0, 540.0, 560.0];
 
     fn is<T: PartialEq + std::fmt::Debug>(got: T, wanted: T, what: &str) -> Result<(), String> {
         if got == wanted {
@@ -3019,34 +3071,27 @@ mod scrolling_past_the_text {
     }
 
     #[test]
-    fn output_below_the_last_line_can_be_scrolled_to() {
-        is(split_scroll(100.0, 0.0, 0.0, 500.0), (0.0, 100.0), "a one-line page with 500 of tree below the view")
-            .expect("the text cannot move, so the scroll is carried past it and the tree comes up");
+    fn an_offset_inside_output_below_a_line_is_carried_past_that_line() {
+        is(scroll_plan(&TOPS, 20.0, 0.0, 20.0), ScrollPlan { line: 1, rows: 0, tail: 0.0 }, "an offset on the top of line 1")
+            .expect("an offset on a line's top scrolls the text to that line and carries nothing");
 
-        is(split_scroll(100.0, 0.0, 0.0, 40.0), (0.0, 40.0), "the same page with only 40 left below the view")
-            .expect("the scroll stops where the last of the output meets the bottom of the view");
+        is(scroll_plan(&TOPS, 300.0, 0.0, 20.0), ScrollPlan { line: 1, rows: 0, tail: 280.0 }, "an offset 280 into the 500 of output after line 1")
+            .expect("the text stops at line 1 and the rest is carried into the output below it");
+
+        is(scroll_plan(&TOPS, 900.0, 0.0, 20.0), ScrollPlan { line: 3, rows: 0, tail: 340.0 }, "an offset 340 past the top of the last line")
+            .expect("output below the last line can be scrolled to");
     }
 
-    mod from_output_below_the_last_line_can_be_scrolled_to {
-        use super::*;
+    #[test]
+    fn a_part_row_the_text_was_left_scrolled_is_counted_into_the_carry() {
+        is(scroll_plan(&TOPS, 300.0, 7.5, 20.0), ScrollPlan { line: 1, rows: 0, tail: 272.5 }, "an offset of 300 with the text 7.5 into a row")
+            .expect("the 7.5 the text keeps is taken out of what is carried, so the two add up to the offset");
 
-        #[test]
-        fn text_with_room_to_scroll_takes_the_scroll_itself() {
-            is(split_scroll(100.0, 0.0, 300.0, 300.0), (100.0, 0.0), "a long page with 300 of text below the view")
-                .expect("while the text itself can move, it does, and nothing is carried past it");
+        is(scroll_plan(&TOPS, 20.0, 27.5, 20.0), ScrollPlan { line: 0, rows: -1, tail: 12.5 }, "an offset of 20 with the text a row and 7.5 into a two-row line")
+            .expect("the whole row is scrolled back and only the part row stays");
 
-            is(split_scroll(100.0, 0.0, 30.0, 300.0), (30.0, 70.0), "the same page with 30 of text left and 270 of output after it")
-                .expect("the text takes what it can and the rest is carried into the output below it");
-        }
-
-        #[test]
-        fn scrolling_back_gives_up_the_carried_part_first() {
-            is(split_scroll(-100.0, 80.0, 0.0, 0.0), (-20.0, 0.0), "scrolling up 100 with 80 carried")
-                .expect("the 80 carried past the text comes back first, and only the last 20 moves the text");
-
-            is(split_scroll(-50.0, 80.0, 0.0, 0.0), (0.0, 30.0), "scrolling up 50 with 80 carried")
-                .expect("less than what is carried leaves the text where it was");
-        }
+        is(scroll_plan(&TOPS, 0.0, 7.5, 20.0), ScrollPlan { line: 0, rows: -1, tail: 0.0 }, "an offset of 0 with the text 7.5 into its first line")
+            .expect("one row more is scrolled back, so the text stops at its very top with nothing kept");
     }
 }
 

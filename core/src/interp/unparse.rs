@@ -182,7 +182,7 @@ pub(crate) fn value_source(v: &Value) -> Result<String, String> {
             Ok(format!("[{}]", parts?.join(", ")))
         }
         Value::Struct(s) => {
-            let map = s.borrow();
+            let map = s;
             let mut parts = Vec::new();
             for (k, val) in map.iter() {
                 if k == crate::interp::value::TYPE_TAG {

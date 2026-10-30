@@ -248,7 +248,6 @@ fn print_help() {
     eprintln!("  cargo xtask select-ios    interactively pick the iPad / simulator to target");
     eprintln!("  cargo xtask build-ios     build the .app bundle for the iPad simulator");
     eprintln!("  cargo xtask install-ios   build + install + launch (uses selected target)");
-    eprintln!("  cargo xtask xcodeproj-ios generate Acord.xcodeproj for finishing in Xcode");
     eprintln!();
     eprintln!("android:");
     eprintln!("  cargo xtask select-android  interactively pick the Android device / emulator (stub)");

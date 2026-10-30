@@ -9,9 +9,9 @@ acord = pkgs.rustPlatform.buildRustPackage rec {
 
 # The hash of the cargo dependencies
         cargoHash = "sha256-Tx5dHEnpbs2MmoGKRlXeRhZRWWbDaXYnwjX+oo37s8E=";
-    cargoBuildFlags = [ "-p" "acord-linux" ];
+    cargoBuildFlags = [ "-p" "acord-shell" ];
 # Required for consistency if your tests also need the -p flag
-    cargoCheckFlags = [ "-p" "acord-linux" ];
+    cargoCheckFlags = [ "-p" "acord-shell" ];
 
 
 

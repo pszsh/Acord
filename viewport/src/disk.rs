@@ -15,7 +15,7 @@ pub struct Conflict {
     pub disk: String,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub struct DiskWatch {
     baseline: Option<DiskCopy>,
 }
@@ -27,7 +27,87 @@ fn read(path: &Path, in_library: bool) -> Option<DiskCopy> {
         true => crate::sidecar::extract_from_md(&bytes).0,
         false => bytes,
     };
-    Some(DiskCopy { modified, text: String::from_utf8_lossy(&text).into_owned() })
+    let text = String::from_utf8_lossy(&text).into_owned();
+    let csv = path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("csv"));
+    let text = match csv {
+        true => csv_to_table(&text),
+        false => text,
+    };
+    Some(DiskCopy { modified, text })
+}
+
+pub fn csv_to_table(csv: &str) -> String {
+    let rows = csv_rows(csv);
+    let Some(header) = rows.first().filter(|h| !h.is_empty()) else { return csv.to_string() };
+    let row = |cells: &[String]| format!("| {} |", cells.join(" | "));
+    let mut lines = vec![row(header), row(&vec!["---".to_string(); header.len()])];
+    for cells in &rows[1..] {
+        let mut cells = cells.clone();
+        cells.resize(header.len(), String::new());
+        lines.push(row(&cells));
+    }
+    lines.join("\n")
+}
+
+fn csv_rows(csv: &str) -> Vec<Vec<String>> {
+    let mut rows = Vec::new();
+    let mut row = Vec::new();
+    let mut field = String::new();
+    let mut quoted = false;
+    let mut chars = csv.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (quoted, c) {
+            (true, '"') if chars.peek() == Some(&'"') => {
+                field.push('"');
+                chars.next();
+            }
+            (true, '"') => quoted = false,
+            (true, c) => field.push(c),
+            (false, '"') => quoted = true,
+            (false, ',') => row.push(std::mem::take(&mut field).trim().to_string()),
+            (false, '\n' | '\r') => {
+                if c == '\r' && chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                row.push(std::mem::take(&mut field).trim().to_string());
+                rows.push(std::mem::take(&mut row));
+            }
+            (false, c) => field.push(c),
+        }
+    }
+    if !field.is_empty() || !row.is_empty() {
+        row.push(field.trim().to_string());
+        rows.push(row);
+    }
+    rows
+}
+
+pub fn table_to_csv(markdown: &str) -> String {
+    let rows: Vec<String> = markdown
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with('|') && !is_separator(line))
+        .map(|line| table_cells(line).iter().map(|cell| csv_field(cell)).collect::<Vec<_>>().join(","))
+        .collect();
+    rows.join("\n") + "\n"
+}
+
+fn is_separator(line: &str) -> bool {
+    let bare: String = line.chars().filter(|c| *c != ' ').collect();
+    bare.contains('-') && bare.chars().all(|c| matches!(c, '|' | ':' | '-'))
+}
+
+fn table_cells(line: &str) -> Vec<String> {
+    let inner = line.strip_prefix('|').unwrap_or(line);
+    let inner = inner.strip_suffix('|').unwrap_or(inner);
+    inner.split('|').map(|cell| cell.trim().to_string()).collect()
+}
+
+fn csv_field(field: &str) -> String {
+    match field.contains([',', '"', '\n']) {
+        true => format!("\"{}\"", field.replace('"', "\"\"")),
+        false => field.to_string(),
+    }
 }
 
 impl DiskWatch {
@@ -109,6 +189,20 @@ mod tests {
         )
         .expect("the outside change is caught, carrying what was read as the base and what is there now");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_csv_opens_as_a_table_and_saves_back_with_a_quoted_comma_kept_in_one_cell() {
+        let csv = "name,note\nplan,\"rent, food\"\n";
+        let table = csv_to_table(csv);
+        is(table.as_str(), "| name | note |\n| --- | --- |\n| plan | rent, food |", "the table a CSV with a quoted comma opens as")
+            .expect("the quoted field is one cell and the header gets its separator row");
+        is(table_to_csv(&table).as_str(), csv, "the table saved back as CSV")
+            .expect("the cell holding a comma is quoted again, so the file comes back as it was");
+        is(table_to_csv("| plan | rent, food |").as_str(), "plan,\"rent, food\"\n", "a row whose cell holds a comma")
+            .expect("only a cell with a comma, quote or line break is quoted");
+        is(csv_to_table("plan,rent, food\n").as_str(), "| plan | rent | food |\n| --- | --- | --- |", "the same row with the comma unquoted")
+            .expect("an unquoted comma splits the cell, which is what the quotes prevent");
     }
 
     #[test]

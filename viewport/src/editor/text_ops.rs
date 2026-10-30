@@ -5,6 +5,7 @@ use crate::blocks;
 use crate::text_block::TextBlock;
 use crate::text_widget::{self, Motion};
 
+use super::styles::{clear_styles, TextEdit};
 use super::types::EditKind;
 use super::RenderMode;
 
@@ -41,7 +42,6 @@ impl super::EditorState {
         if self.focused_block >= self.block_count() {
             self.set_focused_block(0);
         }
-        self.scroll_offset = 0.0;
         self.reparse();
     }
 
@@ -59,20 +59,49 @@ impl super::EditorState {
             return;
         };
 
-        let edit = wrap_edit(&text, selected, open, close);
-        self.select_bytes(&text, edit.replaced);
+        self.apply_text_edit(&text, wrap_edit(&text, selected, open, close));
+    }
+
+    pub(super) fn toggle_style(&mut self, style: super::styles::Style) {
+        let (open, close) = style.markers();
+        self.toggle_wrap(open, close);
+    }
+
+    pub(super) fn clear_style(&mut self) {
+        let text = self.content().text();
+        let selected = self.selection_byte_range(&text).unwrap_or_else(|| {
+            let line = self.content().cursor().position.line;
+            let start = byte_offset_for_cursor(&text, &text_widget::Position { line, column: 0 });
+            let end = text[start..].find('\n').map_or(text.len(), |newline| start + newline);
+            start..end
+        });
+        let edit = clear_styles(&text, selected);
+        if text[edit.replaced.clone()] == edit.replacement {
+            return;
+        }
+        self.push_undo_snapshot();
+        self.redo_stack.clear();
+        self.apply_text_edit(&text, edit);
+        self.last_edit = std::time::Instant::now();
+        if self.render_mode == RenderMode::Live {
+            self.eval_dirty = true;
+        }
+    }
+
+    fn apply_text_edit(&mut self, text: &str, edit: TextEdit) {
+        self.select_bytes(text, edit.replaced);
         self.content_mut().perform(text_widget::Action::Edit(
             text_widget::Edit::Paste(Arc::new(edit.replacement)),
         ));
         let edited = self.content().text();
-        self.select_bytes(&edited, edit.word);
+        self.select_bytes(&edited, edit.selected);
         self.reparse();
     }
 
     fn select_bytes(&mut self, text: &str, range: Range<usize>) {
         self.safe_move_to(text_widget::Cursor {
             position: position_for_byte(text, range.end),
-            selection: Some(position_for_byte(text, range.start)),
+            selection: (!range.is_empty()).then(|| position_for_byte(text, range.start)),
         });
     }
 
@@ -109,23 +138,22 @@ impl super::EditorState {
     pub(super) fn toggle_blockquote(&mut self) {
         let text = self.content().text();
         let cursor = self.content().cursor();
-        let lines: Vec<&str> = text.lines().collect();
-        let cur_line = cursor.position.line.min(lines.len().saturating_sub(1));
-        if cur_line >= lines.len() { return; }
-        let line = lines[cur_line];
-        let mut new_lines: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
-        if let Some(rest) = line.strip_prefix("> ") {
-            new_lines[cur_line] = rest.to_string();
-        } else {
-            new_lines[cur_line] = format!("> {line}");
-        }
-        let new_text = new_lines.join("\n");
-        self.content_mut().perform(text_widget::Action::Move(Motion::DocumentStart));
-        self.content_mut().perform(text_widget::Action::Select(Motion::DocumentEnd));
-        self.content_mut().perform(text_widget::Action::Edit(
-            text_widget::Edit::Paste(Arc::new(new_text)),
-        ));
-        self.reparse();
+        let start = byte_offset_for_cursor(&text, &text_widget::Position { line: cursor.position.line, column: 0 });
+        let end = text[start..].find('\n').map_or(text.len(), |newline| start + newline);
+        let line = &text[start..end];
+        let replacement = match line.strip_prefix("> ") {
+            Some(rest) => rest.to_string(),
+            None => format!("> {line}"),
+        };
+        let grown = replacement.len() as isize - line.len() as isize;
+        let moved = |byte: usize| match byte {
+            byte if byte < start => byte,
+            byte if byte <= end => (byte as isize + grown).clamp(start as isize, (start + replacement.len()) as isize) as usize,
+            byte => (byte as isize + grown) as usize,
+        };
+        let caret = moved(byte_offset_for_cursor(&text, &cursor.position));
+        let anchor = cursor.selection.map_or(caret, |position| moved(byte_offset_for_cursor(&text, &position)));
+        self.apply_text_edit(&text, TextEdit { replaced: start..end, replacement, selected: anchor.min(caret)..anchor.max(caret) });
     }
 
     /// incremental scope-exit and newline-sandwich placement
@@ -220,7 +248,7 @@ pub(super) fn byte_offset_for_cursor(text: &str, pos: &text_widget::Position) ->
     text.len()
 }
 
-fn position_for_byte(text: &str, byte: usize) -> text_widget::Position {
+pub(super) fn position_for_byte(text: &str, byte: usize) -> text_widget::Position {
     let before = &text[..byte];
     let line_start = before.rfind('\n').map_or(0, |newline| newline + 1);
     text_widget::Position {
@@ -229,36 +257,30 @@ fn position_for_byte(text: &str, byte: usize) -> text_widget::Position {
     }
 }
 
-struct WrapEdit {
-    replaced: Range<usize>,
-    replacement: String,
-    word: Range<usize>,
-}
-
-fn wrap_edit(text: &str, selected: Range<usize>, open: &str, close: &str) -> WrapEdit {
+fn wrap_edit(text: &str, selected: Range<usize>, open: &str, close: &str) -> TextEdit {
     let word = &text[selected.clone()];
     let before = &text[..selected.start];
     let after = &text[selected.end..];
     if word.len() >= open.len() + close.len() && word.starts_with(open) && word.ends_with(close) {
         let inner = &word[open.len()..word.len() - close.len()];
-        return WrapEdit {
+        return TextEdit {
             replaced: selected.clone(),
             replacement: inner.to_string(),
-            word: selected.start..selected.start + inner.len(),
+            selected: selected.start..selected.start + inner.len(),
         };
     }
     if already_wrapped(before, after, open, close) {
         let from = selected.start - open.len();
-        return WrapEdit {
+        return TextEdit {
             replaced: from..selected.end + close.len(),
             replacement: word.to_string(),
-            word: from..from + word.len(),
+            selected: from..from + word.len(),
         };
     }
     let from = selected.start + open.len();
-    WrapEdit {
+    TextEdit {
         replacement: format!("{open}{word}{close}"),
-        word: from..from + word.len(),
+        selected: from..from + word.len(),
         replaced: selected,
     }
 }
@@ -379,6 +401,23 @@ mod formatting {
             "Cmd+B on the first run",
         )
         .expect("selecting the other run wraps that one instead");
+    }
+
+    #[test]
+    fn clear_style_takes_the_styles_off_the_selection_or_else_the_line() {
+        is(
+            pressing(with_selected("**bold and more**", 7, 3), vec![Message::ClearStyle]),
+            "**bold** [and] **more**",
+            "Clear Style with the middle word of a bold phrase selected",
+        )
+        .expect("the selected word loses bold and stays selected");
+
+        is(
+            pressing(with_selected("**bold and more**", 7, 0), vec![Message::ClearStyle]),
+            "[bold and more]",
+            "Clear Style with nothing selected",
+        )
+        .expect("with nothing selected the whole line is cleared and selected");
     }
 
     #[test]

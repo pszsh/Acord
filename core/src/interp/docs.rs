@@ -1,4 +1,3 @@
-use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
@@ -41,9 +40,9 @@ fn module_tree(module: &ModuleDoc) -> Value {
         if let Some(doc) = &item.doc {
             fields.insert("doc".to_string(), Value::Str(doc.clone()));
         }
-        items.insert(item.name.clone(), Value::Struct(Rc::new(RefCell::new(fields))));
+        items.insert(item.name.clone(), Value::Struct(Rc::new(fields)));
     }
-    Value::Struct(Rc::new(RefCell::new(items)))
+    Value::Struct(Rc::new(items))
 }
 
 impl Interpreter {
@@ -381,9 +380,14 @@ fn builtin_fn_doc(name: &str) -> Option<&'static str> {
         "count" => "Number of numeric elements: `count(xs)`",
         "std_devp" => "Population standard deviation: `std_devp(xs)`",
         "std_devs" => "Sample standard deviation: `std_devs(xs)`",
-        "len" => "Number of elements, or bytes in a string: `len(xs)`",
+        "len" => "Number of elements, or characters in a string: `len(xs)`",
         "range" => "Whole numbers from a up to, not including, b: `range(0, 5)`",
         "push" => "Array with v appended; a ring takes v in place: `push(xs, v)`",
+        "panic" => "Fails with a message of your own: `panic!(\"out of range\")`",
+        "assert" => "Fails when the condition is false, with the condition or a message: `assert!(n > 0)`",
+        "assert_eq" => "Fails when the two values differ, showing both: `assert_eq!(a, b)`",
+        "read_to_string" => "A file's text, from a path beside the Cord: `read_to_string(\"notes.txt\")`",
+        "read" => "A file's bytes as numbers from 0 to 255: `read(\"pluck.wav\")`",
         "map" => "Applies f to each element: `map(xs, |x| x * 2)`",
         "each" => "Calls f on each element, for its effects: `each(xs, f)`",
         "fold" => "Combines elements into one value, starting from a seed: `fold(xs, 0, |acc, x| acc + x)`",
