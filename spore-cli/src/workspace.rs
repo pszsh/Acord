@@ -23,21 +23,23 @@ pub enum Task {
 #[derive(Debug, PartialEq)]
 pub enum Scope {
     Here,
+    Workspace,
     Directory(PathBuf),
-    Package(String),
+    Package { at: PathBuf, names: Vec<String> },
 }
 
 impl Scope {
     pub fn place(&self) -> &Path {
         match self {
-            Scope::Directory(dir) => dir,
-            Scope::Here | Scope::Package(_) => Path::new("."),
+            Scope::Directory(dir) | Scope::Package { at: dir, .. } => dir,
+            Scope::Here | Scope::Workspace => Path::new("."),
         }
     }
 
     pub(crate) fn packages(&self) -> Packages {
         match self {
-            Scope::Package(package) => Packages::Packages(vec![package.clone()]),
+            Scope::Package { names, .. } => Packages::Packages(names.clone()),
+            Scope::Workspace => Packages::All(Vec::new()),
             Scope::Here | Scope::Directory(_) => Packages::Default,
         }
     }
@@ -67,13 +69,14 @@ pub struct Settings<'a> {
     pub locked: bool,
     pub offline: bool,
     pub quiet: bool,
+    pub announced: Option<&'a str>,
     pub target_dir: Option<PathBuf>,
     pub call: Call,
 }
 
 impl Settings<'static> {
     pub fn spore(call: Call) -> Settings<'static> {
-        Settings { profile: PROFILE, locked: false, offline: false, quiet: false, target_dir: None, call }
+        Settings { profile: PROFILE, locked: false, offline: false, quiet: false, announced: None, target_dir: None, call }
     }
 }
 
@@ -92,6 +95,7 @@ pub struct Built {
     pub binaries: Vec<PathBuf>,
     pub cdylibs: Vec<PathBuf>,
     pub ran: usize,
+    pub target_dir: PathBuf,
     run: Option<Invocation>,
 }
 
@@ -129,7 +133,7 @@ pub(crate) fn failed(error: anyhow::Error) -> String {
 fn manifest(scope: &Scope, gctx: &GlobalContext) -> Result<PathBuf, String> {
     match scope {
         Scope::Directory(_) => Ok(gctx.cwd().join("Cargo.toml")),
-        Scope::Here | Scope::Package(_) => {
+        Scope::Here | Scope::Workspace | Scope::Package { .. } => {
             cargo::util::important_paths::find_root_manifest_for_wd(gctx.cwd()).map_err(failed)
         }
     }
@@ -152,7 +156,7 @@ pub fn build(task: Task, scope: &Scope, compiler: &Compiler, settings: &Settings
     let units = units::units(&read, task)?;
     let jobs = std::thread::available_parallelism().map_or(1, |n| n.get());
     let plan = Plan::new(&read, &units, compiler, &settings.call, jobs);
-    let executed = jobs::execute(&plan, settings.quiet)?;
+    let executed = jobs::execute(&plan, jobs::Report { quiet: settings.quiet, announced: settings.announced })?;
     let mut binaries = Vec::new();
     let mut cdylibs = Vec::new();
     for &root in &units.roots {
@@ -176,7 +180,7 @@ pub fn build(task: Task, scope: &Scope, compiler: &Compiler, settings: &Settings
             Some(plan.program(root, &executed.outputs)?)
         }
     };
-    Ok(Built { compiles: executed.compiles, binaries, cdylibs, ran: executed.ran.iter().filter(|r| **r).count(), run })
+    Ok(Built { compiles: executed.compiles, binaries, cdylibs, ran: executed.ran.iter().filter(|r| **r).count(), target_dir: read.target_dir.clone(), run })
 }
 
 pub fn process(built: &Built, program_args: &[String]) -> Result<Command, String> {
@@ -187,22 +191,26 @@ pub fn process(built: &Built, program_args: &[String]) -> Result<Command, String
 
 pub fn run(built: &Built, program_args: &[String], call: &Call) -> Result<ExitStatus, String> {
     let mut process = process(built, program_args)?;
+    process.envs(call.added.iter().map(|(name, value)| (name, value)));
     call.shown(&mut process).map_err(|e| format!("spore could not start {}: {e}", Path::new(process.get_program()).display()))
 }
 
 pub fn clean(scope: &Scope, compiler: &Compiler, settings: &Settings) -> Result<(), String> {
     match scope {
-        Scope::Package(name) => {
+        Scope::Package { names, .. } => {
             let read = read::read(scope, compiler, settings)?;
             let layout = Layout::new(&read.target_dir, settings.profile);
-            let package = read
-                .packages
-                .iter()
-                .find(|p| p.name == *name)
-                .ok_or_else(|| format!("spore has built no package named {name}"))?;
-            cleaned(&layout, package)
+            for name in names {
+                let package = read
+                    .packages
+                    .iter()
+                    .find(|p| p.name == *name)
+                    .ok_or_else(|| format!("spore has built no package named {name}"))?;
+                cleaned(&layout, package)?;
+            }
+            Ok(())
         }
-        Scope::Here | Scope::Directory(_) => {
+        Scope::Here | Scope::Workspace | Scope::Directory(_) => {
             let gctx = context(scope.place(), compiler, settings)?;
             let ws = opened(scope, &gctx, settings)?;
             let dir = ws.target_dir().into_path_unlocked().join(settings.profile);

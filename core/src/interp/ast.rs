@@ -11,9 +11,14 @@ pub enum Op {
     Eq, Neq, Lt, Gt, Lte, Gte,
     And, Or, Not, Neg,
     Strip,
+    BitAnd, BitOr, Xor, Shl, Shr, BitNot,
 }
 
 impl Op {
+    pub fn is_bitwise(self) -> bool {
+        matches!(self, Op::BitAnd | Op::BitOr | Op::Xor | Op::Shl | Op::Shr)
+    }
+
     /// maps an operator to its overload method name.
     pub fn overload_method(self) -> Option<&'static str> {
         Some(match self {
@@ -32,6 +37,12 @@ impl Op {
             Op::Neg => "neg",
             Op::Not => "not",
             Op::Strip => "strip",
+            Op::BitAnd => "bitand",
+            Op::BitOr => "bitor",
+            Op::Xor => "bitxor",
+            Op::Shl => "shl",
+            Op::Shr => "shr",
+            Op::BitNot => "not",
             Op::And | Op::Or => return None,
         })
     }
@@ -229,6 +240,7 @@ impl LambdaDef {
 #[derive(Debug)]
 pub enum Expr {
     Lambda(Rc<LambdaDef>),
+    If(Box<Expr>, Vec<Stmt>, Vec<Stmt>),
     Num(f64),
     ComplexPair(Box<Expr>, Box<Expr>),
     BigInt(IBig),
@@ -269,6 +281,7 @@ impl Clone for Expr {
     fn clone(&self) -> Self {
         grown(|| match self {
             Expr::Lambda(def) => Expr::Lambda(Rc::clone(def)),
+            Expr::If(c, then, els) => Expr::If(c.clone(), then.clone(), els.clone()),
             Expr::Num(n) => Expr::Num(*n),
             Expr::ComplexPair(a, b) => Expr::ComplexPair(a.clone(), b.clone()),
             Expr::BigInt(n) => Expr::BigInt(n.clone()),
@@ -300,6 +313,7 @@ impl PartialEq for Expr {
     fn eq(&self, other: &Self) -> bool {
         grown(|| match (self, other) {
             (Expr::Lambda(a), Expr::Lambda(b)) => a == b,
+            (Expr::If(c, t, e), Expr::If(d, u, f)) => c == d && t == u && e == f,
             (Expr::Num(a), Expr::Num(b)) => a == b,
             (Expr::ComplexPair(a, b), Expr::ComplexPair(c, d)) => a == c && b == d,
             (Expr::BigInt(a), Expr::BigInt(b)) => a == b,
@@ -336,6 +350,11 @@ impl std::hash::Hash for Expr {
                 Expr::Lambda(def) => {
                     def.params.hash(state);
                     def.body.hash(state);
+                }
+                Expr::If(c, then, els) => {
+                    c.hash(state);
+                    then.hash(state);
+                    els.hash(state);
                 }
                 Expr::Num(n) => n.to_bits().hash(state),
                 Expr::BigInt(n) => n.hash(state),
@@ -421,6 +440,11 @@ impl Drop for Expr {
             }
             Expr::Struct(fields) => drop(std::mem::take(fields)),
             Expr::Path { args: Some(args), .. } => drop(std::mem::take(args)),
+            Expr::If(c, then, els) => {
+                drop(emptied(c));
+                drop(std::mem::take(then));
+                drop(std::mem::take(els));
+            }
             _ => {}
         })
     }
@@ -435,6 +459,10 @@ impl Expr {
         f(self);
         match self {
             Expr::Lambda(def) => def.body.iter().for_each(|s| s.visit_exprs(f)),
+            Expr::If(c, then, els) => {
+                c.visit(f);
+                then.iter().chain(els).for_each(|s| s.visit_exprs(f));
+            }
             Expr::ComplexPair(a, b) | Expr::BinOp(_, a, b) | Expr::Index(a, b) | Expr::Range(a, b) => {
                 a.visit(f);
                 b.visit(f);

@@ -128,6 +128,12 @@ fn collect_formula_refs(expr: &Expr, current_table: &str, out: &mut Vec<FormulaR
                 collect_stmt_formula_refs(st, current_table, out);
             }
         }
+        Expr::If(cond, then_body, else_body) => {
+            collect_formula_refs(cond, current_table, out);
+            for st in then_body.iter().chain(else_body) {
+                collect_stmt_formula_refs(st, current_table, out);
+            }
+        }
         Expr::Qualified(_, _)
         | Expr::Num(_) | Expr::BigInt(_) | Expr::Rational(_) | Expr::Spice(_, _)
         | Expr::Str(_) | Expr::Bool(_) | Expr::SolveMacro { .. } => {}

@@ -29,10 +29,6 @@ repository = "https://github.com/iced-rs/cryoglyph"
 name = "cryoglyph"
 path = "src/lib.rs"
 
-[[example]]
-name = "hello-world"
-path = "examples/hello-world.rs"
-
 [[bench]]
 name = "prepare"
 path = "benches/prepare.rs"

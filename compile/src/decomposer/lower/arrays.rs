@@ -3,15 +3,24 @@ use std::collections::{HashMap, HashSet};
 use acord_core::interp::{typed_higher, Expr, LambdaDef, Op, Stmt, TypedHigher};
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::pcc::Fact;
-use cranelift_codegen::ir::{types, InstBuilder, MemFlagsData, StackSlotData, StackSlotKind, Type, Value};
+use cranelift_codegen::ir::{types, InstBuilder, MemFlagsData, StackSlot, StackSlotData, StackSlotKind, Type, Value};
 use cranelift_frontend::Variable;
 
 use super::bounds::{assigned_names, assigned_once};
 use super::{as_resolved, Kind, Lower, Spelling, Width, F64};
 use crate::decomposer::arrt::{constant_cell, empty_header, unit, Count, Stored, CAP, DATA, EVERY, HOLDS, LEN, REFS, TUPLE_SLOTS};
-use crate::decomposer::callrt::{ARRAY_INDEX_TOO_WIDE, INDEX_NOT_WHOLE, INDEX_OUT_OF_BOUNDS, TEXT_INDEX_TOO_WIDE};
+use crate::decomposer::callrt::{ARRAY_INDEX_TOO_WIDE, INDEX_NOT_WHOLE, INDEX_OUT_OF_BOUNDS, LENGTH_NOT_PROVED, TEXT_INDEX_TOO_WIDE};
 use crate::decomposer::integral::{address, whole_literal, EXACT_INT_LIMIT};
 use crate::decomposer::resolve::{array_of, constant_index, is_empty_array, kind_in};
+use crate::decomposer::interval::Interval;
+use crate::decomposer::ranges::OffsetRun;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Access {
+    Plain,
+    Raw,
+    Unknown(usize),
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct Span {
@@ -65,11 +74,7 @@ pub(super) fn is_buffer(kind: Kind) -> bool {
 }
 
 pub(super) fn slot_type(elem: Kind) -> Type {
-    match elem {
-        Kind::Str | Kind::Int => types::I64,
-        elem if is_array(elem) => types::I64,
-        _ => F64,
-    }
+    super::cl_type(elem)
 }
 
 pub(super) fn is_hidden(name: &str) -> bool {
@@ -88,6 +93,7 @@ pub(super) fn holder_name(e: &Expr) -> String {
     format!("held${}", address(e))
 }
 
+const FRAME_BYTES: i64 = 2048;
 const REDUCTIONS: &[&str] = &["sum", "avg", "min", "max", "len", "count"];
 
 fn is_range(e: &Expr) -> bool {
@@ -336,12 +342,19 @@ pub(super) fn reaches_in(body: &[Stmt], out: &mut Vec<(String, Expr)>) {
     }
 }
 
-pub(super) struct Reach {
+#[derive(Clone)]
+pub struct Reach {
     pub(super) array: String,
     pub(super) base: Expr,
     pub(super) scale: Option<Expr>,
     pub(super) read: Expr,
     pub(super) computed: Expr,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Taken {
+    AtEntry,
+    InBody,
 }
 
 #[derive(Clone, Copy)]
@@ -701,6 +714,12 @@ pub(crate) fn lending(fns: &[(&str, &[String], &[Stmt])]) -> Lending {
     }
 }
 
+pub(super) fn shared_in_body(body: &[Stmt]) -> HashSet<String> {
+    let mut shared = HashSet::new();
+    consumed_in_body(body, false, &Lending::new(), &mut shared);
+    shared
+}
+
 pub(super) fn written_in_body(body: &[Stmt], out: &mut HashSet<String>) {
     for s in body {
         match s {
@@ -771,9 +790,9 @@ pub(super) fn movable(statement_root: &Expr, candidates: &[&str], typed: &HashSe
 }
 
 impl Lower<'_, '_> {
-    pub(super) fn declare_arrays(&mut self, params: &[String], body: &[Stmt]) {
+    pub(super) fn declare_arrays(&mut self, params: &[String], body: &[Stmt]) -> Result<(), String> {
         let assigned = assigned_names(body);
-        self.steady = params.iter().filter(|p| self.kind_of(p) == Kind::Str && !assigned.contains(p.as_str())).cloned().collect();
+        self.steady = params.iter().filter(|p| self.kind_of(p) == Kind::Str && self.own_lent.contains(p.as_str()) && !assigned.contains(p.as_str())).cloned().collect();
         let once = assigned_once(body);
         self.texts = body
             .iter()
@@ -795,10 +814,10 @@ impl Lower<'_, '_> {
             let len = self.fb.declare_var(types::I64);
             self.spans.insert(name.clone(), Span { data, len });
             if params.contains(&name) {
-                let held = self.fb.use_var(self.vars[&name]);
+                let held = self.get(self.vars[&name]);
                 match self.result {
-                    Some(_) => self.refresh_unset(&name, held),
-                    None => self.refresh(&name, held),
+                    Some(_) => self.refresh_unset(&name, held)?,
+                    None => self.refresh(&name, held, Taken::AtEntry)?,
                 }
                 self.assigned.insert(name);
                 continue;
@@ -807,9 +826,10 @@ impl Lower<'_, '_> {
             self.vars.insert(name.clone(), var);
             self.clear_array(&name);
         }
+        Ok(())
     }
 
-    fn refresh(&mut self, name: &str, handle: Value) {
+    fn refresh(&mut self, name: &str, handle: Value, taken: Taken) -> Result<(), String> {
         let Some(&len) = self.known.lengths.get(&handle) else {
             let rooted = is_array(self.kind_of(name)) && self.proved_length(name).is_none();
             let flags = if rooted { MemFlagsData::trusted().with_checked() } else { MemFlagsData::trusted() };
@@ -818,20 +838,51 @@ impl Lower<'_, '_> {
             if rooted {
                 self.rooted.insert(name.to_string());
             }
-            return;
+            return self.length_as_proved(name, len, taken);
         };
         self.keep_span(name, handle, len);
         if is_array(self.kind_of(name)) {
             self.rooted.insert(name.to_string());
         }
+        Ok(())
     }
 
-    fn refresh_unset(&mut self, name: &str, handle: Value) {
+    fn length_as_proved(&mut self, name: &str, len: Value, taken: Taken) -> Result<(), String> {
+        let Some(k) = self.proved_length(name).filter(|_| self.ranges.passed_in_class(self.fn_name, name)) else { return Ok(()) };
+        let proved = self.fb.ins().iconst(types::I64, k);
+        let same = self.fb.ins().icmp(IntCC::Equal, len, proved);
+        self.length_guarded(same, len, proved, taken)
+    }
+
+    fn length_guarded(&mut self, ok: Value, len: Value, proved: Value, taken: Taken) -> Result<(), String> {
+        if taken == Taken::InBody || self.frame_births.is_empty() {
+            let (found, wanted) = (self.fb.ins().fcvt_from_sint(F64, len), self.fb.ins().fcvt_from_sint(F64, proved));
+            self.guard(ok, LENGTH_NOT_PROVED, found, wanted);
+            return Ok(());
+        }
+        let (fail, cont) = (self.fb.create_block(), self.fb.create_block());
+        self.fb.set_cold_block(fail);
+        self.fb.ins().brif(ok, cont, &[], fail, &[]);
+        self.fb.switch_to_block(fail);
+        self.fb.seal_block(fail);
+        let (found, wanted) = (self.fb.ins().fcvt_from_sint(F64, len), self.fb.ins().fcvt_from_sint(F64, proved));
+        self.fail_in_place(LENGTH_NOT_PROVED, found, wanted)?;
+        self.fb.switch_to_block(cont);
+        self.fb.seal_block(cont);
+        Ok(())
+    }
+
+    fn refresh_unset(&mut self, name: &str, handle: Value) -> Result<(), String> {
         let unset = self.fb.ins().icmp_imm_s(IntCC::Equal, handle, 0);
         let empty = self.fb.ins().iconst(types::I64, empty_header());
         let readable = self.fb.ins().select(unset, empty, handle);
         let len = self.fb.ins().load(types::I64, MemFlagsData::trusted(), readable, LEN);
         self.keep_span(name, handle, len);
+        let Some(k) = self.proved_length(name).filter(|_| self.ranges.passed_in_class(self.fn_name, name)) else { return Ok(()) };
+        let proved = self.fb.ins().iconst(types::I64, k);
+        let same = self.fb.ins().icmp(IntCC::Equal, len, proved);
+        let ok = self.fb.ins().bor(unset, same);
+        self.length_guarded(ok, len, proved, Taken::AtEntry)
     }
 
     fn keep_span(&mut self, name: &str, handle: Value, len: Value) {
@@ -841,8 +892,8 @@ impl Lower<'_, '_> {
             None => len,
         };
         let data = self.fb.ins().iadd_imm_s(handle, DATA as i64);
-        self.fb.def_var(span.data, data);
-        self.fb.def_var(span.len, len);
+        self.set(span.data, data);
+        self.set(span.len, len);
         self.rooted.remove(name);
     }
 
@@ -852,24 +903,26 @@ impl Lower<'_, '_> {
         let span = self.spans[name];
         let past_header = self.fb.ins().iconst(types::I64, DATA as i64);
         let zero = self.fb.ins().iconst(types::I64, 0);
-        self.fb.def_var(span.data, past_header);
-        self.fb.def_var(span.len, zero);
+        self.set(span.data, past_header);
+        self.set(span.len, zero);
     }
 
     pub(super) fn handle(&mut self, name: &str) -> Value {
-        let data = self.fb.use_var(self.spans[name].data);
+        let data = self.get(self.spans[name].data);
         self.fb.ins().iadd_imm_s(data, -(DATA as i64))
     }
 
-    pub(super) fn put_array(&mut self, name: &str, handle: Value) {
-        self.refresh(name, handle);
+    pub(super) fn put_array(&mut self, name: &str, handle: Value) -> Result<(), String> {
+        self.refresh(name, handle, Taken::InBody)?;
         self.assigned.insert(name.to_string());
         self.unique.remove(name);
+        Ok(())
     }
 
-    fn put_fresh(&mut self, name: &str, handle: Value) {
-        self.put_array(name, handle);
+    fn put_fresh(&mut self, name: &str, handle: Value) -> Result<(), String> {
+        self.put_array(name, handle)?;
         self.unique.insert(name.to_string());
+        Ok(())
     }
 
     fn is_fresh(&self, e: &Expr) -> bool {
@@ -882,9 +935,9 @@ impl Lower<'_, '_> {
         }
     }
 
-    pub(super) fn make_unique(&mut self, name: &str) {
+    pub(super) fn make_unique(&mut self, name: &str) -> Result<(), String> {
         if self.unique.contains(name) {
-            return;
+            return Ok(());
         }
         let held = self.handle(name);
         let refs = self.fb.ins().load(types::I64, MemFlagsData::trusted(), held, REFS);
@@ -897,11 +950,14 @@ impl Lower<'_, '_> {
         self.fb.seal_block(copy);
         let kind = self.kind_of(name);
         let own = self.copied_array(kind, held);
-        self.put_array(name, own);
+        let len = self.get(self.spans[name].len);
+        self.known.lengths.insert(own, len);
+        self.put_array(name, own)?;
         self.fb.ins().jump(after, &[]);
         self.fb.switch_to_block(after);
         self.fb.seal_block(after);
         self.unique.insert(name.to_string());
+        Ok(())
     }
 
     pub(super) fn element(&self, kind: Kind) -> Option<Kind> {
@@ -911,13 +967,30 @@ impl Lower<'_, '_> {
     pub(super) fn write_element(&mut self, name: &str, index: &Expr, value: &Expr) -> Result<(), String> {
         let kind = self.kind_of(name);
         let elem = self.element(kind).ok_or_else(|| format!("'{name}' is not an array"))?;
-        let (v, k) = self.owned_array(value)?;
-        let v = self.slot_in(v, k, kind, self.named_class(name))?;
+        match self.access(name, index) {
+            Access::Unknown(class) => self.leave_for_two_slots(class),
+            Access::Plain if self.raw_fields(name).is_some() => self.keep_in_offset_run(name, index)?,
+            _ => {}
+        }
+        let v = match self.unsigned_field(name, index) {
+            true => {
+                let v = self.lower_unsigned(value)?;
+                self.unsigned_slot(v, kind, self.named_class(name))?
+            }
+            false => {
+                let (v, k) = self.owned_array(value)?;
+                if k == Kind::Int {
+                    self.keep_in_field_range(name, index, value, v);
+                }
+                self.slot_in(v, k, kind, self.named_class(name))?
+            }
+        };
         self.array_var(name)?;
-        let len = self.fb.use_var(self.spans[name].len);
+        let len = self.get(self.spans[name].len);
         let at = self.position(name, index, len)?;
-        self.make_unique(name);
-        let data = self.fb.use_var(self.spans[name].data);
+        self.count_from_base(name, index, at)?;
+        self.make_unique(name)?;
+        let data = self.get(self.spans[name].data);
         if is_buffer(elem) {
             let old = self.load_element(data, at, kind);
             self.release(old);
@@ -940,9 +1013,8 @@ impl Lower<'_, '_> {
         }
     }
 
-    pub(super) fn unique_through(&mut self, body: &[Stmt]) -> HashSet<String> {
-        let mut shared = HashSet::new();
-        consumed_in_body(body, false, &Lending::new(), &mut shared);
+    pub(super) fn unique_through(&mut self, body: &[Stmt]) -> Result<HashSet<String>, String> {
+        let shared = shared_in_body(body);
         let mut written = HashSet::new();
         written_in_body(body, &mut written);
         let mut hoisted: Vec<String> = written
@@ -951,9 +1023,9 @@ impl Lower<'_, '_> {
             .collect();
         hoisted.sort();
         for name in hoisted {
-            self.make_unique(&name);
+            self.make_unique(&name)?;
         }
-        self.unique.iter().filter(|n| !shared.contains(*n)).cloned().collect()
+        Ok(self.unique.iter().filter(|n| !shared.contains(*n)).cloned().collect())
     }
 
     pub(super) fn retain(&mut self, handle: Value) {
@@ -964,6 +1036,112 @@ impl Lower<'_, '_> {
 
     pub(super) fn release(&mut self, handle: Value) {
         let _ = self.call_rt("acord_arr_release", &[handle]);
+    }
+
+    pub(super) fn frame_held(&mut self, name: &str, held: Value) -> Value {
+        let Some(slot) = self.frame_slot(name) else { return held };
+        let at = self.fb.ins().stack_addr(self.ptr_type, slot, 0);
+        let mine = self.fb.ins().icmp(IntCC::Equal, held, at);
+        let (copy, after) = (self.fb.create_block(), self.fb.create_block());
+        let out = self.fb.append_block_param(after, self.ptr_type);
+        self.fb.ins().brif(mine, copy, &[], after, &[held.into()]);
+        self.fb.switch_to_block(copy);
+        self.fb.seal_block(copy);
+        let kind = self.kind_of(name);
+        let copied = self.copied_array(kind, held);
+        self.fb.ins().jump(after, &[copied.into()]);
+        self.fb.switch_to_block(after);
+        self.fb.seal_block(after);
+        out
+    }
+
+    pub(super) fn released_unless_frame(&mut self, name: &str, held: Value) -> Value {
+        self.unless_frame(name, held)
+    }
+
+    pub(super) fn find_frames(&mut self, params: &[String], body: &[Stmt]) {
+        self.multiplied = super::multiplied_arrays(body);
+        let classes = super::frames::frame_classes(params, body);
+        let plain = |l: &Self, name: &str| {
+            let kind = l.kind_of(name);
+            is_array(kind) && !matches!(kind, Kind::Tuple(_)) && l.element(kind).is_some_and(|e| !is_buffer(e))
+        };
+        let kept: HashSet<usize> = classes.births.keys().filter(|name| plain(self, name)).map(|name| classes.class_of[name]).collect();
+        self.frame_births = classes.births.into_iter().filter(|(name, _)| kept.contains(&classes.class_of[name])).collect();
+        self.frame_class = classes.class_of.into_iter().filter(|(_, class)| kept.contains(class)).collect();
+        let unpinned: HashSet<usize> = self.frame_class.iter().filter(|(name, _)| !super::pinned_everywhere(body, name)).map(|(_, &class)| class).collect();
+        self.pinned_frames = self.frame_class.iter().filter(|(_, class)| !unpinned.contains(class)).map(|(name, _)| name.clone()).collect();
+        let fixed: Vec<(String, i64)> = self.frame_births.iter().filter_map(|(name, born)| Some((name.clone(), born.count()?))).collect();
+        for (name, count) in fixed {
+            if !self.frame_fits(&name, count) {
+                self.forget_frame(&name);
+                continue;
+            }
+            self.make_frame_slot(&name, count);
+        }
+    }
+
+    fn frame_fits(&self, name: &str, count: i64) -> bool {
+        count * stored_in(self.kind_of(name)).bytes() as i64 <= FRAME_BYTES
+    }
+
+    fn forget_frame(&mut self, name: &str) {
+        let class = self.frame_class[name];
+        self.frame_births.remove(name);
+        self.frame_class.retain(|_, c| *c != class);
+    }
+
+    fn make_frame_slot(&mut self, name: &str, count: i64) -> StackSlot {
+        let class = self.frame_class[name];
+        if let Some(&slot) = self.frame_slots.get(&class) {
+            return slot;
+        }
+        let bytes = stored_in(self.kind_of(name)).bytes() as i64;
+        let size = (DATA as i64 + count * bytes + 7) & !7;
+        let slot = self.fb.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, size as u32, 4));
+        self.frame_slots.insert(class, slot);
+        slot
+    }
+
+    pub(super) fn frame_slot(&self, name: &str) -> Option<StackSlot> {
+        self.frame_slots.get(self.frame_class.get(name)?).copied()
+    }
+
+    fn frame_count(&self, name: &str) -> Option<i64> {
+        let born = self.frame_births.get(name)?;
+        let count = match born.count() {
+            Some(count) => count,
+            None => self.one_value(&born.to)? - self.one_value(&born.from)?,
+        };
+        (count >= 0 && self.frame_fits(name, count)).then_some(count)
+    }
+
+    pub(super) fn frame_block(&mut self, name: &str, count: i64) -> Value {
+        let slot = self.make_frame_slot(name, count);
+        let kind = self.kind_of(name);
+        let size = self.fb.func.sized_stack_slots[slot].size as i32;
+        let holds = self.holding(kind, &[]).expect("a frame block holds plain elements");
+        let words = [(REFS, 1), (LEN, count), (CAP, count), (HOLDS, holds as i64)];
+        for (at, value) in words {
+            let v = self.fb.ins().iconst(types::I64, value);
+            self.fb.ins().stack_store(types::I64, v, slot, at);
+        }
+        let zero = self.fb.ins().iconst(types::I64, 0);
+        for at in (DATA..size).step_by(8) {
+            self.fb.ins().stack_store(types::I64, zero, slot, at);
+        }
+        let handle = self.fb.ins().stack_addr(self.ptr_type, slot, 0);
+        let len = self.fb.ins().iconst(types::I64, count);
+        self.known.lengths.insert(handle, len);
+        handle
+    }
+
+    fn unless_frame(&mut self, name: &str, handle: Value) -> Value {
+        let Some(slot) = self.frame_slot(name) else { return handle };
+        let at = self.fb.ins().stack_addr(self.ptr_type, slot, 0);
+        let mine = self.fb.ins().icmp(IntCC::Equal, handle, at);
+        let none = self.fb.ins().iconst(self.ptr_type, 0);
+        self.fb.ins().select(mine, none, handle)
     }
 
     fn release_held(&mut self, handle: Value) {
@@ -981,7 +1159,13 @@ impl Lower<'_, '_> {
     pub(super) fn release_all(&mut self) {
         let mut names: Vec<String> = self.spans.keys().filter(|n| !self.own_lent.contains(*n)).cloned().collect();
         names.sort();
-        let handles: Vec<Value> = names.iter().map(|name| self.handle(name)).collect();
+        let handles: Vec<Value> = names
+            .iter()
+            .map(|name| {
+                let held = self.handle(name);
+                self.unless_frame(name, held)
+            })
+            .collect();
         self.release_many(&handles);
     }
 
@@ -992,6 +1176,19 @@ impl Lower<'_, '_> {
     }
 
     pub(super) fn release_many(&mut self, handles: &[Value]) {
+        let Some((&first, rest)) = handles.split_first() else { return };
+        let any = rest.iter().fold(first, |acc, &h| self.fb.ins().bor(acc, h));
+        let (held, after) = (self.fb.create_block(), self.fb.create_block());
+        self.fb.ins().brif(any, held, &[], after, &[]);
+        self.fb.switch_to_block(held);
+        self.fb.seal_block(held);
+        self.release_each(handles);
+        self.fb.ins().jump(after, &[]);
+        self.fb.switch_to_block(after);
+        self.fb.seal_block(after);
+    }
+
+    fn release_each(&mut self, handles: &[Value]) {
         match handles {
             [] => {}
             [one] => self.release(*one),
@@ -1061,7 +1258,7 @@ impl Lower<'_, '_> {
         {
             self.array_var(name)?;
             let span = self.spans[name];
-            let (data, len) = (self.fb.use_var(span.data), self.fb.use_var(span.len));
+            let (data, len) = (self.get(span.data), self.get(span.len));
             return Ok(Borrowed { data, len, kind: self.kind_of(name), temp: None, named: Some(name.clone()) });
         }
         let (handle, kind) = self.lower_expr(e)?;
@@ -1077,13 +1274,21 @@ impl Lower<'_, '_> {
             return Err(format!("the array at {temp} has no place to be held"));
         }
         self.hidden.insert(temp.clone(), kind);
-        self.put_array(&temp, handle);
+        self.put_array(&temp, handle)?;
         let span = self.spans[&temp];
-        let (data, len) = (self.fb.use_var(span.data), self.fb.use_var(span.len));
+        let (data, len) = (self.get(span.data), self.get(span.len));
         Ok(Borrowed { data, len, kind, temp: Some(temp), named: None })
     }
 
     pub(super) fn bind_array(&mut self, name: &str, e: &Expr) -> Result<(), String> {
+        if let Some(count) = self.frame_count(name) {
+            let old = self.handle(name);
+            let old = self.unless_frame(name, old);
+            self.release_held(old);
+            let handle = self.frame_block(name, count);
+            self.put_fresh(name, handle)?;
+            return Ok(());
+        }
         let mut moved = false;
         let (handle, kind) = match is_empty_array(e) {
             true => {
@@ -1102,13 +1307,13 @@ impl Lower<'_, '_> {
         let handle = self.fit_array(handle, kind, self.kind_of(name))?;
         if !moved {
             let old = self.handle(name);
+            let old = self.unless_frame(name, old);
             self.release_held(old);
         }
         match self.is_fresh(e) {
             true => self.put_fresh(name, handle),
             false => self.put_array(name, handle),
         }
-        Ok(())
     }
 
     pub(super) fn handle_of(&mut self, borrowed: &Borrowed) -> Value {
@@ -1144,18 +1349,29 @@ impl Lower<'_, '_> {
             || matches!(index, Expr::Ident(i) if self.unchecked.contains(&(array.to_string(), i.clone())))
     }
 
-    fn offset_for(&self, array: &str, index: &Expr) -> Option<(Value, Option<Value>, String)> {
+    fn offset_for(&self, array: &str, index: &Expr) -> Option<(Value, Option<Value>, String, bool)> {
+        self.offset_matching(array, index).or_else(|| {
+            let exact = |name: &str| {
+                let at = self.interval_of(&Expr::Ident(name.to_string()));
+                at.least.zip(at.most).filter(|(least, most)| least == most).map(|(least, _)| least)
+            };
+            let pinned = super::hoist::pinned(index, &exact);
+            (format!("{pinned:?}") != format!("{index:?}")).then(|| self.offset_matching(array, &pinned)).flatten()
+        })
+    }
+
+    fn offset_matching(&self, array: &str, index: &Expr) -> Option<(Value, Option<Value>, String, bool)> {
         let read = format!("{index:?}");
         self.offsets.iter().find_map(|o| {
             let found = counted_base(index, &o.counter, if o.boxed { &self.held } else { &self.inlined });
             let same = found.is_some_and(|(b, s)| format!("{b:?}") == o.base && s.map(|s| format!("{s:?}")) == o.scale.as_ref().map(|(s, _)| s.clone()));
-            (o.array == array && o.read == read && same).then(|| (o.value, o.scale.as_ref().map(|(_, v)| *v), o.counter.clone()))
+            (o.array == array && o.read == read && same).then(|| (o.value, o.scale.as_ref().map(|(_, v)| *v), o.counter.clone(), o.row))
         })
     }
 
     pub(super) fn counted_reach(&mut self, array: &str, index: &Expr, counter: &str) -> Option<Value> {
         match self.offset_for(array, index) {
-            Some((base, None, of)) if of == counter => Some(base),
+            Some((base, None, of, _)) if of == counter => Some(base),
             Some(_) => None,
             None => (matches!(index, Expr::Ident(i) if i == counter) && self.unchecked.contains(&(array.to_string(), counter.to_string())))
                 .then(|| self.fb.ins().iconst(types::I64, 0)),
@@ -1175,7 +1391,10 @@ impl Lower<'_, '_> {
     }
 
     fn place(&mut self, array: &str, index: &Expr, len: Value) -> Result<(Value, bool), String> {
-        if let Some((base, scale, counter)) = self.offset_for(array, index) {
+        if let Some(&at) = self.placed.get(&spread_key(index)) {
+            return Ok((at, true));
+        }
+        if let Some((base, scale, counter, row)) = self.offset_for(array, index) {
             let (v, k) = self.lower_expr(&Expr::Ident(counter))?;
             let step = match k {
                 Kind::Int => v,
@@ -1185,7 +1404,11 @@ impl Lower<'_, '_> {
                 Some(scale) => self.fb.ins().imul(step, scale),
                 None => step,
             };
-            return Ok((self.fb.ins().iadd(base, step), true));
+            let at = self.fb.ins().iadd(base, step);
+            if row && k == Kind::Int {
+                self.counted.insert(at, (base, step));
+            }
+            return Ok((at, true));
         }
         let spread = self.spreads.contains(&spread_key(index));
         if spread || self.within_length(array, index) {
@@ -1193,7 +1416,12 @@ impl Lower<'_, '_> {
             let provable = spread || matches!(index, Expr::Num(_));
             return match (k, self.width) {
                 (Kind::Int, Width::Wide) => Ok((self.fb.ins().ireduce(types::I64, v), provable)),
-                (Kind::Int, _) => Ok((v, provable)),
+                (Kind::Int, _) => {
+                    if let Some((a, b)) = self.summands_of(v) {
+                        self.counted.insert(v, if b.as_u32() < a.as_u32() { (b, a) } else { (a, b) });
+                    }
+                    Ok((v, provable))
+                }
                 _ => Ok((self.check_index(index, v, k, len, Indexed::Array)?, false)),
             };
         }
@@ -1226,12 +1454,49 @@ impl Lower<'_, '_> {
     }
 
     pub(super) fn index_into(&mut self, index: &Expr, len: Value, indexed: Indexed) -> Result<Value, String> {
+        if let Some((a, b)) = self.unproved_sum(index) {
+            return self.index_past_name(index, a, b, len, indexed);
+        }
         let (v, k) = self.lower_expr(index)?;
         if let Some(&at) = self.known.positions.get(&(v, len)) {
             return Ok(at);
         }
         let at = self.check_index(index, v, k, len, indexed)?;
         self.known.positions.insert((v, len), at);
+        Ok(at)
+    }
+
+    fn whole_name(&self, e: &Expr) -> bool {
+        matches!(e, Expr::Ident(name) if self.vars.contains_key(name) && self.kind_of(name) == Kind::Int)
+    }
+
+    fn unproved_sum<'e>(&self, index: &'e Expr) -> Option<(&'e Expr, &'e Expr)> {
+        let Expr::BinOp(Op::Add, a, b) = index else { return None };
+        let parts = self.whole_name(a) && crate::decomposer::interval::literal(b).is_some();
+        (parts && self.width == Width::Narrow && !self.fits(Op::Add, a, b)).then_some((&**a, &**b))
+    }
+
+    fn index_past_name(&mut self, index: &Expr, a: &Expr, b: &Expr, len: Value, indexed: Indexed) -> Result<Value, String> {
+        let (base, _) = self.lower_expr(a)?;
+        let (by, _) = self.lower_expr(b)?;
+        let sum = self.fb.ins().iadd(base, by);
+        if let Some(&at) = self.known.positions.get(&(sum, len)) {
+            return Ok(at);
+        }
+        let inside = self.fb.ins().icmp(IntCC::UnsignedLessThan, sum, len);
+        let (outside, found) = (self.fb.create_block(), self.fb.create_block());
+        let at = self.fb.append_block_param(found, types::I64);
+        self.fb.set_cold_block(outside);
+        self.fb.ins().brif(inside, found, &[sum.into()], outside, &[]);
+        self.fb.switch_to_block(outside);
+        self.fb.seal_block(outside);
+        let (_, past) = self.fb.ins().sadd_overflow(base, by);
+        self.overflow(past);
+        let counted = self.check_index(index, sum, Kind::Int, len, indexed)?;
+        self.fb.ins().jump(found, &[counted.into()]);
+        self.fb.switch_to_block(found);
+        self.fb.seal_block(found);
+        self.known.positions.insert((sum, len), at);
         Ok(at)
     }
 
@@ -1279,11 +1544,44 @@ impl Lower<'_, '_> {
     }
 
     fn element_address(&mut self, data: Value, at: Value, stored: Stored) -> Value {
-        let offset = match stored.bytes().trailing_zeros() {
-            0 => at,
-            shift => self.fb.ins().ishl_imm_u(at, shift as i64),
+        let shift = stored.bytes().trailing_zeros() as i64;
+        let scaled = |l: &mut Self, v: Value| match shift {
+            0 => v,
+            _ => l.fb.ins().ishl_imm_u(v, shift),
         };
+        if let Some(&(base, step)) = self.counted.get(&at) {
+            let from = scaled(self, base);
+            let row = self.fb.ins().iadd(data, from);
+            let along = scaled(self, step);
+            return self.fb.ins().iadd(row, along);
+        }
+        let offset = scaled(self, at);
         self.fb.ins().iadd(data, offset)
+    }
+
+    pub(super) fn elements_in_32_bits(&self, name: &str) -> Option<usize> {
+        match (self.width, self.kind_of(name)) {
+            (Width::Narrow, Kind::IntArray(Stored::I64)) if self.multiplied.contains(name) && !self.held_in_32_bits(name) => {
+                self.ranges.element_guard(self.fn_name)
+            }
+            _ => None,
+        }
+    }
+
+    fn held_in_32_bits(&self, name: &str) -> bool {
+        let held = self.ranges.held(self.fn_name, name);
+        held.least.is_some_and(|k| k >= i64::from(i32::MIN)) && held.most.is_some_and(|k| k <= i64::from(i32::MAX))
+    }
+
+    pub(super) fn read_element(&mut self, name: Option<&str>, data: Value, at: Value, array: Kind) -> Value {
+        let value = self.load_element(data, at, array);
+        if let Some(guard) = name.and_then(|name| self.elements_in_32_bits(name)) {
+            let low = self.fb.ins().ireduce(types::I32, value);
+            let back = self.fb.ins().sextend(types::I64, low);
+            let outside = self.fb.ins().icmp(IntCC::NotEqual, value, back);
+            self.outside_offset_run(outside, guard);
+        }
+        value
     }
 
     pub(super) fn load_element(&mut self, data: Value, at: Value, array: Kind) -> Value {
@@ -1312,9 +1610,9 @@ impl Lower<'_, '_> {
         if self.width == Width::Wide {
             return v;
         }
-        let narrow = self.fb.ins().ireduce(types::I64, v);
-        let back = self.fb.ins().sextend(types::I128, narrow);
-        let past = self.fb.ins().icmp(IntCC::NotEqual, back, v);
+        let (narrow, high) = self.fb.ins().isplit(v);
+        let sign = self.fb.ins().sshr_imm_s(narrow, 63);
+        let past = self.fb.ins().icmp(IntCC::NotEqual, high, sign);
         self.overflow(past);
         narrow
     }
@@ -1494,19 +1792,149 @@ impl Lower<'_, '_> {
             return self.slot_of(borrowed, id, index);
         }
         let elem = self.element(borrowed.kind).ok_or_else(|| format!("index of {:?} declines", borrowed.kind))?;
+        if let Some(name) = borrowed.named.as_deref() {
+            self.keep_in_offset_run(name, index)?;
+        }
         let at = match borrowed.named.clone() {
             Some(name) => self.position(&name, index, borrowed.len)?,
             None => self.index_into(index, borrowed.len, Indexed::Array)?,
         };
+        if let Some(name) = borrowed.named.as_deref() {
+            self.count_from_base(name, index, at)?;
+        }
         if is_buffer(elem) {
             self.checked_at.insert(at);
         }
-        let value = self.load_element(borrowed.data, at, borrowed.kind);
+        let access = borrowed.named.as_deref().map(|name| self.access(name, index));
+        let unsigned = borrowed.named.as_deref().is_some_and(|name| self.unsigned_field(name, index)) && stored_in(borrowed.kind) == Stored::I128;
+        let value = match (unsigned, access) {
+            (true, _) => self.unsigned_element(borrowed.data, at),
+            (false, Some(Access::Raw)) => {
+                let raw = self.load_element(borrowed.data, at, borrowed.kind);
+                self.tagged.insert(raw);
+                raw
+            }
+            (false, Some(Access::Unknown(class))) => {
+                self.leave_for_two_slots(class);
+                self.read_element(borrowed.named.as_deref(), borrowed.data, at, borrowed.kind)
+            }
+            _ => self.read_element(borrowed.named.as_deref(), borrowed.data, at, borrowed.kind),
+        };
         if is_buffer(elem) {
             self.retain(value);
         }
         self.give_back(borrowed);
         Ok((value, elem))
+    }
+
+    pub(super) fn raw_fields(&self, name: &str) -> Option<usize> {
+        if self.width != Width::Narrow || stored_in(self.kind_of(name)) != Stored::I64 || !self.ranges.rung_trusted(self.fn_name, name) {
+            return None;
+        }
+        let class = self.named_class(name)?;
+        self.unsigned.fields.iter().any(|&(held, _)| self.ranges.same_class(held, class)).then_some(class)
+    }
+
+    pub(super) fn access(&self, name: &str, index: &Expr) -> Access {
+        let Some(class) = self.raw_fields(name) else { return Access::Plain };
+        if self.unsigned_field(name, index) {
+            return Access::Raw;
+        }
+        let known = self.ranges.field_of(self.fn_name, name, index).is_some() || self.offset_within(name, index).is_some();
+        match known {
+            true => Access::Plain,
+            false => Access::Unknown(class),
+        }
+    }
+
+    fn unsigned_held_raw(&self, class: usize) -> bool {
+        self.width == Width::Narrow && !self.ranges.needs_two_slots(class) && self.ranges.class_trusted(class)
+    }
+
+    pub(super) fn leave_for_two_slots(&mut self, class: usize) {
+        let always = self.fb.ins().iconst(types::I8, 1);
+        self.overflow_into_two_slots(always, class);
+    }
+
+    pub(super) fn offset_within<'e>(&self, name: &str, index: &'e Expr) -> Option<(OffsetRun, &'e Expr)> {
+        if self.width != Width::Narrow {
+            return None;
+        }
+        let run = self.ranges.offset_run(self.fn_name, name, index)?;
+        let Expr::BinOp(Op::Add, a, b) = index else { return None };
+        Some((run, if run.right { b } else { a }))
+    }
+
+    fn count_from_base(&mut self, name: &str, index: &Expr, at: Value) -> Result<(), String> {
+        let Some((run, offset)) = self.offset_within(name, index) else { return Ok(()) };
+        let Expr::BinOp(Op::Add, a, b) = index else { return Ok(()) };
+        let base = if run.right { a } else { b };
+        let (from, _) = self.lower_expr(base)?;
+        let (step, _) = self.lower_expr(offset)?;
+        self.counted.insert(at, (from, step));
+        Ok(())
+    }
+
+    fn keep_in_offset_run(&mut self, name: &str, index: &Expr) -> Result<(), String> {
+        let Some((run, offset)) = self.offset_within(name, index) else { return Ok(()) };
+        let given = self.interval_of(offset);
+        if given.least.is_some_and(|k| k >= run.least) && given.most.is_some_and(|k| k <= run.most) {
+            return Ok(());
+        }
+        let (k, _) = self.lower_expr(offset)?;
+        let from_least = self.fb.ins().iadd_imm_s(k, run.least.wrapping_neg());
+        let outside = self.fb.ins().icmp_imm_u(IntCC::UnsignedGreaterThan, from_least, run.most - run.least);
+        self.outside_offset_run(outside, run.guard);
+        if let Expr::Ident(name) = offset {
+            self.assume(vec![(name.clone(), Interval::between(run.least, run.most))]);
+        }
+        Ok(())
+    }
+
+    fn keep_in_field_range(&mut self, name: &str, index: &Expr, value: &Expr, v: Value) {
+        if self.width != Width::Narrow {
+            return;
+        }
+        let Some((class, residue, rung)) = self.ranges.rung_at(self.fn_name, name, index) else { return };
+        let (Some(least), Some(most)) = (rung.least, rung.most) else { return };
+        let given = self.interval_of(value);
+        if given.least.is_some_and(|k| k >= least) && given.most.is_some_and(|k| k <= most) {
+            return;
+        }
+        let from_least = self.fb.ins().iadd_imm_s(v, least.wrapping_neg());
+        let outside = self.fb.ins().icmp_imm_u(IntCC::UnsignedGreaterThan, from_least, (most - least) as u64 as i64);
+        self.outside_field_range(outside, class, residue);
+    }
+
+    pub(super) fn unsigned_field(&self, name: &str, index: &Expr) -> bool {
+        !self.unsigned.fields.is_empty() && self.ranges.field_of(self.fn_name, name, index).is_some_and(|field| self.unsigned.fields.contains(&field))
+    }
+
+    fn unsigned_element(&mut self, data: Value, at: Value) -> Value {
+        let addr = self.element_address(data, at, Stored::I128);
+        let v = self.fb.ins().load(types::I128, MemFlagsData::trusted(), addr, 0);
+        let (low, high) = self.fb.ins().isplit(v);
+        let past = self.fb.ins().icmp_imm_s(IntCC::NotEqual, high, 0);
+        self.overflow(past);
+        self.tagged.insert(low);
+        low
+    }
+
+    fn unsigned_slot(&mut self, v: Value, array: Kind, class: Option<usize>) -> Result<Value, String> {
+        match stored_in(array) {
+            Stored::I128 => Ok(self.fb.ins().uextend(types::I128, v)),
+            Stored::I64 if class.is_some_and(|class| self.unsigned_held_raw(class)) => Ok(v),
+            Stored::I64 if let Some(class) = class.filter(|&class| !self.ranges.needs_two_slots(class)) => {
+                let past = self.fb.ins().icmp_imm_s(IntCC::SignedLessThan, v, 0);
+                self.overflow_into_two_slots(past, class);
+                Ok(v)
+            }
+            _ => {
+                self.below_two_to_63(v);
+                let elem = self.element(array).ok_or_else(|| format!("{array:?} is not an array"))?;
+                self.slot_for(v, Kind::Int, elem)
+            }
+        }
     }
 
     fn slot_of(&mut self, borrowed: Borrowed, id: u32, index: &Expr) -> Result<(Value, Kind), String> {
@@ -1616,13 +2044,13 @@ impl Lower<'_, '_> {
         let handle = self.new_array(count, self.holding(kind, &[])?, kind);
         let data = self.fb.ins().iadd_imm_s(handle, DATA as i64);
         let index = self.fb.declare_var(types::I64);
-        self.fb.def_var(index, none);
+        self.set(index, none);
         let header = self.fb.create_block();
         let body = self.fb.create_block();
         let after = self.fb.create_block();
         self.fb.ins().jump(header, &[]);
         self.fb.switch_to_block(header);
-        let i = self.fb.use_var(index);
+        let i = self.get(index);
         let more = self.fb.ins().icmp(IntCC::SignedLessThan, i, count);
         self.fb.ins().brif(more, body, &[], after, &[]);
         self.fb.switch_to_block(body);
@@ -1634,7 +2062,7 @@ impl Lower<'_, '_> {
         };
         self.store_element(data, i, x, kind);
         let next = self.fb.ins().iadd_imm_s(i, 1);
-        self.fb.def_var(index, next);
+        self.set(index, next);
         self.fb.ins().jump(header, &[]);
         self.fb.seal_block(header);
         self.fb.switch_to_block(after);
@@ -1655,30 +2083,30 @@ impl Lower<'_, '_> {
         let first = match name {
             "sum" => {
                 let none = self.int_const(0);
-                self.fb.def_var(acc, none);
+                self.set(acc, none);
                 0
             }
             _ => {
                 let zero = self.fb.ins().iconst(types::I64, 0);
                 let head = self.load_element(items.data, zero, items.kind);
-                self.fb.def_var(acc, head);
+                self.set(acc, head);
                 1
             }
         };
         let start = self.fb.ins().iconst(types::I64, first);
-        self.fb.def_var(index, start);
+        self.set(index, start);
         let header = self.fb.create_block();
         let body = self.fb.create_block();
         let after = self.fb.create_block();
         self.fb.ins().jump(header, &[]);
         self.fb.switch_to_block(header);
-        let i = self.fb.use_var(index);
+        let i = self.get(index);
         let more = self.fb.ins().icmp(IntCC::SignedLessThan, i, items.len);
         self.fb.ins().brif(more, body, &[], after, &[]);
         self.fb.switch_to_block(body);
         self.fb.seal_block(body);
         let x = self.load_element(items.data, i, items.kind);
-        let held = self.fb.use_var(acc);
+        let held = self.get(acc);
         let next = match name {
             "sum" => self.checked(Op::Add, held, x),
             "min" => {
@@ -1690,15 +2118,15 @@ impl Lower<'_, '_> {
                 self.fb.ins().select(more, x, held)
             }
         };
-        self.fb.def_var(acc, next);
-        let i = self.fb.use_var(index);
+        self.set(acc, next);
+        let i = self.get(index);
         let step = self.fb.ins().iadd_imm_s(i, 1);
-        self.fb.def_var(index, step);
+        self.set(index, step);
         self.fb.ins().jump(header, &[]);
         self.fb.seal_block(header);
         self.fb.switch_to_block(after);
         self.fb.seal_block(after);
-        self.fb.use_var(acc)
+        self.get(acc)
     }
 
     fn compound_lit(&mut self, lowered: Vec<(Value, Kind)>) -> Result<(Value, Kind), String> {
@@ -1732,10 +2160,12 @@ impl Lower<'_, '_> {
 
     pub(super) fn new_array(&mut self, len: Value, holds: u64, kind: Kind) -> Value {
         let width = self.fb.ins().iconst(types::I64, holds as i64);
-        match self.nested(kind) {
-            Some(contract) => self.call_rt_returning("acord_arr_alloc_arrays", &[len, width], super::facts::counted_by(contract, Count::Argument(0))),
-            None => self.call_rt(&format!("acord_arr_alloc{}", unit(holds)), &[len, width]),
-        }
+        let contract = self.contract(kind).expect("a new array is made at an array kind");
+        let entry = match super::facts::holds_arrays(&contract) {
+            true => "acord_arr_alloc_arrays".to_string(),
+            false => format!("acord_arr_alloc{}", unit(holds)),
+        };
+        self.call_rt_returning(&entry, &[len, width], super::facts::counted_by(contract, Count::Argument(0)))
     }
 
     fn copied_array(&mut self, kind: Kind, held: Value) -> Value {
@@ -1855,4 +2285,35 @@ mod tests {
         assert_eq!(spans(&["at + 1", "at + s"]), vec![vec![0], vec![1]]);
         assert_eq!(spans(&["a * 2 + b", "b * 2 + a"]), vec![vec![0], vec![1]]);
     }
+}
+
+fn read_past(at: &str) -> Result<(Result<String, String>, usize), String> {
+    let source = "enable i64\nfn f(xs, at) {\n    return xs[at + 1]\n}";
+    let program = acord_core::interp::parse_program(source).map_err(|d| d.message)?;
+    let jit = std::rc::Rc::new(crate::decomposer::engine::Decomposer::build(program, acord_core::interp::limits::Limits::default())?);
+    let mut compiled = acord_core::interp::Interpreter::new();
+    compiled.exec(source).map_err(|d| d.message)?;
+    compiled.set_compiled_dispatch(jit.clone());
+    compiled.eval("f([1, 2, 3], 1)").map_err(|d| d.message)?;
+    let answer = compiled.eval(&format!("f([1, 2, 3], {at})")).map(|v| v.display()).map_err(|d| d.message);
+    Ok((answer, acord_core::interp::CompiledDispatch::compiled_types(&*jit, &compiled, "f").len()))
+}
+
+fn reads_as_bigint(at: &str, what: &str) -> Result<(), String> {
+    let got = read_past(at);
+    let wanted = Ok((Err("cannot index array with bigint".to_string()), 1));
+    match got == wanted {
+        true => Ok(()),
+        false => Err(format!("{what}: got {got:?}, wanted {wanted:?}")),
+    }
+}
+
+#[sapling::seed(literal)]
+fn a_compiled_index_whose_sum_passes_64_bits_is_refused_as_a_bigint() -> Result<(), String> {
+    reads_as_bigint("9223372036854775807", "xs[at + 1] with at the largest whole number")
+}
+
+#[sapling::breaks(a_compiled_index_whose_sum_passes_64_bits_is_refused_as_a_bigint)]
+fn a_compiled_index_past_the_end_that_fits_is_refused_as_out_of_bounds() -> Result<(), String> {
+    reads_as_bigint("5", "xs[at + 1] with at 5")
 }

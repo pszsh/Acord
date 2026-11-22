@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use cranelift_codegen::cursor::{Cursor, FuncCursor};
 use cranelift_codegen::dominator_tree::DominatorTree;
 use cranelift_codegen::flowgraph::ControlFlowGraph;
+use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{
     Block, Function, Inst, InstBuilder, InstructionData, MemFlagsData, Opcode, StackSlot, Type, Value, types,
 };
@@ -16,8 +17,29 @@ struct Fragment {
 
 #[derive(Clone, Copy, Debug)]
 enum Access {
-    Load(Value),
-    Store(Value),
+    Load(Value, Option<Opcode>),
+    Store(Value, bool),
+}
+
+fn narrow_store(opcode: Opcode) -> Option<Type> {
+    match opcode {
+        Opcode::Istore8 => Some(types::I8),
+        Opcode::Istore16 => Some(types::I16),
+        Opcode::Istore32 => Some(types::I32),
+        _ => None,
+    }
+}
+
+fn extending_load(opcode: Opcode) -> Option<(Type, Opcode)> {
+    match opcode {
+        Opcode::Uload8 => Some((types::I8, Opcode::Uextend)),
+        Opcode::Sload8 => Some((types::I8, Opcode::Sextend)),
+        Opcode::Uload16 => Some((types::I16, Opcode::Uextend)),
+        Opcode::Sload16 => Some((types::I16, Opcode::Sextend)),
+        Opcode::Uload32 => Some((types::I32, Opcode::Uextend)),
+        Opcode::Sload32 => Some((types::I32, Opcode::Sextend)),
+        _ => None,
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -63,17 +85,46 @@ fn promote_round(func: &mut Function) -> usize {
     drop_unreached(func);
     let cfg = ControlFlowGraph::with_function(func);
     let domtree = DominatorTree::with_function(func, &cfg);
-    let (uses, escaped) = survey(func, &domtree);
+    let Survey { uses, escaped, decided } = survey(func, &domtree);
+    let settled = decided.len();
+    for (inst, holds) in decided {
+        func.stencil.replace(inst).iconst(types::I8, i64::from(holds));
+    }
     let fragments = fragments(func, &uses, &escaped);
     if fragments.is_empty() {
-        return 0;
+        return settled;
     }
     let promoted: BTreeSet<StackSlot> = fragments.keys().map(|fragment| fragment.slot).collect();
     rewrite(func, &cfg, &domtree, &uses, &fragments, &promoted);
     for &slot in &promoted {
         func.sized_stack_slots[slot].size = 0;
     }
-    promoted.len()
+    promoted.len() + settled
+}
+
+struct Survey {
+    uses: BTreeMap<StackSlot, SlotUses>,
+    escaped: HashSet<StackSlot>,
+    decided: Vec<(Inst, bool)>,
+}
+
+fn same_place(func: &Function, a: Option<&(StackSlot, i64)>, b: Option<&(StackSlot, i64)>, b_constant: Option<&i64>) -> Option<bool> {
+    let &(slot, offset) = a?;
+    let inside = |offset: i64| (0..i64::from(func.sized_stack_slots[slot].size)).contains(&offset);
+    match (b, b_constant) {
+        (Some(&(other, other_offset)), _) if other == slot && inside(offset) && inside(other_offset) => Some(offset == other_offset),
+        (None, Some(0)) if inside(offset) => Some(false),
+        _ => None,
+    }
+}
+
+fn settled_compare(func: &Function, cond: IntCC, a: (Option<&(StackSlot, i64)>, Option<&i64>), b: (Option<&(StackSlot, i64)>, Option<&i64>)) -> Option<bool> {
+    let equal = same_place(func, a.0, b.0, b.1).or_else(|| same_place(func, b.0, a.0, a.1))?;
+    match cond {
+        IntCC::Equal => Some(equal),
+        IntCC::NotEqual => Some(!equal),
+        _ => None,
+    }
 }
 
 fn drop_unreached(func: &mut Function) {
@@ -107,11 +158,12 @@ fn shares_branch_tables(func: &Function) -> bool {
     false
 }
 
-fn survey(func: &Function, domtree: &DominatorTree) -> (BTreeMap<StackSlot, SlotUses>, HashSet<StackSlot>) {
+fn survey(func: &Function, domtree: &DominatorTree) -> Survey {
     let mut address: HashMap<Value, (StackSlot, i64)> = HashMap::new();
     let mut constant: HashMap<Value, i64> = HashMap::new();
     let mut uses: BTreeMap<StackSlot, SlotUses> = BTreeMap::new();
     let mut escaped: HashSet<StackSlot> = HashSet::new();
+    let mut decided: Vec<(Inst, bool)> = Vec::new();
     let reachable: Vec<Block> = domtree.cfg_rpo().copied().collect();
     for &block in &reachable {
         for inst in func.layout.block_insts(block) {
@@ -140,8 +192,18 @@ fn survey(func: &Function, domtree: &DominatorTree) -> (BTreeMap<StackSlot, Slot
                         }
                     }
                 }
-                InstructionData::Load { opcode: Opcode::Load, arg, flags, offset }
-                    if address.contains_key(&arg) =>
+                InstructionData::IntCompare { opcode: Opcode::Icmp, args: [a, b], cond }
+                    if address.contains_key(&a) || address.contains_key(&b) =>
+                {
+                    let a_is = (address.get(&a), constant.get(&a));
+                    let b_is = (address.get(&b), constant.get(&b));
+                    match settled_compare(func, cond, a_is, b_is) {
+                        Some(holds) => decided.push((inst, holds)),
+                        None => escaped.extend([a_is.0, b_is.0].into_iter().flatten().map(|&(slot, _)| slot)),
+                    }
+                }
+                InstructionData::Load { opcode, arg, flags, offset }
+                    if address.contains_key(&arg) && (opcode == Opcode::Load || extending_load(opcode).is_some()) =>
                 {
                     let (slot, base) = address[&arg];
                     if func.dfg.mem_flags[flags].explicit_endianness().is_some() {
@@ -149,15 +211,19 @@ fn survey(func: &Function, domtree: &DominatorTree) -> (BTreeMap<StackSlot, Slot
                         continue;
                     }
                     let result = func.dfg.first_result(inst);
+                    let (ty, extend) = match extending_load(opcode) {
+                        Some((narrow, extend)) => (narrow, Some(extend)),
+                        None => (func.dfg.value_type(result), None),
+                    };
                     uses.entry(slot).or_default().accesses.push(Use {
                         inst,
                         offset: base + i64::from(offset),
-                        ty: func.dfg.value_type(result),
-                        access: Access::Load(result),
+                        ty,
+                        access: Access::Load(result, extend),
                     });
                 }
-                InstructionData::Store { opcode: Opcode::Store, args: [value, addr], flags, offset }
-                    if address.contains_key(&addr) =>
+                InstructionData::Store { opcode, args: [value, addr], flags, offset }
+                    if address.contains_key(&addr) && (opcode == Opcode::Store || narrow_store(opcode).is_some()) =>
                 {
                     let (slot, base) = address[&addr];
                     if let Some(&(stored, _)) = address.get(&value) {
@@ -170,8 +236,8 @@ fn survey(func: &Function, domtree: &DominatorTree) -> (BTreeMap<StackSlot, Slot
                     uses.entry(slot).or_default().accesses.push(Use {
                         inst,
                         offset: base + i64::from(offset),
-                        ty: func.dfg.value_type(value),
-                        access: Access::Store(value),
+                        ty: narrow_store(opcode).unwrap_or(func.dfg.value_type(value)),
+                        access: Access::Store(value, narrow_store(opcode).is_some()),
                     });
                 }
                 _ => {
@@ -197,7 +263,7 @@ fn survey(func: &Function, domtree: &DominatorTree) -> (BTreeMap<StackSlot, Slot
             }
         }
     }
-    (uses, escaped)
+    Survey { uses, escaped, decided }
 }
 
 fn supported(ty: Type) -> bool {
@@ -389,14 +455,14 @@ fn rewrite(
             let Some(access) = access_of.get(&inst) else { continue };
             for &(fragment, _) in &covers[&inst] {
                 match access.access {
-                    Access::Store(_) => {
+                    Access::Store(..) => {
                         stores_in.entry(fragment).or_default().insert(block);
                         stored.insert(fragment);
                     }
-                    Access::Load(_) if !stored.contains(&fragment) => {
+                    Access::Load(..) if !stored.contains(&fragment) => {
                         exposed.entry(fragment).or_default().insert(block);
                     }
-                    Access::Load(_) => {}
+                    Access::Load(..) => {}
                 }
             }
         }
@@ -487,17 +553,27 @@ fn rewrite(
             let Some(access) = access_of.get(&inst) else { continue };
             let covered = &covers[&inst];
             match access.access {
-                Access::Store(value) => {
+                Access::Store(value, narrowed) => {
                     let value = func.dfg.resolve_aliases(value);
+                    let value = match narrowed {
+                        true => FuncCursor::new(func).at_inst(inst).ins().ireduce(access.ty, value),
+                        false => value,
+                    };
                     let pieces = split(func, access, value, covered);
                     for (&(fragment, _), piece) in covered.iter().zip(pieces) {
                         stacks.entry(fragment).or_default().push(piece);
                         pushed.push(fragment);
                     }
                 }
-                Access::Load(result) => {
+                Access::Load(result, extend) => {
                     let values: Vec<Value> = covered.iter().map(|(fragment, _)| current(&stacks, fragment)).collect();
                     let value = join(func, access, &values, covered);
+                    let wide = func.dfg.value_type(result);
+                    let value = match extend {
+                        Some(Opcode::Sextend) => FuncCursor::new(func).at_inst(inst).ins().sextend(wide, value),
+                        Some(_) => FuncCursor::new(func).at_inst(inst).ins().uextend(wide, value),
+                        None => value,
+                    };
                     func.dfg.detach_inst_results(inst);
                     func.dfg.change_to_alias(result, value);
                 }
@@ -529,6 +605,44 @@ fn rewrite(
             func.layout.remove_inst(inst);
         }
     }
+}
+
+fn stored_narrow_then_read(read: &str) -> String {
+    format!(
+        "function u0:0(i64) -> i64 {{\n    ss0 = explicit_slot 8\nblock0(v0: i64):\n    v1 = stack_addr.i64 ss0\n    istore32 notrap aligned v0, v1\n    v2 = {read} notrap aligned v1\n    return v2\n}}\n"
+    )
+}
+
+fn defined_by(func: &Function, value: Value) -> Option<(Opcode, Value)> {
+    let def = func.dfg.value_def(func.dfg.resolve_aliases(value)).inst()?;
+    let arg = *func.dfg.inst_args(def).first()?;
+    Some((func.dfg.insts[def].opcode(), func.dfg.resolve_aliases(arg)))
+}
+
+fn read_back_as_its_low_half_extended(read: &str, what: &str) -> Result<(), String> {
+    let text = stored_narrow_then_read(read);
+    let mut func = cranelift_reader::parse_functions(&text).map_err(|e| format!("{text}: {e}"))?.remove(0);
+    promote_stack_slots(&mut func);
+    let entry = func.layout.entry_block().ok_or("the function has an entry block")?;
+    let ret = func.layout.last_inst(entry).ok_or("the entry block returns")?;
+    let returned = func.dfg.inst_args(ret)[0];
+    let param = func.dfg.block_params(entry)[0];
+    let chain = defined_by(&func, returned).and_then(|(outer, inner)| Some((outer, defined_by(&func, inner)?)));
+    let wanted = Some((Opcode::Sextend, (Opcode::Ireduce, param)));
+    match chain == wanted {
+        true => Ok(()),
+        false => Err(format!("{what}: got {chain:?}, wanted {wanted:?}")),
+    }
+}
+
+#[sapling::seed(promote_stack_slots)]
+fn a_slot_stored_narrow_and_read_back_extended_becomes_its_value_narrowed_and_extended() -> Result<(), String> {
+    read_back_as_its_low_half_extended("sload32.i64", "istore32 then sload32 of the same bytes")
+}
+
+#[sapling::breaks(a_slot_stored_narrow_and_read_back_extended_becomes_its_value_narrowed_and_extended)]
+fn a_read_wider_than_the_narrow_store_takes_bytes_it_never_wrote() -> Result<(), String> {
+    read_back_as_its_low_half_extended("load.i64", "istore32 then an eight-byte load of the same place")
 }
 
 #[cfg(test)]

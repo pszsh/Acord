@@ -6,6 +6,7 @@ pub mod hook;
 pub mod extract;
 pub mod ignore;
 pub mod manifest;
+pub mod ordinary;
 pub mod paths;
 pub mod prepare;
 pub mod structure;

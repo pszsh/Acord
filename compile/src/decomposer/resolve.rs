@@ -1,11 +1,13 @@
 use std::cell::{Cell, RefCell};
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
-use acord_core::interp::{builtin_constant, held_annotation, typed_higher, Expr, LambdaDef, Op, Stmt, TypedHigher};
+use acord_core::interp::{builtin_constant, held_annotation, typed_higher, Expr, LambdaDef, Op, Stmt, TypedHigher, VALUE_BUILTINS};
 
 use super::arrt::Stored;
 use super::lower::is_numeric_builtin;
+use super::methods::is_free_builtin;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Kind {
@@ -22,6 +24,7 @@ pub enum Kind {
     Array(u32),
     Tuple(u32),
     Unit,
+    Value,
 }
 
 impl Kind {
@@ -38,6 +41,7 @@ impl Kind {
             Kind::Array(_) => "array",
             Kind::Tuple(_) => "tuple",
             Kind::Unit => "void",
+            Kind::Value => "any",
         }
     }
 
@@ -111,7 +115,7 @@ impl LayoutRegistry {
         }
         match elem {
             Kind::Array(id) if self.elements[id as usize] == Element::Itself => Some(elem),
-            Kind::NumArray | Kind::IntArray(_) | Kind::StrArray | Kind::BoolArray | Kind::Array(_) | Kind::Tuple(_) => {
+            Kind::NumArray | Kind::IntArray(_) | Kind::StrArray | Kind::BoolArray | Kind::Array(_) | Kind::Tuple(_) | Kind::Struct(_) => {
                 Some(self.intern_element(Element::Of(elem)))
             }
             _ => None,
@@ -177,19 +181,114 @@ pub fn variant_source(variant: &str) -> &str {
 pub struct Ctx<'a> {
     pub fn_ret: &'a HashMap<String, Kind>,
     pub layouts: &'a RefCell<LayoutRegistry>,
-    pub reached: Option<&'a RefCell<HashSet<Call>>>,
+    pub growing: Option<&'a Growing<'a>>,
     own: Option<(&'a str, &'a [Kind])>,
     nests_itself: Cell<bool>,
+    locals: Option<&'a Locals>,
+    values: Cell<bool>,
+    scope: Option<&'a Scope<'a>>,
+}
+
+pub struct Scope<'a> {
+    pub untyped: &'a HashSet<String>,
+    pub pure: &'a HashSet<String>,
+    pub globals: &'a HashMap<String, Kind>,
+    pub declared: &'a HashSet<String>,
+    pub assumed: Rc<HashMap<String, Kind>>,
+}
+
+impl Scope<'_> {
+    fn global(&self, name: &str) -> Option<Kind> {
+        self.globals.get(name).copied().filter(|k| matches!(k, Kind::Num | Kind::Bool))
+    }
+}
+
+#[derive(Default)]
+pub struct Locals {
+    names: HashSet<String>,
+    params: Vec<String>,
+}
+
+pub fn stated_names(params: &[(String, Option<String>)], body: &[Stmt]) -> HashSet<String> {
+    let mut stated: HashSet<String> = params.iter().filter(|(_, t)| t.is_some()).map(|(p, _)| p.clone()).collect();
+    stated_in(body, &mut stated);
+    stated
+}
+
+fn stated_in(stmts: &[Stmt], stated: &mut HashSet<String>) {
+    for s in stmts {
+        for e in stmt_exprs(s) {
+            each_closure(e, &mut |_, def, _| stated_in(&def.body, stated));
+        }
+        match s {
+            Stmt::Let(x, Some(_), _) | Stmt::Const(x, Some(_), _) => {
+                stated.insert(x.clone());
+            }
+            Stmt::While(_, b) | Stmt::ForLoop(_, _, b) => stated_in(b, stated),
+            Stmt::IfElse(_, t, e) => {
+                stated_in(t, stated);
+                if let Some(e) = e {
+                    stated_in(e, stated);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+pub fn local_names(params: &[String], body: &[Stmt]) -> HashSet<String> {
+    Locals::of(params, body).names
+}
+
+impl Locals {
+    fn of(params: &[String], body: &[Stmt]) -> Locals {
+        let mut locals = Locals { names: params.iter().cloned().collect(), params: params.to_vec() };
+        locals.gather(body);
+        locals
+    }
+
+    fn gather(&mut self, stmts: &[Stmt]) {
+        for s in stmts {
+            for e in stmt_exprs(s) {
+                each_closure(e, &mut |_, def, _| {
+                    self.names.extend(def.params.iter().cloned());
+                    self.gather(&def.body);
+                });
+            }
+            match s {
+                Stmt::Let(x, _, _) | Stmt::Const(x, _, _) | Stmt::Assign(x, _) => {
+                    self.names.insert(x.clone());
+                }
+                Stmt::ForLoop(x, _, b) => {
+                    self.names.insert(x.clone());
+                    self.gather(b);
+                }
+                Stmt::While(_, b) => self.gather(b),
+                Stmt::IfElse(_, t, e) => {
+                    self.gather(t);
+                    if let Some(e) = e {
+                        self.gather(e);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 impl Ctx<'_> {
     fn returns(&self, of: &str, kinds: Vec<Kind>) -> Option<Kind> {
-        let found = self.fn_ret.get(&variant_name(of, &kinds)).copied();
-        if let Some(reached) = self.reached {
-            reached.borrow_mut().insert((of.to_string(), kinds));
-        }
-        found
+        let found = self.fn_ret.get(&variant_name(of, &kinds)).copied().map(as_resolved);
+        let Some(growing) = self.growing else { return found };
+        let seeded = (growing.seeded)(of, &kinds);
+        growing.reached.borrow_mut().insert((of.to_string(), kinds));
+        found.or(seeded.then_some(Kind::Num))
     }
+}
+
+pub struct Growing<'a> {
+    pub reached: RefCell<HashSet<Call>>,
+    pub seeded: &'a dyn Fn(&str, &[Kind]) -> bool,
 }
 
 pub struct Resolved {
@@ -205,13 +304,18 @@ pub fn resolve_with(
     body: &[Stmt],
     fn_ret: &HashMap<String, Kind>,
     layouts: &RefCell<LayoutRegistry>,
-    reached: Option<&RefCell<HashSet<Call>>>,
+    growing: Option<&Growing>,
+    scope: &Scope,
 ) -> Option<Resolved> {
-    let ctx = Ctx { fn_ret, layouts, reached, own: Some((of, param_kinds)), nests_itself: Cell::new(false) };
+    let locals = Locals::of(params, body);
+    let ctx = Ctx { fn_ret, layouts, growing, own: Some((of, param_kinds)), nests_itself: Cell::new(false), locals: Some(&locals), values: Cell::new(false), scope: Some(scope) };
     let mut vars: HashMap<String, Kind> =
         params.iter().zip(param_kinds).map(|(p, &k)| (p.clone(), k)).collect();
 
-    let cap = 1 + count_assigns(body);
+    for name in unset_reads(params, body, &locals) {
+        vars.insert(name, Kind::Value);
+    }
+    let cap = 1 + 2 * count_assigns(body);
     settle(body, &mut vars, &ctx, cap)?;
     let mut empties = Vec::new();
     empty_targets(body, &mut empties);
@@ -223,12 +327,91 @@ pub fn resolve_with(
         settle(body, &mut vars, &ctx, cap)?;
     }
 
-    let ret_kind = validate_ret(body, &vars, &ctx)?;
+    for name in super::dynlower::mentioned_names(body) {
+        if let Some(kind) = scope.global(&name).filter(|_| !locals.names.contains(&name)) {
+            vars.insert(name, kind);
+        }
+    }
+    let ret_kind = match validate_ret(body, &vars, &ctx)? {
+        Kind::Value => scope.assumed.get(&variant_name(of, param_kinds)).copied().unwrap_or(Kind::Value),
+        settled => settled,
+    };
     validate_stmts(body, &vars, &ctx)?;
     if ctx.nests_itself.get() && ret_kind != layouts.borrow_mut().itself() {
         return None;
     }
     Some(Resolved { var_kinds: vars, ret_kind })
+}
+
+fn unset_reads(params: &[String], body: &[Stmt], locals: &Locals) -> HashSet<String> {
+    let mut assigned: HashSet<String> = params.iter().cloned().collect();
+    let mut unset = HashSet::new();
+    unset_in(body, &mut assigned, locals, &mut unset);
+    unset
+}
+
+fn unset_in(stmts: &[Stmt], assigned: &mut HashSet<String>, locals: &Locals, unset: &mut HashSet<String>) -> bool {
+    for s in stmts {
+        match s {
+            Stmt::Let(x, _, e) | Stmt::Const(x, _, e) | Stmt::Assign(x, e) => {
+                read_before_set(e, assigned, locals, unset);
+                assigned.insert(x.clone());
+            }
+            Stmt::ExprStmt(e) => read_before_set(e, assigned, locals, unset),
+            Stmt::Return(e) => {
+                read_before_set(e, assigned, locals, unset);
+                return true;
+            }
+            Stmt::PathAssign(target, e) => {
+                read_before_set(target, assigned, locals, unset);
+                read_before_set(e, assigned, locals, unset);
+            }
+            Stmt::While(c, b) => {
+                read_before_set(c, assigned, locals, unset);
+                unset_in(b, &mut assigned.clone(), locals, unset);
+            }
+            Stmt::ForLoop(x, it, b) => {
+                read_before_set(it, assigned, locals, unset);
+                let mut inner = assigned.clone();
+                inner.insert(x.clone());
+                unset_in(b, &mut inner, locals, unset);
+            }
+            Stmt::IfElse(c, t, f) => {
+                read_before_set(c, assigned, locals, unset);
+                let mut then = assigned.clone();
+                let then_ends = unset_in(t, &mut then, locals, unset);
+                let mut otherwise = assigned.clone();
+                let otherwise_ends = f.as_ref().is_some_and(|f| unset_in(f, &mut otherwise, locals, unset));
+                *assigned = match (then_ends, otherwise_ends) {
+                    (true, true) => return true,
+                    (true, false) => otherwise,
+                    (false, true) => then,
+                    (false, false) => then.intersection(&otherwise).cloned().collect(),
+                };
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn read_before_set(e: &Expr, assigned: &HashSet<String>, locals: &Locals, unset: &mut HashSet<String>) {
+    match e {
+        Expr::Ident(x) if locals.names.contains(x) && !assigned.contains(x) => {
+            unset.insert(x.clone());
+        }
+        Expr::Lambda(def) => {
+            let mut inner = assigned.clone();
+            inner.extend(def.params.iter().cloned());
+            unset_in(&def.body, &mut inner, locals, unset);
+        }
+        _ => {
+            super::cut::rebuild(e, &mut |child| {
+                read_before_set(child, assigned, locals, unset);
+                Expr::Bool(false)
+            });
+        }
+    }
 }
 
 fn calls_itself(e: &Expr, vars: &HashMap<String, Kind>, ctx: &Ctx) -> bool {
@@ -274,23 +457,63 @@ pub fn kind_in(
     fn_ret: &HashMap<String, Kind>,
     layouts: &RefCell<LayoutRegistry>,
 ) -> Option<Kind> {
-    expr_kind(e, vars, &Ctx { fn_ret, layouts, reached: None, own: None, nests_itself: Cell::new(false) })
+    let globals = Locals::default();
+    expr_kind(e, vars, &Ctx { fn_ret, layouts, growing: None, own: None, nests_itself: Cell::new(false), locals: Some(&globals), values: Cell::new(false), scope: None })
+}
+
+pub fn globals_read(params: &[String], body: &[Stmt], vars: &HashMap<String, Kind>, globals: &HashMap<String, Kind>) -> Vec<String> {
+    let locals = Locals::of(params, body);
+    let mut read: Vec<String> = vars.keys().filter(|name| globals.contains_key(*name) && !locals.names.contains(*name)).cloned().collect();
+    read.sort();
+    read
+}
+
+pub fn holds_values(body: &[Stmt], vars: &HashMap<String, Kind>, fn_ret: &HashMap<String, Kind>, layouts: &RefCell<LayoutRegistry>) -> bool {
+    if vars.values().any(|k| *k == Kind::Value) {
+        return true;
+    }
+    let globals = Locals::default();
+    let ctx = Ctx { fn_ret, layouts, growing: None, own: None, nests_itself: Cell::new(false), locals: Some(&globals), values: Cell::new(false), scope: None };
+    let resolved: HashMap<String, Kind> = vars.iter().map(|(name, &kind)| (name.clone(), as_resolved(kind))).collect();
+    let _ = validate_ret(body, &resolved, &ctx);
+    let _ = validate_stmts(body, &resolved, &ctx);
+    ctx.values.get()
+}
+
+pub fn as_resolved(kind: Kind) -> Kind {
+    match kind {
+        Kind::Int => Kind::Num,
+        Kind::IntArray(_) => Kind::NumArray,
+        other => other,
+    }
 }
 
 fn expr_kind(e: &Expr, vars: &HashMap<String, Kind>, ctx: &Ctx) -> Option<Kind> {
+    let kind = kind_of_expr(e, vars, ctx);
+    if kind == Some(Kind::Value) {
+        ctx.values.set(true);
+    }
+    kind
+}
+
+fn kind_of_expr(e: &Expr, vars: &HashMap<String, Kind>, ctx: &Ctx) -> Option<Kind> {
     match e {
         Expr::Num(_) => Some(Kind::Num),
         Expr::Bool(_) => Some(Kind::Bool),
         Expr::Str(_) => Some(Kind::Str),
-        Expr::Ident(x) => vars.get(x).copied().or_else(|| builtin_constant(x).map(|_| Kind::Num)),
-        Expr::UnaryOp(Op::Neg, a) => (expr_kind(a, vars, ctx)? == Kind::Num).then_some(Kind::Num),
-        Expr::UnaryOp(Op::Not, a) => {
-            matches!(expr_kind(a, vars, ctx)?, Kind::Num | Kind::Bool).then_some(Kind::Bool)
-        }
+        Expr::Ident(x) => ident_kind(x, vars, ctx),
+        Expr::UnaryOp(Op::Neg, a) => Some(match expr_kind(a, vars, ctx)? {
+            Kind::Num => Kind::Num,
+            _ => Kind::Value,
+        }),
+        Expr::UnaryOp(Op::Not, a) => Some(match expr_kind(a, vars, ctx)? {
+            Kind::Num | Kind::Bool => Kind::Bool,
+            _ => Kind::Value,
+        }),
         Expr::BinOp(op, a, b) => {
             let ka = expr_kind(a, vars, ctx)?;
             let kb = expr_kind(b, vars, ctx)?;
-            binop_kind(*op, ka, kb)
+            Some(binop_kind(*op, ka, kb).unwrap_or(Kind::Value))
         }
         Expr::Array(xs) => {
             if !xs.is_empty() && xs.iter().all(|x| calls_itself(x, vars, ctx)) {
@@ -298,65 +521,61 @@ fn expr_kind(e: &Expr, vars: &HashMap<String, Kind>, ctx: &Ctx) -> Option<Kind> 
                 return Some(ctx.layouts.borrow_mut().itself());
             }
             let kinds = xs.iter().map(|x| expr_kind(x, vars, ctx)).collect::<Option<Vec<Kind>>>()?;
-            match kinds.split_first() {
-                None => Some(Kind::NumArray),
-                Some((first, rest)) if rest.iter().all(|k| k == first) => ctx.layouts.borrow_mut().array_of(*first),
-                Some(_) if kinds.iter().all(|k| matches!(k, Kind::Num | Kind::Str | Kind::Bool)) => {
-                    Some(ctx.layouts.borrow_mut().tuple(kinds))
+            Some(match kinds.split_first() {
+                None => Kind::NumArray,
+                Some((first, rest)) if rest.iter().all(|k| k == first) => {
+                    ctx.layouts.borrow_mut().array_of(*first).unwrap_or(Kind::Value)
                 }
-                Some(_) => None,
-            }
+                Some(_) if kinds.iter().all(|k| matches!(k, Kind::Num | Kind::Str | Kind::Bool)) => {
+                    ctx.layouts.borrow_mut().tuple(kinds)
+                }
+                Some(_) => Kind::Value,
+            })
         }
         Expr::Index(a, i) => {
             let ka = expr_kind(a, vars, ctx)?;
-            if let Kind::Tuple(id) = ka {
-                let layouts = ctx.layouts.borrow();
-                let kinds = layouts.tuple_kinds(id);
-                let at = constant_index(i)?;
-                let at = if at < 0 { kinds.len() as i64 + at } else { at };
-                return kinds.get(usize::try_from(at).ok()?).copied();
-            }
             let ki = expr_kind(i, vars, ctx)?;
-            if ki != Kind::Num {
-                return None;
+            match (ka, ki) {
+                (Kind::Value, _) | (_, Kind::Value) => Some(Kind::Value),
+                _ => index_kind(ka, ki, i, ctx).or_else(|| indexable(ka).then_some(Kind::Value)),
             }
-            if ka == Kind::Str {
-                return Some(Kind::Str);
-            }
-            ctx.layouts.borrow().element(ka)
         }
         Expr::Struct(fields) => {
-            let mut layout = Vec::with_capacity(fields.len());
-            for (name, fe) in fields {
-                if layout.iter().any(|(n, _)| n == name) {
-                    return None;
-                }
-                let k = expr_kind(fe, vars, ctx)?;
-                match k {
-                    Kind::Num | Kind::Bool | Kind::Str | Kind::Struct(_) => {}
-                    _ => return None,
-                }
-                layout.push((name.clone(), k));
-            }
-            Some(Kind::Struct(ctx.layouts.borrow_mut().intern(layout)))
+            let kinds = fields.iter().map(|(_, fe)| expr_kind(fe, vars, ctx)).collect::<Option<Vec<Kind>>>()?;
+            Some(struct_kind(fields, kinds, ctx).unwrap_or(Kind::Value))
         }
-        Expr::Field(target, name) => {
-            let lid = match expr_kind(target, vars, ctx)? {
-                Kind::Struct(lid) => lid,
-                _ => return None,
-            };
-            ctx.layouts.borrow().field(lid, name).map(|(_, k)| k)
-        }
+        Expr::Field(target, name) => match expr_kind(target, vars, ctx)? {
+            Kind::Struct(lid) => ctx.layouts.borrow().field(lid, name).map(|(_, k)| k),
+            Kind::Value => Some(Kind::Value),
+            _ => None,
+        },
         Expr::Call(name, args) if typed_higher(name, args).is_some() => {
             let (higher, def) = typed_higher(name, args)?;
-            higher_kind(higher, def, args, vars, ctx)
+            match higher_kind(higher, def, args, vars, ctx) {
+                Some(kind) => Some(kind),
+                None if !indexable(expr_kind(&args[0], vars, ctx)?) => None,
+                None => settled(e, vars, ctx).then_some(Kind::Value),
+            }
         }
         Expr::Call(name, args) => {
             let kinds = args.iter().map(|a| expr_kind(a, vars, ctx)).collect::<Option<Vec<Kind>>>()?;
-            if is_numeric_builtin(name) || name == super::inline::INLINED_DEPTH {
+            if is_free_builtin(name) && matches!(kinds.first(), Some(Kind::Struct(_) | Kind::Value | Kind::Handle)) {
+                return None;
+            }
+            if kinds.contains(&Kind::Value) {
+                return Some(Kind::Value);
+            }
+            if is_numeric_builtin(name) || name == super::inline::INLINED_DEPTH || name == super::lower::EXACT_DIV {
                 Some(Kind::Num)
             } else {
-                ctx.returns(name, kinds.clone()).or_else(|| array_builtin(name, &kinds, ctx))
+                let found = ctx.returns(name, kinds.clone())
+                    .or_else(|| array_builtin(name, &kinds, ctx))
+                    .or_else(|| value_builtin(name, &kinds));
+                match (found, ctx.locals) {
+                    (Some(kind), _) => Some(kind),
+                    (None, Some(_)) if ctx.scope.is_none_or(|scope| !scope.untyped.contains(name) || scope.pure.contains(name)) => Some(Kind::Value),
+                    (None, _) => None,
+                }
             }
         }
         Expr::Path { segments, type_args, args: Some(args) }
@@ -368,6 +587,63 @@ fn expr_kind(e: &Expr, vars: &HashMap<String, Kind>, ctx: &Ctx) -> Option<Kind> 
             let m = super::crate_shim::mangle_with(&segments[1..], type_args);
             ctx.fn_ret.get(&m).copied()
         }
+        _ => settled(e, vars, ctx).then_some(Kind::Value),
+    }
+}
+
+fn ident_kind(x: &str, vars: &HashMap<String, Kind>, ctx: &Ctx) -> Option<Kind> {
+    if let Some(&kind) = vars.get(x) {
+        return Some(kind);
+    }
+    if builtin_constant(x).is_some() {
+        return Some(Kind::Num);
+    }
+    match ctx.locals {
+        Some(locals) if !locals.names.contains(x) => Some(ctx.scope.and_then(|scope| scope.global(x)).unwrap_or(Kind::Value)),
+        _ => None,
+    }
+}
+
+fn settled(e: &Expr, vars: &HashMap<String, Kind>, ctx: &Ctx) -> bool {
+    let Some(locals) = ctx.locals else { return false };
+    super::dynlower::mentioned_in(e).iter().all(|n| vars.contains_key(n) || !locals.names.contains(n))
+}
+
+fn indexable(kind: Kind) -> bool {
+    !matches!(kind, Kind::Num | Kind::Int | Kind::Bool | Kind::Unit | Kind::Handle)
+}
+
+fn index_kind(ka: Kind, ki: Kind, i: &Expr, ctx: &Ctx) -> Option<Kind> {
+    if let Kind::Tuple(id) = ka {
+        let layouts = ctx.layouts.borrow();
+        let kinds = layouts.tuple_kinds(id);
+        let at = constant_index(i)?;
+        let at = if at < 0 { kinds.len() as i64 + at } else { at };
+        return kinds.get(usize::try_from(at).ok()?).copied();
+    }
+    if ki != Kind::Num {
+        return None;
+    }
+    if ka == Kind::Str {
+        return Some(Kind::Str);
+    }
+    ctx.layouts.borrow().element(ka)
+}
+
+fn struct_kind(fields: &[(String, Expr)], kinds: Vec<Kind>, ctx: &Ctx) -> Option<Kind> {
+    let mut layout: Vec<(String, Kind)> = Vec::with_capacity(fields.len());
+    for ((name, _), k) in fields.iter().zip(kinds) {
+        if layout.iter().any(|(n, _)| n == name) || !matches!(k, Kind::Num | Kind::Bool | Kind::Str | Kind::Struct(_)) {
+            return None;
+        }
+        layout.push((name.clone(), k));
+    }
+    Some(Kind::Struct(ctx.layouts.borrow_mut().intern(layout)))
+}
+
+pub(super) fn value_builtin(name: &str, kinds: &[Kind]) -> Option<Kind> {
+    match (VALUE_BUILTINS.contains(&name), kinds) {
+        (true, [kind @ (Kind::NumArray | Kind::IntArray(_) | Kind::StrArray | Kind::BoolArray)]) => Some(*kind),
         _ => None,
     }
 }
@@ -408,7 +684,8 @@ fn closure_kind(def: &LambdaDef, vars: &HashMap<String, Kind>, ctx: &Ctx) -> Opt
 }
 
 pub fn closure_result(def: &LambdaDef, vars: &HashMap<String, Kind>, fn_ret: &HashMap<String, Kind>, layouts: &RefCell<LayoutRegistry>) -> Option<Kind> {
-    closure_kind(def, vars, &Ctx { fn_ret, layouts, reached: None, own: None, nests_itself: Cell::new(false) })
+    let globals = Locals::default();
+    closure_kind(def, vars, &Ctx { fn_ret, layouts, growing: None, own: None, nests_itself: Cell::new(false), locals: Some(&globals), values: Cell::new(false), scope: None })
 }
 fn each_closure<'e>(e: &'e Expr, f: &mut dyn FnMut(TypedHigher, &'e LambdaDef, &'e [Expr])) {
     match e {
@@ -432,7 +709,7 @@ fn each_closure<'e>(e: &'e Expr, f: &mut dyn FnMut(TypedHigher, &'e LambdaDef, &
 
 fn stmt_exprs(s: &Stmt) -> Vec<&Expr> {
     match s {
-        Stmt::Let(_, _, e) | Stmt::Assign(_, e) | Stmt::Return(e) | Stmt::ExprStmt(e) => vec![e],
+        Stmt::Let(_, _, e) | Stmt::Const(_, _, e) | Stmt::Assign(_, e) | Stmt::Return(e) | Stmt::ExprStmt(e) => vec![e],
         Stmt::While(c, _) | Stmt::IfElse(c, _, _) | Stmt::ForLoop(_, c, _) => vec![c],
         Stmt::PathAssign(target, e) => vec![target, e],
         _ => Vec::new(),
@@ -446,14 +723,7 @@ fn learn_closures(s: &Stmt, vars: &mut HashMap<String, Kind>, ctx: &Ctx, changed
         for (higher, def, args) in found {
             if let Some(kinds) = higher_params(higher, args, vars, ctx) {
                 for (p, k) in def.params.iter().zip(kinds) {
-                    match vars.get(p) {
-                        Some(&prev) if prev != k => *conflict = true,
-                        Some(_) => {}
-                        None => {
-                            vars.insert(p.clone(), k);
-                            *changed = true;
-                        }
-                    }
+                    learn_kind(p, k, vars, ctx, changed, conflict);
                 }
             }
             learn_stmts(&def.body, vars, ctx, changed, conflict);
@@ -504,12 +774,16 @@ fn learn_stmts(
             return;
         }
         match s {
-            Stmt::Let(x, ann, e) => {
+            Stmt::Let(x, ann, e) | Stmt::Const(x, ann, e) => {
                 if ann.is_some() && held_annotation(ann.as_deref()).is_none() {
                     *conflict = true;
                     return;
                 }
                 learn_var(x, e, vars, ctx, changed, conflict);
+            }
+            Stmt::Assign(x, _) if ctx.scope.is_some_and(|scope| scope.declared.contains(x)) => {
+                *conflict = true;
+                return;
             }
             Stmt::Assign(x, e) => learn_var(x, e, vars, ctx, changed, conflict),
             Stmt::While(_, b) => learn_stmts(b, vars, ctx, changed, conflict),
@@ -521,17 +795,7 @@ fn learn_stmts(
             }
             Stmt::ForLoop(v, iter, b) => {
                 if let Some(ek) = for_elem_kind(iter, vars, ctx) {
-                    match vars.get(v) {
-                        Some(&prev) if prev != ek => {
-                            *conflict = true;
-                            return;
-                        }
-                        Some(_) => {}
-                        None => {
-                            vars.insert(v.clone(), ek);
-                            *changed = true;
-                        }
-                    }
+                    learn_kind(v, ek, vars, ctx, changed, conflict);
                 }
                 learn_stmts(b, vars, ctx, changed, conflict);
             }
@@ -543,27 +807,37 @@ fn learn_stmts(
     }
 }
 
-fn learn_var(
-    x: &str,
-    e: &Expr,
-    vars: &mut HashMap<String, Kind>,
-    ctx: &Ctx,
-    changed: &mut bool,
-    conflict: &mut bool,
-) {
+fn given_kind(ctx: &Ctx, x: &str) -> Option<Kind> {
+    let at = ctx.locals?.params.iter().position(|p| p == x)?;
+    ctx.own.and_then(|(_, kinds)| kinds.get(at).copied())
+}
+
+pub fn boxes_on_entry(given: Option<Kind>) -> bool {
+    matches!(given, Some(Kind::Num | Kind::Bool))
+}
+
+fn learn_var(x: &str, e: &Expr, vars: &mut HashMap<String, Kind>, ctx: &Ctx, changed: &mut bool, conflict: &mut bool) {
     learn_pushes(e, vars, ctx, changed);
     if is_empty_array(e) {
         return;
     }
     if let Some(k) = expr_kind(e, vars, ctx) {
-        match vars.get(x) {
-            Some(&prev) if prev != k => *conflict = true,
-            Some(_) => {}
-            None => {
-                vars.insert(x.to_string(), k);
-                *changed = true;
-            }
+        learn_kind(x, k, vars, ctx, changed, conflict);
+    }
+}
+
+fn learn_kind(x: &str, k: Kind, vars: &mut HashMap<String, Kind>, ctx: &Ctx, changed: &mut bool, conflict: &mut bool) {
+    let learned = match vars.get(x) {
+        None => k,
+        Some(&prev) if prev == k => return,
+        Some(_) if ctx.locals.is_some_and(|l| l.params.iter().any(|p| p == x)) && !boxes_on_entry(given_kind(ctx, x)) => {
+            *conflict = true;
+            return;
         }
+        Some(_) => Kind::Value,
+    };
+    if vars.insert(x.to_string(), learned) != Some(learned) {
+        *changed = true;
     }
 }
 
@@ -647,7 +921,7 @@ fn validate_ret(stmts: &[Stmt], vars: &HashMap<String, Kind>, ctx: &Ctx) -> Opti
     collect_ret(stmts, vars, ctx, &mut ret)?;
     let tail = tail_kind(stmts, vars, ctx, ret)?;
     match ret {
-        Some(k) if k != tail => None,
+        Some(k) if k != tail => Some(Kind::Value),
         _ => Some(tail),
     }
 }
@@ -668,7 +942,7 @@ fn collect_ret(
             Stmt::Return(e) => {
                 let k = expr_kind(e, vars, ctx)?;
                 match ret {
-                    Some(prev) if *prev != k => return None,
+                    Some(prev) if *prev != k => *ret = Some(Kind::Value),
                     _ => *ret = Some(k),
                 }
             }
@@ -692,7 +966,7 @@ fn tail_kind(stmts: &[Stmt], vars: &HashMap<String, Kind>, ctx: &Ctx, ret: Optio
         Stmt::IfElse(_, t, Some(e)) => {
             let kt = tail_kind(t, vars, ctx, ret)?;
             let ke = tail_kind(e, vars, ctx, ret)?;
-            (kt == ke).then_some(kt)
+            Some(if kt == ke { kt } else { Kind::Value })
         }
         _ => None,
     }
@@ -701,7 +975,7 @@ fn tail_kind(stmts: &[Stmt], vars: &HashMap<String, Kind>, ctx: &Ctx, ret: Optio
 fn validate_stmts(stmts: &[Stmt], vars: &HashMap<String, Kind>, ctx: &Ctx) -> Option<()> {
     for s in stmts {
         match s {
-            Stmt::Let(_, ann, e) => {
+            Stmt::Let(_, ann, e) | Stmt::Const(_, ann, e) => {
                 let kind = expr_kind(e, vars, ctx)?;
                 if ann.is_some() && held_annotation(ann.as_deref()).map(Kind::held) != Some(kind) {
                     return None;
@@ -737,10 +1011,13 @@ fn validate_stmts(stmts: &[Stmt], vars: &HashMap<String, Kind>, ctx: &Ctx) -> Op
 }
 
 fn cond_ok(c: &Expr, vars: &HashMap<String, Kind>, ctx: &Ctx) -> Option<()> {
-    matches!(expr_kind(c, vars, ctx)?, Kind::Num | Kind::Bool).then_some(())
+    matches!(expr_kind(c, vars, ctx)?, Kind::Num | Kind::Bool | Kind::Value).then_some(())
 }
 
 fn range_ok(it: &Expr, vars: &HashMap<String, Kind>, ctx: &Ctx) -> Option<()> {
+    if for_elem_kind(it, vars, ctx)? == Kind::Value {
+        return Some(());
+    }
     match it {
         Expr::Range(a, b) => {
             (expr_kind(a, vars, ctx)? == Kind::Num && expr_kind(b, vars, ctx)? == Kind::Num)
@@ -759,14 +1036,20 @@ fn range_ok(it: &Expr, vars: &HashMap<String, Kind>, ctx: &Ctx) -> Option<()> {
 }
 
 fn for_elem_kind(iter: &Expr, vars: &HashMap<String, Kind>, ctx: &Ctx) -> Option<Kind> {
-    match iter {
-        Expr::Range(_, _) => Some(Kind::Num),
-        Expr::Call(name, args) if name == "range" && args.len() == 2 => Some(Kind::Num),
-        _ => {
-            let kind = expr_kind(iter, vars, ctx)?;
-            ctx.layouts.borrow().element(kind)
-        }
+    let ends = match iter {
+        Expr::Range(a, b) => Some([&**a, &**b]),
+        Expr::Call(name, args) if name == "range" && args.len() == 2 => Some([&args[0], &args[1]]),
+        _ => None,
+    };
+    if let Some(ends) = ends {
+        let kinds = ends.map(|e| expr_kind(e, vars, ctx));
+        return Some(match kinds {
+            [Some(Kind::Value), Some(_)] | [Some(_), Some(Kind::Value)] => Kind::Value,
+            _ => Kind::Num,
+        });
     }
+    let kind = expr_kind(iter, vars, ctx)?;
+    Some(ctx.layouts.borrow().element(kind).unwrap_or(Kind::Value))
 }
 
 fn count_assigns(stmts: &[Stmt]) -> usize {
@@ -776,7 +1059,7 @@ fn count_assigns(stmts: &[Stmt]) -> usize {
             each_closure(e, &mut |_, def, _| n += def.params.len() + count_assigns(&def.body));
         }
         match s {
-            Stmt::Let(..) | Stmt::Assign(..) => n += 1,
+            Stmt::Let(..) | Stmt::Const(..) | Stmt::Assign(..) => n += 1,
             Stmt::While(_, b) | Stmt::ForLoop(_, _, b) => n += count_assigns(b),
             Stmt::IfElse(_, t, e) => {
                 n += count_assigns(t);
@@ -811,7 +1094,7 @@ mod tests {
         fn_ret: &HashMap<String, Kind>,
         layouts: &RefCell<LayoutRegistry>,
     ) -> Option<Resolved> {
-        resolve_with("", params, &vec![Kind::Num; params.len()], body, fn_ret, layouts, None)
+        resolve_with("", params, &vec![Kind::Num; params.len()], body, fn_ret, layouts, None, &Scope { untyped: &HashSet::new(), pure: &HashSet::new(), globals: &HashMap::new(), declared: &HashSet::new(), assumed: Rc::default() })
     }
 
     fn ret_kind(src: &str) -> Option<Kind> {
@@ -831,7 +1114,7 @@ mod tests {
         let layouts = RefCell::new(LayoutRegistry::default());
         let kinds = kinds(&mut layouts.borrow_mut());
         let fn_ret: HashMap<String, Kind> = fn_ret.iter().map(|(n, k)| (n.to_string(), *k)).collect();
-        let ret = resolve_with(name, &params, &kinds, body, &fn_ret, &layouts, None).map(|r| r.ret_kind);
+        let ret = resolve_with(name, &params, &kinds, body, &fn_ret, &layouts, None, &Scope { untyped: &HashSet::new(), pure: &HashSet::new(), globals: &HashMap::new(), declared: &HashSet::new(), assumed: Rc::default() }).map(|r| r.ret_kind);
         (ret, layouts)
     }
 
@@ -874,7 +1157,7 @@ mod tests {
         assert_eq!(ret, Some(layouts.borrow_mut().tuple(vec![Kind::Str, Kind::Num])));
         let tuple = |layouts: &mut LayoutRegistry| layouts.tuple(vec![Kind::Str, Kind::Num]);
         assert_eq!(named(SECOND, |layouts| vec![tuple(layouts)], &[]).0, Some(Kind::Num));
-        assert_eq!(named(AT, |layouts| vec![tuple(layouts), Kind::Num], &[]).0, None);
+        assert_eq!(named(AT, |layouts| vec![tuple(layouts), Kind::Num], &[]).0, Some(Kind::Value));
     }
 
     #[test]
@@ -911,16 +1194,33 @@ mod tests {
     }
 
     #[test]
-    fn mixed_kind_var_declines() {
-        assert_eq!(ret_kind("fn f(x) {\n    let s = \"a\"\n    s = 5\n    return s\n}"), None);
+    fn a_variable_assigned_two_kinds_is_a_value() {
+        assert_eq!(ret_kind("fn f(x) {\n    let s = \"a\"\n    s = 5\n    return s\n}"), Some(Kind::Value));
+        assert_eq!(ret_kind("fn f(x) {\n    let s = \"a\"\n    s = \"b\"\n    return s\n}"), Some(Kind::Str));
     }
 
     #[test]
-    fn mixed_return_kinds_decline() {
-        assert_eq!(
-            ret_kind("fn f(x) {\n    if (x > 100) { return 1 }\n    return x > 0\n}"),
-            None
-        );
+    fn a_function_returning_two_kinds_returns_a_value() {
+        assert_eq!(ret_kind("fn f(x) {\n    if (x > 100) { return 1 }\n    return x > 0\n}"), Some(Kind::Value));
+        assert_eq!(ret_kind("fn f(x) {\n    if (x > 100) { return x < 1 }\n    return x > 0\n}"), Some(Kind::Bool));
+    }
+
+    #[test]
+    fn a_global_is_a_value() {
+        assert_eq!(ret_kind("fn f(x) {\n    return x * scale\n}"), Some(Kind::Value));
+        assert_eq!(ret_kind("fn f(x, scale) {\n    return x * scale\n}"), Some(Kind::Num));
+    }
+
+    #[test]
+    fn a_local_read_where_it_may_not_be_set_is_a_value_and_one_set_on_every_path_is_not() {
+        let read_first = "fn f(x) {\n    let i = 0\n    while (i < 3) {\n        if (i > 1) { return t }\n        let t = x * 2\n        i = i + 1\n    }\n    return 0\n}";
+        assert_eq!(ret_kind(read_first), Some(Kind::Value));
+        assert_eq!(ret_kind(&read_first.replace("    let i = 0\n", "    let i = 0\n    let t = 0\n")), Some(Kind::Num));
+        let branches = "fn f(x) {\n    if (x > 0) {\n        let y = 1\n    } else {\n        let y = 2\n    }\n    return y\n}";
+        assert_eq!(ret_kind(branches), Some(Kind::Num));
+        assert_eq!(ret_kind(&branches.replace(" else {\n        let y = 2\n    }", "")), Some(Kind::Value));
+        let returned = "fn f(x) {\n    if (x > 0) {\n        return 0\n    } else {\n        let y = 2\n    }\n    return y\n}";
+        assert_eq!(ret_kind(returned), Some(Kind::Num));
     }
 
     #[test]
@@ -929,8 +1229,9 @@ mod tests {
     }
 
     #[test]
-    fn str_lt_declines() {
-        assert_eq!(ret_kind("fn f(x) {\n    return \"a\" < \"b\"\n}"), None);
+    fn an_operation_no_lowering_takes_is_a_value() {
+        assert_eq!(ret_kind("fn f(x) {\n    return \"a\" < \"b\"\n}"), Some(Kind::Value));
+        assert_eq!(ret_kind("fn f(x) {\n    return x < 2\n}"), Some(Kind::Bool));
     }
 
     #[test]

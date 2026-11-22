@@ -574,7 +574,6 @@ impl ABIMachineSpec for Riscv64MachineDeps {
         insts.extend(Inst::load_constant_u64(tmp, size as u64));
         insts.push(Inst::Call {
             info: Box::new(CallInfo {
-                demands: Vec::new(),
                 dest: ExternalName::LibCall(LibCall::Memcpy),
                 uses: smallvec![
                     CallArgPair {

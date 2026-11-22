@@ -59,38 +59,48 @@ where
     Message: Clone + 'static,
 {
     let p = palette::current();
-    let label_size = spacing.label();
-    let radius = spacing.control_radius();
-
-    let mut buttons: Vec<Element<'a, Message, Theme, Renderer>> = Vec::new();
-    for (display, value) in options {
-        let active = *value == current;
-        let display = display.to_string();
-        let v = *value;
-        buttons.push(
-            button(
-                text(display).size(label_size).font(crate::fonts::TEXT_FONT),
-            )
-            .padding(spacing.button_padding())
-            .style(move |_t: &Theme, _s| button::Style {
-                background: Some(Background::Color(if active { p.surface2 } else { p.surface1 })),
-                text_color: if active { p.text } else { p.subtext0 },
-                border: Border { color: p.surface2, width: 1.0, radius: radius.into() },
-                shadow: Shadow::default(),
-                snap: false,
-            })
-            .on_press(on_select(v))
-            .into(),
-        );
-    }
-
     let label_w = text(label.to_string())
-        .size(label_size)
+        .size(spacing.label())
         .font(crate::fonts::TEXT_FONT)
         .color(p.text)
         .width(Length::Fill);
 
-    row![label_w, row(buttons).spacing(spacing.button_gap())]
+    row![label_w, segments(options, |value| value == current, spacing, on_select)]
         .spacing(spacing.gap())
         .into()
+}
+
+pub fn segments<'a, Message, Value>(
+    options: &[(&str, Value)],
+    active: impl Fn(Value) -> bool,
+    spacing: Spacing,
+    on_select: impl Fn(Value) -> Message,
+) -> Element<'a, Message, Theme, Renderer>
+where
+    Message: Clone + 'static,
+    Value: Copy,
+{
+    let p = palette::current();
+    let label_size = spacing.label();
+    let radius = spacing.control_radius();
+
+    let buttons: Vec<Element<'a, Message, Theme, Renderer>> = options
+        .iter()
+        .map(|(display, value)| {
+            let active = active(*value);
+            button(text(display.to_string()).size(label_size).font(crate::fonts::TEXT_FONT))
+                .padding(spacing.button_padding())
+                .style(move |_t: &Theme, _s| button::Style {
+                    background: Some(Background::Color(if active { p.surface2 } else { p.surface1 })),
+                    text_color: if active { p.text } else { p.subtext0 },
+                    border: Border { color: p.surface2, width: 1.0, radius: radius.into() },
+                    shadow: Shadow::default(),
+                    snap: false,
+                })
+                .on_press(on_select(*value))
+                .into()
+        })
+        .collect();
+
+    row(buttons).spacing(spacing.button_gap()).into()
 }

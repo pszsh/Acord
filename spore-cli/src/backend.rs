@@ -21,16 +21,14 @@ pub fn provide(call: &Call, spore_home: &Path) -> Result<String, String> {
     let fork = source.join("vendor").join("rustc_codegen_cranelift");
     let dir = home.join("build");
     let built = dir.join("release").join(file_name());
-    if !built.is_file() {
-        call.line("spore is building its code generator");
-    }
     let libraries = toolchain::libraries(call)?;
     let compiler = Compiler { rustc: toolchain::rustc(call)?, rustflags: rustflags(&libraries), libraries, sysroot: None, llvm_for: None };
     let settings = Settings {
         profile: "release",
         locked: true,
         offline: false,
-        quiet: true,
+        quiet: false,
+        announced: Some("spore is building its code generator"),
         target_dir: Some(dir.clone()),
         call: call.clone(),
     };

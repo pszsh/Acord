@@ -1,3 +1,5 @@
+mod fonts;
+
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, ExitStatus};
@@ -8,11 +10,12 @@ struct Tool {
     var: &'static str,
     command: &'static str,
     packages: &'static [&'static str],
+    binaries: &'static [&'static str],
 }
 
 const TOOLS: &[Tool] = &[
-    Tool { var: "ACORD_SAPLING", command: "install-sapling", packages: &["sapling-cli", "sapling-view"] },
-    Tool { var: "ACORD_SPORE", command: "install-spore", packages: &["spore-cli"] },
+    Tool { var: "ACORD_SAPLING", command: "install-sapling", packages: &["sapling-cli", "sapling-view"], binaries: &["sapling", "cargo-sapling", "sapling-view"] },
+    Tool { var: "ACORD_SPORE", command: "install-spore", packages: &["spore-cli"], binaries: &["spore"] },
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,11 +49,19 @@ fn main() -> ExitCode {
         .to_path_buf();
 
     if let Some(tool) = TOOLS.iter().find(|t| t.command == action) {
-        return finished(run_step(&repo_root, tool, Step::Install));
+        return finished(build_tools(&repo_root, &[(tool, Step::Install)]).and_then(|()| install_tool(&repo_root, tool)));
     }
 
     let tool_steps = match tool_steps(&action, &platform) {
         Ok(steps) => steps,
+        Err(why) => {
+            eprintln!("{why}");
+            return ExitCode::from(2);
+        }
+    };
+    let installing = action == "install" && platform == current_platform();
+    let installs_fonts = match installing.then(fonts::wanted).unwrap_or(Ok(false)) {
+        Ok(installs) => installs,
         Err(why) => {
             eprintln!("{why}");
             return ExitCode::from(2);
@@ -102,13 +113,36 @@ fn main() -> ExitCode {
         command.arg(a.as_str());
     }
     command.current_dir(&repo_root);
+    command.env("ACORD_TOOL_PACKAGES", tool_packages(&tool_steps).join(" "));
 
     if let Err(code) = outcome(command.status(), &script.display().to_string()) {
         return code;
     }
-    for (tool, step) in tool_steps {
-        if let Err(code) = run_step(&repo_root, tool, step) {
-            return code;
+    if installs_fonts {
+        if let Err(why) = fonts::install(&repo_root) {
+            eprintln!("{why}");
+            return ExitCode::from(1);
+        }
+    }
+    #[cfg(not(windows))]
+    if installing {
+        if let Err(why) = installed_app().and_then(|app| acord_setup::command::install(&app)) {
+            eprintln!("{why}");
+            return ExitCode::from(1);
+        }
+    }
+    for (tool, step) in &tool_steps {
+        if *step == Step::Install {
+            if let Err(code) = install_tool(&repo_root, tool) {
+                return code;
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    if installing {
+        if let Err(why) = record_setup(installs_fonts, &tool_steps) {
+            eprintln!("{why}");
+            return ExitCode::from(1);
         }
     }
     ExitCode::SUCCESS
@@ -166,28 +200,67 @@ fn step(action: &str, level: Level) -> Option<Step> {
     }
 }
 
-fn cargo_runs(step: Step, packages: &[&str]) -> Vec<Vec<String>> {
-    match step {
-        Step::Build => {
-            let mut args = vec!["build".to_string(), "--release".to_string()];
-            for package in packages {
-                args.extend(["-p".to_string(), package.to_string()]);
-            }
-            vec![args]
-        }
-        Step::Install => packages
-            .iter()
-            .map(|package| vec!["install".to_string(), "--path".to_string(), package.to_string()])
-            .collect(),
-    }
+fn tool_packages(tool_steps: &[(&Tool, Step)]) -> Vec<&'static str> {
+    tool_steps.iter().flat_map(|(tool, _)| tool.packages.iter().copied()).collect()
 }
 
-fn run_step(repo_root: &Path, tool: &Tool, step: Step) -> Result<(), ExitCode> {
-    for args in cargo_runs(step, tool.packages) {
-        eprintln!("→ cargo {}", args.join(" "));
-        outcome(cargo(repo_root, &args).status(), "cargo")?;
+fn build_tools(repo_root: &Path, tool_steps: &[(&Tool, Step)]) -> Result<(), ExitCode> {
+    let mut args = vec!["build".to_string(), "--release".to_string()];
+    for package in tool_packages(tool_steps) {
+        args.extend(["-p".to_string(), package.to_string()]);
+    }
+    eprintln!("→ cargo {}", args.join(" "));
+    outcome(cargo(repo_root, &args).status(), "cargo")
+}
+
+fn install_tool(repo_root: &Path, tool: &Tool) -> Result<(), ExitCode> {
+    let placed = target_dir(repo_root).and_then(|built| {
+        let bin = acord_setup::places::made(cargo_bin()?)?;
+        for name in tool.binaries {
+            let file = format!("{name}{}", env::consts::EXE_SUFFIX);
+            install_binary(&built.join("release").join(&file), &bin.join(&file))?;
+            eprintln!("installed {}", bin.join(&file).display());
+        }
+        Ok(())
+    });
+    placed.map_err(|why| {
+        eprintln!("{why}");
+        ExitCode::from(1)
+    })
+}
+
+fn install_binary(from: &Path, to: &Path) -> Result<(), String> {
+    let bytes = std::fs::read(from).map_err(|why| format!("{}: {why}", from.display()))?;
+    acord_setup::places::replace(to, &bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(to, std::fs::Permissions::from_mode(0o755)).map_err(|why| format!("{}: {why}", to.display()))?;
     }
     Ok(())
+}
+
+fn cargo_bin() -> Result<PathBuf, String> {
+    if let Some(home) = env::var_os("CARGO_HOME") {
+        return Ok(PathBuf::from(home).join("bin"));
+    }
+    let user = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    env::var_os(user).map(|home| PathBuf::from(home).join(".cargo").join("bin")).ok_or_else(|| format!("neither CARGO_HOME nor {user} is set"))
+}
+
+fn target_dir(repo_root: &Path) -> Result<PathBuf, String> {
+    if cfg!(windows) {
+        return Ok(env::var_os("CARGO_TARGET_DIR").map_or_else(|| repo_root.join("target"), PathBuf::from));
+    }
+    let output = Command::new("bash")
+        .args(["-c", "source scripts/_build-dirs.sh && printf %s \"$CARGO_TARGET_DIR\""])
+        .current_dir(repo_root)
+        .output()
+        .map_err(|why| format!("bash: {why}"))?;
+    match output.status.success() && !output.stdout.is_empty() {
+        true => Ok(PathBuf::from(String::from_utf8_lossy(&output.stdout).into_owned())),
+        false => Err("scripts/_build-dirs.sh named no build directory".to_string()),
+    }
 }
 
 fn cargo(repo_root: &Path, args: &[String]) -> Command {
@@ -220,12 +293,42 @@ fn finished(result: Result<(), ExitCode>) -> ExitCode {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn installed_app() -> Result<PathBuf, String> {
+    Ok(PathBuf::from("/Applications/Acord.app"))
+}
+
+#[cfg(target_os = "macos")]
+fn installed_executable() -> Result<PathBuf, String> {
+    Ok(installed_app()?.join("Contents/MacOS/Acord"))
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
+fn installed_app() -> Result<PathBuf, String> {
+    Ok(acord_setup::places::bin_home()?.join("Acord"))
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
+fn installed_executable() -> Result<PathBuf, String> {
+    installed_app()
+}
+
+#[cfg(not(windows))]
+fn record_setup(fonts: bool, tool_steps: &[(&Tool, Step)]) -> Result<(), String> {
+    use acord_setup::record::{self, Choices, Record};
+    let installs = |var: &str| tool_steps.iter().any(|(tool, step)| tool.var == var && *step == Step::Install);
+    let choices = Choices { spore: installs("ACORD_SPORE"), sapling: installs("ACORD_SAPLING"), command: true, fonts };
+    let notes = record::notes_dir()?;
+    record::write(&notes, &Record { build: record::build_of(&installed_executable()?)?, choices })
+}
+
 fn print_help() {
     eprintln!("usage: cargo xtask <command>");
     eprintln!();
     eprintln!("commands:");
     eprintln!("  build              release build for the current platform");
     eprintln!("  install            release build + install (macOS: /Applications)");
+    eprintln!("                     and the acord command with its shell completions");
     eprintln!("  install-sapling    release build + install of sapling alone");
     eprintln!("  install-spore      release build + install of spore alone");
     eprintln!("  debug              debug build + foreground launch");
@@ -243,6 +346,11 @@ fn print_help() {
     eprintln!("  ACORD_SPORE        0=disable: default. 1=build 2=build and install system-wide");
     eprintln!("                     (when cargo xtask install or cargo xtask install-spore is used only)");
     eprintln!("  e.g. export ACORD_SAPLING=2");
+    eprintln!();
+    eprintln!("fonts, set in the environment:");
+    eprintln!("  ACORD_INSTALL_SYSTEM_FONTS  true=default. false=skip");
+    eprintln!("                     cargo xtask install also installs pll, Unsigned and Signed");
+    eprintln!("                     as system fonts for the current user");
     eprintln!();
     eprintln!("ios:");
     eprintln!("  cargo xtask select-ios    interactively pick the iPad / simulator to target");

@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use acord_core::interp::Expr;
@@ -8,8 +9,9 @@ use super::facts::slot_flags;
 use super::{as_resolved, is_buffer, is_hidden, FrameShape, FrameSpec, Kind, LiveShape, Lower, Site, Width, SLOT, STATUS_OFFSET};
 use cranelift_codegen::ir::pcc::Fact;
 use crate::decomposer::callrt::{CARRIED, PENDING, PENDING_OFFSET, SPILL_OFFSET};
-use crate::decomposer::cut::{cut, entry_site, live_in, Called, Owner, Target};
+use crate::decomposer::cut::{cut, entry_site, live_in, Called, Learn, Owner, Target};
 use crate::decomposer::integral::address;
+use crate::decomposer::interval::Interval;
 use crate::decomposer::resolve::variant_name;
 
 enum Held {
@@ -28,10 +30,18 @@ impl Lower<'_, '_> {
     }
 
     pub(super) fn overflow_into_two_slots(&mut self, flag: Value, class: usize) {
-        self.leave_when(flag, Some(class));
+        self.leave_when(flag, Some(Learn::TwoSlots(class)));
     }
 
-    fn leave_when(&mut self, flag: Value, learns: Option<usize>) {
+    pub(super) fn outside_offset_run(&mut self, flag: Value, guard: usize) {
+        self.leave_when(flag, Some(Learn::Unguarded(guard)));
+    }
+
+    pub(super) fn outside_field_range(&mut self, flag: Value, class: usize, residue: i64) {
+        self.leave_when(flag, Some(Learn::Field(class, residue)));
+    }
+
+    fn leave_when(&mut self, flag: Value, learns: Option<Learn>) {
         let cold = self.fb.create_block();
         let cont = self.fb.create_block();
         self.fb.set_cold_block(cold);
@@ -65,7 +75,7 @@ impl Lower<'_, '_> {
         self.fb.seal_block(cont);
     }
 
-    fn hand_over(&mut self, call: Option<Called>, learns: Option<usize>) {
+    fn hand_over(&mut self, call: Option<Called>, learns: Option<Learn>) {
         let owner = self.owner.clone().expect("an integer lowering always has its owner");
         let mut released = self.temp_handles();
         let (path, kept, vars) = match &self.cut_at {
@@ -128,20 +138,27 @@ impl Lower<'_, '_> {
             expects: self.ret_kind,
             learns,
             enters: false,
+            given: Vec::new(),
         };
         let live = live_in(&cut(&probe, target).body);
+        let framed: HashSet<String> = locals.iter().map(|(name, _)| name.clone()).collect();
         for name in names {
             let kind = self.outer_kind_of(&name);
             let array = self.spans.contains_key(&name);
             let lent = self.own_lent.contains(&name);
-            match (live.contains(&name), array, lent) {
-                (false, true, false) => released.push(self.handle(&name)),
+            match (live.contains(&name) && !framed.contains(&name), array, lent) {
+                (false, true, false) => {
+                    let held = self.handle(&name);
+                    let held = self.released_unless_frame(&name, held);
+                    released.push(held);
+                }
                 (false, _, _) => {}
                 (true, true, _) => {
                     let held = self.handle(&name);
                     if lent {
                         self.retain(held);
                     }
+                    let held = self.frame_held(&name, held);
                     values.push(held);
                     locals.push((name, kind));
                 }
@@ -152,9 +169,16 @@ impl Lower<'_, '_> {
             }
         }
         let carries = call.is_some();
-        let site = Site { owner, path, locals, frames, call, width: self.width, target, expects: self.ret_kind, learns, enters: false };
+        let given = locals
+            .iter()
+            .map(|(name, kind)| match (kind, self.vars.contains_key(name)) {
+                (Kind::Int, true) => self.interval_of(&Expr::Ident(name.clone())),
+                _ => Interval::default(),
+            })
+            .collect();
+        let site = Site { owner, path, locals, frames, call, width: self.width, target, expects: self.ret_kind, learns, enters: false, given };
         let fits = self.spill_room.is_none_or(|room| values.len() <= room);
-        if self.width == Width::Narrow && !carries && self.top.is_none() && fits {
+        if self.width == Width::Narrow && self.result.is_none() && !carries && self.top.is_none() && fits {
             let id = self.register(site);
             return self.leave_pending(id, &values, &released);
         }
@@ -166,6 +190,7 @@ impl Lower<'_, '_> {
 
     fn leave_pending(&mut self, id: usize, values: &[Value], released: &[Value]) {
         let spill = self.fb.ins().load(self.ptr_type, MemFlagsData::trusted(), self.state, SPILL_OFFSET);
+        super::facts::spilled(self.fb.func, (values.len() as u64) * SLOT as u64);
         for (i, &v) in values.iter().enumerate() {
             self.fb.ins().store(MemFlagsData::trusted(), v, spill, i as i32 * SLOT);
         }
@@ -228,8 +253,8 @@ impl Lower<'_, '_> {
     fn out_slot(&mut self, kind: Kind) -> Value {
         let mut slot = StackSlotData::new(StackSlotKind::ExplicitSlot, 16, 4);
         if let Some(contract) = self.contract(kind) {
-            let cell = self.constant_cell_type(&contract);
-            slot = slot.with_fact(Fact::Mem { ty: cell, min_offset: 0, max_offset: 0, nullable: false });
+            let out = self.out_type(&contract);
+            slot = slot.with_fact(Fact::Mem { ty: out, min_offset: 0, max_offset: 0, nullable: false });
         }
         let slot = self.fb.create_sized_stack_slot(slot);
         self.fb.ins().stack_addr(self.ptr_type, slot, 0)
@@ -266,7 +291,7 @@ impl Lower<'_, '_> {
     fn resume_into(&mut self, id: usize, buffer: Value) {
         let site = self.fb.ins().iconst(types::I64, id as i64);
         let out = match self.result {
-            Some(result) => result,
+            Some(result) => self.fb.ins().iadd_imm_s(result, i64::from(self.result_at)),
             None => self.out_slot(self.ret_kind),
         };
         self.publish_depth();
@@ -382,8 +407,9 @@ impl Lower<'_, '_> {
             self.propagate_failure(failed);
             return Ok((v, called.kind));
         }
-        let wide = match self.width {
-            Width::Wide => self.owners.and_then(|o| o.get(variant)).cloned(),
+        let wide = match (self.width, self.wide_ids) {
+            (Width::Wide, _) => self.owners.and_then(|o| o.get(variant)).cloned(),
+            (Width::Narrow, Some(set)) if set.contains_key(variant) => self.owners.and_then(|o| o.get(variant)).cloned(),
             _ => None,
         };
         let mut params = self.callee_params(variant, given.len());
@@ -407,7 +433,7 @@ impl Lower<'_, '_> {
             let ret = called.kind;
             return Ok((self.after_call(called, v, failed), ret));
         }
-        if let Some(owner) = wide {
+        if let Some(owner) = wide.filter(|_| self.width == Width::Wide) {
             return self.call_wide(called, owner, &lowered);
         }
         let mut arg_vals = vec![self.state];

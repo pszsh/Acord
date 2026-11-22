@@ -22,12 +22,15 @@ detect_features() {
 FEATURES="$(detect_features)"
 echo "build: XDG_CURRENT_DESKTOP=${XDG_CURRENT_DESKTOP:-<unset>}, WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-<unset>}"
 
+TOOLS=""
+for package in ${ACORD_TOOL_PACKAGES:-}; do TOOLS="$TOOLS -p $package"; done
+
 if [ -n "$FEATURES" ]; then
     echo "build: forcing features = $FEATURES"
-    cargo build --release -p acord-shell --no-default-features --features "$FEATURES"
+    cargo build --release -p acord-shell $TOOLS --no-default-features --features "$FEATURES"
 else
     echo "build: linking both x11 and wayland backends"
-    cargo build --release -p acord-shell
+    cargo build --release -p acord-shell $TOOLS
 fi
 
 STAGE="$ROOT/build/bin"

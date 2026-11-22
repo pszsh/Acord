@@ -17,8 +17,10 @@ wayland = ["winit/wayland", "winit/wayland-dlopen", "winit/wayland-csd-adwaita"]
 
 [dependencies]
 acord-core = { path = "../core" }
+acord-setup = { path = "../setup" }
 acord-viewport = { path = "../viewport", features = ["winit"] }
 winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
+iced_wgpu = "0.14"
 serde_json = "1"
 dirs = "6"
 
@@ -32,8 +34,9 @@ image = "0.25"
 objc2 = "0.6"
 block2 = "0.6"
 objc2-foundation = "0.3"
-objc2-app-kit = "0.3"
-objc2-core-foundation = { version = "0.3", features = ["CFData"] }
+objc2-app-kit = { version = "0.3", features = ["block2", "objc2-uniform-type-identifiers"] }
+objc2-uniform-type-identifiers = { version = "0.3", features = ["UTType"] }
+objc2-core-foundation = { version = "0.3", features = ["CFArray", "CFData", "CFString"] }
 objc2-core-text = { version = "0.3", features = ["CTFontManager", "CTFontDescriptor"] }
 
 [target.'cfg(target_os = "ios")'.dependencies]

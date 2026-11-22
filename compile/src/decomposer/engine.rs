@@ -6,7 +6,7 @@ use acord_core::interp::enables;
 use acord_core::interp::limits::Limits;
 use acord_core::interp::stack::deep;
 use acord_core::interp::{
-    builtin_constant, fn_identity, held_annotation, is_pure_numeric_body, whole_number, CompiledDispatch, CompiledTypes, ExternHandle, Expr,
+    builtin_constant, fn_identity, held_annotation, integer_of, is_pure_numeric_body, whole_number, CompiledDispatch, CompiledTypes, ExternHandle, Expr,
     Interpreter, LambdaDef, Stmt, Value,
 };
 use cranelift_codegen::ir::AbiParam;
@@ -20,7 +20,7 @@ use super::inline;
 use super::integral::Integrality;
 use super::ranges::{escaping, FnBody, Ranges};
 use super::callrt::{take_failure, CallState};
-use super::cut::{Owner, Site, Target};
+use super::cut::{Owner, Site, Target, Unsigned};
 use super::dynlower::{assumed_calls, lower_dyn_function, lower_dyn_into, Annotations, DynPlan, Pool};
 use super::region::{regions_of, Region};
 use super::specialize::{Source, Specializer};
@@ -28,13 +28,14 @@ use super::lower::{
     declare_libm, declare_runtime, define_entry, entry_signature, lending, lent_params, lower_function, signature_with,
     FnPlan, Lending, Lent, LowerCtx, Width,
 };
-use super::resolve::{self, variant_name, variant_source, Call, Kind, LayoutRegistry};
+use super::resolve::{self, variant_name, variant_source, Call, Growing, Kind, LayoutRegistry, Scope};
 
 mod whole;
 
 pub(crate) use whole::resume_symbols;
-use whole::{param_kinds, Built, FloatRun, Trial, Whole, WholeEntry};
+use whole::{param_kinds, Built, FloatRun, Trial, Whole, WholeEntry, WholeInputs};
 
+#[derive(Clone)]
 struct Candidate {
     name: String,
     of: String,
@@ -42,6 +43,7 @@ struct Candidate {
     params: Vec<String>,
     annotations: Annotations,
     body: Rc<Vec<Stmt>>,
+    source: Option<Rc<Vec<Stmt>>>,
     callees: HashSet<String>,
     method: bool,
 }
@@ -50,6 +52,7 @@ struct CandInfo {
     params: Vec<String>,
     annotations: Annotations,
     body: Vec<Stmt>,
+    source: Option<Vec<Stmt>>,
     typed: bool,
     region: bool,
     states_float: bool,
@@ -146,6 +149,7 @@ fn expr_has_pair(e: &Expr) -> bool {
     match e {
         Expr::ComplexPair(..) => true,
         Expr::Lambda(def) => def.body.iter().any(stmt_has_pair),
+        Expr::If(c, then_body, else_body) => expr_has_pair(c) || then_body.iter().chain(else_body).any(stmt_has_pair),
         Expr::BinOp(_, a, b) | Expr::Index(a, b) | Expr::Range(a, b) => expr_has_pair(a) || expr_has_pair(b),
         Expr::UnaryOp(_, a) | Expr::IsCheck(a, _) | Expr::Field(a, _) => expr_has_pair(a),
         Expr::Call(_, args) | Expr::Array(args) | Expr::StaticCall(_, _, args) => args.iter().any(expr_has_pair),
@@ -195,6 +199,11 @@ fn closures_in(stmts: &[Stmt]) -> Vec<Rc<LambdaDef>> {
                     out.push(def.clone());
                 }
                 stmts_in(&def.body, out);
+            }
+            Expr::If(c, then_body, else_body) => {
+                expr_in(c, out);
+                stmts_in(then_body, out);
+                stmts_in(else_body, out);
             }
             Expr::ComplexPair(a, b) | Expr::BinOp(_, a, b) | Expr::Index(a, b) | Expr::Range(a, b) => {
                 expr_in(a, out);
@@ -291,6 +300,10 @@ pub struct Decomposer {
     pool: RefCell<Pool>,
     candidates: HashMap<String, CandInfo>,
     typed: HashSet<String>,
+    untyped: HashSet<String>,
+    globals: HashMap<String, Kind>,
+    declared: HashSet<String>,
+    pure: HashSet<String>,
     lent: HashMap<String, Vec<bool>>,
     lending: Lending,
     fn_ret: HashMap<String, Kind>,
@@ -308,20 +321,31 @@ pub struct Decomposer {
     closures: HashMap<u64, Closure>,
     layouts: RefCell<LayoutRegistry>,
     integral: Integrality,
-    ranges: Ranges,
+    pub(super) ranges: Ranges,
     compiled: HashMap<String, u64>,
     limits: Limits,
-    whole: Whole,
+    whole: RefCell<Whole>,
+    whole_inputs: Option<WholeInputs>,
     sites: RefCell<Vec<Rc<Site>>>,
     conts: RefCell<HashMap<(usize, Target), Option<whole::Continued>>>,
+    unsigned: RefCell<HashMap<String, Unsigned>>,
     trials: RefCell<HashMap<String, Trial>>,
     made_whole: RefCell<HashMap<String, (WholeEntry, Rc<Owner>)>>,
     spill: RefCell<Vec<u128>>,
     optimizer: RefCell<Optimizer>,
     noted_floats: bool,
     wide: RefCell<Option<Rc<HashMap<String, FuncId>>>>,
+    narrow: RefCell<Option<Rc<HashMap<String, FuncId>>>>,
     grown: RefCell<Grown>,
     regions: HashMap<String, HashMap<String, Region>>,
+    learned: RefCell<Learned>,
+}
+
+#[derive(Default)]
+struct Learned {
+    assumed: Rc<HashMap<String, Kind>>,
+    refuted: HashSet<String>,
+    changed: HashSet<String>,
 }
 
 #[derive(Default)]
@@ -338,6 +362,10 @@ impl Decomposer {
         unsafe { Self::build_with_crate(stmts, &[], None, limits) }
     }
 
+    pub fn build_recording_passes(stmts: Vec<Stmt>, limits: Limits, dir: std::path::PathBuf) -> Result<Self, String> {
+        deep(|| Self::compile_stmts(stmts, &[], None, limits, None, checks_facts(), Some(dir)))
+    }
+
     pub fn build_with_shim(stmts: Vec<Stmt>, shim: &LoadedShim, limits: Limits) -> Result<Self, String> {
         unsafe { Self::build_with_crate(stmts, &shim.symbols, Some(shim.lib.clone()), limits) }
     }
@@ -348,7 +376,7 @@ impl Decomposer {
 
     pub fn disassemble_checked(stmts: Vec<Stmt>, limits: Limits, checks: bool) -> Result<String, String> {
         let sink: RefCell<Vec<(String, String)>> = RefCell::new(Vec::new());
-        deep(|| Self::compile_stmts(stmts, &[], None, limits, Some(&sink), checks))?;
+        deep(|| Self::compile_stmts(stmts, &[], None, limits, Some(&sink), checks, None))?;
         let mut out = String::new();
         for (name, text) in sink.borrow().iter() {
             out.push_str(&format!("== {name} ==\n{text}\n"));
@@ -356,13 +384,13 @@ impl Decomposer {
         Ok(out)
     }
 
-    pub unsafe fn build_with_crate(
+    pub(crate) unsafe fn build_with_crate(
         stmts: Vec<Stmt>,
         crate_symbols: &[(String, *const u8)],
         lib: Option<std::sync::Arc<libloading::Library>>,
         limits: Limits,
     ) -> Result<Self, String> {
-        deep(|| Self::compile_stmts(stmts, crate_symbols, lib, limits, None, checks_facts()))
+        deep(|| Self::compile_stmts(stmts, crate_symbols, lib, limits, None, checks_facts(), None))
     }
 
     fn compile_stmts(
@@ -372,15 +400,21 @@ impl Decomposer {
         limits: Limits,
         disasm: Option<&RefCell<Vec<(String, String)>>>,
         checks: bool,
+        passes: Option<std::path::PathBuf>,
     ) -> Result<Self, String> {
         let identities: HashMap<String, u64> = definitions(&stmts)
             .into_iter()
             .map(|d| (d.key, fn_identity(d.params, d.return_type, d.body)))
             .collect();
         constants_as_lets(&mut stmts);
+        super::if_values::as_statements(&mut stmts);
+        super::unswitch::split_invariant_tests(&mut stmts);
         super::crate_shim::resolve_crate_aliases(&mut stmts);
         let crate_symbols = with_flat_wrappers(crate_symbols, &lib);
-        let (module, optimizer) = make_module(&crate_symbols, checks)?;
+        let (module, mut optimizer) = make_module(&crate_symbols, checks)?;
+        if let Some(dir) = passes {
+            optimizer.record_passes(dir);
+        }
 
         let mut jit = Decomposer {
             module: RefCell::new(module),
@@ -388,6 +422,10 @@ impl Decomposer {
             pool: RefCell::new(Pool::default()),
             candidates: HashMap::new(),
             typed: HashSet::new(),
+            untyped: HashSet::new(),
+            globals: HashMap::new(),
+            declared: HashSet::new(),
+            pure: HashSet::new(),
             lent: HashMap::new(),
             lending: Lending::new(),
             fn_ret: HashMap::new(),
@@ -408,17 +446,21 @@ impl Decomposer {
             ranges: Ranges::default(),
             compiled: HashMap::new(),
             limits,
-            whole: Whole::default(),
+            whole: RefCell::new(Whole::default()),
+            whole_inputs: None,
             sites: RefCell::new(Vec::new()),
             conts: RefCell::new(HashMap::new()),
+            unsigned: RefCell::new(HashMap::new()),
             trials: RefCell::new(HashMap::new()),
             made_whole: RefCell::new(HashMap::new()),
             spill: RefCell::new(Vec::new()),
             optimizer: RefCell::new(optimizer),
             noted_floats: !source_enables_f64(&stmts),
             wide: RefCell::new(None),
+            narrow: RefCell::new(None),
             grown: RefCell::new(Grown::default()),
             regions: HashMap::new(),
+            learned: RefCell::new(Learned::default()),
         };
 
         let exact_numbers = source_enables_bignum(&stmts);
@@ -432,11 +474,40 @@ impl Decomposer {
         let is_user_fn = |n: &str| all_fns.contains(n);
 
         let found = definitions(&stmts);
+        let purity_view: Vec<super::purity::Defined> = found
+            .iter()
+            .map(|d| super::purity::Defined {
+                name: d.key.clone(),
+                method: d.method.then(|| d.key.rsplit("::").next().unwrap_or(&d.key)),
+                params: d.params.iter().map(|(p, _)| p.clone()).collect(),
+                body: d.body,
+            })
+            .collect();
+        jit.pure = super::purity::pure_functions(&purity_view);
         let mut definition_counts: HashMap<&str, usize> = HashMap::new();
         for d in &found {
             *definition_counts.entry(d.key.as_str()).or_default() += 1;
         }
 
+        let declared: HashSet<String> = stmts
+            .iter()
+            .filter_map(|s| match s {
+                Stmt::Let(name, Some(_), _) | Stmt::Const(name, Some(_), _) => Some(name.clone()),
+                _ => None,
+            })
+            .collect();
+        let defined_methods: HashSet<String> = stmts
+            .iter()
+            .filter_map(|s| match s {
+                Stmt::ImplBlock { methods, .. } => Some(methods),
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|m| match m {
+                Stmt::FnDef { name, .. } => Some(name.clone()),
+                _ => None,
+            })
+            .collect();
         let mut candidates: Vec<Candidate> = Vec::new();
         for d in &found {
             if definition_counts.get(d.key.as_str()).copied().unwrap_or(0) > 1 {
@@ -446,16 +517,28 @@ impl Decomposer {
             for stmt in d.body {
                 collect_calls_stmt(stmt, &all_fns, &mut callees);
             }
+            let params: Vec<String> = d.params.iter().map(|(p, _)| p.clone()).collect();
+            let called = super::methods::as_calls(d.body, &defined_methods);
+            let typed_body = called.as_deref().unwrap_or(d.body);
+            let mut whole = resolve::stated_names(d.params, typed_body);
+            whole.extend(declared.iter().cloned());
+            let split = super::webs::split(&params, typed_body, &resolve::local_names(&params, typed_body), &whole);
+            let (body, source) = match (split, called) {
+                (Some(split), _) => (split, Some(Rc::new(d.body.to_vec()))),
+                (None, Some(called)) => (called, Some(Rc::new(d.body.to_vec()))),
+                (None, None) => (d.body.to_vec(), None),
+            };
             candidates.push(Candidate {
                 name: d.key.clone(),
                 of: d.key.clone(),
                 kinds: vec![Kind::Num; d.params.len()],
-                params: d.params.iter().map(|(p, _)| p.clone()).collect(),
+                params,
                 annotations: Annotations {
                     params: d.params.iter().map(|(_, t)| t.clone()).collect(),
                     returns: d.return_type.map(str::to_string),
                 },
-                body: Rc::new(d.body.to_vec()),
+                body: Rc::new(body),
+                source,
                 callees,
                 method: d.method,
             });
@@ -504,7 +587,10 @@ impl Decomposer {
             candidates.iter().zip(&bodies).map(|(c, body)| (c.name.as_str(), c.params.as_slice(), body)).collect();
         jit.ranges = Ranges::analyze(&ranges_view, &jit.integral, &escaping(&stmts));
         jit.typed = candidates.iter().map(|c| c.name.clone()).collect();
-        let (fn_ret, mut candidates) = resolve_variants(&candidates, &crate_kinds, &jit.layouts);
+        jit.untyped = all_fns.difference(&jit.typed).cloned().collect();
+        jit.globals = globals_of(&stmts, &jit.layouts);
+        jit.declared = declared;
+        let (fn_ret, mut candidates) = resolve_variants(&candidates, &crate_kinds, &jit.layouts, &jit.scope());
         for (c, body) in candidates.iter_mut().filter_map(|c| inlined.get(&c.of).cloned().map(|body| (c, body))) {
             c.body = body;
         }
@@ -543,11 +629,12 @@ impl Decomposer {
         let mut reach: HashMap<String, Reached> = HashMap::new();
         let clean: HashSet<String>;
         let whole_entries: Option<Whole>;
+        let mut inputs: Option<WholeInputs> = None;
         {
             let mut module = jit.module.borrow_mut();
             for c in &candidates {
                 if let Some(&rk) = fn_ret.get(&c.name) {
-                    let sig = signature_with(&module, &c.kinds, rk, jit.limits.call_depth.is_some(), &jit.layouts.borrow(), &[]);
+                    let sig = signature_with(&module, &c.kinds, &jit.lent[&c.name], rk, jit.limits.call_depth.is_some(), &jit.layouts.borrow(), &[]);
                     let id = module
                         .declare_function(&format!("{}$fn", c.name), Linkage::Export, &sig)
                         .map_err(|e| e.to_string())?;
@@ -576,13 +663,14 @@ impl Decomposer {
                 spill_room: None,
                 notes: jit.noted_floats,
                 wide_ids: None,
+                pool: &jit.pool,
+                globals: &jit.globals,
             };
             let mut succeeded: HashMap<String, HashMap<String, Kind>> = HashMap::new();
-            let mut pool = jit.pool.borrow_mut();
             let mut batch = Batch::default();
             for c in candidates.iter() {
                 let Some(&rk) = fn_ret.get(&c.name) else { continue };
-                let Some(resolved) = resolve::resolve_with(&c.of, &c.params, &c.kinds, &c.body, &fn_ret, &jit.layouts, None)
+                let Some(resolved) = resolve::resolve_with(&c.of, &c.params, &c.kinds, &c.body, &fn_ret, &jit.layouts, None, &jit.scope())
                 else {
                     continue;
                 };
@@ -590,6 +678,7 @@ impl Decomposer {
                     continue;
                 }
                 let plan = FnPlan {
+                    given: Some(&c.kinds),
                     name: &c.name,
                     of: &c.of,
                     var_kinds: &resolved.var_kinds,
@@ -601,6 +690,7 @@ impl Decomposer {
                     counts_depth: true,
                     owner: None,
                     accumulates: None,
+                    resumed: &[],
                 };
                 if lower_function(&mut module, &ctx, &plan, fn_ids[&c.name], &mut batch).is_ok() {
                     succeeded.insert(c.name.clone(), resolved.var_kinds);
@@ -609,7 +699,7 @@ impl Decomposer {
             let mut entry_ids: HashMap<String, FuncId> = HashMap::new();
             for c in &candidates {
                 if succeeded.contains_key(&c.name) {
-                    let entry = declare_entry(&mut module, &c.name, &c.kinds, &jit.layouts.borrow(), &[])?;
+                    let entry = declare_entry(&mut module, &c.name)?;
                     let depth = jit.limits.call_depth.is_some();
                     let lent = Lent { params: &jit.lent[&c.name], release: jit.rt["acord_arr_release"] };
                     define_entry(&mut module, fn_ids[&c.name], entry, &c.kinds, fn_ret[&c.name], depth, Some(lent), &jit.layouts.borrow(), &[],&mut batch)?;
@@ -628,8 +718,18 @@ impl Decomposer {
                     fn_ret: &fn_ret,
                     fn_ids: &fn_ids,
                     batch: &mut batch,
+                    generation: 0,
                 })?),
             };
+            if planned.is_some() {
+                inputs = Some(WholeInputs {
+                    candidates: candidates.clone(),
+                    clean: clean.clone(),
+                    kinds: succeeded.clone(),
+                    fn_ret: fn_ret.clone(),
+                    fn_ids: fn_ids.clone(),
+                });
+            }
 
             jit.regions = candidates
                 .iter()
@@ -639,7 +739,7 @@ impl Decomposer {
                 .map(|c| {
                     let stated: Vec<String> =
                         c.params.iter().zip(&c.annotations.params).filter(|(_, a)| a.is_some()).map(|(p, _)| p.clone()).collect();
-                    (c.name.clone(), regions_of(&c.name, &c.params, &stated, &c.body, &is_user_fn))
+                    (c.name.clone(), regions_of(&c.name, &c.params, &stated, c.dynamic_body(), &is_user_fn))
                 })
                 .filter(|(_, found)| !found.is_empty())
                 .collect();
@@ -651,10 +751,11 @@ impl Decomposer {
                     .filter(|c| c.is_source())
                     .chain(&untyped)
                     .filter(|c| !c.method)
-                    .map(|c| (c.name.as_str(), Source { params: &c.params, annotations: &c.annotations, body: &c.body }))
+                    .map(|c| (c.name.as_str(), Source { params: &c.params, annotations: &c.annotations, body: c.dynamic_body() }))
                     .collect(),
             );
             let mut dynamic_ids: Vec<(String, FuncId, FuncId)> = Vec::new();
+            let mut pool = jit.pool.borrow_mut();
             for c in &dynamic {
                 let plan = DynPlan { specs: Some(&specializer), regions: jit.regions.get(&c.name), ..c.plan() };
                 match define_dynamic(&mut module, &jit.rt, jit.limits, &plan, &mut pool, &jit.layouts.borrow(), &mut batch) {
@@ -699,7 +800,7 @@ impl Decomposer {
                 lower_dyn_into(&mut module, spec.id, &jit.rt, jit.limits, &plan, &mut pool, &mut batch)?;
             }
             for c in &dynamic {
-                reach.insert(c.name.clone(), reached(&specializer, &c.name, &c.params, &c.body));
+                reach.insert(c.name.clone(), reached(&specializer, &c.name, &c.params, c.dynamic_body()));
             }
             batch.define(&mut module, &mut jit.optimizer.borrow_mut(), disasm)?;
             module.finalize_definitions().map_err(|e| e.to_string())?;
@@ -730,7 +831,8 @@ impl Decomposer {
             whole_entries = planned.map(|p| whole::finish(p, &module));
         }
         if let Some(whole) = whole_entries {
-            jit.whole = whole;
+            jit.whole = RefCell::new(whole);
+            jit.whole_inputs = inputs;
         }
         let spilled = jit.sites.borrow().iter().map(|s| s.locals.len()).max().unwrap_or(0);
         jit.spill = RefCell::new(vec![0; spilled.max(1)]);
@@ -776,6 +878,7 @@ impl Decomposer {
                     params: c.params,
                     annotations: c.annotations,
                     body: Rc::unwrap_or_clone(c.body),
+                    source: c.source.map(Rc::unwrap_or_clone),
                     typed,
                     region: false,
                     method: c.method,
@@ -797,6 +900,7 @@ impl Decomposer {
                     whole_params: vec![false; region.inputs.len()],
                     annotations: Annotations { params: vec![None; region.inputs.len()], returns: None },
                     params: region.inputs,
+                    source: None,
                     body: region.body,
                     typed: true,
                     region: true,
@@ -841,7 +945,7 @@ impl Decomposer {
         }
         let (fn_ret, variants, calls) = self.grown_from(name, arg_kinds);
         let seed = variant_name(name, arg_kinds);
-        let resolved = resolve::resolve_with(name, &cand.params, arg_kinds, &cand.body, &fn_ret, &self.layouts, None)
+        let resolved = resolve::resolve_with(name, &cand.params, arg_kinds, &cand.body, &fn_ret, &self.layouts, None, &self.scope())
             .filter(|r| fn_ret.get(&seed) == Some(&r.ret_kind))?;
 
         let mut module = self.module.borrow_mut();
@@ -861,11 +965,11 @@ impl Decomposer {
                 *c += 1;
                 format!("{variant}${}", *c)
             };
-            let sig = signature_with(&module, kinds, ret, depth, &self.layouts.borrow(), &[]);
-            let id = module.declare_function(&symbol, Linkage::Export, &sig).ok()?;
             let source = &self.candidates[of.as_str()];
-            fn_ids.insert(variant.clone(), id);
             lent.insert(variant.clone(), lent_params(&source.params, kinds, &source.body, &self.lending));
+            let sig = signature_with(&module, kinds, &lent[variant], ret, depth, &self.layouts.borrow(), &[]);
+            let id = module.declare_function(&symbol, Linkage::Export, &sig).ok()?;
+            fn_ids.insert(variant.clone(), id);
             made.push((variant.clone(), of.clone(), kinds.clone(), ret, id));
         }
         let ctx = LowerCtx {
@@ -889,19 +993,22 @@ impl Decomposer {
             spill_room: None,
             notes: self.noted_floats,
             wide_ids: None,
+            pool: &self.pool,
+            globals: &self.globals,
         };
         let mut batch = Batch::default();
         let mut lowered = true;
         let mut types: Vec<(SpecKey, HashMap<String, Kind>, Kind)> = Vec::new();
         for (variant, of, kinds, ret, id) in &made {
             let source = &self.candidates[of.as_str()];
-            let found = resolve::resolve_with(of, &source.params, kinds, &source.body, &fn_ret, &self.layouts, None)
+            let found = resolve::resolve_with(of, &source.params, kinds, &source.body, &fn_ret, &self.layouts, None, &self.scope())
                 .filter(|r| r.ret_kind == *ret);
             let Some(found) = found else {
                 lowered = false;
                 break;
             };
             let plan = FnPlan {
+                given: Some(kinds),
                 name: variant,
                 of,
                 var_kinds: &found.var_kinds,
@@ -913,6 +1020,7 @@ impl Decomposer {
                 counts_depth: true,
                 owner: None,
                 accumulates: None,
+                resumed: &[],
             };
             if lower_function(&mut module, &ctx, &plan, *id, &mut batch).is_err() {
                 lowered = false;
@@ -931,7 +1039,7 @@ impl Decomposer {
             *c += 1;
             format!("{seed}${}", *c)
         };
-        let entry = declare_entry(&mut module, &entry_symbol, arg_kinds, &self.layouts.borrow(), &[]).ok()?;
+        let entry = declare_entry(&mut module, &entry_symbol).ok()?;
         let lends = Lent { params: &lent[&seed], release: self.rt["acord_arr_release"] };
         define_entry(&mut module, id, entry, arg_kinds, resolved.ret_kind, depth, Some(lends), &self.layouts.borrow(), &[], &mut batch).ok()?;
         let whole = self.plan_variant_whole(&mut module, name, arg_kinds, &resolved, &mut batch);
@@ -965,13 +1073,18 @@ impl Decomposer {
             .filter(|(_, c)| c.typed)
             .map(|(n, c)| (n.as_str(), Source { params: &c.params, annotations: &c.annotations, body: &c.body }))
             .collect();
+        let assumed = Rc::clone(&self.learned.borrow().assumed);
         let mut fn_ret = self.fn_ret.clone();
         fn_ret.extend(grown.ret.iter().map(|(v, k)| (v.clone(), *k)));
+        fn_ret.extend(assumed.iter().map(|(v, k)| (v.clone(), *k)));
         let seed = variant_name(name, arg_kinds);
         fn_ret.insert(seed.clone(), Kind::Num);
         let mut variants = BTreeMap::from([(seed, (name.to_string(), arg_kinds.to_vec()))]);
-        let known = |v: &str| self.base_fn_ids.contains_key(v) || grown.ids.contains_key(v);
-        let calls = grow_variants(&sources, &mut variants, &mut fn_ret, &known, &self.layouts);
+        let known = |v: &str| match assumed.get(v) {
+            Some(kind) => grown.ids.contains_key(v) && grown.ret.get(v) == Some(kind),
+            None => self.base_fn_ids.contains_key(v) || grown.ids.contains_key(v),
+        };
+        let calls = grow_variants(&sources, &mut variants, &mut fn_ret, &known, &self.layouts, &self.scope());
         (fn_ret, variants, calls)
     }
 
@@ -999,7 +1112,7 @@ impl Decomposer {
         grown.relies.get(&variant_name(name, kinds)).is_none_or(|sources| sources.iter().all(|s| self.still_compiled(interp, s)))
     }
 
-    fn value_kind(&self, v: &Value) -> Option<Kind> {
+    pub(super) fn value_kind(&self, v: &Value) -> Option<Kind> {
         match v {
             Value::Number(_) => Some(Kind::Num),
             Value::Bool(_) => Some(Kind::Bool),
@@ -1058,6 +1171,10 @@ impl Decomposer {
                 }
                 super::arrt::from_handles(&handles) as u64
             }
+            Value::Array(items) if !items.is_empty() && items.iter().all(|it| matches!(it, Value::Struct(_))) => {
+                let ids = items.iter().map(|it| self.intern_struct(it).map(|id| id as u64)).collect::<Option<Vec<u64>>>()?;
+                super::arrt::from_slots(&ids, 0) as u64
+            }
             Value::Array(items) => {
                 if !items.iter().all(|it| matches!(it, Value::Str(_) | Value::Bool(_) | Value::Number(_))) {
                     return None;
@@ -1084,6 +1201,18 @@ impl Decomposer {
             Value::Extern(h) => h.id,
             _ => return None,
         })
+    }
+
+    pub(super) fn marshal_as(&self, v: &Value, kind: Kind) -> Option<u64> {
+        match (v, kind) {
+            (Value::Array(items), Kind::IntArray(stored)) => {
+                let wholes = items.iter().map(integer_of).collect::<Option<Vec<i128>>>()?;
+                wholes.iter().all(|&w| stored.holds_value(w)).then(|| super::arrt::from_wholes(&wholes, stored) as u64)
+            }
+            (Value::Array(items), Kind::StrArray) if items.is_empty() => Some(super::arrt::from_slots(&[], super::arrt::EVERY) as u64),
+            (Value::Array(items), Kind::NumArray | Kind::BoolArray) if items.is_empty() => Some(super::arrt::from_slots(&[], 0) as u64),
+            _ => (self.value_kind(v)? == kind).then(|| self.marshal_value(v)).flatten(),
+        }
     }
 
     fn marshal_all(&self, args: &[Value], kinds: &[Kind]) -> Option<Vec<u64>> {
@@ -1203,7 +1332,7 @@ impl LoadedShim {
         self.symbols.iter().map(|(m, _)| m.clone()).collect()
     }
 
-    pub unsafe fn load(path: &std::path::Path, mangled: &[String]) -> Result<Self, String> {
+    pub fn load(path: &std::path::Path, mangled: &[String]) -> Result<Self, String> {
         let lib = unsafe { libloading::Library::new(path) }.map_err(|e| e.to_string())?;
         let mut symbols = Vec::new();
         for m in mangled {
@@ -1259,8 +1388,8 @@ fn dynamic_runs() -> u32 {
     DYNAMIC_RUNS.with(std::cell::Cell::get)
 }
 
-fn declare_entry(module: &mut JITModule, name: &str, kinds: &[Kind], layouts: &LayoutRegistry, given: &[super::interval::Interval]) -> Result<FuncId, String> {
-    let sig = entry_signature(module, kinds, layouts, given);
+fn declare_entry(module: &mut JITModule, name: &str) -> Result<FuncId, String> {
+    let sig = entry_signature(module);
     module
         .declare_function(&format!("{name}$entry"), Linkage::Export, &sig)
         .map_err(|e| e.to_string())
@@ -1273,36 +1402,27 @@ pub fn check_facts(on: bool) {
 }
 
 pub(super) fn checks_facts() -> bool {
-    CHECKS_FACTS.load(std::sync::atomic::Ordering::Relaxed)
+    CHECKS_FACTS.load(std::sync::atomic::Ordering::Relaxed) && std::env::var_os("TEMP_UNCHECKED").is_none()
 }
 
 pub(super) fn make_module(crate_symbols: &[(String, *const u8)], checks: bool) -> Result<(JITModule, Optimizer), String> {
     let mut flags = settings::builder();
-    flags.set("enable_pcc", if checks { "true" } else { "false" }).map_err(|e| e.to_string())?;
     flags.set("use_colocated_libcalls", "false").map_err(|e| e.to_string())?;
     flags.set("is_pic", "false").map_err(|e| e.to_string())?;
     flags.set("enable_verifier", if cfg!(debug_assertions) { "true" } else { "false" }).map_err(|e| e.to_string())?;
     flags.enable("enable_probestack").map_err(|e| e.to_string())?;
     flags.set("probestack_strategy", "inline").map_err(|e| e.to_string())?;
+    flags.set("regalloc_checker", if checks { "true" } else { "false" }).map_err(|e| e.to_string())?;
     let optimizing = isa_at(flags.clone(), "speed")?;
     let compiling = isa_at(flags, "none")?;
     let mut jb = JITBuilder::with_isa(compiling, default_libcall_names());
-    for sym in super::strrt::symbols()
-        .into_iter()
-        .chain(super::arrt::symbols())
-        .chain(super::structrt::symbols())
-        .chain(super::mathrt::symbols())
-        .chain(super::callrt::symbols())
-        .chain(super::dynrt::symbols())
-        .chain(super::widert::symbols())
-        .chain(super::engine::resume_symbols())
-    {
+    for sym in runtime_symbols() {
         jb.symbol(sym.name, sym.ptr);
     }
     for (name, ptr) in crate_symbols {
         jb.symbol(name.clone(), *ptr);
     }
-    Ok((JITModule::new(jb), Optimizer::new(optimizing)))
+    Ok((JITModule::new(jb), Optimizer::new(optimizing, checks)))
 }
 
 fn isa_at(mut flags: settings::Builder, opt_level: &str) -> Result<OwnedTargetIsa, String> {
@@ -1404,11 +1524,7 @@ impl CompiledDispatch for Decomposer {
             .chain(reached)
             .filter(|((owner, _), _, _)| owner == name)
             .map(|(_, kinds, ret)| {
-                let vars = kinds
-                    .iter()
-                    .filter(|(var, _)| !inline::is_inlined_local(var))
-                    .map(|(var, kind)| (var.clone(), kind.word().to_string()))
-                    .collect();
+                let vars = super::webs::joined(kinds.iter().filter(|(var, _)| !inline::is_inlined_local(var)));
                 let order = cand.params.iter().filter_map(|p| kinds.get(p).map(|k| k.word())).collect();
                 (order, CompiledTypes { vars, returns: ret.word().to_string() })
             })
@@ -1535,7 +1651,7 @@ impl Decomposer {
                 owner: Some(name),
                 params: &cand.params,
                 annotations: &cand.annotations,
-                body: &cand.body,
+                body: cand.dynamic_body(),
                 bound: &[],
                 specs: None,
                 regions: self.regions.get(name),
@@ -1575,12 +1691,22 @@ fn define_dynamic(
 ) -> Result<(FuncId, FuncId), String> {
     let id = lower_dyn_function(module, rt, limits, plan, pool, batch)?;
     let handles = vec![Kind::Handle; plan.params.len()];
-    let entry = declare_entry(module, &format!("{}$dyn", plan.name), &handles, layouts, &[])?;
+    let entry = declare_entry(module, &format!("{}$dyn", plan.name))?;
     define_entry(module, id, entry, &handles, Kind::Int, false, None, layouts, &[], batch)?;
     Ok((id, entry))
 }
 
+impl CandInfo {
+    fn dynamic_body(&self) -> &[Stmt] {
+        self.source.as_deref().unwrap_or(&self.body)
+    }
+}
+
 impl Candidate {
+    fn dynamic_body(&self) -> &[Stmt] {
+        self.source.as_deref().map_or(self.body.as_slice(), Vec::as_slice)
+    }
+
     fn is_source(&self) -> bool {
         self.name == self.of
     }
@@ -1591,7 +1717,7 @@ impl Candidate {
             owner: Some(self.name.as_str()),
             params: &self.params,
             annotations: &self.annotations,
-            body: &self.body,
+            body: self.dynamic_body(),
             bound: &[],
             specs: None,
             regions: None,
@@ -1604,7 +1730,77 @@ fn closure_name(def: &LambdaDef) -> String {
 }
 
 impl Decomposer {
+    pub(super) fn refute(&self, variant: &str) {
+        let mut learned = self.learned.borrow_mut();
+        let mut assumed = (*learned.assumed).clone();
+        assumed.remove(variant);
+        learned.assumed = Rc::new(assumed);
+        learned.refuted.insert(variant.to_string());
+        learned.changed.insert(variant_source(variant).to_string());
+    }
+
+    pub(super) fn learn(&self) {
+        let changed = {
+            let seen = super::valuert::observed();
+            let mut learned = self.learned.borrow_mut();
+            let found: Vec<(String, Kind)> = seen
+                .into_iter()
+                .filter_map(|(variant, kinds)| match kinds.as_slice() {
+                    [kind @ (Kind::Num | Kind::Bool)] => Some((variant, *kind)),
+                    _ => None,
+                })
+                .filter(|(variant, _)| !learned.refuted.contains(variant) && !learned.assumed.contains_key(variant))
+                .collect();
+            if !found.is_empty() {
+                let mut assumed = (*learned.assumed).clone();
+                for (variant, kind) in found {
+                    learned.changed.insert(variant_source(&variant).to_string());
+                    assumed.insert(variant, kind);
+                }
+                learned.assumed = Rc::new(assumed);
+            }
+            std::mem::take(&mut learned.changed)
+        };
+        if !changed.is_empty() {
+            self.forget_reaching(&changed);
+        }
+    }
+
+    fn forget_reaching(&self, changed: &HashSet<String>) {
+        let reaches = |from: &str| {
+            let mut seen: HashSet<&str> = HashSet::from([from]);
+            let mut next = vec![from];
+            while let Some(at) = next.pop() {
+                if changed.contains(at) {
+                    return true;
+                }
+                for callee in self.candidates.get(at).into_iter().flat_map(|c| &c.callees) {
+                    if seen.insert(callee) {
+                        next.push(callee);
+                    }
+                }
+            }
+            false
+        };
+        self.slots.borrow_mut().retain(|(name, _), _| !reaches(name));
+        self.var_kinds.borrow_mut().retain(|(name, _), _| !reaches(name));
+        self.failed.borrow_mut().retain(|(name, _)| !reaches(name));
+        let mut grown = self.grown.borrow_mut();
+        grown.ids.retain(|variant, _| !reaches(variant_source(variant)));
+        grown.ret.retain(|variant, _| !reaches(variant_source(variant)));
+        grown.lent.retain(|variant, _| !reaches(variant_source(variant)));
+        grown.relies.retain(|variant, _| !reaches(variant_source(variant)));
+        grown.types.retain(|(name, _), _| !reaches(name));
+    }
+
+    fn scope(&self) -> Scope<'_> {
+        Scope { untyped: &self.untyped, pure: &self.pure, globals: &self.globals, declared: &self.declared, assumed: Rc::clone(&self.learned.borrow().assumed) }
+    }
+
     fn rebuild_result(&self, ret: Kind, bits: i64) -> Value {
+        if ret == Kind::Value {
+            return super::dynrt::unboxed(bits);
+        }
         let value = self.rebuilt(ret, bits);
         if is_buffer(ret) {
             super::arrt::release(bits);
@@ -1612,7 +1808,7 @@ impl Decomposer {
         value
     }
 
-    fn rebuilt(&self, ret: Kind, bits: i64) -> Value {
+    pub(super) fn rebuilt(&self, ret: Kind, bits: i64) -> Value {
         let number = || f64::from_bits(bits as u64);
         let array = || super::arrt::bits(bits);
         match ret {
@@ -1643,6 +1839,7 @@ impl Decomposer {
                 let kinds = self.layouts.borrow().tuple_kinds(id).to_vec();
                 Value::Array(array().into_iter().zip(kinds).map(|(slot, kind)| self.rebuilt(kind, slot as i64)).collect())
             }
+            Kind::Value => super::dynrt::held(bits).clone(),
         }
     }
 }
@@ -1668,6 +1865,23 @@ impl Decomposer {
         out
     }
 
+}
+
+pub(super) fn runtime_symbols() -> Vec<super::strrt::RtSym> {
+    [
+        super::strrt::symbols(),
+        super::arrt::symbols(),
+        super::structrt::symbols(),
+        super::mathrt::symbols(),
+        super::callrt::symbols(),
+        super::dynrt::symbols(),
+        super::widert::symbols(),
+        super::valuert::symbols(),
+        resume_symbols(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
 }
 
 fn resolve_as_compiled(interp: &Interpreter, assumed: &[String]) -> bool {
@@ -1770,10 +1984,25 @@ fn holds_stated(stated: &Annotations, kinds: &[Kind], returned: Kind) -> bool {
     params && stated.held_return().is_none_or(|h| Kind::held(h) == returned)
 }
 
+fn globals_of(stmts: &[Stmt], layouts: &RefCell<LayoutRegistry>) -> HashMap<String, Kind> {
+    let mut globals: HashMap<String, Kind> = HashMap::new();
+    for s in stmts {
+        let (Stmt::Let(name, _, e) | Stmt::Const(name, _, e) | Stmt::Assign(name, e)) = s else { continue };
+        let kind = resolve::kind_in(e, &globals, &HashMap::new(), layouts).unwrap_or(Kind::Value);
+        let learned = match globals.get(name) {
+            Some(&held) if held != kind => Kind::Value,
+            _ => kind,
+        };
+        globals.insert(name.clone(), learned);
+    }
+    globals
+}
+
 fn resolve_variants(
     sources: &[Candidate],
     crate_kinds: &HashMap<String, Kind>,
     layouts: &RefCell<LayoutRegistry>,
+    scope: &Scope,
 ) -> (HashMap<String, Kind>, Vec<Candidate>) {
     let by_name: HashMap<&str, &Candidate> = sources.iter().map(|c| (c.name.as_str(), c)).collect();
     let views: HashMap<&str, Source> = sources
@@ -1786,7 +2015,7 @@ fn resolve_variants(
     for c in sources {
         fn_ret.insert(c.name.clone(), Kind::Num);
     }
-    let mut callees = grow_variants(&views, &mut variants, &mut fn_ret, &|_| false, layouts);
+    let mut callees = grow_variants(&views, &mut variants, &mut fn_ret, &|_| false, layouts, scope);
     let expanded = variants
         .into_iter()
         .map(|(name, (of, kinds))| {
@@ -1799,6 +2028,7 @@ fn resolve_variants(
                 params: source.params.clone(),
                 annotations: source.annotations.clone(),
                 body: Rc::clone(&source.body),
+                source: source.source.clone(),
                 method: source.method,
             }
         })
@@ -1828,6 +2058,7 @@ fn grow_variants(
     fn_ret: &mut HashMap<String, Kind>,
     known: &dyn Fn(&str) -> bool,
     layouts: &RefCell<LayoutRegistry>,
+    scope: &Scope,
 ) -> CallGraph {
     let mut callees: CallGraph = HashMap::new();
     let mut rounds = 0;
@@ -1836,8 +2067,15 @@ fn grow_variants(
         let mut found: Vec<Call> = Vec::new();
         for (name, (of, kinds)) in variants.iter() {
             let source = &sources[of.as_str()];
-            let reached = RefCell::new(HashSet::new());
-            let resolved = resolve::resolve_with(of, source.params, kinds, source.body, fn_ret, layouts, Some(&reached));
+            let seeded = |callee: &str, given: &[Kind]| {
+                let variant = variant_name(callee, given);
+                sources.get(callee).is_some_and(|c| c.params.len() == given.len())
+                    && !known(&variant)
+                    && !variants.contains_key(&variant)
+                    && variants.len() < MOST_VARIANTS
+            };
+            let growing = Growing { reached: RefCell::new(HashSet::new()), seeded: &seeded };
+            let resolved = resolve::resolve_with(of, source.params, kinds, source.body, fn_ret, layouts, Some(&growing), scope);
             match resolved.filter(|r| holds_stated(source.annotations, kinds, r.ret_kind)) {
                 Some(r) => {
                     if fn_ret.get(name) != Some(&r.ret_kind) {
@@ -1851,7 +2089,8 @@ fn grow_variants(
                     }
                 }
             }
-            let calls: Vec<Call> = reached
+            let calls: Vec<Call> = growing
+                .reached
                 .into_inner()
                 .into_iter()
                 .filter(|(callee, kinds)| sources.get(callee.as_str()).is_some_and(|c| c.params.len() == kinds.len()))
@@ -2128,7 +2367,7 @@ mod tests {
         let mut interp = Interpreter::new();
         interp.exec(PASSES_AN_ARRAY).unwrap();
         assert_eq!(jit.call(&mut interp, 0, "f", &[Value::Number(3.0)]).map(|r| r.map(|v| v.display())), Some(Ok("7".to_string())));
-        assert_eq!(types_of(PASSES_TO_AN_UNTYPABLE, "f"), Vec::<CompiledTypes>::new());
+        assert_eq!(types_of(PASSES_TO_AN_UNTYPABLE, "f"), compiled_as(&[("n", "a64")], "any"));
     }
 
     const MAKES_ARRAYS: &str = "fn total(xs) {\n    let s = 0\n    for x in xs {\n        s = s + x\n    }\n    return s\n}\nfn pair(n) {\n    return [n, n + 1]\n}\nfn f(n) {\n    let a = pair(n)\n    let b = map(a, |k| k * 2)\n    return total(b) + sum(pair(n)) + len(filter(b, |k| k > 6)) + a[1]\n}\nfn past(n) {\n    let a = [n, 2]\n    for x in a {\n        n = n + x\n    }\n    return a[5]\n}";
@@ -2272,9 +2511,9 @@ mod tests {
     const PLUS: &str = "fn f(x) {\n    return x + K\n}";
 
     #[test]
-    fn a_number_too_wide_to_print_whole_and_every_function_under_bignum_stay_off_the_typed_tiers() {
+    fn a_number_too_wide_for_a_slot_is_a_value_in_typed_code_and_every_function_under_bignum_stays_off_the_typed_tiers() {
         let wide = ["1", "340282366920938463463374607431768211457"].map(|k| typed_after(&PLUS.replace("K", k), "f(2)"));
-        assert_eq!(wide, [(arrays::ok("3"), true), (arrays::ok("340282366920938463463374607431768211459"), false)]);
+        assert_eq!(wide, [(arrays::ok("3"), true), (arrays::ok("340282366920938463463374607431768211459"), true)]);
         let exact = ["fn f(x) {\n    return x * x\n}", "enable bignum\nfn f(x) {\n    return x * x\n}"].map(|src| typed_after(src, "f(2)"));
         assert_eq!(exact, [(arrays::ok("4"), true), (arrays::ok("4"), false)]);
     }
@@ -2308,23 +2547,24 @@ mod tests {
     const SHIFTED: &str = "fn scaled(x, s) {\n    if (s < 0) { return none() }\n    return floor(x / 2^s) * 10 + ceil(x / 2^s)\n}\nfn none() {\n    for k in range(0, 1) {\n        return k\n    }\n    return 0\n}\nfn caller(x, n) {\n    return scaled(x, n % 4 + 4)\n}";
 
     #[test]
-    fn a_division_by_a_proved_power_of_two_is_a_shift_and_one_by_an_unproved_power_is_not() {
+    fn a_division_by_a_power_of_two_is_a_shift_whether_or_not_its_exponent_is_proved_and_one_by_a_variable_is_not() {
         let answers = ["caller(0 - 37, 0)", "caller(37, 1)", "caller(0 - 64, 2)"].map(|call| arrays::answered(SHIFTED, "caller", call));
         assert_eq!(answers, [arrays::ok("-32"), arrays::ok("12"), arrays::ok("-11")]);
         let alone = SHIFTED.split("\nfn caller").next().expect("scaled comes first");
+        let by_variable = alone.replace("2^s", "s");
         let divisions = |src: &str| integer_clif(src, "scaled").matches(" sdiv").count();
-        assert_eq!([divisions(SHIFTED), divisions(alone)], [0, 1]);
+        assert_eq!([divisions(SHIFTED), divisions(alone), divisions(&by_variable)], [0, 0, 1]);
     }
 
     const SHIFTED_BY_ELEMENT: &str = "fn none() {\n    for k in range(0, 1) {\n        return k\n    }\n    return 0\n}\nfn built(x, n) {\n    let shifts = map(range(0, 4), |k| k % 4)\n    let s = 4 + shifts[n % 4]\n    return floor(x / 2^s)\n}\nfn given(x, shifts, n) {\n    if (n < 0) { return none() }\n    let s = 4 + shifts[n % 4]\n    return floor(x / 2^s)\n}\nfn caller(x, n) {\n    return given(x, map(range(0, 4), |k| k % 4), n)\n}";
 
     #[test]
-    fn a_power_raised_by_an_element_of_an_array_made_here_is_a_shift_and_one_raised_by_an_element_passed_in_is_not() {
+    fn a_division_by_a_power_raised_by_an_element_is_a_shift_and_an_exponent_past_sixty_two_still_answers_exactly() {
         let answers = ["built(0 - 37, 1)", "caller(0 - 37, 1)", "given(0 - 37, [60], 0)"]
             .map(|call| arrays::answered(SHIFTED_BY_ELEMENT, call.split('(').next().expect("a call names its function"), call));
         assert_eq!(answers, [arrays::ok("-2"), arrays::ok("-2"), arrays::ok("-1")]);
         let divisions = |function: &str| integer_clif(SHIFTED_BY_ELEMENT, function).matches(" sdiv").count();
-        assert_eq!([divisions("built"), divisions("given<Num,NumArray,Num>")], [0, 1]);
+        assert_eq!([divisions("built"), divisions("given<Num,NumArray,Num>")], [0, 0]);
     }
 
     const BLEND: &str = "enable f64\nenable i64\nfn blend(n, big) {\n    let masks = [0, 19, 25, LAST]\n    let dst = map(range(0, 4), |k| k * 70 + big)\n    let tmp = map(range(0, 4), |k| k * 80)\n    let i = 0\n    while (i < n) {\n        let m = masks[i % 4]\n        dst[i % 4] = floor((dst[i % 4] * (64 - m) + tmp[i % 4] * m + 32) / 64)\n        i = i + 1\n    }\n    return dst[0] + dst[1] * 1000 + dst[2] * 1000000 + dst[3] * 1000000000\n}\nfn caller(n) {\n    return blend(n, 0)\n}";
@@ -2335,8 +2575,11 @@ mod tests {
         let past = BLEND.replace("LAST", "90");
         let answers = [arrays::answered(&within, "caller", "caller(9)"), arrays::answered(&past, "caller", "caller(9)")];
         assert_eq!(answers, [arrays::ok("240153075000"), arrays::ok("235153075000")]);
-        let checks = |src: &str| integer_clif(src, "blend").matches("smulhi").count() + integer_clif(src, "blend").matches("sadd_overflow").count();
-        assert_eq!([checks(&within), checks(&past)], [1, 7]);
+        let checks = |src: &str| {
+            let clif = integer_clif(src, "blend");
+            clif.matches("smulhi").count() + clif.matches("sadd_overflow").count() + clif.matches("ireduce.i32").count()
+        };
+        assert_eq!([checks(&within), checks(&past)], [0, 5]);
     }
 
     const QUOTIENT_BY_POWER: &str = "fn none() {\n    for k in range(0, 1) {\n        return k\n    }\n    return 0\n}\nfn scaled(x, s) {\n    if (x < 0) { return none() }\n    return floor(x / 2^s) + 7\n}\nfn caller(n) {\n    return scaled(n % 1000, n % 3 + 4)\n}";
@@ -2382,6 +2625,9 @@ mod tests {
     fn a_halving_loop_is_a_count_of_zero_bits_and_one_dividing_by_three_or_on_a_value_that_may_be_zero_is_a_loop() {
         let logs = ["0 - 5", "0", "1", "2", "3", "1024", "4503599627370496"].map(|x| arrays::answered(HALVED, "logged", &format!("logged({x})")));
         assert_eq!(logs, ["0", "0", "0", "1", "1", "10", "52"].map(arrays::ok));
+        let wide = format!("{HALVED}\nfn widened(n) {{\n    let big = n * 2^62\n    return ilog2(n) + floor(big / 2^62)\n}}");
+        let past = ["1000", "3"].map(|n| arrays::answered(&wide, "widened", &format!("widened({n})")));
+        assert_eq!(past, ["1009", "4"].map(arrays::ok), "halved in two slots, past the product's overflow");
         let zeros = ["47", "63", "0"].map(|x| arrays::answered(HALVED, "zeros", &format!("zeros({x})")));
         assert_eq!(zeros, ["4", "6", "0"].map(arrays::ok));
         assert_eq!([instructions_named(HALVED, "logged", "clz"), instructions_named(HALVED, "zeros", "ctz")], [1, 1]);
@@ -2428,7 +2674,7 @@ mod tests {
         let unbounded = CARRIED_SUM.replace("n % 8)", "n)");
         let answers = [arrays::answered(CARRIED_SUM, "caller", "caller(7)"), arrays::answered(&unbounded, "caller", "caller(7)")];
         assert_eq!(answers, [arrays::ok("252"), arrays::ok("252")]);
-        assert_eq!([exits(CARRIED_SUM, "acc<NumArray,Num>"), exits(&unbounded, "acc<NumArray,Num>")], [2, 4]);
+        assert_eq!([exits(CARRIED_SUM, "acc<NumArray,Num>"), exits(&unbounded, "acc<NumArray,Num>")], [2, 5]);
     }
 
     #[test]
@@ -3347,6 +3593,36 @@ mod tests {
         assert_eq!(compiled(DECIDED_AS_A_VALUE, "f", &at(5.0)), answer("1"));
     }
 
+    const CLIPPED: &str = "fn clip(v, lo, hi) {\n    if (GUARD) { return lo }\n    if (v > hi) { return hi }\n    return v\n}";
+
+    #[test]
+    fn a_chain_of_returns_guarded_by_comparisons_is_selects_and_one_guarded_by_a_division_is_branches() {
+        let clamps = CLIPPED.replace("GUARD", "v < lo");
+        let at = |v: f64| [Value::Number(v), Value::Number(2.0), Value::Number(255.0)];
+        let answers = [0 - 3, 300, 7].map(|v| compiled(&clamps, "clip", &at(f64::from(v))));
+        assert_eq!(answers, ["2", "255", "7"].map(|s| Some(Ok(s.to_string()))));
+        let chosen = |src: &str| ["brif", " select", " smin"].map(|op| integer_clif(src, "clip").matches(op).count());
+        assert_eq!(chosen(&clamps), [0, 1, 1], "v < lo, then v > hi, the second a least");
+        let divides = CLIPPED.replace("GUARD", "v / lo < 1");
+        assert_eq!(compiled(&divides, "clip", &at(1.0)), Some(Ok("2".to_string())));
+        assert_eq!(chosen(&divides)[1..], [0, 0], "v / lo can fail");
+    }
+
+    const INLINED_CHOICES: &str = "fn clip(v, lo, hi) {\n    if (v < lo) { return lo }\n    if (v > hi) { return hi }\n    return v\n}\nfn first(a, b, c) {\n    if (a < b) { return a }\n    return c\n}\nfn f(x, y) {\n    return CALL\n}";
+
+    #[test]
+    fn a_clamp_inlined_into_its_caller_is_selects_and_a_two_way_choice_keeps_its_branch() {
+        let clamped = INLINED_CHOICES.replace("CALL", "clip(x, 0, y)");
+        let at = |x: f64| [Value::Number(x), Value::Number(9.0)];
+        let answers = [-4.0, 12.0, 5.0].map(|x| compiled(&clamped, "f", &at(x)));
+        assert_eq!(answers, ["0", "9", "5"].map(|s| Some(Ok(s.to_string()))));
+        let branches = |src: &str| integer_clif(src, "f").matches("brif").count();
+        assert_eq!(branches(&clamped), 0, "x below 0, x above y, or x");
+        let first = INLINED_CHOICES.replace("CALL", "first(x, y, 3)");
+        assert_eq!(compiled(&first, "f", &at(4.0)), Some(Ok("4".to_string())));
+        assert_eq!(branches(&first), 1, "x below y, or 3");
+    }
+
     const STEP_RIGHT_OF_AND: &str = "fn f(x, m) {\n    if (x < m && x + 1 > 5) { return 1 }\n    return 0\n}";
     const STEP_RIGHT_OF_OR: &str = "fn f(x, m) {\n    if (x < m || x + 1 > 5) { return 1 }\n    return 0\n}";
 
@@ -3407,10 +3683,10 @@ mod tests {
     }
 
     #[test]
-    fn a_typed_call_with_an_array_reaches_a_typed_callee_built_on_first_call_and_one_the_typed_tier_refuses_runs_dynamic() {
+    fn a_typed_call_with_an_array_reaches_a_typed_callee_built_on_first_call_and_a_builtin_it_does_not_lower_is_called_on_values() {
         assert_eq!(tiered(SWEPT, "sweep([1, 4, 2, 8])"), (Ok("115".to_string()), 1, 0));
-        let untyped = SWEPT.replace("    return total\n}", "    return total * len(sort([1]))\n}");
-        assert_eq!(tiered(&untyped, "sweep([1, 4, 2, 8])"), (Ok("115".to_string()), 1, 1));
+        let sorted = SWEPT.replace("    return total\n}", "    return total * len(sort([1]))\n}");
+        assert_eq!(tiered(&sorted, "sweep([1, 4, 2, 8])"), (Ok("115".to_string()), 1, 0));
     }
 
     #[test]
@@ -3430,7 +3706,7 @@ mod tests {
         assert_eq!(shown, vec![(vars, "a64".to_string())]);
     }
 
-    const GROWN_DYNAMIC: &str = "fn grow(n) {\n    let unit = len(sort([1]))\n    let a = [7]\n    let k = 0\n    while k < n {\n        a = push(a, len(a) * unit)\n        k = k + 1\n    }\n    return a\n}";
+    const GROWN_DYNAMIC: &str = "fn grow(n) {\n    let unit = len(flatten([[1]]))\n    let a = [7]\n    let k = 0\n    while k < n {\n        a = push(a, len(a) * unit)\n        k = k + 1\n    }\n    return a\n}";
 
     #[test]
     fn a_dynamic_push_into_its_own_array_reads_the_value_first_and_a_host_push_still_answers() {
@@ -3454,7 +3730,7 @@ mod tests {
             [
                 (Ok("[1, 2]".to_string()), 1, 1),
                 (Ok("[1, 5]".to_string()), 1, 1),
-                (Ok("[1, 5]".to_string()), 1, 1),
+                (Ok("[1, 5]".to_string()), 1, 0),
             ],
         );
         let first = |src: &str| src.replace("    q.x = 2", "    p.x = 2").replace("    b[0].r = 5", "    nodes[0].r = 5");
@@ -3565,6 +3841,248 @@ mod tests {
         assert_eq!([interpreted(&global, "outer()"), served(&global, "outer()").0], [Ok("4".to_string()), Ok("4".to_string())]);
     }
 
+    const SORTED_VALUES: &str = "let inf = 1e308 * 10\nfn sorted(xs) {\n    return sort(xs)\n}\nfn kept(xs) {\n    return distinct(xs)\n}\nfn sorted_count(xs) {\n    let s = sort(xs)\n    return len(s) + s[0]\n}";
+
+    #[test]
+    fn sort_and_distinct_run_typed_and_answer_as_the_interpreter_does() {
+        let calls = [
+            "sorted([3, 1, 2, 1])",
+            "sorted([inf - inf, 3, -inf, 0.0, -0.0, 1.5])",
+            "sorted([true, false, true])",
+            "sorted([\"b\", \"a\", \"c\"])",
+            "kept([3, 1, 3, 2, 1])",
+            "kept([0.0, -0.0, inf - inf, inf - inf, 2.5])",
+            "kept([\"a\", \"b\", \"a\"])",
+            "sorted_count([5, 4, 9])",
+        ];
+        let answers = calls.map(|call| (interpreted(SORTED_VALUES, call), tiered(SORTED_VALUES, call)));
+        for (call, (interp, (served, count, dynamic))) in calls.iter().zip(&answers) {
+            assert_eq!((served, *count, *dynamic), (interp, 1, 0), "{call} runs typed and answers as the interpreter does");
+        }
+        assert_eq!(
+            answers.map(|(interp, _)| interp),
+            [
+                Ok("[1, 1, 2, 3]".to_string()),
+                Ok("[-inf, 0, 0, 1.5, 3, NaN]".to_string()),
+                Ok("[false, true, true]".to_string()),
+                Ok("[\"a\", \"b\", \"c\"]".to_string()),
+                Ok("[3, 1, 2]".to_string()),
+                Ok("[0, NaN, NaN, 2.5]".to_string()),
+                Ok("[\"a\", \"b\"]".to_string()),
+                Ok("7".to_string()),
+            ],
+        );
+    }
+
+    const UNSETTLED: &str = "let scale = 3\nfn grade(n) {\n    let label = 0\n    if n > 2 {\n        label = \"many\"\n    }\n    return label\n}\nfn expect(x) {\n    if x > 1 {\n        return \"big\"\n    }\n    return x > 0\n}\nfn before(s) {\n    return s < \"m\"\n}\nfn scaled(x) {\n    return x * scale\n}\nfn mismatch(x) {\n    let y = \"a\"\n    y = x\n    return y - \"b\"\n}\nfn counted(n) {\n    let i = 0\n    let total = 0\n    while i < n {\n        total = total + i\n        i = i + 1\n    }\n    if total > 3 {\n        i = \"lots\"\n    }\n    return i\n}\nfn listed(flag) {\n    let items = [1, 2, 3]\n    if flag {\n        items = [\"a\", \"b\", \"c\", \"d\"]\n    }\n    let out = 0\n    for item in items {\n        out = out + 1\n        if out > 3 {\n            return item\n        }\n    }\n    return out\n}";
+
+    #[test]
+    fn a_value_with_no_single_kind_runs_typed_boxed_alone_and_answers_as_the_interpreter_does() {
+        let calls = [
+            "grade(1)",
+            "grade(5)",
+            "expect(5)",
+            "expect(0.5)",
+            "expect(-1)",
+            "before(\"a\")",
+            "before(\"z\")",
+            "scaled(2)",
+            "mismatch(1)",
+            "counted(2)",
+            "counted(4)",
+            "listed(0)",
+            "listed(1)",
+        ];
+        for call in calls {
+            let before = super::super::dynrt::outstanding();
+            assert_eq!(tiered(UNSETTLED, call), (interpreted(UNSETTLED, call), 1, 0), "{call} runs typed and answers as the interpreter does");
+            assert_eq!(super::super::dynrt::outstanding(), before, "{call} gives back every value it boxed");
+        }
+        assert_eq!(
+            calls.map(|call| interpreted(UNSETTLED, call)),
+            [
+                Ok("0".to_string()),
+                Ok("many".to_string()),
+                Ok("big".to_string()),
+                Ok("true".to_string()),
+                Ok("false".to_string()),
+                Err("type error: cannot apply Lt to \"str\" and \"str\"".to_string()),
+                Err("type error: cannot apply Lt to \"str\" and \"str\"".to_string()),
+                Ok("6".to_string()),
+                Err("type error: cannot apply Sub to \"number\" and \"str\"".to_string()),
+                Ok("2".to_string()),
+                Ok("lots".to_string()),
+                Ok("3".to_string()),
+                Ok("d".to_string()),
+            ],
+        );
+    }
+
+    const STEPPED: &str = "let step = 7\nlet on = true\nfn stepped(n) {\n    let total = 0\n    let i = 0\n    while i < n {\n        total = total + i % step\n        i = i + 1\n    }\n    if on {\n        return total\n    }\n    return 0\n}";
+
+    #[test]
+    fn a_global_is_read_once_as_its_kind_and_a_global_that_changes_kind_hands_the_call_back() {
+        let mut interp = Interpreter::new();
+        interp.exec(STEPPED).unwrap();
+        let count = counting::count_dispatch(&mut interp, Rc::new(build(STEPPED).unwrap()));
+        let mut answered = |change: &str| {
+            interp.exec(change).unwrap();
+            let before = (count.get(), dynamic_runs());
+            let out = interp.eval("stepped(10)").map(|v| v.display()).map_err(|e| e.to_string());
+            (out, count.get() - before.0, dynamic_runs() - before.1)
+        };
+        let answers = ["step = 7", "step = 3", "step = \"x\"", "step = 7\non = false"].map(&mut answered);
+        let changed = ["step = 7", "step = 3", "step = \"x\"", "step = 7\non = false"].map(|change| interpreted(&format!("{STEPPED}\n{change}"), "stepped(10)"));
+        assert_eq!(answers.clone().map(|(out, _, _)| out), changed, "each call answers as the interpreter does");
+        assert_eq!(
+            answers,
+            [
+                (Ok("24".to_string()), 1, 0),
+                (Ok("9".to_string()), 1, 0),
+                (Err("type error: cannot apply Mod to \"number\" and \"str\"".to_string()), 1, 1),
+                (Ok("0".to_string()), 1, 0),
+            ],
+        );
+    }
+
+    const REFUSED_CALLEE: &str = "fn filled(count, value) {\n    return map(range(0, count), |k| value)\n}\nfn frame_size() {\n    return 4\n}\nfn hop_size() {\n    return 2\n}\nfn level(signal, start) {\n    let total = 0.0\n    let i = start\n    while i < start + frame_size() {\n        total = total + signal[i] * signal[i]\n        i = i + 1\n    }\n    return sqrt(total / frame_size())\n}\nfn levels(signal) {\n    let count = floor((len(signal) - frame_size()) / hop_size()) + 1\n    let out = filled(count, 0.0)\n    let k = 0\n    while k < count {\n        out[k] = level(signal, k * hop_size())\n        k = k + 1\n    }\n    return out\n}\nfn top(signal) {\n    let heard = levels(signal)\n    return heard[0]\n}";
+
+    #[test]
+    fn a_variant_refused_while_variants_grow_is_not_taken_for_its_seed_by_its_callers() {
+        let calls = ["top([2, 2, 2, 2, 4, 4])", "levels([2, 2, 2, 2, 4, 4])"];
+        for call in calls {
+            assert_eq!(tiered(REFUSED_CALLEE, call), (interpreted(REFUSED_CALLEE, call), 1, 0), "{call} runs typed and answers as the interpreter does");
+        }
+        assert_eq!(calls.map(|call| interpreted(REFUSED_CALLEE, call)), [Ok("2".to_string()), Ok("[2, 3.1622776602]".to_string())]);
+    }
+
+    const METHODS: &str = "fn cycled(xs, n) {\n    let total = 0\n    let i = 0\n    while i < n {\n        total = total + xs[i % xs.len()]\n        i = i + 1\n    }\n    return total + xs.sum()\n}\nfn tagged() {\n    let p = {__type: \"P\", a: 1}\n    return p.sum()\n}\nfn either(flag) {\n    let v = [1, 2]\n    if flag {\n        v = {__type: \"P\", a: 1}\n    }\n    return v.sum()\n}";
+    const OWN_LEN: &str = "impl P {\n    fn len(self) {\n        return 7\n    }\n}\nfn measured(p) {\n    return p.len()\n}";
+
+    #[test]
+    fn a_method_on_anything_but_a_struct_runs_typed_as_its_free_builtin_and_one_on_a_struct_or_value_does_not() {
+        let typed = ["cycled([1, 2, 3], 7)"];
+        let refused = ["tagged()", "either(0)", "either(1)"];
+        for call in typed {
+            assert_eq!(tiered(METHODS, call), (interpreted(METHODS, call), 1, 0), "{call} runs typed and answers as the interpreter does");
+        }
+        for call in refused {
+            assert_eq!(tiered(METHODS, call), (interpreted(METHODS, call), 1, 1), "{call} runs on the dynamic tier and answers as the interpreter does");
+        }
+        let own = "measured({__type: \"P\"})";
+        assert_eq!(tiered(OWN_LEN, own), (interpreted(OWN_LEN, own), 2, 2), "a method an impl defines is that method");
+        assert_eq!(
+            [typed.as_slice(), refused.as_slice()].concat().into_iter().map(|call| interpreted(METHODS, call)).chain([interpreted(OWN_LEN, own)]).collect::<Vec<_>>(),
+            vec![
+                Ok("19".to_string()),
+                Err("no method 'sum' on type 'P'".to_string()),
+                Ok("3".to_string()),
+                Err("no method 'sum' on type 'P'".to_string()),
+                Ok("7".to_string()),
+            ],
+        );
+    }
+
+    const UNSET: &str = "let y = 1\nlet n: int = 1\nfn shadowed(c) {\n    if len(c) > 0 {\n        let y = 2\n    }\n    return y\n}\nfn missing(c) {\n    if len(c) > 0 {\n        let z = 2\n    }\n    return z\n}\nfn declared(xs) {\n    n = len(xs) + 0.5\n    return n\n}";
+
+    #[test]
+    fn a_local_the_body_may_not_have_set_reads_what_the_interpreter_reads_and_a_declared_global_keeps_its_type() {
+        let calls = [("shadowed([1])", 0), ("shadowed([])", 0), ("missing([])", 0), ("declared([1])", 1)];
+        for (call, dynamic) in calls {
+            assert_eq!(tiered(UNSET, call), (interpreted(UNSET, call), 1, dynamic), "{call} answers as the interpreter does");
+        }
+        assert_eq!(
+            calls.map(|(call, _)| interpreted(UNSET, call)),
+            [
+                Ok("2".to_string()),
+                Ok("1".to_string()),
+                Err("undefined variable 'z'".to_string()),
+                Err("cannot assign 1.5 to 'n' (declared int); value left unchanged".to_string()),
+            ],
+        );
+    }
+
+    const REKINDED: &str = "fn step(x) {\n    if x < 0 {\n        x = \"negative\"\n        return 0\n    }\n    return x % 7\n}\nfn named(flag) {\n    if flag {\n        flag = \"set\"\n    }\n    return flag\n}";
+
+    #[test]
+    fn a_parameter_given_another_kind_runs_typed_split_where_its_reads_allow_and_boxed_at_entry_where_they_do_not() {
+        let calls = ["step(12)", "step(-1)", "named(true)", "named(false)"];
+        for call in calls {
+            let before = super::super::dynrt::outstanding();
+            assert_eq!(tiered(REKINDED, call), (interpreted(REKINDED, call), 1, 0), "{call} runs typed and answers as the interpreter does");
+            assert_eq!(super::super::dynrt::outstanding(), before, "{call} gives back every value it boxed");
+        }
+        assert_eq!(calls.map(|call| interpreted(REKINDED, call)), [Ok("5".to_string()), Ok("0".to_string()), Ok("set".to_string()), Ok("false".to_string())]);
+        assert_eq!(
+            [types_of(REKINDED, "step"), types_of(REKINDED, "named")],
+            [compiled_as(&[("x", "a64 or str")], "a64"), compiled_as(&[("flag", "any")], "any")],
+        );
+    }
+
+    const LEARNED: &str = "fn tri(n) {\n    if n < 0 {\n        return \"negative\"\n    }\n    if n == 0 {\n        return 0\n    }\n    return n + tri(n - 1)\n}\nfn drive(k) {\n    let s = 0\n    let i = 0\n    while i < k {\n        s = s + tri(5)\n        i = i + 1\n    }\n    return s\n}";
+
+    #[test]
+    fn a_function_returning_one_kind_on_every_run_so_far_is_rebuilt_for_it_and_handed_back_when_it_gives_another() {
+        let jit = Rc::new(build(LEARNED).unwrap());
+        let mut interp = Interpreter::new();
+        interp.exec(LEARNED).unwrap();
+        let count = counting::count_dispatch(&mut interp, jit.clone());
+        let mut run = |call: &str| {
+            let before = (count.get(), dynamic_runs());
+            let out = interp.eval(call).map(|v| v.display()).map_err(|e| e.to_string());
+            let returns: Vec<String> = jit.compiled_types(&interp, "tri").into_iter().map(|t| t.returns).collect();
+            (out, count.get() - before.0, dynamic_runs() - before.1, returns)
+        };
+        let calls = ["drive(3)", "drive(3)", "tri(-1)", "drive(2)"];
+        let answers = calls.map(&mut run);
+        assert_eq!(answers.clone().map(|(out, ..)| out), calls.map(|call| interpreted(LEARNED, call)), "each call answers as the interpreter does");
+        assert_eq!(
+            answers.map(|(out, served, dynamic, returns)| (out, served, dynamic, returns)),
+            [
+                (Ok("45".to_string()), 1, 0, Vec::new()),
+                (Ok("45".to_string()), 1, 0, vec!["a64".to_string()]),
+                (Ok("negative".to_string()), 1, 1, Vec::new()),
+                (Ok("30".to_string()), 1, 0, Vec::new()),
+            ],
+        );
+    }
+
+    const TAKEN: &str = "fn first_two(xs) {\n    let total = 0\n    for y in take(xs, 2) {\n        total = total + y\n    }\n    return total * 10 + len(xs)\n}";
+
+    #[test]
+    fn a_pure_builtin_the_typed_tier_does_not_lower_runs_from_typed_code_on_values() {
+        let calls = ["first_two([4, 5, 6])", "first_two([7])"];
+        for call in calls {
+            let before = super::super::dynrt::outstanding();
+            assert_eq!(tiered(TAKEN, call), (interpreted(TAKEN, call), 1, 0), "{call} runs typed and answers as the interpreter does");
+            assert_eq!(super::super::dynrt::outstanding(), before, "{call} gives back every value it boxed");
+        }
+        assert_eq!(calls.map(|call| interpreted(TAKEN, call)), [Ok("93".to_string()), Ok("71".to_string())]);
+    }
+
+    const PURE_CALLEES: &str = "fn ordered(xs) {\n    return sort_by(xs, |x| 0 - x)\n}\nfn noted(x) {\n    let r = rand()\n    return x\n}\nfn top(xs, n) {\n    let total = 0\n    let i = 0\n    while i < n {\n        total = total + i\n        i = i + 1\n    }\n    return total + ordered(xs)[0]\n}\nfn noisy(n) {\n    return noted(n) + 1\n}";
+
+    #[test]
+    fn a_typed_function_calls_a_pure_function_the_typed_tier_does_not_take_and_one_calling_an_impure_function_does_not_run_typed() {
+        assert_eq!(tiered(PURE_CALLEES, "top([3, 9, 4], 4)"), (interpreted(PURE_CALLEES, "top([3, 9, 4], 4)"), 1, 0));
+        assert_eq!(tiered(PURE_CALLEES, "noisy(2)"), (interpreted(PURE_CALLEES, "noisy(2)"), 1, 1));
+        assert_eq!([interpreted(PURE_CALLEES, "top([3, 9, 4], 4)"), interpreted(PURE_CALLEES, "noisy(2)")], [Ok("15".to_string()), Ok("3".to_string())]);
+    }
+
+    const PARTIALS: &str = "fn tone(partials, rate, count) {\n    let out = []\n    let i = 0\n    while i < count {\n        let total = 0.0\n        for partial in partials {\n            total = total + partial.level * partial.freq * i / rate\n        }\n        out = push(out, total)\n        i = i + 1\n    }\n    return out\n}\nfn loudest(partials) {\n    let best = partials[0]\n    for p in partials {\n        if p.level > best.level {\n            best = p\n        }\n    }\n    return best.freq\n}";
+
+    #[test]
+    fn an_array_of_structs_runs_typed_and_answers_as_the_interpreter_does() {
+        let calls = [
+            "tone([{freq: 2, level: 1}, {freq: 4, level: 0.5}], 8, 3)",
+            "loudest([{freq: 2, level: 1}, {freq: 4, level: 3}, {freq: 6, level: 2}])",
+        ];
+        for call in calls {
+            assert_eq!(tiered(PARTIALS, call), (interpreted(PARTIALS, call), 1, 0), "{call} runs typed and answers as the interpreter does");
+        }
+        assert_eq!(calls.map(|call| interpreted(PARTIALS, call)), [Ok("[0, 0.5, 1]".to_string()), Ok("4".to_string())]);
+    }
+
     const FIELD_THEN_INDEX: &str = "fn f(items) {\n    let p = {items: items}\n    p.items[0] = 9\n    return p\n}";
 
     #[test]
@@ -3591,11 +4109,11 @@ mod tests {
         let swapped = ORDERED.replace("a[at(order, 1)][at(order, 0)]", "a[at(order, 0)][at(order, 1)]");
         assert_eq!(
             [run(ORDERED), run(&swapped)],
-            [(Ok("[[1, 0], [[0, 0], [5, 0]]]".to_string()), 1), (Ok("[[0, 1], [[0, 5], [0, 0]]]".to_string()), 1)],
+            [(Ok("[[1, 0], [[0, 0], [5, 0]]]".to_string()), 3), (Ok("[[0, 1], [[0, 5], [0, 0]]]".to_string()), 3)],
         );
     }
 
-    const LOOPED_DYNAMIC: &str = "fn total(xs) {\n    let unit = len(sort([1]))\n    let s = 0\n    let i = 0\n    while i < len(xs) {\n        let d = xs[i] * unit\n        s = s + d\n        i = i + 1\n    }\n    return s\n}";
+    const LOOPED_DYNAMIC: &str = "fn total(xs) {\n    let unit = len(flatten([[1]]))\n    let s = 0\n    let i = 0\n    while i < len(xs) {\n        let d = xs[i] * unit\n        s = s + d\n        i = i + 1\n    }\n    return s\n}";
 
     fn region_run(src: &str, call: &str, region: &str) -> (Result<String, String>, usize) {
         let jit = Rc::new(build(src).unwrap());
@@ -3608,10 +4126,10 @@ mod tests {
     }
 
     #[test]
-    fn a_loop_in_a_dynamic_function_runs_typed_and_one_whose_values_are_not_typed_runs_dynamic() {
+    fn a_loop_in_a_dynamic_function_runs_typed_and_so_does_one_whose_values_have_no_single_kind() {
         assert_eq!(region_run(LOOPED_DYNAMIC, "total([1, 2, 3])", "total$loop0"), (Ok("6".to_string()), 1));
         let refused = Err("type error: cannot apply Mul to \"str\" and \"number\"".to_string());
-        assert_eq!(region_run(LOOPED_DYNAMIC, "total([\"a\"])", "total$loop0"), (refused, 0));
+        assert_eq!(region_run(LOOPED_DYNAMIC, "total([\"a\"])", "total$loop0"), (refused, 1));
     }
 
     #[test]
@@ -3621,15 +4139,15 @@ mod tests {
         assert_eq!(region_run(LOOPED_DYNAMIC, &call, "total$loop0"), (Ok("13510798882111488".to_string()), 1));
     }
 
-    const FOUND_DYNAMIC: &str = "fn find(xs, want) {\n    let unit = len(sort([1]))\n    let i = 0\n    while i < len(xs) {\n        if xs[i] * unit == want {\n            return i\n        }\n        i = i + 1\n    }\n    return 0 - 1\n}\nfn first(xs, want) {\n    let unit = len(sort([1]))\n    for x in xs {\n        if x * unit == want {\n            return x * 10\n        }\n    }\n    return 0\n}";
+    const FOUND_DYNAMIC: &str = "fn find(xs, want) {\n    let unit = len(flatten([[1]]))\n    let i = 0\n    while i < len(xs) {\n        if xs[i] * unit == want {\n            return i\n        }\n        i = i + 1\n    }\n    return 0 - 1\n}\nfn first(xs, want) {\n    let unit = len(flatten([[1]]))\n    for x in xs {\n        if x * unit == want {\n            return x * 10\n        }\n    }\n    return 0\n}";
 
     #[test]
-    fn a_loop_that_returns_from_a_dynamic_function_runs_typed_and_one_returning_text_runs_dynamic() {
+    fn a_loop_that_returns_from_a_dynamic_function_runs_typed_and_so_does_one_returning_text() {
         assert_eq!(region_run(FOUND_DYNAMIC, "find([5, 7, 9], 7)", "find$loop0"), (Ok("1".to_string()), 1));
         assert_eq!(region_run(FOUND_DYNAMIC, "find([5, 7, 9], 4)", "find$loop0"), (Ok("-1".to_string()), 1));
         assert_eq!(region_run(FOUND_DYNAMIC, "first([5, 7, 9], 9)", "first$loop0"), (Ok("90".to_string()), 1));
         let worded = FOUND_DYNAMIC.replace("            return i\n", "            return \"at \" + i\n");
-        assert_eq!(region_run(&worded, "find([5, 7, 9], 7)", "find$loop0"), (Ok("at 1".to_string()), 0));
+        assert_eq!(region_run(&worded, "find([5, 7, 9], 7)", "find$loop0"), (Ok("at 1".to_string()), 1));
     }
 
     #[test]
@@ -3640,7 +4158,7 @@ mod tests {
 
     #[test]
     fn a_local_lent_to_the_interpreter_for_a_call_holds_its_value_after_it_and_a_shadowed_global_comes_back() {
-        let src = "let xs = [9]\nfn f(xs) {\n    let unit = len(sort([1]))\n    let n = len(xs) * unit\n    return [n, xs]\n}";
+        let src = "let xs = [9]\nfn f(xs) {\n    let unit = len(flatten([[1]]))\n    let n = len(xs) * unit\n    return [n, xs]\n}";
         assert_eq!(tiered(src, "f([1, 2, 3])"), (Ok("[3, [1, 2, 3]]".to_string()), 1, 1));
         assert_eq!(tiered(src, "[f([1, 2, 3]), xs]"), (Ok("[[3, [1, 2, 3]], [9]]".to_string()), 1, 1));
     }
@@ -3764,7 +4282,7 @@ mod tests {
         assert_eq!([probes(&wide), probes(&narrow)], [1, 0]);
     }
 
-    const TIGHT: Limits = Limits { call_depth: Some(50), iterations: Some(10) };
+    const TIGHT: Limits = Limits { call_depth: Some(50), iterations: Some(10), number_digits: None };
 
     fn interpreted_with(src: &str, call: &str, limits: Limits) -> Result<String, String> {
         let mut a = Interpreter::new();
@@ -3789,7 +4307,7 @@ mod tests {
     }
 
     const NEAR_THE_LIMIT: &str = "fn twice(x) {\n    return x * 2\n}\nfn total(v, n) {\n    let s = 0\n    let i = 0\n    while (i < n) {\n        s = s + twice(v[i])\n        i = i + 1\n    }\n    return s\n}\nfn deep(k, n) {\n    if (k == 0) {\n        return total([1, 2, 3], n)\n    }\n    return deep(k - 1, n)\n}";
-    const DEPTH_ONLY: Limits = Limits { call_depth: Some(50), iterations: None };
+    const DEPTH_ONLY: Limits = Limits { call_depth: Some(50), iterations: None, number_digits: None };
 
     fn depth_tests(clif: &str, limit: u32) -> Vec<&str> {
         clif.lines()
@@ -4186,9 +4704,9 @@ mod tests {
     const TWO_PAST_THE_COUNTER: &str = "fn last(n) {\n    let s = 0\n    for k in range(0, n) {\n        s = k + 2\n    }\n    return s\n}";
 
     #[test]
-    fn one_past_a_counter_below_the_end_of_its_range_is_not_checked_and_two_past_is() {
+    fn one_or_two_past_a_counter_below_an_exact_end_of_its_range_is_not_checked() {
         assert_eq!(integer_clif(ONE_PAST_THE_COUNTER, "last").matches("sadd_overflow").count(), 0);
-        assert_eq!(integer_clif(TWO_PAST_THE_COUNTER, "last").matches("sadd_overflow").count(), 1);
+        assert_eq!(integer_clif(TWO_PAST_THE_COUNTER, "last").matches("sadd_overflow").count(), 0);
         let five = [Value::Number(5.0)];
         assert_eq!(compiled_with(ONE_PAST_THE_COUNTER, "last", &five, Limits::default()), Some(Ok("5".to_string())));
         assert_eq!(compiled_with(TWO_PAST_THE_COUNTER, "last", &five, Limits::default()), Some(Ok("6".to_string())));
@@ -4287,7 +4805,7 @@ mod tests {
         assert_eq!(compiled_with(SPIN, "spin", &[Value::Number(10.0)], TIGHT), Some(Ok("10".to_string())));
     }
 
-    const PASSES: Limits = Limits { call_depth: None, iterations: Some(10) };
+    const PASSES: Limits = Limits { call_depth: None, iterations: Some(10), number_digits: None };
 
     fn limited(src: &str, name: &str, n: i64) -> Result<String, String> {
         let through = compiled_with(src, name, &[Value::Number(n as f64)], PASSES).expect("the function compiles");
@@ -4871,18 +5389,18 @@ mod tests {
         });
 
         std::fs::copy(&probe, &shared).unwrap();
-        let first = unsafe { LoadedShim::load(&shared, &["acord__probe_only".to_string()]) };
+        let first = LoadedShim::load(&shared, &["acord__probe_only".to_string()]);
         assert!(first.is_ok(), "probe build should load: {:?}", first.err());
 
         std::fs::remove_file(&shared).unwrap();
         std::fs::copy(&real, &shared).unwrap();
-        let reused = unsafe { LoadedShim::load(&shared, &["acord__wrapper_sym".to_string()]) };
+        let reused = LoadedShim::load(&shared, &["acord__wrapper_sym".to_string()]);
         assert!(
             reused.is_ok(),
             "unlinking before rewriting gives the path a new inode, so the new image loads: {:?}",
             reused.err()
         );
-        let stale_symbol = unsafe { LoadedShim::load(&shared, &["acord__probe_only".to_string()]) };
+        let stale_symbol = LoadedShim::load(&shared, &["acord__probe_only".to_string()]);
         assert!(
             stale_symbol.is_err(),
             "the reused path must serve the image written last, not the one it first loaded"
@@ -4890,7 +5408,7 @@ mod tests {
 
         let staged = dir.join(format!("acord_shim_{:016x}.dylib", 0xabcdu64));
         std::fs::copy(&real, &staged).unwrap();
-        let fresh = unsafe { LoadedShim::load(&staged, &["acord__wrapper_sym".to_string()]) };
+        let fresh = LoadedShim::load(&staged, &["acord__wrapper_sym".to_string()]);
         assert!(fresh.is_ok(), "a path of its own must load: {:?}", fresh.err());
 
         drop(first);
@@ -5026,7 +5544,7 @@ mod tests {
             assert_eq!(answers, [("11009".to_string(), 2), ("16009".to_string(), 1), ("11061".to_string(), 1)]);
         }
 
-        const REDEFINED_UNDER_DYNAMIC: &str = "fn f(n) {\n    return n * 2\n}\nfn k(n) {\n    return n * len(sort([1]))\n}\nfn g(n) {\n    let a = f(n)\n    return a + k(n)\n}";
+        const REDEFINED_UNDER_DYNAMIC: &str = "fn f(n) {\n    return n * 2\n}\nfn k(n) {\n    return n * len(flatten([[1]]))\n}\nfn g(n) {\n    let held = [0]\n    if n < 0 {\n        held[0] = \"negative\"\n    }\n    let a = f(n)\n    return a + k(n)\n}";
 
         #[test]
         fn redefining_a_leaf_inlined_into_a_dynamic_caller_sends_the_caller_back_and_redefining_anything_else_does_not() {
@@ -5322,15 +5840,15 @@ mod tests {
 
         #[test]
         fn an_array_parameter_carries_its_layout_as_a_contract_on_the_signature_and_a_number_carries_none() {
-            assert_eq!(parameters_of(SUMMED, "total<NumArray,Num>"), "(i64, i64 ! array_pointer(32 + 8 * len at 8 cap at 16 up to 0xffffffffffffff6, 0), i64)");
-            assert_eq!(parameters_of(super::NUMBERS_PASSED, "fib"), "(i64, i64)");
+            assert_eq!(parameters_of(SUMMED, "total<NumArray,Num>"), "(i64 ! mem(mt0, 0x0, 0x0), i64 ! array_pointer(32 + 8 * len at 8 cap at 16 up to 0x20000000000000, 0, lent), i64)");
+            assert_eq!(parameters_of(super::NUMBERS_PASSED, "fib"), "(i64 ! mem(mt0, 0x0, 0x0), i64)");
         }
 
         #[test]
         fn a_parameter_every_compiled_caller_passes_the_same_value_carries_that_value_as_a_contract() {
             let called = "fn caller() {\n    return total([1, 2, 3], 2)\n}\nfn zero(k) {\n    if (k > 0) { return zero(k - 1) }\n    return 0\n}";
             let fixed = SUMMED.replace("fn caller(n) {\n    return total([1, 2, 3], n)\n}", called).replace("        s = s + v[i]\n", "        s = s + v[i] + zero(0)\n");
-            assert_eq!(parameters_of(&fixed, "total<NumArray,Num>"), "(i64, i64 ! array_pointer(32 + 1 * len at 8 cap at 16 up to 0x7fffffffffffffb0, 0), i64 ! dynamic_range(64, 0x2, 0x2))");
+            assert_eq!(parameters_of(&fixed, "total<NumArray,Num>"), "(i64 ! mem(mt0, 0x0, 0x0), i64 ! array_pointer(32 + 1 * len at 8 cap at 16 up to 0x20000000000000, 0, lent), i64 ! dynamic_range(64, 0x2, 0x2))");
             assert_eq!(answered(&fixed, "caller", "caller()"), ok("3"));
         }
 
@@ -5446,6 +5964,64 @@ mod tests {
             assert_eq!(super::integer_clif(&unsigned, "spread").matches("sload8").count(), 0);
         }
 
+        const PALETTE: &str = "fn palette(n) {\n    let a = map(range(0, 64), |j| j)\n    let k = n % 8 * 8\n    let s = 0\n    let i = 0\n    while (i < 32) {\n        s = s + a[k + i % 8]\n        i = i + 1\n    }\n    return s\n}";
+
+        fn adds_forming_the_first_read(clif: &str) -> usize {
+            let mut block = "";
+            let mut sums: HashMap<&str, (&str, Vec<&str>)> = HashMap::new();
+            let mut read: Option<(&str, &str)> = None;
+            for line in clif.lines().map(str::trim) {
+                if line.starts_with("block") {
+                    block = line.split(['(', ':']).next().expect("a block line starts with its label");
+                    continue;
+                }
+                let Some((value, rest)) = line.split_once(" = ") else { continue };
+                let words: Vec<&str> = rest.split(';').next().unwrap_or(rest).split([' ', ',']).filter(|w| !w.is_empty()).collect();
+                match words.first() {
+                    Some(op) if op.starts_with("iadd") => {
+                        sums.insert(value, (block, words[1..].to_vec()));
+                    }
+                    Some(op) if op.starts_with("uload8") && read.is_none() => read = words.last().map(|at| (block, *at)),
+                    _ => {}
+                }
+            }
+            let (block, at) = read.expect("the function reads a byte");
+            fn inside<'a>(value: &str, block: &str, sums: &HashMap<&'a str, (&'a str, Vec<&'a str>)>) -> usize {
+                match sums.get(value) {
+                    Some((defined, operands)) if *defined == block => 1 + operands.iter().map(|o| inside(o, block, sums)).sum::<usize>(),
+                    _ => 0,
+                }
+            }
+            inside(at, block, &sums)
+        }
+
+        #[test]
+        fn a_read_at_a_base_the_loop_never_changes_adds_only_its_varying_part_inside_the_loop() {
+            assert_eq!(answered(PALETTE, "palette", "palette(3)"), ok("880"));
+            assert_eq!(adds_forming_the_first_read(&super::integer_clif(PALETTE, "palette")), 1, "k is set before the loop");
+            let moving = PALETTE.replace("        s = s + a[k + i % 8]\n", "        k = i % 8 * 8\n        s = s + a[k + i % 8]\n");
+            assert_eq!(answered(&moving, "palette", "palette(3)"), ok("1008"));
+            assert_eq!(adds_forming_the_first_read(&super::integer_clif(&moving, "palette")), 2, "k is set in the loop");
+        }
+
+        const TAPS: &str = "fn taps(c, at, stride) {\n    let a = c[at]\n    let b = c[at + stride]\n    let d = c[at + 2 * stride]\n    let e = c[at + 3 * stride]\n    SET\n    return a + b * 10 + d * 100 + e * 1000\n}\nfn caller(at, stride) {\n    return taps([1, 2, 3, 4, 5, 6, 7, 8], at, stride)\n}";
+
+        #[test]
+        fn reads_outside_a_loop_at_steady_multiples_are_checked_once_at_their_ends_and_fail_where_the_first_would() {
+            let steady = TAPS.replace("SET", "let f = 0");
+            let calls = ["caller(1, 2)", "caller(7, 0 - 2)", "caller(1, 0 - 1)", "caller(2, 2)", "caller(1, 0 - 4)"];
+            let expected = [ok("8642"), ok("2468"), ok("7812"), Err("index 8 out of bounds (len 8)".to_string()), Err("index -11 out of bounds (len 8)".to_string())];
+            assert_eq!(calls.map(|call| answered(&steady, "caller", call)), expected);
+            let marked_and_checked = |src: &str| {
+                let taps = "taps<NumArray,Num,Num>";
+                (marked_for_the_checker(src, taps), super::integer_clif(src, taps).matches(" ult ").count())
+            };
+            assert_eq!(marked_and_checked(&steady), (5, 4), "the length and the four reads of the unchecked copy, the checked copy's four checks");
+            let moved = TAPS.replace("SET", "at = at + 0");
+            assert_eq!(calls.map(|call| answered(&moved, "caller", call)), expected);
+            assert_eq!(marked_and_checked(&moved), (1, 4), "at is set before the return");
+        }
+
         const WINDOW: &str = "fn window(v, b, n) {\n    let s = 0\n    let i = 0\n    while (i < n) {\n        s = s + v[b + i]\n        i = i + 1\n    }\n    return s\n}\nfn caller(b, n) {\n    return window([1, 2, 3, 4], b, n)\n}";
 
         fn copies_and_checks(src: &str, function: &str) -> (usize, usize) {
@@ -5480,7 +6056,7 @@ mod tests {
             assert_eq!(copies_and_checks(&renamed, "caller"), (1, 1));
             let respelled = WINDOW.replace("v[b + i]", "v[b + i] + v[i + b]");
             assert_eq!(answered(&respelled, "caller", "caller(1, 3)"), ok("18"));
-            assert_eq!(copies_and_checks(&respelled, "caller"), (4, 2));
+            assert_eq!(copies_and_checks(&respelled, "caller"), (3, 2));
         }
 
         const FROM_BELOW: &str = "fn around(v, b, k, n) {\n    let s = 0\n    let i = k\n    while (i < n) {\n        s = s + v[b + i]\n        i = i + 1\n    }\n    return s\n}\nfn caller(b, k, n) {\n    return around([1, 2, 3, 4], b, k, n)\n}";
@@ -5590,7 +6166,7 @@ mod tests {
                 let clif = super::integer_clif(src, "caller");
                 (clif.matches("uload8").count(), clif.matches("= smulhi").count())
             };
-            assert_eq!(corners(BOXED), (2, 8));
+            assert_eq!(corners(BOXED), (2, 4));
             let moving = BOXED.replace("let x = 0", "let x = y - y");
             assert_eq!(answered(&moving, "caller", "caller(0, 3, 3, 2)"), ok("[2, 3, 4, 5, 6, 7, 0, 0, 0, 0, 0, 0]"));
             assert_eq!(corners(&moving), (2, 2));
@@ -5645,8 +6221,8 @@ mod tests {
 
         #[test]
         fn a_copying_loop_its_passes_fit_the_limit_is_one_copy_and_one_past_the_limit_stops_where_the_interpreter_does() {
-            let roomy = Limits { call_depth: None, iterations: Some(1000) };
-            let tight = Limits { call_depth: None, iterations: Some(10) };
+            let roomy = Limits { call_depth: None, iterations: Some(1000), number_digits: None };
+            let tight = Limits { call_depth: None, iterations: Some(10), number_digits: None };
             let one = [Value::Number(1.0)];
             let answers = [roomy, tight].map(|limits| (super::compiled_with(COPIED_TWENTY, "caller", &one, limits), super::interpreted_with(COPIED_TWENTY, "caller(1)", limits)));
             let (fits, past) = (Ok("3020".to_string()), Err("loop exceeded 10 iterations".to_string()));
@@ -5791,17 +6367,17 @@ mod tests {
             let moved = PROVED_PASSES.replace("CHANGE", "if (k == 1) { to = 2 }");
             assert_eq!(answered(&moved, "caller", "caller(0)"), ok("3"));
             let two = format!("{proved}\nfn other(n) {{\n    return total([1, 2, 4, 8, 16], 0, 3, n % 2)\n}}");
-            assert_eq!([copies_and_checks(&proved, total), copies_and_checks(&moved, total), copies_and_checks(&two, total)], [(5, 1), (1, 1), (2, 1)]);
+            assert_eq!([copies_and_checks(&proved, total), copies_and_checks(&moved, total), copies_and_checks(&two, total)], [(5, 0), (1, 0), (2, 1)]);
         }
 
         const MEASURED: &str = "enable f64\nenable i64\nfn picked(w, i, j) {\n    let v = map(range(0, 4), |k| k + 1)\n    let at = (i % 4 + 4) % 4\n    let past = (j % 5 + 5) % 5\n    return v[at] * 100 + w[at] * 10 + v[past]\n}\nfn caller(i, j) {\n    return picked(map(range(0, 4), |k| k + 1), i, j)\n}";
 
         #[test]
-        fn a_read_inside_an_array_of_proved_length_is_unchecked_and_one_that_may_reach_its_length_or_of_one_passed_in_is_checked() {
+        fn a_read_inside_an_array_of_proved_length_is_unchecked_and_one_that_may_reach_its_length_is_checked() {
             let answers = ["caller(6, 3)", "caller(6, 4)"].map(|call| answered(MEASURED, "caller", call));
             assert_eq!(answers, [ok("334"), Err("index 4 out of bounds (len 4)".to_string())]);
             assert_eq!(answered(MEASURED, "picked", "picked([1, 2, 3], 7, 0)"), Err("index 3 out of bounds (len 3)".to_string()));
-            assert_eq!(copies_and_checks(MEASURED, "picked<NumArray,Num,Num>").1, 2);
+            assert_eq!(copies_and_checks(MEASURED, "picked<NumArray,Num,Num>").1, 1);
         }
 
         const PARAMETER_LENGTH: &str = "fn g(n) {\n    let a = range(0, n)\n    return a[3] + none()\n}\nfn none() {\n    for k in range(0, 1) {\n        return k\n    }\n    return 0\n}\nfn f() {\n    return g(5)\n}";
@@ -5898,7 +6474,7 @@ mod tests {
             let decided = DECIDED.replace("CONDITION", "mode == 1");
             assert_eq!(["caller(0)", "caller(1)"].map(|call| answered(&decided, "caller", call)), [ok("15"), ok("30")]);
             let undecided = format!("{decided}\nfn other(n) {{\n    return summed([1, 2, 4, 8, 16], 0, n % 2)\n}}");
-            assert_eq!([copies_and_checks(&decided, summed), copies_and_checks(&undecided, summed)], [(5, 1), (2, 1)]);
+            assert_eq!([copies_and_checks(&decided, summed), copies_and_checks(&undecided, summed)], [(5, 0), (2, 0)]);
             let read = DECIDED.replace("CONDITION", "v[n + 5] >= 0");
             assert_eq!(answered(&read, "caller", "caller(0)"), Err("index 5 out of bounds (len 5)".to_string()));
         }
@@ -6240,6 +6816,7 @@ mod tests {
         }
 
         const HEX_REBOUND: &str = "fn to_hex(n) {\n    let digits = \"0123456789abcdef\"\n    let x = n\n    let out = \"\"\n    while (x > 0) {\n        out = digits[x % 16] + out\n        x = floor(x / 16)\n    }\n    digits = \"x\"\n    return out + digits\n}";
+        const HEX_SWAPPED: &str = "fn to_hex(n) {\n    let digits = \"0123456789abcdef\"\n    let x = n\n    let out = \"\"\n    while (x > 0) {\n        out = digits[x % 16] + out\n        digits = \"fedcba9876543210\"\n        x = floor(x / 16)\n    }\n    return out\n}";
         const HEX_PAST: &str = "fn to_hex(n) {\n    let digits = \"0123456789abcdef\"\n    let x = n\n    let out = \"\"\n    while (x > 0) {\n        out = digits[x % 17] + out\n        x = floor(x / 17)\n    }\n    return out\n}";
 
         fn marks_and_checks(clif: &str) -> (usize, usize) {
@@ -6253,6 +6830,8 @@ mod tests {
             assert_eq!(marks_and_checks(&integer_clif(HEX, "to_hex")), (0, 0));
             assert_eq!(answered(HEX_REBOUND, "to_hex", "to_hex(906609)"), ok("dd571x"));
             assert_eq!(marks_and_checks(&integer_clif(HEX_REBOUND, "to_hex")), (1, 1));
+            assert_eq!(answered(HEX_SWAPPED, "to_hex", "to_hex(906609)"), interpreted(HEX_SWAPPED, "to_hex(906609)"));
+            assert_eq!(marks_and_checks(&integer_clif(HEX_SWAPPED, "to_hex")), (2, 1));
             assert_eq!(answered(HEX_PAST, "to_hex", "to_hex(16)"), Err("index 16 out of bounds (len 16)".to_string()));
             assert_eq!(marks_and_checks(&integer_clif(HEX_PAST, "to_hex")), (0, 1));
         }
@@ -6293,7 +6872,7 @@ mod tests {
 
         fn marks(clif: &str) -> (usize, usize, usize) {
             let lengths = clif.lines().filter(|line| line.contains("load.i64") && line.trim_end().ends_with("+8")).count();
-            (clif.matches(" readonly ").count(), clif.matches("fcvt_to_sint").count(), lengths)
+            (clif.lines().filter(|line| line.contains(" = load") && line.contains(" readonly ") && line.trim_end().ends_with("+24")).count(), clif.matches("fcvt_to_sint").count(), lengths)
         }
 
         #[test]
@@ -6676,6 +7255,22 @@ mod tests {
             assert_eq!((shown, jit.entered_through_rust()), ("5000000000000000000".to_string(), 1));
         }
 
+        const PAST_HALF: &str = "fn walk(n, top) {\n    let x = 0\n    let k = 0\n    while (k < n) {\n        x = x + 2^60\n        k = k + 1\n    }\n    x = x - top * 2^60\n    return x % 1000 + k\n}";
+
+        fn walked(call: &str) -> (Result<String, String>, usize, usize) {
+            let (shown, jit, _) = through_jit(PAST_HALF, call);
+            assert_eq!(Ok(shown.clone()), interpreted(PAST_HALF, call), "{call} answers as the interpreter does");
+            (Ok(shown), jit.continued(Target::Narrow), jit.continued(Target::Wide))
+        }
+
+        #[test]
+        fn a_sum_past_two_to_the_sixty_three_runs_on_in_one_unsigned_slot_and_one_past_two_to_the_sixty_four_or_below_zero_goes_to_two() {
+            let left = ((12u128 - 5) << 60) % 1000 + 12;
+            assert_eq!(walked("walk(12, 5)"), (Ok(left.to_string()), 1, 0), "below 2^64, every round past 2^63 is one slot");
+            assert_eq!(walked("walk(20, 5)").2, 1, "past 2^64 the sum goes on in two slots");
+            assert_eq!(walked("walk(12, 13)").2, 1, "a difference below 0 goes on in two slots");
+        }
+
         const LITERAL: &str = "fn step(state, at) {\n    let next = state[at] % 2^62 * 5 + at + 1\n    if (at == 0) { return [next, state[1]] }\n    return [state[0], next]\n}";
         const MAPPED: &str = "fn step(state, at) {\n    return map(range(0, 2), |k| state[k] % 2^62 * 5 + k + 1)\n}";
 
@@ -6752,6 +7347,8 @@ mod tests {
         fn a_range_loop_cut_by_an_overflow_finishes_its_rounds_and_restores_its_variable() {
             let src = "fn grow(n) {\n    let i = 7\n    let x = 1\n    for i in 0..n {\n        x = x * 3\n    }\n    return x % 1000 + i\n}";
             assert_eq!(shown(src, "grow(45)"), (3u128.pow(45) % 1000 + 7).to_string());
+            let past_two_slots = (0..90).fold(1u64, |x, _| x * 3 % 1000) + 7;
+            assert_eq!(shown(src, "grow(90)"), past_two_slots.to_string(), "the rounds left are cut again inside the rounds a cut left");
             assert_eq!(interpreted(&floats(src), "grow(45)"), Ok(Value::Number(float_power(45) % 1000.0 + 7.0).display()));
         }
 
@@ -6935,11 +7532,12 @@ mod tests {
         }
 
         #[test]
-        fn a_typed_function_given_values_it_cannot_take_runs_its_dynamic_build() {
+        fn a_typed_function_given_a_tuple_it_has_no_operation_for_answers_typed_on_values() {
             let src = "fn twice(n) {\n    return n + n\n}\nfn f(xs) {\n    return twice([xs.len(), \"a\"])\n}";
-            assert_eq!(served(src, "twice(4)"), (Ok("8".to_string()), 1));
-            assert_eq!(served(src, "twice([1, \"a\"])"), (interpreted(src, "twice([1, \"a\"])"), 1));
-            assert_eq!(served(src, "f([1])"), (interpreted(src, "f([1])"), 2));
+            assert_eq!(tiered(src, "twice(4)"), (Ok("8".to_string()), 1, 0));
+            assert_eq!(tiered(src, "twice([1, \"a\"])"), (interpreted(src, "twice([1, \"a\"])"), 1, 0));
+            assert_eq!(tiered(src, "f([1])"), (interpreted(src, "f([1])"), 1, 0));
+            assert_eq!(interpreted(src, "f([1])"), Ok("[1, \"a\", 1, \"a\"]".to_string()));
         }
 
         #[test]
@@ -7144,7 +7742,7 @@ mod tests {
             fn a_compiled_callee_is_called_directly() {
                 assert_eq!(served(NESTED_CALLS, "outer([1, 2])"), (Ok("4".to_string()), 1));
                 let typed = "fn inner(x) {\n    return x * 2\n}\nfn outer(xs) {\n    return inner(xs.len()) + inner(xs.len())\n}";
-                assert_eq!(served(typed, "outer([1, 2])"), (Ok("8".to_string()), 3));
+                assert_eq!(served(typed, "outer([1, 2])"), (Ok("8".to_string()), 1));
             }
 
             #[test]
@@ -7160,7 +7758,7 @@ mod tests {
                 fast.exec(NESTED_CALLS).unwrap();
                 shadowed(&mut fast);
                 let count = counting::count_dispatch(&mut fast, Rc::new(build(NESTED_CALLS).unwrap()));
-                assert_eq!((fast.eval("outer([1, 2])").unwrap().display(), count.get()), ("200".to_string(), 1));
+                assert_eq!((fast.eval("outer([1, 2])").unwrap().display(), count.get()), ("200".to_string(), 0));
             }
 
             #[test]
@@ -7169,7 +7767,7 @@ mod tests {
                 interp.exec(NESTED_CALLS).unwrap();
                 let count = counting::count_dispatch(&mut interp, Rc::new(build(NESTED_CALLS).unwrap()));
                 interp.exec("fn inner(xs) {\n    return xs.len() * 10\n}").unwrap();
-                assert_eq!((interp.eval("outer([1, 2])").unwrap().display(), count.get()), ("40".to_string(), 1));
+                assert_eq!((interp.eval("outer([1, 2])").unwrap().display(), count.get()), ("40".to_string(), 0));
             }
 
             #[test]
@@ -7347,7 +7945,7 @@ mod tests {
                 assert_eq!(typed_report(&empty, "f([])"), (refused, vec![("a64".to_string(), Some("array of a64".to_string()))]));
                 let words = "fn f(xs) {\n    return map(xs, |v| v + \"!\")\n}";
                 let calls = "f([\"a\", \"b\"])";
-                assert_eq!(typed_report(words, calls), (interpreted(words, calls), Vec::new()));
+                assert_eq!(typed_report(words, calls), (interpreted(words, calls), vec![("any".to_string(), Some("array of str".to_string()))]));
             }
 
             #[test]
@@ -7357,7 +7955,7 @@ mod tests {
                 type Ran = Result<String, String>;
                 let outcomes: Vec<(Option<Ran>, Ran)> = (1..=3)
                     .map(|depth| {
-                        let limits = Limits { call_depth: Some(depth), iterations: None };
+                        let limits = Limits { call_depth: Some(depth), iterations: None, number_digits: None };
                         (compiled_with(src, "f", std::slice::from_ref(&pair), limits), interpreted_with(src, "f([1, 2])", limits))
                     })
                     .collect();
@@ -7428,7 +8026,7 @@ mod tests {
                 type Ran = Result<String, String>;
                 let outcomes: Vec<(Option<Ran>, Ran)> = (1..=4)
                     .map(|depth| {
-                        let limits = Limits { call_depth: Some(depth), iterations: None };
+                        let limits = Limits { call_depth: Some(depth), iterations: None, number_digits: None };
                         (compiled_with(src, "f", std::slice::from_ref(&pair), limits), interpreted_with(src, "f([1, 2])", limits))
                     })
                     .collect();
@@ -7565,7 +8163,7 @@ mod tests {
                 type Ran = Result<String, String>;
                 let outcomes: Vec<(Option<Ran>, Ran)> = (1..=4)
                     .map(|depth| {
-                        let limits = Limits { call_depth: Some(depth), iterations: None };
+                        let limits = Limits { call_depth: Some(depth), iterations: None, number_digits: None };
                         (compiled_with(src, "f", std::slice::from_ref(&pair), limits), interpreted_with(src, "f([1, 2])", limits))
                     })
                     .collect();

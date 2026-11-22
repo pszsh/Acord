@@ -93,7 +93,19 @@ fn read_values(file: &Path) -> Result<Values, String> {
     values(&text).map_err(|why| format!("{}: {why}", file.display()))
 }
 
+pub enum Fit<T> {
+    One(T),
+    None(String),
+}
+
 pub fn choose(home: &Path, root: &Path, command: &str, project: &Project, call: &Call) -> Result<Chosen, String> {
+    match fitting(home, root, command, project, call)? {
+        Fit::One(chosen) => Ok(chosen),
+        Fit::None(why) => Err(why),
+    }
+}
+
+fn fitting(home: &Path, root: &Path, command: &str, project: &Project, call: &Call) -> Result<Fit<Chosen>, String> {
     let templates = home.join("templates");
     let mut offering = Vec::new();
     if let Ok(entries) = std::fs::read_dir(&templates) {
@@ -106,7 +118,7 @@ pub fn choose(home: &Path, root: &Path, command: &str, project: &Project, call: 
     }
     offering.sort();
     if offering.is_empty() {
-        return Err(format!("spore has no `{command}` command, and no template in {} has one", templates.display()));
+        return Ok(Fit::None(format!("spore has no `{command}` command, and no template in {} has one", templates.display())));
     }
     let mut fitting = Vec::new();
     for (template, script) in offering {
@@ -118,8 +130,8 @@ pub fn choose(home: &Path, root: &Path, command: &str, project: &Project, call: 
         }
     }
     match fitting.len() {
-        1 => Ok(fitting.remove(0)),
-        0 => Err(format!("no template with a `{command}` fits {}", root.display())),
+        1 => Ok(Fit::One(fitting.remove(0))),
+        0 => Ok(Fit::None(format!("no template with a `{command}` fits {}", root.display()))),
         _ => {
             let names: Vec<&str> = fitting.iter().map(|chosen| chosen.template.as_str()).collect();
             Err(format!(
@@ -147,8 +159,18 @@ fn detect(template: &Path, root: &Path, call: &Call) -> Result<Option<Values>, S
 }
 
 pub fn prepare(home: &Path, root: &Path, target: &Path, command: &str, args: &[String], call: &Call) -> Result<Command, String> {
+    match prepared(home, root, target, command, args, call)? {
+        Fit::One(bash) => Ok(bash),
+        Fit::None(why) => Err(why),
+    }
+}
+
+pub fn prepared(home: &Path, root: &Path, target: &Path, command: &str, args: &[String], call: &Call) -> Result<Fit<Command>, String> {
     let project = project(home, root)?;
-    let chosen = choose(home, root, command, &project, call)?;
+    let chosen = match fitting(home, root, command, &project, call)? {
+        Fit::One(chosen) => chosen,
+        Fit::None(why) => return Ok(Fit::None(why)),
+    };
     let mut filled = chosen.values;
     filled.extend(project.values);
     filled.insert("root".to_string(), root.display().to_string());
@@ -158,5 +180,5 @@ pub fn prepare(home: &Path, root: &Path, target: &Path, command: &str, args: &[S
     let script = render(&text, &filled).map_err(|why| format!("{}: {why}", chosen.script.display()))?;
     let mut bash = call.command("bash");
     bash.arg("-c").arg(script).arg(format!("{command}.sh")).args(args).current_dir(root).env(ANSWERING, "1");
-    Ok(bash)
+    Ok(Fit::One(bash))
 }

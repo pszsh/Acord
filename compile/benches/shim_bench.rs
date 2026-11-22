@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-use acord_compile::{crate_shim, Decomposer};
+use acord_compile::{crate_shim, Decomposer, LoadedShim};
 use acord_core::interp::{parse_program, CompiledDispatch, Value};
 
 #[inline(always)]
@@ -101,7 +101,7 @@ fn arrsum(v) {\n    return crate::bench::sum(v)\n}";
         eprintln!("could not co-compile the probe shim (no rustc?); skipping");
         return;
     };
-    unsafe { crate_shim::classify_arg_kinds_from_path(&probe_path, &mut calls) };
+    crate_shim::classify_arg_kinds_from_path(&probe_path, &mut calls);
     let _ = std::fs::remove_dir_all(&probe_dir);
 
     let dir = std::env::temp_dir().join("acord-shim-bench");
@@ -124,7 +124,9 @@ fn arrsum(v) {\n    return crate::bench::sum(v)\n}";
     println!("  [flat wrappers emitted] {flat_count} of {}", calls.len());
     let ffi: libloading::Symbol<unsafe extern "C" fn(f64, f64) -> f64> =
         unsafe { lib.get(b"bench_op_ffi") }.unwrap();
-    let jit = unsafe { Decomposer::build_with_crate(parse_program(src).expect("parse"), &symbols, Some(lib.clone()), acord_core::interp::limits::Limits::default()) }.expect("build jit");
+    let names: Vec<String> = symbols.iter().map(|(name, _)| name.clone()).collect();
+    let shim = LoadedShim::load(&path, &names).expect("load the shim");
+    let jit = Decomposer::build_with_shim(parse_program(src).expect("parse"), &shim, acord_core::interp::limits::Limits::default()).expect("build jit");
 
     for name in ["viashim", "inline", "drain", "arrsum"] {
         let arg = if name == "arrsum" {

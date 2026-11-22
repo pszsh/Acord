@@ -2362,12 +2362,47 @@ impl<'a> Parser<'a> {
                         self.match_token(Token::RPar, "expected a `)` after the nested layout in an `array_pointer` fact")?;
                         Elements::Arrays(Box::new(nested))
                     }
-                    _ => return Err(self.error("expected `itself` or a `(` after `of` in an `array_pointer` fact")),
+                    Some(Token::Identifier("text")) => {
+                        self.consume();
+                        Elements::Text
+                    }
+                    Some(Token::Identifier("tuple")) => {
+                        self.consume();
+                        Elements::Tuple(self.parse_tuple_slots()?)
+                    }
+                    _ => return Err(self.error("expected `itself`, `text`, `tuple` or a `(` after `of` in an `array_pointer` fact")),
                 }
             }
             _ => Elements::Values,
         };
         Ok(ArrayLayout { header, stride, length_offset, capacity_offset, longest, shortest, elements })
+    }
+
+    fn parse_tuple_slots(&mut self) -> ParseResult<Vec<Option<ArrayLayout>>> {
+        self.match_token(Token::LPar, "expected a `(` before a tuple's slots in an `array_pointer` fact")?;
+        let mut slots = Vec::new();
+        loop {
+            match self.token() {
+                Some(Token::Identifier("value")) => {
+                    self.consume();
+                    slots.push(None);
+                }
+                Some(Token::LPar) => {
+                    self.consume();
+                    slots.push(Some(self.parse_array_layout()?));
+                    self.match_token(Token::RPar, "expected a `)` after a tuple slot's layout in an `array_pointer` fact")?;
+                }
+                _ => return Err(self.error("expected `value` or a `(` for a tuple's slot in an `array_pointer` fact")),
+            }
+            match self.token() {
+                Some(Token::Comma) => {
+                    self.consume();
+                }
+                _ => break,
+            }
+        }
+        self.match_token(Token::RPar, "expected a `)` after a tuple's slots in an `array_pointer` fact")?;
+        Ok(slots)
     }
 
     fn parse_fact(&mut self) -> ParseResult<Fact> {
@@ -2434,6 +2469,7 @@ impl<'a> Parser<'a> {
                 self.match_token(Token::Comma, "expected a comma after the layout in an `array_pointer` fact")?;
                 let offset: i64 = self.match_imm64("expected the offset of an `array_pointer` fact")?.into();
                 let mut nullable = false;
+                let mut lent = false;
                 let mut counted = None;
                 while self.token() == Some(Token::Comma) {
                     self.consume();
@@ -2441,6 +2477,10 @@ impl<'a> Parser<'a> {
                         Some(Token::Identifier("nullable")) => {
                             self.consume();
                             nullable = true;
+                        }
+                        Some(Token::Identifier("lent")) => {
+                            self.consume();
+                            lent = true;
                         }
                         Some(Token::Identifier("counted")) => {
                             self.consume();
@@ -2460,11 +2500,11 @@ impl<'a> Parser<'a> {
                                 (false, _) => Counted::Argument(argument),
                             });
                         }
-                        _ => return err!(self.loc, "expected `nullable` or `counted` after the comma in an `array_pointer` fact"),
+                        _ => return err!(self.loc, "expected `nullable`, `lent` or `counted` after the comma in an `array_pointer` fact"),
                     }
                 }
                 self.match_token(Token::RPar, "`array_pointer` fact needs a closing `)`")?;
-                Ok(Fact::ArrayPointer { layout, offset, nullable, counted })
+                Ok(Fact::ArrayPointer { layout, offset, nullable, lent, counted })
             }
             Some(Token::Identifier("mem")) => {
                 self.consume();

@@ -7,6 +7,7 @@ use dashu::integer::{IBig, UBig};
 use dashu::rational::RBig;
 
 use crate::interp::ast::Op;
+use crate::interp::unparse::op_glyph;
 use crate::interp::value::type_name;
 
 use super::value::{Cplx, Num, Value};
@@ -350,6 +351,81 @@ fn complex_binop(op: Op, l: &Value, r: &Value) -> Result<Value, String> {
 
 fn part_eq(a: &Value, b: &Value) -> bool {
     crate::interp::value::values_equal(a, b)
+}
+
+pub(crate) fn digits_of_result(op: Op, l: &Value, r: &Value) -> Option<u64> {
+    let bits = match op {
+        Op::Pow => {
+            let base = bits_of(l).filter(|&b| b > 0.0)?;
+            let exponent = whole_of(r)?.unsigned_abs() as f64;
+            base * exponent
+        }
+        Op::Shl => bits_of(l)? + whole_of(r).filter(|&k| k > 0)? as f64,
+        Op::Mul => bits_of(l)? + bits_of(r)?,
+        _ => return None,
+    };
+    Some((bits * std::f64::consts::LOG10_2).ceil().min(u64::MAX as f64) as u64)
+}
+
+fn bits_of(v: &Value) -> Option<f64> {
+    match v {
+        Value::Number(n) if n.is_finite() && n.fract() == 0.0 && *n != 0.0 => Some(n.abs().log2()),
+        Value::Big(Num::Int(i)) => Some(i.bit_len() as f64),
+        Value::Big(Num::Ratio(r)) => Some(r.numerator().bit_len().max(r.denominator().bit_len()) as f64),
+        _ => None,
+    }
+}
+
+fn whole_of(v: &Value) -> Option<i128> {
+    match v {
+        Value::Number(n) if n.is_finite() && n.fract() == 0.0 => Some(n.clamp(i128::MIN as f64, i128::MAX as f64) as i128),
+        Value::Big(Num::Int(i)) => Some(i128::try_from(i).unwrap_or(if i.sign() == Sign::Negative { i128::MIN } else { i128::MAX })),
+        _ => None,
+    }
+}
+
+pub(crate) fn bitwise(op: Op, l: &Value, r: &Value) -> Result<Value, String> {
+    if let (Value::Bool(a), Value::Bool(b)) = (l, r) {
+        return match op {
+            Op::BitAnd => Ok(Value::Bool(a & b)),
+            Op::BitOr => Ok(Value::Bool(a | b)),
+            Op::Xor => Ok(Value::Bool(a ^ b)),
+            _ => Err(crate::interp::errors::bitwise_needs_whole(op_glyph(op), &l.display())),
+        };
+    }
+    let a = whole_operand(op, l)?;
+    let b = whole_operand(op, r)?;
+    Ok(whole_big(match op {
+        Op::BitAnd => a & b,
+        Op::BitOr => a | b,
+        Op::Xor => a ^ b,
+        Op::Shl => a << shift_amount(&b)?,
+        Op::Shr => a >> shift_amount(&b)?,
+        _ => unreachable!("bitwise takes only the bitwise operators"),
+    }))
+}
+
+pub(crate) fn rust_not(v: &Value) -> Result<Value, String> {
+    match v {
+        Value::Bool(b) => Ok(Value::Bool(!b)),
+        _ => {
+            let n = whole_operand(Op::BitNot, v).map_err(|_| crate::interp::errors::rust_not_needs(&v.display()))?;
+            Ok(whole_big(-n - IBig::ONE))
+        }
+    }
+}
+
+fn whole_operand(op: Op, v: &Value) -> Result<IBig, String> {
+    let refused = || crate::interp::errors::bitwise_needs_whole(op_glyph(op), &v.display());
+    match v {
+        Value::Number(n) if n.is_finite() && n.fract() == 0.0 => IBig::try_from(*n).map_err(|_| refused()),
+        Value::Big(Num::Int(i)) => Ok(i.clone()),
+        _ => Err(refused()),
+    }
+}
+
+fn shift_amount(by: &IBig) -> Result<usize, String> {
+    usize::try_from(by).map_err(|_| crate::interp::errors::shift_out_of_range(&by.to_string()))
 }
 
 pub(crate) fn eval_binop_tower(op: Op, l: &Value, r: &Value) -> Result<Value, String> {
@@ -707,4 +783,104 @@ fn num_as_integer(n: &Num) -> Option<IBig> {
         Num::Ratio(r) if r.denominator() == &UBig::ONE => Some(r.numerator().clone()),
         _ => None,
     }
+}
+
+fn bitwise_shown(op: Op, a: Value, b: Value) -> Result<String, String> {
+    bitwise(op, &a, &b).map(|v| v.display())
+}
+
+#[sapling::seed(bitwise)]
+fn a_right_shift_rounds_a_negative_toward_negative_infinity() -> Result<(), String> {
+    crate::interp::is(bitwise_shown(Op::Shr, Value::Number(-7.0), Value::Number(1.0)), Ok("-4".to_string()), "-7 >> 1")
+}
+
+#[sapling::breaks(a_right_shift_rounds_a_negative_toward_negative_infinity)]
+fn a_right_shift_does_not_round_toward_zero() -> Result<(), String> {
+    crate::interp::is(bitwise_shown(Op::Shr, Value::Number(-7.0), Value::Number(1.0)), Ok("-3".to_string()), "-7 >> 1")
+}
+
+#[sapling::seed(bitwise)]
+fn a_left_shift_past_two_to_the_53_keeps_every_bit() -> Result<(), String> {
+    let shifted = bitwise(Op::Shl, &Value::Number(1.0), &Value::Number(60.0))?;
+    crate::interp::is(bitwise_shown(Op::BitOr, shifted, Value::Number(1.0)), Ok("1152921504606846977".to_string()), "(1 << 60) | 1")
+}
+
+#[sapling::breaks(a_left_shift_past_two_to_the_53_keeps_every_bit)]
+fn a_left_shift_past_two_to_the_53_is_not_the_nearest_float() -> Result<(), String> {
+    let shifted = bitwise(Op::Shl, &Value::Number(1.0), &Value::Number(60.0))?;
+    crate::interp::is(bitwise_shown(Op::BitOr, shifted, Value::Number(1.0)), Ok("1152921504606846976".to_string()), "(1 << 60) | 1")
+}
+
+#[sapling::seed(bitwise)]
+fn and_reads_a_negative_as_twos_complement() -> Result<(), String> {
+    crate::interp::is(bitwise_shown(Op::BitAnd, Value::Number(-8.0), Value::Number(255.0)), Ok("248".to_string()), "-8 & 255")
+}
+
+#[sapling::breaks(and_reads_a_negative_as_twos_complement)]
+fn and_does_not_read_a_negative_as_its_magnitude() -> Result<(), String> {
+    crate::interp::is(bitwise_shown(Op::BitAnd, Value::Number(-8.0), Value::Number(255.0)), Ok("8".to_string()), "-8 & 255")
+}
+
+#[sapling::seed(bitwise)]
+fn a_fraction_is_refused() -> Result<(), String> {
+    crate::interp::is(
+        bitwise_shown(Op::BitAnd, Value::Number(1.5), Value::Number(1.0)),
+        Err("`&` needs whole numbers, not 1.5".to_string()),
+        "1.5 & 1",
+    )
+}
+
+#[sapling::breaks(a_fraction_is_refused)]
+fn a_whole_number_is_not_refused() -> Result<(), String> {
+    crate::interp::is(
+        bitwise_shown(Op::BitAnd, Value::Number(2.0), Value::Number(1.0)),
+        Err("`&` needs whole numbers, not 2".to_string()),
+        "2 & 1",
+    )
+}
+
+#[sapling::seed(bitwise)]
+fn a_negative_shift_is_refused() -> Result<(), String> {
+    crate::interp::is(
+        bitwise_shown(Op::Shl, Value::Number(1.0), Value::Number(-1.0)),
+        Err("cannot shift by -1: a shift is a whole number from 0 up".to_string()),
+        "1 << -1",
+    )
+}
+
+#[sapling::breaks(a_negative_shift_is_refused)]
+fn a_shift_by_zero_is_not_refused() -> Result<(), String> {
+    crate::interp::is(
+        bitwise_shown(Op::Shl, Value::Number(1.0), Value::Number(0.0)),
+        Err("cannot shift by 0: a shift is a whole number from 0 up".to_string()),
+        "1 << 0",
+    )
+}
+
+#[sapling::seed(rust_not)]
+fn rusts_bang_flips_every_bit_of_a_whole_number() -> Result<(), String> {
+    crate::interp::is(crate::interp::shown_after("let m = !5;", "m"), Ok("-6".to_string()), "let m = !5;")
+}
+
+#[sapling::breaks(rusts_bang_flips_every_bit_of_a_whole_number)]
+fn cordials_bang_answers_whether_it_is_untrue() -> Result<(), String> {
+    crate::interp::is(crate::interp::shown_after("let m = !5", "m"), Ok("-6".to_string()), "let m = !5")
+}
+
+#[sapling::seed(rust_not)]
+fn rusts_bang_refuses_a_fraction() -> Result<(), String> {
+    crate::interp::is(
+        crate::interp::shown_after("let m = !1.5;", "m"),
+        Err("`!` on a line ending in `;` needs a bool or a whole number, not 1.5".to_string()),
+        "let m = !1.5;",
+    )
+}
+
+#[sapling::breaks(rusts_bang_refuses_a_fraction)]
+fn rusts_bang_takes_a_bool() -> Result<(), String> {
+    crate::interp::is(
+        crate::interp::shown_after("let m = !true;", "m"),
+        Err("`!` on a line ending in `;` needs a bool or a whole number, not true".to_string()),
+        "let m = !true;",
+    )
 }

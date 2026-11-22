@@ -21,13 +21,6 @@ fn token_spans_are_byte_offsets_past_multibyte() {
 }
 
 #[test]
-fn lexer_error_span_points_at_offending_char() {
-    let err = tokenize("1 & 2", Lexicon::default()).unwrap_err();
-    assert_eq!(err.span, Some(Span::new(2, 3)));
-    assert!(err.message.contains("&&"));
-}
-
-#[test]
 fn unexpected_char_span() {
     let err = tokenize("a ` b", Lexicon::default()).unwrap_err();
     assert_eq!(err.span, Some(Span::new(2, 3)));

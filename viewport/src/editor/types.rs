@@ -159,6 +159,10 @@ pub enum Message {
     /// mouse pressed on a heading or hr block, arms a free-layer drag.
     BlockPromotePress(crate::selection::BlockId),
     OpenHeading(crate::selection::BlockId),
+    OpenNote { line: usize },
+    HoverPreview(Option<(usize, iced_wgpu::core::Rectangle)>),
+    OpenPreview { entry: usize, at: Option<iced_wgpu::core::Rectangle>, depth: usize },
+    ClosePreviews,
     /// mouse pressed on an inline image, arms a free-layer drag.
     ImagePromotePress { block_id: crate::selection::BlockId, after_line: usize, src: String },
     /// mouse released after a block or image promote press.
@@ -178,6 +182,7 @@ pub enum Message {
     ToggleMenu(MenuCategory),
     CloseMenu,
     Shell(ShellAction),
+    ShowSettingsTab(SettingsTab),
     ColorPickerChanged(crate::color_picker::ColorMsg),
     CloseColorPicker,
     OverlayClickCatch,
@@ -200,6 +205,7 @@ pub enum ShellAction {
     NewWindow,
     NewNote,
     Open,
+    OpenPath(std::path::PathBuf),
     Save,
     SaveAs,
     Quit,
@@ -210,11 +216,18 @@ pub enum ShellAction {
     SetLineIndicator(String),
     SetGutterRainbow(bool),
     SetUnsavedOnQuit(String),
+    SetSidePane(String),
     PickAutoSaveDir,
+    EditAssociations,
+    #[cfg(target_os = "macos")]
+    ApplyAssociations,
     Resolved { choice: super::Choice, conflicted: bool },
     Review(super::ReviewStep),
     Answered(usize),
     Reopen(usize),
+    OpenSaved(usize),
+    Revert(std::path::PathBuf),
+    ShowChanges(std::path::PathBuf),
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -326,6 +339,7 @@ impl ComputedTree {
 pub struct ComputedImage {
     pub anchor: Anchor,
     pub src: String,
+    pub location: Option<String>,
     pub alt: String,
     pub display_height: f32,
     pub slices: Vec<SliceLayout>,
@@ -351,10 +365,18 @@ pub struct ComputedMath {
     pub range: Option<(usize, usize)>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NotePreview {
+    pub entry: usize,
+    pub at: iced_wgpu::core::Rectangle,
+    pub pinned: bool,
+}
+
 /// cached image data keyed by source path or URL
 pub enum ImageCacheEntry {
     Picture(Picture),
     Page(Vec<Slice>),
+    Missing,
 }
 
 pub enum Slice {
@@ -544,6 +566,17 @@ pub struct SettingsView {
     pub gutter_rainbow: bool,
     pub auto_save_dir: String,
     pub unsaved_on_quit: Option<String>,
+    pub side_pane: String,
+    pub associations_note: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettingsTab {
+    #[default]
+    General,
+    Keys,
+    Macros,
+    Associations,
 }
 
 impl Default for SettingsView {
@@ -554,6 +587,8 @@ impl Default for SettingsView {
             gutter_rainbow: true,
             auto_save_dir: String::new(),
             unsaved_on_quit: None,
+            side_pane: "right".to_string(),
+            associations_note: String::new(),
         }
     }
 }

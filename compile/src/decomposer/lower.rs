@@ -3,7 +3,8 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use acord_core::interp::limits::Limits;
-use acord_core::interp::{builtin_constant, held_annotation, typed_higher, Expr, Op, Stmt, TypedHigher};
+use acord_core::interp::{builtin_constant, held_annotation, typed_higher, Expr, Op, Stmt, TypedHigher, VALUE_BUILTINS};
+use cranelift_codegen::entity::EntityRef;
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::immediates::Ieee64;
 use cranelift_codegen::ir::pcc::Fact;
@@ -23,7 +24,6 @@ use bounds::{
     assigned_names, assigned_once, assignment_sites, least_rise, lets_in, meet, powers_of_two, range_ends, rising_step, steps_every_pass, Bounds, Interval,
     Repeats,
 };
-use super::inline::size;
 use super::batch::Batch;
 use super::imports::Imports;
 use super::inline::{marked_depth, INLINED_DEPTH};
@@ -31,27 +31,31 @@ use super::callrt::{
     CALL_DEPTH, CRATE_BEFORE_PAST_EXACT, CALLED_CRATE_OFFSET, NOT_COMPILED, DEPTH_OFFSET, DIVISION_BY_ZERO, EMPTY_AVG, EMPTY_MAX, EMPTY_MIN, LOOP_EXCEEDED, PAST_EXACT_OFFSET, RANGE_EXPECTS_NUMBERS,
     MODULO_BY_ZERO, RANGE_BOUND_NOT_WHOLE, RANGE_REQUIRES_TWO_NUMBERS, RANGE_TOO_LARGE, SIGNED_ZERO_OFFSET, STATUS_OFFSET,
 };
-use super::cut::{FrameShape, FrameSpec, Owner, Site};
+use super::cut::{FrameShape, FrameSpec, Owner, Site, Unsigned};
 use super::integral::{nonzero_literal, whole_literal, Integrality, EXACT_INT_LIMIT};
 use super::ranges::Ranges;
-use super::resolve::{is_empty_array, Kind, LayoutRegistry};
+use super::dynlower::Pool;
+use super::resolve::{as_resolved, holds_values, is_empty_array, Kind, LayoutRegistry};
 
 mod arrays;
 pub(super) mod bounds;
-mod facts;
+pub(super) mod facts;
+mod frames;
 mod higher;
 mod hoist;
 pub(super) mod idioms;
 mod select;
 mod sites;
 mod text;
+mod values;
+use values::speculated;
 mod whole;
 
 use arrays::{
     affine, arrays_read, box_form, counted_base, exact_spans, indexed_by, is_array, is_buffer, is_hidden, movable, names_in, normal, offset_by, reaches_in,
-    seen_through, split, spread_key, summed, unbranched_accesses, whole_product, Affine, Reach, Span,
+    seen_through, shared_in_body, split, spread_key, summed, unbranched_accesses, whole_product, written_in_body, Affine, Reach, Span,
 };
-use super::interval::combined;
+use super::interval::{combined, literal, two_to};
 pub(crate) use arrays::{lending, lent_params, Lending};
 
 pub const F64: types::Type = types::F64;
@@ -80,9 +84,11 @@ pub const LIBM: &[&str] = &[
     "sin", "cos", "tan", "asin", "acos", "atan", "cbrt", "log", "log10", "round", "atan2", "hypot",
     "pow", "fmod",
 ];
-const TWO_ARG_LIBM: &[&str] = &["atan2", "hypot", "pow", "fmod"];
+pub const TWO_ARG_LIBM: &[&str] = &["atan2", "hypot", "pow", "fmod"];
 const UNROLLED_PASSES: i128 = 16;
-const UNROLLED_SIZE: i128 = 64;
+const UNROLLED_SIZE: i128 = 160;
+const SMALL_FRAME_BLOCK: i64 = 64;
+const TWO_PASS_SIZE: i128 = 200;
 
 pub fn cl_type(k: Kind) -> types::Type {
     match k {
@@ -96,31 +102,34 @@ pub fn cl_type(k: Kind) -> types::Type {
         | Kind::Handle
         | Kind::Struct(_)
         | Kind::Array(_)
-        | Kind::Tuple(_) => types::I64,
+        | Kind::Tuple(_)
+        | Kind::Value => types::I64,
     }
 }
 
-pub fn signature_with(module: &JITModule, params: &[Kind], ret: Kind, depth: bool, layouts: &LayoutRegistry, given: &[Interval]) -> Signature {
-    signature_at(module, params, ret, depth, Width::Narrow, layouts, given)
+pub fn signature_with(module: &JITModule, params: &[Kind], lent: &[bool], ret: Kind, depth: bool, layouts: &LayoutRegistry, given: &[Interval]) -> Signature {
+    signature_at(module, params, lent, ret, depth, Width::Narrow, layouts, given)
 }
 
-pub fn signature_at(module: &JITModule, params: &[Kind], ret: Kind, depth: bool, width: Width, layouts: &LayoutRegistry, given: &[Interval]) -> Signature {
+#[allow(clippy::too_many_arguments)]
+pub fn signature_at(module: &JITModule, params: &[Kind], lent: &[bool], ret: Kind, depth: bool, width: Width, layouts: &LayoutRegistry, given: &[Interval]) -> Signature {
     let slot = |k: Kind| match k {
         Kind::Int => width.int_type(),
         other => cl_type(other),
     };
-    let contracted = |k: Kind| match facts::contract(k, layouts) {
+    let contracted = |k: Kind| match facts::passed(k, layouts) {
         Some(fact) => AbiParam::new(slot(k)).with_fact(fact),
         None => AbiParam::new(slot(k)),
     };
     let mut sig = module.make_signature();
-    sig.params.push(AbiParam::new(module.target_config().pointer_type()));
+    sig.params.push(facts::state_param(module.target_config().pointer_type()));
     if depth {
         sig.params.push(AbiParam::new(types::I64));
     }
     for (i, &k) in params.iter().enumerate() {
         sig.params.push(match (width, facts::proved_range(k, given.get(i))) {
             (Width::Narrow, Some(fact)) => AbiParam::new(types::I64).with_fact(fact),
+            _ if lent[i] => AbiParam::new(slot(k)).with_fact(facts::lent(facts::passed(k, layouts).expect("a lent parameter is an array or text"))),
             _ => contracted(k),
         });
     }
@@ -129,26 +138,23 @@ pub fn signature_at(module: &JITModule, params: &[Kind], ret: Kind, depth: bool,
     sig
 }
 
-fn buffer_signature(module: &JITModule, kinds: &[Kind], slot: i32, layouts: &LayoutRegistry, given: &[Interval]) -> Signature {
+fn buffer_signature(module: &JITModule) -> Signature {
     let pt = module.target_config().pointer_type();
     let mut sig = module.make_signature();
-    sig.params.push(AbiParam::new(pt));
-    sig.params.push(match facts::buffer_fact(kinds, slot, layouts, given) {
-        Some(fact) => AbiParam::new(pt).with_fact(fact),
-        None => AbiParam::new(pt),
-    });
+    sig.params.push(facts::state_param(pt));
+    sig.params.push(AbiParam::new(pt).with_fact(facts::buffer_fact()));
     sig.returns.push(AbiParam::new(types::I64));
     sig
 }
 
-pub fn buffered_signature(module: &JITModule, kinds: &[Kind], layouts: &LayoutRegistry, given: &[Interval]) -> Signature {
-    buffer_signature(module, kinds, SLOT, layouts, given)
+pub fn buffered_signature(module: &JITModule) -> Signature {
+    buffer_signature(module)
 }
 
 pub const ENTRY_SLOT: i32 = 8;
 
-pub fn entry_signature(module: &JITModule, kinds: &[Kind], layouts: &LayoutRegistry, given: &[Interval]) -> Signature {
-    buffer_signature(module, kinds, ENTRY_SLOT, layouts, given)
+pub fn entry_signature(module: &JITModule) -> Signature {
+    buffer_signature(module)
 }
 
 pub struct Lent<'a> {
@@ -171,15 +177,14 @@ pub fn define_entry(
 ) -> Result<(), String> {
     let frontend_config = module.target_config();
     let mut ctx = module.make_context();
-    ctx.func.signature = entry_signature(module, params, layouts, given);
+    ctx.func.signature = entry_signature(module);
     ctx.func.name = UserFuncName::user(0, entry.as_u32());
     let ret = cl_type(ret);
     {
         let mut fbctx = FunctionBuilderContext::new();
         let mut fb = FunctionBuilder::new(&mut ctx.func, &mut fbctx);
-        if let Some(buffer) = facts::buffer_of(params, ENTRY_SLOT, layouts, given) {
-            fb.func.create_memory_type(buffer);
-        }
+        facts::standard_types(fb.func);
+        fb.func.create_memory_type(facts::buffer_of(params, ENTRY_SLOT, layouts, given, cl_type, None));
         let block = fb.create_block();
         fb.append_block_params_for_function_params(block);
         fb.switch_to_block(block);
@@ -234,16 +239,7 @@ pub fn declare_libm(module: &mut JITModule) -> Result<HashMap<&'static str, Func
 pub fn declare_runtime(module: &mut JITModule) -> Result<HashMap<&'static str, FuncId>, String> {
     let pt = module.target_config().pointer_type();
     let mut out = HashMap::new();
-    for sym in super::strrt::symbols()
-        .into_iter()
-        .chain(super::arrt::symbols())
-        .chain(super::structrt::symbols())
-        .chain(super::mathrt::symbols())
-        .chain(super::callrt::symbols())
-        .chain(super::dynrt::symbols())
-        .chain(super::widert::symbols())
-        .chain(super::engine::resume_symbols())
-    {
+    for sym in super::engine::runtime_symbols() {
         let mut sig = module.make_signature();
         for _ in 0..sym.int_params {
             sig.params.push(AbiParam::new(pt));
@@ -286,9 +282,12 @@ pub struct LowerCtx<'a> {
     pub spill_room: Option<usize>,
     pub notes: bool,
     pub wide_ids: Option<&'a HashMap<String, FuncId>>,
+    pub pool: &'a RefCell<Pool>,
+    pub globals: &'a HashMap<String, Kind>,
 }
 
 pub struct FnPlan<'a> {
+    pub given: Option<&'a [Kind]>,
     pub name: &'a str,
     pub of: &'a str,
     pub var_kinds: &'a HashMap<String, Kind>,
@@ -300,17 +299,30 @@ pub struct FnPlan<'a> {
     pub counts_depth: bool,
     pub owner: Option<&'a Rc<Owner>>,
     pub accumulates: Option<Op>,
+    pub resumed: &'a [Interval],
 }
 
 impl FnPlan<'_> {
-    pub fn param_kinds(&self) -> Vec<Kind> {
-        self.params.iter().map(|p| self.var_kinds.get(p).copied().unwrap_or(Kind::Num)).collect()
+    fn given(&self, ranges: &Ranges) -> Vec<Interval> {
+        match (self.buffered, self.width) {
+            (true, Width::Narrow) => self.resumed.to_vec(),
+            (false, Width::Narrow) => ranges.parameters(self.name),
+            _ => Vec::new(),
+        }
     }
 
-    pub fn signature(&self, module: &JITModule, depth: bool, layouts: &LayoutRegistry, given: &[Interval]) -> Signature {
+    pub fn param_kinds(&self) -> Vec<Kind> {
+        match self.given {
+            Some(given) => given.to_vec(),
+            None => self.params.iter().map(|p| self.var_kinds.get(p).copied().unwrap_or(Kind::Num)).collect(),
+        }
+    }
+
+    pub fn signature(&self, module: &JITModule, depth: bool, layouts: &LayoutRegistry, given: &[Interval], lending: &Lending) -> Signature {
+        let kinds = self.param_kinds();
         match self.buffered {
-            true => buffered_signature(module, &self.param_kinds(), layouts, given),
-            false => signature_at(module, &self.param_kinds(), self.ret_kind, depth, self.width, layouts, given),
+            true => buffered_signature(module),
+            false => signature_at(module, &kinds, &arrays::lent_params(self.params, &kinds, self.body, lending), self.ret_kind, depth, self.width, layouts, given),
         }
     }
 }
@@ -322,11 +334,8 @@ pub fn lower_function(
     id: FuncId,
     batch: &mut Batch,
 ) -> Result<(), String> {
-    let given = match (plan.buffered, plan.width) {
-        (true, _) | (false, Width::Narrow) => ctx.ranges.parameters(plan.name),
-        (false, Width::Float | Width::Wide) => Vec::new(),
-    };
-    let sig = plan.signature(module, ctx.limits.call_depth.is_some(), &ctx.layouts.borrow(), &given);
+    let given = plan.given(ctx.ranges);
+    let sig = plan.signature(module, ctx.limits.call_depth.is_some(), &ctx.layouts.borrow(), &given, ctx.lending);
     let mut fctx = module.make_context();
     fctx.func.signature = sig.clone();
     fctx.func.name = UserFuncName::user(0, id.as_u32());
@@ -354,6 +363,7 @@ fn emit_stub(module: &mut JITModule, id: FuncId, sig: Signature, fail: FuncId, r
     {
         let mut fbctx = FunctionBuilderContext::new();
         let mut fb = FunctionBuilder::new(&mut ctx.func, &mut fbctx);
+        facts::standard_types(fb.func);
         let entry = fb.create_block();
         fb.append_block_params_for_function_params(entry);
         fb.switch_to_block(entry);
@@ -392,11 +402,17 @@ fn lower_body(
     let ptr_type = frontend_config.pointer_type();
     let mut fbctx = FunctionBuilderContext::new();
     let mut fb = FunctionBuilder::new(&mut fctx.func, &mut fbctx);
-    if plan.buffered
-        && let Some(buffer) = facts::buffer_of(&plan.param_kinds(), SLOT, &ctx.layouts.borrow(), &ctx.ranges.parameters(plan.name))
-    {
+    facts::standard_types(fb.func);
+    let width = plan.width;
+    let typed = |kind: Kind| match kind {
+        Kind::Int => width.int_type(),
+        other => cl_type(other),
+    };
+    if plan.buffered {
+        let buffer = facts::buffer_of(&plan.param_kinds(), SLOT, &ctx.layouts.borrow(), &plan.given(ctx.ranges), typed, Some(typed(plan.ret_kind)));
         fb.func.create_memory_type(buffer);
     }
+    let result_at = plan.param_kinds().len() as i32 * SLOT;
     let entry = fb.create_block();
     fb.append_block_params_for_function_params(entry);
     fb.switch_to_block(entry);
@@ -424,6 +440,7 @@ fn lower_body(
         integral: ctx.integral,
         ranges: ctx.ranges,
         fn_name: plan.of,
+        variant: plan.name,
         fn_params: plan.params,
         var_kinds: plan.var_kinds,
         fn_ret: ctx.fn_ret,
@@ -431,6 +448,12 @@ fn lower_body(
         fn_lent: ctx.lent,
         lending: ctx.lending,
         own_lent: HashSet::new(),
+        frame_births: HashMap::new(),
+        frame_class: HashMap::new(),
+        pinned_frames: HashSet::new(),
+        multiplied: HashSet::new(),
+        frame_slots: HashMap::new(),
+        spill_area: None,
         hoisted: Vec::new(),
         layouts: ctx.layouts,
         imports: Imports::new(module),
@@ -446,6 +469,7 @@ fn lower_body(
         terminated: false,
         width: plan.width,
         result,
+        result_at,
         depth: None,
         counts_depth: plan.counts_depth,
         accumulates: plan.accumulates,
@@ -471,16 +495,22 @@ fn lower_body(
         unchecked: HashSet::new(),
         rooted: HashSet::new(),
         cells: HashMap::new(),
+        outs: HashMap::new(),
         checked_at: HashSet::new(),
+        proved_in: plan.given(ctx.ranges),
+        unsigned: plan.owner.map(|o| o.unsigned.clone()).unwrap_or_default(),
+        unsigned_vars: HashSet::new(),
+        tagged: HashSet::new(),
+        counted: HashMap::new(),
         offsets: Vec::new(),
         spreads: HashSet::new(),
+        placed: HashMap::new(),
         boxes: Vec::new(),
         entered: Vec::new(),
         held: HashMap::new(),
         holdable: HashSet::new(),
         start: None,
         checked: 0,
-        spill_area: None,
         notes: ctx.notes,
         wide_ids: ctx.wide_ids,
         noted: None,
@@ -490,6 +520,11 @@ fn lower_body(
         texts: HashMap::new(),
         known: Known::default(),
         powers: powers_of_two(plan.params, plan.body),
+        pool: ctx.pool,
+        given: plan.given,
+        globals: ctx.globals,
+        holds_values: plan.ret_kind == Kind::Value || holds_values(plan.body, plan.var_kinds, ctx.fn_ret, ctx.layouts),
+        value_holds: Vec::new(),
     };
     lower.fb.switch_to_block(entry);
     lower.run(entry, plan.params, plan.body)?;
@@ -507,6 +542,7 @@ struct Lower<'a, 'b> {
     integral: &'b Integrality,
     ranges: &'b Ranges,
     fn_name: &'b str,
+    variant: &'b str,
     fn_params: &'b [String],
     var_kinds: &'b HashMap<String, Kind>,
     fn_ret: &'b HashMap<String, Kind>,
@@ -514,6 +550,12 @@ struct Lower<'a, 'b> {
     fn_lent: &'b HashMap<String, Vec<bool>>,
     lending: &'b Lending,
     own_lent: HashSet<String>,
+    frame_births: HashMap<String, frames::Born>,
+    frame_class: HashMap<String, usize>,
+    pinned_frames: HashSet<String>,
+    multiplied: HashSet<String>,
+    frame_slots: HashMap<usize, StackSlot>,
+    spill_area: Option<StackSlot>,
     hoisted: Vec<hoist::Hoisted>,
     layouts: &'b RefCell<LayoutRegistry>,
     imports: Imports<'b>,
@@ -529,6 +571,7 @@ struct Lower<'a, 'b> {
     terminated: bool,
     width: Width,
     result: Option<Value>,
+    result_at: i32,
     depth: Option<Variable>,
     counts_depth: bool,
     accumulates: Option<Op>,
@@ -554,16 +597,22 @@ struct Lower<'a, 'b> {
     unchecked: HashSet<(String, String)>,
     rooted: HashSet<String>,
     cells: HashMap<Fact, cranelift_codegen::ir::MemoryType>,
+    outs: HashMap<Fact, cranelift_codegen::ir::MemoryType>,
     checked_at: HashSet<Value>,
+    proved_in: Vec<Interval>,
+    unsigned: Unsigned,
+    unsigned_vars: HashSet<usize>,
+    tagged: HashSet<Value>,
+    counted: HashMap<Value, (Value, Value)>,
     offsets: Vec<Offset>,
     spreads: HashSet<usize>,
+    placed: HashMap<usize, Value>,
     boxes: Vec<Boxed>,
     entered: Vec<String>,
     held: HashMap<String, Expr>,
     holdable: HashSet<String>,
     start: Option<(String, i64)>,
     checked: usize,
-    spill_area: Option<StackSlot>,
     notes: bool,
     wide_ids: Option<&'b HashMap<String, FuncId>>,
     noted: Option<Variable>,
@@ -573,10 +622,16 @@ struct Lower<'a, 'b> {
     texts: HashMap<String, String>,
     known: Known,
     powers: HashSet<String>,
+    pool: &'b RefCell<Pool>,
+    given: Option<&'b [Kind]>,
+    globals: &'b HashMap<String, Kind>,
+    holds_values: bool,
+    value_holds: Vec<Variable>,
 }
 
 #[derive(Clone)]
 struct Offset {
+    row: bool,
     array: String,
     base: String,
     scale: Option<(String, Value)>,
@@ -666,6 +721,7 @@ struct Version<'e> {
     calls: bool,
     hoists: Vec<hoist::Hoist>,
     spreads: Vec<Spread>,
+    shifts: Vec<String>,
 }
 
 struct Spread {
@@ -684,7 +740,10 @@ struct Prechecked {
     boxes: Vec<Boxed>,
     hoists: Vec<hoist::Hoist>,
     spreads: Vec<usize>,
+    first: Option<Value>,
+    through_hoists: Vec<Reach>,
 }
+
 
 impl Version<'_> {
     fn needless(&self) -> bool {
@@ -747,6 +806,201 @@ fn expr_calls(e: &Expr, typed: &HashSet<String>) -> bool {
     }
 }
 
+fn fixed_passes(cond: &Expr, inner: &[Stmt], before: Option<&Stmt>) -> Option<i128> {
+    let Expr::BinOp(Op::Lt, c, bound) = cond else { return None };
+    let Expr::Ident(counter) = &**c else { return None };
+    let from = match before {
+        Some(Stmt::Let(name, _, e) | Stmt::Assign(name, e)) if name == counter => crate::decomposer::interval::literal(e)?,
+        _ => return None,
+    };
+    let to = crate::decomposer::interval::literal(bound)?;
+    let step = bounds::rising_step(counter, inner).filter(|&s| s >= 1)?;
+    let passes = ((i128::from(to) - i128::from(from)).max(0) + i128::from(step) - 1) / i128::from(step);
+    (1..=UNROLLED_PASSES).contains(&passes).then_some(passes)
+}
+
+fn unrolled_size(body: &[Stmt]) -> Option<i128> {
+    body.iter().enumerate().try_fold(0i128, |total, (at, s)| {
+        let own = match s {
+            Stmt::While(cond, inner) => 1 + fixed_passes(cond, inner, at.checked_sub(1).map(|b| &body[b]))? * unrolled_size(inner)?,
+            Stmt::ForLoop(..) => return None,
+            Stmt::IfElse(_, then, other) => 1 + unrolled_size(then)? + other.as_deref().map_or(Some(0), unrolled_size)?,
+            _ => 1,
+        };
+        Some(total + own)
+    })
+}
+
+struct Spanned {
+    lowest: Value,
+    highest: Value,
+    low_apart: i64,
+    high_apart: i64,
+}
+
+fn is_condition(e: &Expr) -> bool {
+    matches!(e, Expr::BinOp(Op::Lt | Op::Gt | Op::Lte | Op::Gte | Op::Eq | Op::Neq | Op::And | Op::Or, ..))
+}
+
+pub(super) fn unrolls_at(passes: i128, size: i128) -> bool {
+    passes * size <= UNROLLED_SIZE || (passes == 2 && size <= TWO_PASS_SIZE)
+}
+
+fn untouched_boxes(boxes: Vec<Boxed>, body: &[Stmt], side: Option<&str>) -> Vec<Boxed> {
+    let changed = assigned_names(body);
+    let outer = |c: &&String| side.is_some_and(|side| c.as_str() != side);
+    boxes
+        .into_iter()
+        .filter(|b| b.names.iter().chain(b.counters.iter().filter(outer)).all(|n| !changed.contains(n.as_str())))
+        .collect()
+}
+
+#[derive(Clone, Default)]
+struct Operand {
+    arrays: Vec<String>,
+    unbounded: bool,
+}
+
+pub(super) fn multiplied_arrays(body: &[Stmt]) -> HashSet<String> {
+    fn operand(e: &Expr, lets: &HashMap<String, Operand>, out: &mut Operand) {
+        match e {
+            Expr::Num(_) => {}
+            Expr::Index(base, _) => match &**base {
+                Expr::Ident(array) => out.arrays.push(array.clone()),
+                _ => out.unbounded = true,
+            },
+            Expr::Ident(name) => match lets.get(name) {
+                Some(held) => {
+                    out.arrays.extend(held.arrays.iter().cloned());
+                    out.unbounded |= held.unbounded;
+                }
+                None => out.unbounded = true,
+            },
+            Expr::BinOp(_, a, b) => {
+                operand(a, lets, out);
+                operand(b, lets, out);
+            }
+            Expr::UnaryOp(_, a) => operand(a, lets, out),
+            _ => out.unbounded = true,
+        }
+    }
+    fn walk(e: &Expr, lets: &HashMap<String, Operand>, out: &mut HashSet<String>) {
+        match e {
+            Expr::BinOp(Op::Mul, a, b) => {
+                let (mut left, mut right) = (Operand::default(), Operand::default());
+                operand(a, lets, &mut left);
+                operand(b, lets, &mut right);
+                let literal = |side: &Operand| !side.unbounded && side.arrays.is_empty();
+                let same = |a: &Operand, b: &Operand| !a.unbounded && !b.unbounded && !a.arrays.is_empty() && a.arrays.iter().all(|x| b.arrays.contains(x)) && b.arrays.iter().all(|x| a.arrays.contains(x));
+                if literal(&right) || same(&left, &right) {
+                    out.extend(left.arrays.iter().cloned());
+                }
+                if literal(&left) || same(&left, &right) {
+                    out.extend(right.arrays.iter().cloned());
+                }
+                walk(a, lets, out);
+                walk(b, lets, out);
+            }
+            Expr::BinOp(Op::Sub, a, b) => {
+                let (mut left, mut right) = (Operand::default(), Operand::default());
+                operand(a, lets, &mut left);
+                operand(b, lets, &mut right);
+                if !left.unbounded && !right.unbounded && !left.arrays.is_empty() && !right.arrays.is_empty() {
+                    out.extend(left.arrays);
+                    out.extend(right.arrays);
+                }
+                walk(a, lets, out);
+                walk(b, lets, out);
+            }
+            Expr::BinOp(_, a, b) => {
+                walk(a, lets, out);
+                walk(b, lets, out);
+            }
+            Expr::UnaryOp(_, a) => walk(a, lets, out),
+            Expr::Call(_, args) => args.iter().for_each(|a| walk(a, lets, out)),
+            _ => {}
+        }
+    }
+    fn block(body: &[Stmt], lets: &mut HashMap<String, Operand>, out: &mut HashSet<String>) {
+        for s in body {
+            match s {
+                Stmt::Let(name, _, e) | Stmt::Assign(name, e) => {
+                    walk(e, lets, out);
+                    let mut held = lets.get(name).cloned().unwrap_or_default();
+                    operand(e, lets, &mut held);
+                    held.arrays.sort_unstable();
+                    held.arrays.dedup();
+                    lets.insert(name.clone(), held);
+                }
+                Stmt::ExprStmt(e) | Stmt::Return(e) => walk(e, lets, out),
+                Stmt::PathAssign(target, e) => {
+                    walk(target, lets, out);
+                    walk(e, lets, out);
+                }
+                Stmt::While(c, inner) | Stmt::ForLoop(_, c, inner) => {
+                    walk(c, lets, out);
+                    block(inner, lets, out);
+                }
+                Stmt::IfElse(c, then, other) => {
+                    walk(c, lets, out);
+                    block(then, lets, out);
+                    if let Some(other) = other {
+                        block(other, lets, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut out = HashSet::new();
+    block(body, &mut HashMap::new(), &mut out);
+    out
+}
+
+fn reaches_through(body: &[Stmt], out: &mut Vec<(String, Expr)>) {
+    reaches_in(body, out);
+    for s in body {
+        match s {
+            Stmt::While(_, inner) | Stmt::ForLoop(_, _, inner) => reaches_through(inner, out),
+            Stmt::IfElse(_, then, other) => {
+                reaches_through(then, out);
+                if let Some(other) = other {
+                    reaches_through(other, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn unrolls_completely(cond: &Expr, inner: &[Stmt], before: Option<&Stmt>) -> bool {
+    fixed_passes(cond, inner, before).zip(unrolled_size(inner)).is_some_and(|(passes, size)| passes * size <= UNROLLED_SIZE)
+}
+
+pub(super) fn pinned_everywhere(body: &[Stmt], array: &str) -> bool {
+    let touches = |inner: &[Stmt]| {
+        let mut reaches = Vec::new();
+        reaches_through(inner, &mut reaches);
+        reaches.iter().any(|(a, _)| a == array)
+    };
+    body.iter().enumerate().all(|(at, s)| match s {
+        Stmt::While(cond, inner) => !touches(inner) || unrolls_completely(cond, inner, at.checked_sub(1).map(|b| &body[b])),
+        Stmt::ForLoop(_, _, inner) => !touches(inner),
+        Stmt::IfElse(_, then, other) => {
+            let mut reaches = Vec::new();
+            reaches_in(std::slice::from_ref(s), &mut reaches);
+            reaches.iter().all(|(a, index)| a != array || whole_product(index).is_some())
+                && pinned_everywhere(then, array)
+                && other.as_deref().is_none_or(|o| pinned_everywhere(o, array))
+        }
+        _ => {
+            let mut reaches = Vec::new();
+            reaches_in(std::slice::from_ref(s), &mut reaches);
+            reaches.iter().all(|(a, index)| a != array || whole_product(index).is_some())
+        }
+    })
+}
+
 fn holds_loop(body: &[Stmt]) -> bool {
     body.iter().any(|s| match s {
         Stmt::While(..) | Stmt::ForLoop(..) => true,
@@ -799,14 +1053,6 @@ fn spelling_of(range: &Expr) -> Spelling {
     }
 }
 
-fn as_resolved(kind: Kind) -> Kind {
-    match kind {
-        Kind::Int => Kind::Num,
-        Kind::IntArray(_) => Kind::NumArray,
-        other => other,
-    }
-}
-
 fn recip_pow2(d: f64) -> Option<f64> {
     if !d.is_finite() || d == 0.0 {
         return None;
@@ -855,8 +1101,111 @@ impl Lower<'_, '_> {
         }
         let kind = self.kind_of(name);
         let v = self.fb.declare_var(self.ty(kind));
+        if self.unsigned.names.contains(name) {
+            self.unsigned_vars.insert(v.index());
+        }
         self.vars.insert(name.to_string(), v);
         v
+    }
+
+    fn get(&mut self, var: Variable) -> Value {
+        let v = self.fb.use_var(var);
+        if self.unsigned_vars.contains(&var.index()) {
+            self.below_two_to_63(v);
+        }
+        v
+    }
+
+    fn set(&mut self, var: Variable, val: Value) {
+        if self.unsigned_vars.contains(&var.index()) != self.tagged.contains(&val) {
+            self.below_two_to_63(val);
+        }
+        self.fb.def_var(var, val);
+    }
+
+    fn below_two_to_63(&mut self, v: Value) {
+        let past = self.fb.ins().icmp_imm_s(IntCC::SignedLessThan, v, 0);
+        self.overflow(past);
+    }
+
+    fn as_unsigned(&mut self, v: Value) -> Value {
+        if self.tagged.contains(&v) {
+            return v;
+        }
+        if self.constant_of(v).is_none_or(|k| k < 0) {
+            self.below_two_to_63(v);
+        }
+        let copied = self.fb.ins().iadd_imm_s(v, 0);
+        self.tagged.insert(copied);
+        copied
+    }
+
+    fn unsigned_op(&mut self, op: Op, a: Value, b: Value) -> Value {
+        let (a, b) = (self.as_unsigned(a), self.as_unsigned(b));
+        let (r, past) = match op {
+            Op::Add => self.fb.ins().uadd_overflow(a, b),
+            Op::Sub => self.fb.ins().usub_overflow(a, b),
+            _ => self.fb.ins().umul_overflow(a, b),
+        };
+        self.overflow(past);
+        self.tagged.insert(r);
+        r
+    }
+
+    fn lower_unsigned(&mut self, e: &Expr) -> Result<Value, String> {
+        if let Expr::BinOp(op @ (Op::Add | Op::Sub | Op::Mul), a, b) = e {
+            let (la, lb) = (self.lower_unsigned(a)?, self.lower_unsigned(b)?);
+            return Ok(self.unsigned_op(*op, la, lb));
+        }
+        let never_below_zero = self.interval_of(e).least.is_some_and(|k| k >= 0);
+        match self.lower_kept(e)? {
+            (v, Kind::Int) if never_below_zero && !self.tagged.contains(&v) => {
+                let copied = self.fb.ins().iadd_imm_s(v, 0);
+                self.tagged.insert(copied);
+                Ok(copied)
+            }
+            (v, Kind::Int) => Ok(self.as_unsigned(v)),
+            (_, k) => Err(format!("a {k:?} is not held unsigned")),
+        }
+    }
+
+    fn unsigned_binop(&mut self, op: Op, a: Value, b: Value, divisor: &Expr) -> Option<(Value, Kind)> {
+        match op {
+            Op::Add | Op::Sub | Op::Mul => Some((self.unsigned_op(op, a, b), Kind::Int)),
+            Op::Mod => {
+                let a = self.as_unsigned(a);
+                if let Some(by) = literal(divisor).filter(|&k| k > 0) {
+                    let k = self.fb.ins().iconst(types::I64, by);
+                    return Some((self.fb.ins().urem(a, k), Kind::Int));
+                }
+                if self.tagged.contains(&b) {
+                    return None;
+                }
+                if self.raised_by(b).is_some() {
+                    let mask = self.fb.ins().iadd_imm_s(b, -1);
+                    return Some((self.fb.ins().band(a, mask), Kind::Int));
+                }
+                self.positive(divisor).then(|| (self.fb.ins().urem(a, b), Kind::Int))
+            }
+            _ => {
+                let c = self.unsigned_order(op, a, b)?;
+                Some((self.cond_to_bool(c), Kind::Bool))
+            }
+        }
+    }
+
+    fn unsigned_order(&mut self, op: Op, a: Value, b: Value) -> Option<Value> {
+        let cc = match op {
+            Op::Lt => IntCC::UnsignedLessThan,
+            Op::Lte => IntCC::UnsignedLessThanOrEqual,
+            Op::Gt => IntCC::UnsignedGreaterThan,
+            Op::Gte => IntCC::UnsignedGreaterThanOrEqual,
+            Op::Eq => IntCC::Equal,
+            Op::Neq => IntCC::NotEqual,
+            _ => return None,
+        };
+        let (a, b) = (self.as_unsigned(a), self.as_unsigned(b));
+        Some(self.fb.ins().icmp(cc, a, b))
     }
 
     fn f64c(&mut self, n: f64) -> Value {
@@ -871,28 +1220,38 @@ impl Lower<'_, '_> {
                 _ => self.fb.ins().load(types::I64, MemFlagsData::trusted(), self.state, DEPTH_OFFSET),
             };
             let depth = self.fb.declare_var(types::I64);
-            self.fb.def_var(depth, incoming);
+            self.set(depth, incoming);
             self.depth = Some(depth);
         }
         let args: Vec<Value> = self.fb.block_params(entry)[1 + passed..].to_vec();
         for (i, p) in params.iter().enumerate() {
             let kind = self.kind_of(p);
+            let incoming = self.given.map_or(kind, |given| given[i]);
             let v = self.fb.declare_var(self.ty(kind));
             let bound = match self.result {
-                Some(buffer) => self.load_slot(buffer, i, kind),
+                Some(buffer) => self.load_slot(buffer, i, incoming),
                 None => args[i],
             };
-            self.fb.def_var(v, bound);
+            let bound = match (kind, incoming) {
+                (Kind::Value, Kind::Value) => bound,
+                (Kind::Value, typed) => self.box_typed(bound, typed),
+                _ => bound,
+            };
+            if self.unsigned.names.contains(p) {
+                self.unsigned_vars.insert(v.index());
+                self.tagged.insert(bound);
+            }
+            self.set(v, bound);
             self.vars.insert(p.clone(), v);
         }
         if self.width == Width::Narrow {
-            for (p, given) in params.iter().zip(self.ranges.parameters(self.fn_name)) {
+            for (p, given) in params.iter().zip(self.proved_in.clone()) {
                 self.learn_interval(p, given);
                 if let Some(k) = given.least.filter(|&k| given.most == Some(k))
                     && self.kind_of(p) == Kind::Int
                 {
                     let held = self.fb.ins().iconst(types::I64, k);
-                    self.fb.def_var(self.vars[p], held);
+                    self.set(self.vars[p], held);
                 }
             }
         }
@@ -901,13 +1260,16 @@ impl Lower<'_, '_> {
             let lent = arrays::lent_params(params, &kinds, body, self.lending);
             self.own_lent = params.iter().zip(lent).filter(|(_, l)| *l).map(|(p, _)| p.clone()).collect();
         }
-        self.declare_arrays(params, body);
+        self.find_frames(params, body);
+        self.declare_arrays(params, body)?;
+        self.declare_values();
+        self.read_globals(params, body);
         let init = self.zero_of(self.ret_kind);
-        self.fb.def_var(self.retval, init);
+        self.set(self.retval, init);
         if self.width == Width::Float && self.notes {
             let noted = self.fb.declare_var(types::I8);
             let none = self.fb.ins().iconst(types::I8, 0);
-            self.fb.def_var(noted, none);
+            self.set(noted, none);
             self.noted = Some(noted);
         }
 
@@ -920,7 +1282,7 @@ impl Lower<'_, '_> {
             self.begin_accumulating(op);
         }
 
-        self.lower_seq_tail(body)?;
+        self.lower_top(body)?;
         if let Some(top) = self.top {
             self.fb.seal_block(top);
         }
@@ -930,8 +1292,9 @@ impl Lower<'_, '_> {
         self.fb.switch_to_block(self.exit);
         self.fb.seal_block(self.exit);
         self.release_all();
+        self.release_values();
         self.store_note();
-        let rv = self.fb.use_var(self.retval);
+        let rv = self.get(self.retval);
         let none = self.fb.ins().iconst(types::I64, 0);
         self.finish(rv, none);
 
@@ -941,12 +1304,25 @@ impl Lower<'_, '_> {
             let [code, a, b] = self.fb.block_params(self.fail_exit) else { unreachable!("the failure exit takes a code and two operands") };
             let (code, a, b) = (*code, *a, *b);
             self.release_all();
+            self.release_values();
             self.store_note();
             let _ = self.call_rt("acord_fail", &[self.state, code, a, b]);
             let nothing = self.nothing_of(self.ret_kind)?;
             let failed = self.fb.ins().iconst(types::I64, 1);
             self.finish(nothing, failed);
         }
+        Ok(())
+    }
+
+    pub(super) fn fail_in_place(&mut self, code: i64, a: Value, b: Value) -> Result<(), String> {
+        let code = self.fb.ins().iconst(types::I64, code);
+        self.release_all();
+        self.release_values();
+        self.store_note();
+        let _ = self.call_rt("acord_fail", &[self.state, code, a, b]);
+        let nothing = self.nothing_of(self.ret_kind)?;
+        let failed = self.fb.ins().iconst(types::I64, 1);
+        self.finish(nothing, failed);
         Ok(())
     }
 
@@ -957,7 +1333,7 @@ impl Lower<'_, '_> {
     fn finish(&mut self, value: Value, failed: Value) {
         match self.result {
             Some(buffer) => {
-                self.fb.ins().store(MemFlagsData::trusted(), value, buffer, 0);
+                self.fb.ins().store(MemFlagsData::trusted(), value, buffer, self.result_at);
                 let done = self.fb.ins().iconst(types::I64, 0);
                 self.fb.ins().return_(&[done]);
             }
@@ -985,7 +1361,7 @@ impl Lower<'_, '_> {
 
     fn load_slot(&mut self, buffer: Value, index: usize, kind: Kind) -> Value {
         let ty = self.ty(kind);
-        let proved = facts::proved_range(kind, self.ranges.parameters(self.fn_name).get(index)).is_some();
+        let proved = facts::proved_range(kind, self.proved_in.get(index)).is_some();
         self.fb.ins().load(ty, facts::slot_flags(kind, proved), buffer, index as i32 * SLOT)
     }
 
@@ -1001,14 +1377,14 @@ impl Lower<'_, '_> {
     }
 
     fn current_depth(&mut self) -> Option<Value> {
-        self.depth.map(|depth| self.fb.use_var(depth))
+        self.depth.map(|depth| self.get(depth))
     }
 
     fn enter_depth(&mut self, limit: i64) {
         let depth = self.depth.expect("a function under a depth limit carries its depth");
-        let held = self.fb.use_var(depth);
+        let held = self.get(depth);
         let next = self.fb.ins().iadd_imm_s(held, 1);
-        self.fb.def_var(depth, next);
+        self.set(depth, next);
         let within = self.fb.ins().icmp_imm_s(IntCC::SignedLessThanOrEqual, next, limit);
         let zero = self.f64c(0.0);
         self.guard(within, CALL_DEPTH, zero, zero);
@@ -1017,7 +1393,7 @@ impl Lower<'_, '_> {
     fn probe_depth(&mut self, below: i64) {
         let Some(limit) = self.limits.call_depth.filter(|_| self.tracks_depth()) else { return };
         let depth = self.depth.expect("a function under a depth limit carries its depth");
-        let held = self.fb.use_var(depth);
+        let held = self.get(depth);
         let next = self.fb.ins().iadd_imm_s(held, below);
         let within = self.fb.ins().icmp_imm_s(IntCC::SignedLessThanOrEqual, next, limit as i64);
         let zero = self.f64c(0.0);
@@ -1027,7 +1403,7 @@ impl Lower<'_, '_> {
     fn depth_once_for(&mut self, calls: Value) {
         let Some(limit) = self.limits.call_depth.filter(|_| self.tracks_depth()) else { return };
         let depth = self.depth.expect("a function under a depth limit carries its depth");
-        let held = self.fb.use_var(depth);
+        let held = self.get(depth);
         let next = self.fb.ins().iadd_imm_s(held, 1);
         let within = self.fb.ins().icmp_imm_s(IntCC::SignedLessThanOrEqual, next, limit as i64);
         let none = self.fb.ins().icmp_imm_s(IntCC::SignedLessThanOrEqual, calls, 0);
@@ -1038,15 +1414,15 @@ impl Lower<'_, '_> {
 
     fn leave_depth(&mut self) {
         let depth = self.depth.expect("a function under a depth limit carries its depth");
-        let held = self.fb.use_var(depth);
+        let held = self.get(depth);
         let back = self.fb.ins().iadd_imm_s(held, -1);
-        self.fb.def_var(depth, back);
+        self.set(depth, back);
     }
 
     fn begin_accumulating(&mut self, op: Op) {
         let acc = self.var_for(ACC);
         let identity = self.int_const(if op == Op::Mul { 1 } else { 0 });
-        self.fb.def_var(acc, identity);
+        self.set(acc, identity);
         let top = self.fb.create_block();
         self.fb.ins().jump(top, &[]);
         self.fb.switch_to_block(top);
@@ -1068,24 +1444,24 @@ impl Lower<'_, '_> {
             next.push(self.argument(v, k, want)?);
         }
         let acc = self.vars[ACC];
-        let held = self.fb.use_var(acc);
+        let held = self.get(acc);
         let grown = self.checked(op, held, operand);
         if self.tracks_depth()
             && let Some(limit) = self.limits.call_depth
         {
             self.enter_depth(limit as i64);
         }
-        self.fb.def_var(acc, grown);
+        self.set(acc, grown);
         for (p, v) in self.fn_params.iter().zip(next) {
             let var = self.vars[p];
-            self.fb.def_var(var, v);
+            self.set(var, v);
         }
         self.fb.ins().jump(top, &[]);
         self.terminated = true;
         Ok(true)
     }
 
-    fn publish_depth(&mut self) {
+    pub(super) fn publish_depth(&mut self) {
         if let Some(depth) = self.current_depth() {
             self.fb.ins().store(MemFlagsData::trusted(), depth, self.state, DEPTH_OFFSET);
         }
@@ -1122,7 +1498,7 @@ impl Lower<'_, '_> {
         if kind != Kind::Int {
             return Err(format!("a capped loop's bound lowered to {kind:?}"));
         }
-        let first = self.fb.use_var(counter);
+        let first = self.get(counter);
         let reach = self.saturated_sum(first, span, highest);
         let short = self.fb.ins().icmp(IntCC::SignedLessThan, reach, most);
         let end = self.fb.ins().select(short, reach, most);
@@ -1160,7 +1536,7 @@ impl Lower<'_, '_> {
     }
 
     fn branch_capped(&mut self, cond: &Expr, cap: &Cap, yes: Block, no: Block) -> Result<(), String> {
-        let counter = self.fb.use_var(cap.counter);
+        let counter = self.get(cap.counter);
         let cc = match cap.strict {
             true => IntCC::SignedLessThan,
             false => IntCC::SignedLessThanOrEqual,
@@ -1203,18 +1579,18 @@ impl Lower<'_, '_> {
         let max = self.limits.iterations?;
         let left = self.fb.declare_var(types::I64);
         let all = self.fb.ins().iconst(types::I64, max as i64);
-        self.fb.def_var(left, all);
+        self.set(left, all);
         Some((left, max))
     }
 
     fn count_iteration(&mut self, counter: Option<(Variable, usize)>) {
         let Some((left, max)) = counter else { return };
-        let remaining = self.fb.use_var(left);
+        let remaining = self.get(left);
         let limit = self.f64c(max as f64);
         let zero = self.f64c(0.0);
         self.guard(remaining, LOOP_EXCEEDED, limit, zero);
         let fewer = self.fb.ins().iadd_imm_s(remaining, -1);
-        self.fb.def_var(left, fewer);
+        self.set(left, fewer);
     }
 
     pub(super) fn check_range_size(&mut self, lo: Value, hi: Value) {
@@ -1227,7 +1603,7 @@ impl Lower<'_, '_> {
         self.guard(within, RANGE_TOO_LARGE, elements, zero);
     }
 
-    fn guard(&mut self, ok: Value, code: i64, a: Value, b: Value) {
+    pub(super) fn guard(&mut self, ok: Value, code: i64, a: Value, b: Value) {
         let fail_b = self.fb.create_block();
         let cont = self.fb.create_block();
         self.fb.set_cold_block(fail_b);
@@ -1261,7 +1637,11 @@ impl Lower<'_, '_> {
     }
 
     fn lower_seq(&mut self, stmts: &[Stmt]) -> Result<(), String> {
-        for (i, s) in stmts.iter().enumerate() {
+        self.lower_seq_within(stmts, 0..stmts.len())
+    }
+
+    fn lower_seq_within(&mut self, stmts: &[Stmt], within: std::ops::Range<usize>) -> Result<(), String> {
+        for (i, s) in stmts.iter().enumerate().take(within.end).skip(within.start) {
             if self.terminated {
                 break;
             }
@@ -1279,8 +1659,12 @@ impl Lower<'_, '_> {
     }
 
     fn lower_seq_tail(&mut self, stmts: &[Stmt]) -> Result<(), String> {
+        self.lower_seq_tail_from(stmts, 0)
+    }
+
+    fn lower_seq_tail_from(&mut self, stmts: &[Stmt], from: usize) -> Result<(), String> {
         if let Some((last, prefix)) = stmts.split_last() {
-            self.lower_seq(prefix)?;
+            self.lower_seq_within(stmts, from.min(prefix.len())..prefix.len())?;
             if !self.terminated {
                 self.path.push(prefix.len());
                 self.lower_tail(last)?;
@@ -1288,6 +1672,140 @@ impl Lower<'_, '_> {
             }
         }
         Ok(())
+    }
+
+    fn lower_top(&mut self, body: &[Stmt]) -> Result<(), String> {
+        if self.select_returns(body)? {
+            return Ok(());
+        }
+        let Some(from) = self.straight_reads(body) else {
+            return self.lower_seq_tail(body);
+        };
+        self.lower_seq_within(body, 0..from)?;
+        if self.terminated {
+            return Ok(());
+        }
+        let spans = self.straight_reads_from(&body[from..]);
+        match spans.is_empty() {
+            false => self.lower_straight(body, from, &spans),
+            true => self.lower_seq_tail_from(body, from),
+        }
+    }
+
+    fn straight_reads(&self, body: &[Stmt]) -> Option<usize> {
+        if self.width != Width::Narrow || self.rounds_as_floats() {
+            return None;
+        }
+        let looped = body.iter().rposition(|s| holds_loop(std::slice::from_ref(s))).map_or(0, |at| at + 1);
+        (looped..body.len())
+            .map(|from| (from, self.straight_reads_from(&body[from..]).iter().map(|(_, ats)| ats.len()).sum::<usize>()))
+            .filter(|&(_, reads)| reads >= 2)
+            .max_by_key(|&(from, reads)| (reads, std::cmp::Reverse(from)))
+            .map(|(from, _)| from)
+    }
+
+    fn straight_reads_from<'e>(&self, region: &'e [Stmt]) -> Vec<(&'e str, Vec<&'e Expr>)> {
+        let assigned = assigned_names(region);
+        let shared = match region.split_last() {
+            Some((Stmt::Return(Expr::Ident(_)) | Stmt::ExprStmt(Expr::Ident(_)), before)) => shared_in_body(before),
+            _ => shared_in_body(region),
+        };
+        let mut written = HashSet::new();
+        written_in_body(region, &mut written);
+        let mut seen = Vec::new();
+        unbranched_accesses(region, &mut seen);
+        let candidates: Vec<(&str, &Expr)> = seen
+            .into_iter()
+            .filter(|(array, at)| {
+                let kind = self.kind_of(array);
+                let steady = affine(at).is_some_and(|form| {
+                    form.factors.iter().all(|(_, factor, _)| {
+                        let (mut names, mut read) = (Vec::new(), Vec::new());
+                        names_in(factor, &mut names);
+                        arrays_read(factor, &mut read);
+                        read.is_empty() && names.iter().all(|n| !assigned.contains(n.as_str()))
+                    })
+                });
+                let unshared = !(written.contains(*array) && shared.contains(*array));
+                is_array(kind) && !matches!(kind, Kind::Tuple(_)) && !assigned.contains(array) && unshared && !self.covered(array, at) && steady
+            })
+            .collect();
+        let mut arrays: Vec<&str> = Vec::new();
+        for (array, _) in &candidates {
+            if !arrays.contains(array) {
+                arrays.push(array);
+            }
+        }
+        let mut kept = Vec::new();
+        for array in arrays {
+            let ats: Vec<&Expr> = candidates.iter().filter(|(a, _)| *a == array).map(|(_, at)| *at).collect();
+            let forms: Vec<Affine> = ats.iter().map(|at| affine(at).expect("a straight read's index is affine")).collect();
+            for spanned in exact_spans(&forms) {
+                let members: Vec<&Affine> = spanned.iter().map(|&i| &forms[i]).collect();
+                let multiplied = members.iter().flat_map(|form| &form.factors).any(|(key, _, _)| members.iter().any(|form| form.coefficient(key) != members[0].coefficient(key)));
+                if multiplied {
+                    kept.push((array, spanned.into_iter().map(|i| ats[i]).collect()));
+                }
+            }
+        }
+        kept
+    }
+
+    fn lower_straight(&mut self, body: &[Stmt], from: usize, spans: &[(&str, Vec<&Expr>)]) -> Result<(), String> {
+        let mut checks = Vec::new();
+        let mut placed = HashMap::new();
+        let mut written = HashSet::new();
+        written_in_body(&body[from..], &mut written);
+        for (array, ats) in spans {
+            self.array_var(array)?;
+            if written.contains(*array) {
+                self.make_unique(array)?;
+            }
+            let len = self.get(self.spans[*array].len);
+            let forms: Vec<Affine> = ats.iter().map(|at| affine(at).expect("a straight read's index is affine")).collect();
+            let members: Vec<&Affine> = forms.iter().collect();
+            let ((lowest, highest), values) = self.chained_span(&members, &mut checks)?;
+            checks.push(self.fb.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, lowest, 0));
+            checks.push(self.fb.ins().icmp(IntCC::SignedLessThan, highest, len));
+            for (at, value) in ats.iter().zip(values) {
+                placed.insert(spread_key(at), value);
+            }
+        }
+        let fits = checks.into_iter().reduce(|all, check| self.fb.ins().band(all, check)).expect("a straight region checks its reads");
+        let fast = self.fb.create_block();
+        let slow = self.fb.create_block();
+        let mut joined = None;
+        self.fb.ins().brif(fits, fast, &[], slow, &[]);
+        let before = (self.bounds.clone(), self.assigned.clone(), self.unique.clone());
+        self.fb.switch_to_block(fast);
+        self.fb.seal_block(fast);
+        self.placed = placed;
+        let ran = self.region(|l| l.lower_seq_tail_from(body, from));
+        self.placed.clear();
+        ran?;
+        self.join_unless_ended(&mut joined);
+        (self.bounds, self.assigned, self.unique) = before;
+        self.fb.switch_to_block(slow);
+        self.fb.seal_block(slow);
+        self.checked += 1;
+        let ran = self.region(|l| l.lower_seq_tail_from(body, from));
+        self.checked -= 1;
+        ran?;
+        self.join_unless_ended(&mut joined);
+        self.terminated = joined.is_none();
+        if let Some(joined) = joined {
+            self.fb.switch_to_block(joined);
+            self.fb.seal_block(joined);
+        }
+        Ok(())
+    }
+
+    fn join_unless_ended(&mut self, joined: &mut Option<Block>) {
+        if !self.terminated {
+            let to = *joined.get_or_insert_with(|| self.fb.create_block());
+            self.fb.ins().jump(to, &[]);
+        }
+        self.terminated = false;
     }
 
     fn resolved_kinds(&self) -> HashMap<String, Kind> {
@@ -1335,10 +1853,23 @@ impl Lower<'_, '_> {
                 let (v, k) = owned?;
                 (self.fit_array(v, k, kind)?, kind)
             }
-            false => self.lower_expr(e)?,
+            false if kind == Kind::Value => {
+                let held = self.boxed_of(e)?;
+                if self.returning.is_none() {
+                    self.observe(held);
+                }
+                (held, Kind::Value)
+            }
+            false => {
+                let (v, k) = self.lower_expr(e)?;
+                match self.returning.is_none() && speculated(k, kind) {
+                    true => (self.expect_kind(v, k, kind), kind),
+                    false => (v, k),
+                }
+            }
         };
         let v = self.coerce(v, k, kind)?;
-        self.fb.def_var(slot, v);
+        self.set(slot, v);
         Ok(())
     }
 
@@ -1355,7 +1886,7 @@ impl Lower<'_, '_> {
 
     fn lower_stmt(&mut self, s: &Stmt) -> Result<(), String> {
         match s {
-            Stmt::Let(name, ann, e) => {
+            Stmt::Let(name, ann, e) | Stmt::Const(name, ann, e) => {
                 if ann.is_some() && held_annotation(ann.as_deref()).is_none() {
                     return Err("typed let is not lowered".into());
                 }
@@ -1375,6 +1906,9 @@ impl Lower<'_, '_> {
                 let (v, k) = self.lower_expr(e)?;
                 if is_buffer(k) && !matches!(e, Expr::Ident(_)) {
                     self.release(v);
+                }
+                if k == Kind::Value {
+                    self.drop_values(&[v]);
                 }
             }
             Stmt::IfElse(c, then, els) => self.lower_if(c, then, els, false)?,
@@ -1396,10 +1930,18 @@ impl Lower<'_, '_> {
         if is_buffer(self.kind_of(name)) {
             return self.bind_array(name, e);
         }
-        let (val, k) = self.lower_expr(e)?;
-        let val = self.coerce(val, k, self.kind_of(name))?;
+        if self.kind_of(name) == Kind::Value {
+            return self.bind_value(name, e);
+        }
         let v = self.var_for(name);
-        self.fb.def_var(v, val);
+        let val = match self.unsigned_vars.contains(&v.index()) {
+            true => self.lower_unsigned(e)?,
+            false => {
+                let (val, k) = self.lower_expr(e)?;
+                self.coerce(val, k, self.kind_of(name))?
+            }
+        };
+        self.set(v, val);
         self.learn(name, e);
         Ok(())
     }
@@ -1413,7 +1955,8 @@ impl Lower<'_, '_> {
             names_in(def, &mut names);
             !names.iter().any(|n| n == name)
         });
-        match def.filter(|_| self.inlinable.contains(name)) {
+        let kept = !self.unsigned.names.contains(name);
+        match def.filter(|_| kept && self.inlinable.contains(name)) {
             Some(e) => self.inlined.insert(name.to_string(), e.clone()),
             None => self.inlined.remove(name),
         };
@@ -1422,7 +1965,7 @@ impl Lower<'_, '_> {
             names_in(def, &mut names);
             !names.iter().any(|n| n == name)
         });
-        match def.filter(|_| self.holdable.contains(name)) {
+        match def.filter(|_| kept && self.holdable.contains(name)) {
             Some(e) => self.held.insert(name.to_string(), e.clone()),
             None => self.held.remove(name),
         };
@@ -1435,6 +1978,9 @@ impl Lower<'_, '_> {
         els: &Option<Vec<Stmt>>,
         tail: bool,
     ) -> Result<(), String> {
+        if self.is_value(cond) {
+            return self.lower_branches(cond, then, els, tail);
+        }
         if let Some(taken) = self.decided(cond) {
             return self.lower_decided(cond, taken, then, els, tail);
         }
@@ -1529,15 +2075,19 @@ impl Lower<'_, '_> {
 
     fn lower_while(&mut self, cond: &Expr, body: &[Stmt]) -> Result<(), String> {
         let start = self.start.take();
+        if self.is_value(cond) {
+            return self.lower_while_body(cond, body, false, None);
+        }
         if self.halving_loop(cond, body) {
             return Ok(());
         }
         self.forget_moved(body);
         let assigned = self.assigned.clone();
-        let unique = self.unique_through(body);
+        let unique = self.unique_through(body)?;
         self.unique = unique.clone();
         let outer_offsets = self.offsets.clone();
         let side = self.boxes.iter().find_map(|b| b.sides.iter().position(|s| std::ptr::eq(*s, cond)).map(|i| b.counters[i + 1].clone()));
+        let boxes_before = self.boxes.clone();
         if let Some(counter) = &side {
             self.entered.push(counter.clone());
             self.activate(cond, counter, body)?;
@@ -1546,8 +2096,9 @@ impl Lower<'_, '_> {
             Some(version) if !version.needless() => self.lower_versioned(cond, body, version, start.as_ref()),
             _ => self.lower_while_body(cond, body, true, start.as_ref()),
         };
-        if side.is_some() {
+        if let Some(counter) = &side {
             self.entered.pop();
+            self.boxes = untouched_boxes(boxes_before, body, Some(counter));
         }
         self.offsets = outer_offsets;
         self.assigned = assigned;
@@ -1593,6 +2144,7 @@ impl Lower<'_, '_> {
             names.extend(b.counters.iter().cloned());
             names_in(&at, &mut names);
             self.offsets.push(Offset {
+                row: scale.is_none(),
                 array: b.array,
                 base: format!("{at:?}"),
                 scale: scale.map(|s| (format!("{s:?}"), by)),
@@ -1648,13 +2200,15 @@ impl Lower<'_, '_> {
                 _ => None,
             })
             .collect();
-        let mut offsets: Vec<Reach> = Vec::new();
-        offset_by(body, index, &defs, &mut offsets);
+        let hoists = self.hoists_in(body, &assigned);
+        let mut found: Vec<Reach> = Vec::new();
+        offset_by(body, index, &defs, &mut found);
+        let mut offsets = hoist::per_pass(body, found);
         offsets.retain(|reach| {
             is_array(self.kind_of(&reach.array))
                 && !matches!(self.kind_of(&reach.array), Kind::Tuple(_))
                 && !assigned.contains(reach.array.as_str())
-                && self.steady_bound(&reach.base, &assigned)
+                && self.steady_base(&reach.base, &assigned, &hoists)
                 && reach.scale.as_ref().is_none_or(|s| self.steady_bound(s, &assigned))
                 && affine(&reach.base).is_some()
         });
@@ -1668,14 +2222,14 @@ impl Lower<'_, '_> {
             true => self.box_plans(index, body, &assigned, &nested),
             false => (Vec::new(), Vec::new()),
         };
-        let hoists = self.hoists_in(body, &assigned);
         let spreads = match self.width {
             Width::Narrow => self.spreads_in(body, index, bound, &defs, &assigned, &offsets, &hoists),
             _ => Vec::new(),
         };
+        let shifts = self.steady_shifts(body, &assigned);
         let inlinable = defs.into_keys().collect();
         let holdable = nested.into_keys().collect();
-        (!arrays.is_empty() || !offsets.is_empty() || !boxed.is_empty() || !hoists.is_empty() || !spreads.is_empty() || bounded || calls).then(|| Version {
+        (!arrays.is_empty() || !offsets.is_empty() || !boxed.is_empty() || !hoists.is_empty() || !spreads.is_empty() || !shifts.is_empty() || bounded || calls).then(|| Version {
             index: index.clone(),
             bound,
             arrays,
@@ -1689,7 +2243,23 @@ impl Lower<'_, '_> {
             calls,
             hoists,
             spreads,
+            shifts,
         })
+    }
+
+    fn steady_shifts(&self, body: &[Stmt], assigned: &HashSet<&str>) -> Vec<String> {
+        if self.width != Width::Narrow {
+            return Vec::new();
+        }
+        let mut found = Vec::new();
+        shifts_in(body, &mut found);
+        found.sort_unstable();
+        found.dedup();
+        found
+            .into_iter()
+            .filter(|name| !assigned.contains(name) && self.kind_of(name) == Kind::Int && !two_to(self.interval_of(&Expr::Ident(name.to_string()))).fits())
+            .map(str::to_string)
+            .collect()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1736,7 +2306,7 @@ impl Lower<'_, '_> {
                 let mut read = Vec::new();
                 arrays_read(e, &mut read);
                 names.iter().all(|n| !assigned.contains(n.as_str()) || (n == counter && inside.contains_key(counter)))
-                    && read.iter().all(|a| self.ranges.held(self.fn_name, a).fits())
+                    && read.iter().all(|a| !self.ranges.passed_in_class(self.fn_name, a) && self.ranges.held(self.fn_name, a).fits())
             };
             if !moving.iter().all(|(_, e)| known(e)) {
                 continue;
@@ -1857,9 +2427,9 @@ impl Lower<'_, '_> {
         Ok(at)
     }
 
-    fn offsets_checked(&mut self, version: &Version, first: Option<Value>, checks: &mut Vec<Value>) -> Result<Vec<Offset>, String> {
+    fn offsets_checked(&mut self, version: &Version, reaches: &[Reach], first: Option<Value>, checks: &mut Vec<Value>) -> Result<Vec<Offset>, String> {
         let mut found = Vec::new();
-        if version.offsets.is_empty() {
+        if reaches.is_empty() {
             return Ok(found);
         }
         let count = self.whole_expr(version.bound, checks)?;
@@ -1867,12 +2437,12 @@ impl Lower<'_, '_> {
         if self.rounds_as_floats() {
             let start = first.unwrap_or_else(|| self.fb.ins().iconst(types::I64, 0));
             let last = self.fb.ins().iadd_imm_s(count, -1);
-            for reach in &version.offsets {
+            for reach in reaches {
                 self.exact_float_span(&reach.computed, &[(&version.index, start, last)], checks)?;
             }
         }
         let mut groups: Vec<(&String, &Option<Expr>, Vec<&Reach>)> = Vec::new();
-        for reach in &version.offsets {
+        for reach in reaches {
             let shared = format!("{:?}", reach.scale);
             match groups.iter_mut().find(|(a, s, _)| **a == reach.array && format!("{s:?}") == shared) {
                 Some((_, _, reaches)) => reaches.push(reach),
@@ -1881,7 +2451,7 @@ impl Lower<'_, '_> {
         }
         for (array, scale, reaches) in groups {
             self.array_var(array)?;
-            let len = self.fb.use_var(self.spans[array].len);
+            let len = self.get(self.spans[array].len);
             let scaled = match scale {
                 Some(scale) => {
                     let by = self.whole_expr(scale, checks)?;
@@ -1894,7 +2464,7 @@ impl Lower<'_, '_> {
             for spanned in exact_spans(&forms) {
                 let members: Vec<&Affine> = spanned.iter().map(|&i| &forms[i]).collect();
                 let (span, ats) = self.affine_span(&members, checks)?;
-                self.reach_checked(span, len, count, first, scaled.as_ref().map(|(_, by)| *by), checks);
+                self.reach_checked(span, len, count, (first, scaled.as_ref().map(|(_, by)| *by)), checks);
                 for (reach, at) in spanned.into_iter().map(|i| reaches[i]).zip(ats) {
                     let mut names = Vec::new();
                     names_in(&reach.base, &mut names);
@@ -1902,6 +2472,7 @@ impl Lower<'_, '_> {
                         names_in(scale, &mut names);
                     }
                     found.push(Offset {
+                        row: scale.is_none(),
                         array: array.clone(),
                         base: format!("{:?}", reach.base),
                         scale: scaled.clone(),
@@ -1917,7 +2488,7 @@ impl Lower<'_, '_> {
         Ok(found)
     }
 
-    fn affine_span(&mut self, forms: &[&Affine], checks: &mut Vec<Value>) -> Result<((Value, Value), Vec<Value>), String> {
+    fn affine_span(&mut self, forms: &[&Affine], checks: &mut Vec<Value>) -> Result<(Spanned, Vec<Value>), String> {
         let mut factors: Vec<(&str, &Expr)> = Vec::new();
         for (key, factor, _) in forms.iter().flat_map(|f| &f.factors) {
             if !factors.iter().any(|(k, _)| k == key) {
@@ -1941,6 +2512,7 @@ impl Lower<'_, '_> {
         };
         let summed = self.exact_sum(constant, &shared, checks)?;
         let (mut lowest, mut highest) = (summed, summed);
+        let mut apart = (0, 0);
         let mut ats = vec![summed; forms.len()];
         for (factor, times) in varying {
             let by = self.whole_expr(factor, checks)?;
@@ -1958,23 +2530,70 @@ impl Lower<'_, '_> {
         if !steady(&constants) {
             let least = self.fb.ins().iconst(types::I64, *constants.iter().min().expect("a group holds a reach"));
             let most = self.fb.ins().iconst(types::I64, *constants.iter().max().expect("a group holds a reach"));
-            lowest = self.checked_sum(lowest, least, checks);
-            highest = self.checked_sum(highest, most, checks);
+            lowest = self.summed_apart(lowest, least, &mut apart.0, checks);
+            highest = self.summed_apart(highest, most, &mut apart.1, checks);
             for (at, constant) in ats.iter_mut().zip(constants) {
                 *at = self.fb.ins().iadd_imm_s(*at, constant);
             }
         }
-        Ok(((lowest, highest), ats))
+        Ok((Spanned { lowest, highest, low_apart: apart.0, high_apart: apart.1 }, ats))
+    }
+
+    fn chained_span(&mut self, forms: &[&Affine], checks: &mut Vec<Value>) -> Result<((Value, Value), Vec<Value>), String> {
+        let mut keys: Vec<(&str, &Expr)> = Vec::new();
+        for (key, factor, _) in forms.iter().flat_map(|form| &form.factors) {
+            if !keys.iter().any(|(k, _)| k == key) {
+                keys.push((key, factor));
+            }
+        }
+        let (varying, factor) = keys
+            .iter()
+            .copied()
+            .find(|(key, _)| forms.iter().any(|form| form.coefficient(key) != forms[0].coefficient(key)))
+            .expect("a chained span multiplies one factor by more than one coefficient");
+        let shared: Vec<(i64, &Expr)> = keys.iter().filter(|(key, _)| *key != varying).map(|&(key, factor)| (forms[0].coefficient(key), factor)).collect();
+        let along: Vec<i64> = forms.iter().map(|form| form.coefficient(varying)).collect();
+        let by = self.whole_expr(factor, checks)?;
+        checks.push(self.fb.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, by, 0));
+        let summed = self.exact_sum(forms[0].constant, &shared, checks)?;
+        let mut order: Vec<usize> = (0..forms.len()).collect();
+        order.sort_by_key(|&at| along[at]);
+        let mut values = vec![summed; forms.len()];
+        let mut previous: Option<(i64, Value)> = None;
+        let mut lowest = None;
+        for at in order {
+            let value = match previous {
+                Some((was, value)) if was == along[at] => value,
+                Some((was, value)) => {
+                    let step = self.checked_times(by, along[at] - was, checks);
+                    self.checked_sum(value, step, checks)
+                }
+                None if along[at] == 0 => summed,
+                None => {
+                    let first = self.checked_times(by, along[at], checks);
+                    self.checked_sum(summed, first, checks)
+                }
+            };
+            values[at] = value;
+            lowest.get_or_insert(value);
+            previous = Some((along[at], value));
+        }
+        let lowest = lowest.expect("a span holds a read");
+        let highest = previous.expect("a span holds a read").1;
+        Ok(((lowest, highest), values))
     }
 
     fn exact_sum(&mut self, constant: i64, parts: &[(i64, &Expr)], checks: &mut Vec<Value>) -> Result<Value, String> {
-        let mut summed = self.fb.ins().iconst(types::I64, constant);
+        let mut summed = (constant != 0 || self.width == Width::Float).then(|| self.fb.ins().iconst(types::I64, constant));
         for &(times, factor) in parts {
             let by = self.whole_expr(factor, checks)?;
             let part = self.checked_times(by, times, checks);
-            summed = self.checked_sum(summed, part, checks);
+            summed = Some(match summed {
+                Some(summed) => self.checked_sum(summed, part, checks),
+                None => part,
+            });
         }
-        Ok(summed)
+        Ok(summed.unwrap_or_else(|| self.fb.ins().iconst(types::I64, 0)))
     }
 
     fn rounds_as_floats(&self) -> bool {
@@ -2030,6 +2649,13 @@ impl Lower<'_, '_> {
     }
 
     fn checked_product(&mut self, a: Value, b: Value, checks: &mut Vec<Value>) -> Value {
+        match (self.constant_of(a), self.constant_of(b)) {
+            (Some(x), Some(y)) if let Some(k) = x.checked_mul(y) => return self.fb.ins().iconst(types::I64, k),
+            (Some(1), _) => return b,
+            (_, Some(1)) => return a,
+            (Some(0), _) | (_, Some(0)) => return self.fb.ins().iconst(types::I64, 0),
+            _ => {}
+        }
         let product = self.fb.ins().imul(a, b);
         let high = self.fb.ins().smulhi(a, b);
         let sign = self.fb.ins().sshr_imm_u(product, 63);
@@ -2037,29 +2663,66 @@ impl Lower<'_, '_> {
         product
     }
 
+    fn one_less(&mut self, v: Value) -> Value {
+        match self.constant_of(v).and_then(|k| k.checked_sub(1)) {
+            Some(k) => self.fb.ins().iconst(types::I64, k),
+            None => self.fb.ins().iadd_imm_s(v, -1),
+        }
+    }
+
+    fn summed_apart(&mut self, sum: Value, part: Value, constant: &mut i64, checks: &mut Vec<Value>) -> Value {
+        let joined = self.constant_of(part).filter(|&k| *constant == 0 || (k >= 0) == (*constant >= 0)).and_then(|k| constant.checked_add(k));
+        match joined {
+            Some(total) => {
+                *constant = total;
+                sum
+            }
+            None => self.checked_sum(sum, part, checks),
+        }
+    }
+
     fn checked_sum(&mut self, a: Value, b: Value, checks: &mut Vec<Value>) -> Value {
+        match (self.constant_of(a), self.constant_of(b)) {
+            (Some(x), Some(y)) if let Some(k) = x.checked_add(y) => return self.fb.ins().iconst(types::I64, k),
+            (Some(0), _) => return b,
+            (_, Some(0)) => return a,
+            _ => {}
+        }
         let (sum, overflowed) = self.fb.ins().sadd_overflow(a, b);
         checks.push(self.fb.ins().bxor_imm_u(overflowed, 1));
         sum
     }
 
-    fn reach_checked(&mut self, (lowest, highest): (Value, Value), len: Value, count: Value, first: Option<Value>, by: Option<Value>, checks: &mut Vec<Value>) {
+    fn reach_checked(&mut self, span: Spanned, len: Value, count: Value, (first, by): (Option<Value>, Option<Value>), checks: &mut Vec<Value>) {
+        let Spanned { lowest, highest, mut low_apart, mut high_apart } = span;
         let start = match (first, by) {
             (Some(first), Some(by)) => Some(self.checked_product(first, by, checks)),
             (first, _) => first,
         };
         let least = match start {
             None => lowest,
-            Some(first) => self.checked_sum(lowest, first, checks),
+            Some(first) => self.summed_apart(lowest, first, &mut low_apart, checks),
         };
+        let low_apart = self.fb.ins().iconst(types::I64, low_apart);
+        let least = self.checked_sum(least, low_apart, checks);
         checks.push(self.fb.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, least, 0));
-        let last = self.fb.ins().iadd_imm_s(count, -1);
+        let last = self.one_less(count);
         let reach = match by {
             Some(by) => self.checked_product(last, by, checks),
             None => last,
         };
-        let most = self.checked_sum(highest, reach, checks);
+        let most = self.summed_apart(highest, reach, &mut high_apart, checks);
+        let high_apart = self.fb.ins().iconst(types::I64, high_apart);
+        let most = self.checked_sum(most, high_apart, checks);
         checks.push(self.fb.ins().icmp(IntCC::SignedLessThan, most, len));
+    }
+
+    fn steady_base(&self, e: &Expr, assigned: &HashSet<&str>, hoists: &[hoist::Hoist]) -> bool {
+        match e {
+            Expr::Index(a, i) => matches!(&**a, Expr::Ident(array) if hoists.iter().any(|h| h.reads(array, i))),
+            Expr::BinOp(Op::Add | Op::Sub | Op::Mul, a, b) => self.steady_base(a, assigned, hoists) && self.steady_base(b, assigned, hoists),
+            _ => self.steady_bound(e, assigned),
+        }
     }
 
     fn steady_bound(&self, e: &Expr, assigned: &HashSet<&str>) -> bool {
@@ -2120,11 +2783,11 @@ impl Lower<'_, '_> {
         }
         let count = self.whole_expr(version.bound, checks)?;
         let start = first.unwrap_or_else(|| self.fb.ins().iconst(types::I64, 0));
-        let mut ranges = vec![(start, self.fb.ins().iadd_imm_s(count, -1))];
+        let mut ranges = vec![(start, self.one_less(count))];
         for side in &version.sides {
             let from = self.whole_expr(side.from, checks)?;
             let bound = self.whole_expr(side.bound, checks)?;
-            ranges.push((from, self.fb.ins().iadd_imm_s(bound, -1)));
+            ranges.push((from, self.one_less(bound)));
         }
         for plan in &version.boxed {
             if self.rounds_as_floats() {
@@ -2133,11 +2796,12 @@ impl Lower<'_, '_> {
                 self.exact_float_span(&plan.computed, &counters, checks)?;
             }
             self.array_var(&plan.array)?;
-            let len = self.fb.use_var(self.spans[&plan.array].len);
+            let len = self.get(self.spans[&plan.array].len);
             let form = affine(&plan.base).expect("a box's base is affine");
             let parts: Vec<(i64, &Expr)> = form.factors.iter().map(|(_, factor, times)| (*times, factor)).collect();
             let at = self.exact_sum(form.constant, &parts, checks)?;
             let (mut lowest, mut highest) = (at, at);
+            let (mut low_constant, mut high_constant) = (0, 0);
             let mut by = Vec::new();
             let mut names = Vec::new();
             names_in(&plan.base, &mut names);
@@ -2153,10 +2817,13 @@ impl Lower<'_, '_> {
                 let (from, to) = ranges[range];
                 let low = self.checked_product(from, s, checks);
                 let high = self.checked_product(to, s, checks);
-                lowest = self.checked_sum(lowest, low, checks);
-                highest = self.checked_sum(highest, high, checks);
+                lowest = self.summed_apart(lowest, low, &mut low_constant, checks);
+                highest = self.summed_apart(highest, high, &mut high_constant, checks);
                 by.push(s);
             }
+            let (low_constant, high_constant) = (self.fb.ins().iconst(types::I64, low_constant), self.fb.ins().iconst(types::I64, high_constant));
+            lowest = self.checked_sum(lowest, low_constant, checks);
+            highest = self.checked_sum(highest, high_constant, checks);
             checks.push(self.fb.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, lowest, 0));
             checks.push(self.fb.ins().icmp(IntCC::SignedLessThan, highest, len));
             let sides: Vec<&Side> = plan.path.iter().map(|&p| &version.sides[p]).collect();
@@ -2180,7 +2847,7 @@ impl Lower<'_, '_> {
         let mut checks = Vec::new();
         for a in &version.arrays {
             self.array_var(a)?;
-            let len = self.fb.use_var(self.spans[a].len);
+            let len = self.get(self.spans[a].len);
             checks.push(self.at_most(most, kind, len));
         }
         let first = self.entry_count(version, &mut checks)?;
@@ -2189,10 +2856,15 @@ impl Lower<'_, '_> {
         {
             checks.push(self.fb.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, first, 0));
         }
-        let offsets = self.offsets_checked(version, first, &mut checks)?;
+        let (through_hoists, steady): (Vec<Reach>, Vec<Reach>) = version.offsets.iter().cloned().partition(|reach| hoist::reads_an_element(&reach.base));
+        let offsets = self.offsets_checked(version, &steady, first, &mut checks)?;
         let boxes = self.boxes_checked(version, first, &mut checks)?;
         let hoists = self.hoists_checked(version.hoists.clone(), &mut checks)?;
         let spreads = self.spreads_checked(&version.spreads, &mut checks)?;
+        for name in &version.shifts {
+            let (exponent, _) = self.lower_expr(&Expr::Ident(name.clone()))?;
+            checks.push(self.fb.ins().icmp_imm_u(IntCC::UnsignedLessThanOrEqual, exponent, 62));
+        }
         if version.bounded {
             let max = self.limits.iterations.expect("a bounded loop runs under an iteration limit");
             let start = match first {
@@ -2210,14 +2882,14 @@ impl Lower<'_, '_> {
             checks.push(self.fb.ins().icmp_imm_s(IntCC::SignedLessThanOrEqual, next, limit as i64));
         }
         let fits = checks.into_iter().reduce(|all, check| self.fb.ins().band(all, check));
-        Ok(Prechecked { fits, offsets, boxes, hoists, spreads })
+        Ok(Prechecked { fits, offsets, boxes, hoists, spreads, first, through_hoists })
     }
 
     fn spreads_checked(&mut self, spreads: &[Spread], checks: &mut Vec<Value>) -> Result<Vec<usize>, String> {
         let mut found = Vec::new();
         for spread in spreads {
             self.array_var(&spread.array)?;
-            let len = self.fb.use_var(self.spans[&spread.array].len);
+            let len = self.get(self.spans[&spread.array].len);
             let base = self.whole_expr(&spread.base, checks)?;
             let least = self.fb.ins().iconst(types::I64, spread.least);
             let lowest = self.checked_sum(base, least, checks);
@@ -2231,17 +2903,33 @@ impl Lower<'_, '_> {
     }
 
     fn lower_versioned(&mut self, cond: &Expr, body: &[Stmt], version: Version, start: Option<&(String, i64)>) -> Result<(), String> {
-        let Prechecked { fits, offsets, boxes, hoists, spreads } = self.prechecked(&version)?;
-        let Some(fits) = fits else {
-            return self.lower_while_body(cond, body, false, start);
+        let Prechecked { fits, mut offsets, boxes, hoists, spreads, first, through_hoists } = self.prechecked(&version)?;
+        let fits = match fits {
+            Some(fits) => fits,
+            None if !through_hoists.is_empty() => self.fb.ins().iconst(types::I8, 1),
+            None => return self.lower_while_body(cond, body, false, start),
         };
-        let fast = self.fb.create_block();
+        let loaded = self.fb.create_block();
         let slow = self.fb.create_block();
         let joined = self.fb.create_block();
-        self.fb.ins().brif(fits, fast, &[], slow, &[]);
+        self.fb.ins().brif(fits, loaded, &[], slow, &[]);
         let before = (self.bounds.clone(), self.assigned.clone(), self.unique.clone());
-        self.fb.switch_to_block(fast);
-        self.fb.seal_block(fast);
+        self.fb.switch_to_block(loaded);
+        self.fb.seal_block(loaded);
+        let hoisted = self.hoisted.len();
+        self.load_hoisted(hoists)?;
+        if !through_hoists.is_empty() {
+            let mut checks = Vec::new();
+            offsets.extend(self.offsets_checked(&version, &through_hoists, first, &mut checks)?);
+            let reached = checks.into_iter().reduce(|all, check| self.fb.ins().band(all, check));
+            if let Some(reached) = reached {
+                let fast = self.fb.create_block();
+                self.fb.ins().brif(reached, fast, &[], slow, &[]);
+                self.fb.switch_to_block(fast);
+                self.fb.seal_block(fast);
+            }
+        }
+        self.assume(version.shifts.iter().map(|name| (name.clone(), Interval::between(0, 62))).collect());
         let outer = self.unchecked.clone();
         let outer_offsets = self.offsets.clone();
         let outer_spreads = self.spreads.clone();
@@ -2258,8 +2946,6 @@ impl Lower<'_, '_> {
         };
         self.boxes.extend(boxes);
         self.entered.push(version.index.clone());
-        let hoisted = self.hoisted.len();
-        self.load_hoisted(hoists)?;
         let ran = self.region(|l| l.lower_while_body(cond, body, !version.bounded, start));
         self.hoisted.truncate(hoisted);
         self.entered.pop();
@@ -2288,11 +2974,20 @@ impl Lower<'_, '_> {
         Ok(())
     }
 
+    fn reaches_a_pinned_frame_block(&self, body: &[Stmt]) -> bool {
+        let small = |array: &str| {
+            self.frame_slot(array).is_some_and(|slot| self.fb.func.sized_stack_slots[slot].size as i64 - i64::from(super::arrt::DATA) <= SMALL_FRAME_BLOCK)
+        };
+        let mut reaches = Vec::new();
+        reaches_through(body, &mut reaches);
+        reaches.iter().any(|(array, _)| self.pinned_frames.contains(array) && small(array))
+    }
+
     fn unrolled_passes(&self, cond: &Expr, body: &[Stmt], start: Option<&(String, i64)>) -> Option<i64> {
-        if self.checked > 0 {
+        let (counter, from) = start?;
+        if self.checked > 0 && !self.reaches_a_pinned_frame_block(body) {
             return None;
         }
-        let (counter, from) = start?;
         let Expr::BinOp(Op::Lt, c, bound) = cond else { return None };
         if !matches!(&**c, Expr::Ident(name) if name == counter) {
             return None;
@@ -2307,7 +3002,7 @@ impl Lower<'_, '_> {
         let step = rising_step(counter, body).filter(|&s| s >= 1)?;
         let span = (i128::from(to) - i128::from(*from)).max(0);
         let passes = (span + i128::from(step) - 1) / i128::from(step);
-        let short = (1..=UNROLLED_PASSES).contains(&passes) && size(body) as i128 * passes <= UNROLLED_SIZE && !holds_loop(body);
+        let short = (1..=UNROLLED_PASSES).contains(&passes) && unrolled_size(body).is_some_and(|n| unrolls_at(passes, n));
         let limited = self.limits.iterations.is_some_and(|max| passes > max as i128);
         (short && !limited).then_some(passes as i64)
     }
@@ -2322,12 +3017,14 @@ impl Lower<'_, '_> {
 
     fn lower_unrolled(&mut self, body: &[Stmt], passes: i64) -> Result<(), String> {
         let (offsets, unchecked) = (self.offsets.clone(), self.unchecked.clone());
+        let boxes = untouched_boxes(self.boxes.clone(), body, None);
         for _ in 0..passes {
             if self.terminated {
                 break;
             }
             self.offsets = offsets.clone();
             self.unchecked = unchecked.clone();
+            self.boxes = boxes.clone();
             self.within(0, |l| l.lower_seq(body))?;
         }
         Ok(())
@@ -2377,11 +3074,11 @@ impl Lower<'_, '_> {
     }
 
     fn lower_for(&mut self, var: &str, iter: &Expr, body: &[Stmt]) -> Result<(), String> {
-        let before = self.vars.get(var).copied().map(|v| (v, self.fb.use_var(v)));
+        let before = self.vars.get(var).copied().map(|v| (v, self.get(v)));
         let outer = self.bounds.get(var).copied();
         self.forget_moved(body);
         let assigned = self.assigned.clone();
-        let unique = self.unique_through(body);
+        let unique = self.unique_through(body)?;
         self.unique = unique.clone();
         let ran = self.lower_loop(var, iter, body, before.map(|(_, held)| held));
         self.assigned = assigned;
@@ -2392,7 +3089,7 @@ impl Lower<'_, '_> {
             None => self.bounds.remove(var),
         };
         match before {
-            Some((v, held)) => self.fb.def_var(v, held),
+            Some((v, held)) => self.set(v, held),
             None => {
                 self.vars.remove(var);
             }
@@ -2412,7 +3109,10 @@ impl Lower<'_, '_> {
         let mut outside = self.carried_through(Repeats::Over(iter), body);
         let start = outside.remove(var);
         self.bounds = outside.clone();
-        let ran = self.lower_loop_over(var, iter, ends, start, body, before);
+        let ran = match self.kind_of(var) {
+            Kind::Value => self.lower_value_for(var, iter, body),
+            _ => self.lower_loop_over(var, iter, ends, start, body, before),
+        };
         self.bounds = outside;
         ran
     }
@@ -2494,7 +3194,7 @@ impl Lower<'_, '_> {
             }
         };
         let counter = self.fb.declare_var(self.ty(var_kind));
-        self.fb.def_var(counter, lo);
+        self.set(counter, lo);
         let iv = self.var_for(var);
 
         let header = self.fb.create_block();
@@ -2503,7 +3203,7 @@ impl Lower<'_, '_> {
         self.fb.ins().jump(header, &[]);
 
         self.fb.switch_to_block(header);
-        let cur = self.fb.use_var(counter);
+        let cur = self.get(counter);
         let c = match var_kind {
             Kind::Int => self.fb.ins().icmp(IntCC::SignedLessThan, cur, hi),
             _ => self.fb.ins().fcmp(FloatCC::LessThan, cur, hi),
@@ -2512,8 +3212,8 @@ impl Lower<'_, '_> {
 
         self.fb.switch_to_block(body_b);
         self.fb.seal_block(body_b);
-        let cur = self.fb.use_var(counter);
-        self.fb.def_var(iv, cur);
+        let cur = self.get(counter);
+        self.set(iv, cur);
         if let Some(k) = start {
             self.bounds.insert(var.to_string(), k);
         }
@@ -2534,7 +3234,7 @@ impl Lower<'_, '_> {
         ran?;
         self.frames.pop();
         if !self.terminated {
-            let cur = self.fb.use_var(counter);
+            let cur = self.get(counter);
             let next = match var_kind {
                 Kind::Int => {
                     let one = self.int_const(1);
@@ -2545,7 +3245,7 @@ impl Lower<'_, '_> {
                     self.fb.ins().fadd(cur, one)
                 }
             };
-            self.fb.def_var(counter, next);
+            self.set(counter, next);
             self.fb.ins().jump(header, &[]);
         }
         self.fb.seal_block(header);
@@ -2622,12 +3322,12 @@ impl Lower<'_, '_> {
             .ok_or_else(|| format!("for-loop iterable is {kind:?}, not a range or an array of scalars"))?;
         let holder = arrays::holder_name(iter);
         self.hidden.insert(holder.clone(), kind);
-        self.put_array(&holder, items);
+        self.put_array(&holder, items)?;
         let span = self.spans[&holder];
-        let (data, len) = (self.fb.use_var(span.data), self.fb.use_var(span.len));
+        let (data, len) = (self.get(span.data), self.get(span.len));
         let idx = self.fb.declare_var(types::I64);
         let zero = self.fb.ins().iconst(types::I64, 0);
-        self.fb.def_var(idx, zero);
+        self.set(idx, zero);
         let elem = self.var_for(var);
         let limit = self.limits.iterations.and_then(|max| i64::try_from(max).ok());
         let end = match limit {
@@ -2646,16 +3346,16 @@ impl Lower<'_, '_> {
         self.fb.ins().jump(header, &[]);
 
         self.fb.switch_to_block(header);
-        let cur = self.fb.use_var(idx);
+        let cur = self.get(idx);
         let c = self.fb.ins().icmp(IntCC::SignedLessThan, cur, end);
         self.fb.ins().brif(c, body_b, &[], over.unwrap_or(after), &[]);
 
         self.fb.switch_to_block(body_b);
         self.fb.seal_block(body_b);
-        let cur = self.fb.use_var(idx);
+        let cur = self.get(idx);
         let x = self.load_element(data, cur, kind);
         let x = self.coerce(x, elem_kind, self.kind_of(var))?;
-        self.fb.def_var(elem, x);
+        self.set(elem, x);
         self.terminated = false;
         self.frames.push(Frame {
             var_kind: elem_kind,
@@ -2665,9 +3365,9 @@ impl Lower<'_, '_> {
         self.within(0, |l| l.lower_seq(body))?;
         self.frames.pop();
         if !self.terminated {
-            let cur = self.fb.use_var(idx);
+            let cur = self.get(idx);
             let next = self.fb.ins().iadd_imm_s(cur, 1);
-            self.fb.def_var(idx, next);
+            self.set(idx, next);
             self.fb.ins().jump(header, &[]);
         }
         self.fb.seal_block(header);
@@ -2676,7 +3376,7 @@ impl Lower<'_, '_> {
             self.fb.seal_block(over);
             let exceeded = self.fb.create_block();
             self.fb.set_cold_block(exceeded);
-            let cur = self.fb.use_var(idx);
+            let cur = self.get(idx);
             let left = self.fb.ins().icmp(IntCC::SignedLessThan, cur, len);
             self.fb.ins().brif(left, exceeded, &[], after, &[]);
             self.fb.switch_to_block(exceeded);
@@ -2785,6 +3485,11 @@ impl Lower<'_, '_> {
     }
 
     fn branch(&mut self, cond: &Expr, yes: Block, no: Block) -> Result<(), String> {
+        if self.is_value(cond) {
+            let c = self.value_truth(cond)?;
+            self.fb.ins().brif(c, yes, &[], no, &[]);
+            return Ok(());
+        }
         if let Expr::BinOp(op @ (Op::And | Op::Or), a, b) = cond {
             return self.branch_through(*op, a, b, yes, no);
         }
@@ -2817,6 +3522,9 @@ impl Lower<'_, '_> {
     }
 
     fn lower_cond(&mut self, e: &Expr) -> Result<Value, String> {
+        if self.is_value(e) {
+            return self.value_truth(e);
+        }
         let divides = match self.width {
             Width::Float => self.divides_evenly(e)?,
             Width::Narrow | Width::Wide => self.whole_divides(e)?,
@@ -2824,9 +3532,32 @@ impl Lower<'_, '_> {
         if let Some(v) = divides {
             return Ok(v);
         }
+        if let Expr::BinOp(op @ (Op::And | Op::Or), a, b) = e {
+            return self.cond_through(*op, a, b);
+        }
+        if let Expr::BinOp(op @ (Op::Eq | Op::Neq), a, b) = e
+            && is_condition(a)
+            && is_condition(b)
+        {
+            let (ta, tb) = (self.lower_cond(a)?, self.lower_cond(b)?);
+            let cc = if *op == Op::Eq { IntCC::Equal } else { IntCC::NotEqual };
+            return Ok(self.fb.ins().icmp(cc, ta, tb));
+        }
         if let Expr::BinOp(op, a, b) = e && float_cc(op).is_some() {
-            let (la, ka) = self.lower_expr(a)?;
-            let (lb, kb) = self.lower_expr(b)?;
+            let (la, ka) = self.lower_kept(a)?;
+            let (lb, kb) = self.lower_kept(b)?;
+            if ka == Kind::Int
+                && kb == Kind::Int
+                && (self.tagged.contains(&la) || self.tagged.contains(&lb))
+                && let Some(c) = self.unsigned_order(*op, la, lb)
+            {
+                return Ok(c);
+            }
+            for v in [la, lb] {
+                if self.tagged.contains(&v) {
+                    self.below_two_to_63(v);
+                }
+            }
             if ka == Kind::Str || kb == Kind::Str {
                 let (v, _) = match (ka, kb) {
                     (Kind::Str, Kind::Str) if matches!(op, Op::Eq | Op::Neq) => self.compare_text(*op, a, la, b, lb)?,
@@ -2840,6 +3571,24 @@ impl Lower<'_, '_> {
         let v = self.lower_num_or_bool(e)?;
         let zero = self.f64c(0.0);
         Ok(self.fb.ins().fcmp(FloatCC::NotEqual, v, zero))
+    }
+
+    fn cond_through(&mut self, op: Op, a: &Expr, b: &Expr) -> Result<Value, String> {
+        let ta = self.lower_cond(a)?;
+        let right = self.fb.create_block();
+        let decided = self.fb.create_block();
+        self.fb.append_block_param(decided, types::I8);
+        match op {
+            Op::And => self.fb.ins().brif(ta, right, &[], decided, &[ta.into()]),
+            _ => self.fb.ins().brif(ta, decided, &[ta.into()], right, &[]),
+        };
+        self.fb.switch_to_block(right);
+        self.fb.seal_block(right);
+        let tb = self.right_of(op, a, |l| l.lower_cond(b))?;
+        self.fb.ins().jump(decided, &[tb.into()]);
+        self.fb.switch_to_block(decided);
+        self.fb.seal_block(decided);
+        Ok(self.fb.block_params(decided)[0])
     }
 
     fn truth(&mut self, v: Value) -> Value {
@@ -2867,6 +3616,10 @@ impl Lower<'_, '_> {
         match k {
             Kind::Num | Kind::Bool => Ok(v),
             Kind::Int => Ok(self.float_of(v)),
+            Kind::Value => {
+                let truth = self.truth_of_value(v);
+                Ok(self.cond_to_bool(truth))
+            }
             Kind::Str
             | Kind::NumArray
             | Kind::IntArray(_)
@@ -2881,6 +3634,17 @@ impl Lower<'_, '_> {
     }
 
     fn lower_expr(&mut self, e: &Expr) -> Result<(Value, Kind), String> {
+        let (v, k) = self.lower_kept(e)?;
+        if self.tagged.contains(&v) {
+            self.below_two_to_63(v);
+        }
+        Ok((v, k))
+    }
+
+    fn lower_kept(&mut self, e: &Expr) -> Result<(Value, Kind), String> {
+        if self.is_value(e) {
+            return Ok((self.lower_value(e)?, Kind::Value));
+        }
         match e {
             Expr::Num(n) if self.width != Width::Float && whole_literal(*n) => Ok((self.int_const(*n as i64), Kind::Int)),
             Expr::Num(n) => Ok((self.f64c(*n), Kind::Num)),
@@ -2898,7 +3662,11 @@ impl Lower<'_, '_> {
                 if is_buffer(k) {
                     return Ok((self.array_var(name)?, k));
                 }
-                Ok((self.fb.use_var(v), k))
+                let read = self.fb.use_var(v);
+                if self.unsigned_vars.contains(&v.index()) {
+                    self.tagged.insert(read);
+                }
+                Ok((read, k))
             }
             Expr::UnaryOp(Op::Neg, a)
                 if self.width != Width::Float && matches!(**a, Expr::Num(n) if whole_literal(n) && n != 0.0) =>
@@ -2977,7 +3745,7 @@ impl Lower<'_, '_> {
 
     fn call_crate(&mut self, fref: FuncRef, mangled: &str, arg_vals: &[(Value, Kind)], ret: Kind) -> Value {
         if let Some(noted) = self.noted {
-            let held = self.fb.use_var(noted);
+            let held = self.get(noted);
             let exact = self.fb.ins().icmp_imm_s(IntCC::Equal, held, 0);
             let none = self.f64c(0.0);
             self.guard(exact, CRATE_BEFORE_PAST_EXACT, none, none);
@@ -3020,6 +3788,10 @@ impl Lower<'_, '_> {
     }
 
     fn call_rt(&mut self, name: &str, args: &[Value]) -> Value {
+        if crate::decomposer::strrt::returns_text(name) {
+            let text = facts::passed(Kind::Str, &self.layouts.borrow()).expect("text is passed under a contract");
+            return self.call_rt_returning(name, args, text);
+        }
         let fref = self.import(self.rt_ids[name]);
         let call = self.fb.ins().call(fref, args);
         self.fb.inst_results(call)[0]
@@ -3045,7 +3817,8 @@ impl Lower<'_, '_> {
             | Kind::Struct(_)
             | Kind::Array(_)
             | Kind::Tuple(_)
-            | Kind::Unit => return Err(format!("{k:?} in string coercion is not lowered")),
+            | Kind::Unit
+            | Kind::Value => return Err(format!("{k:?} in string coercion is not lowered")),
         })
     }
 
@@ -3076,11 +3849,23 @@ impl Lower<'_, '_> {
         if op == Op::Add && self.prepends(a, b) {
             return self.prefix_into(a, b);
         }
-        let (la, ka) = self.lower_expr(a)?;
+        let (la, ka) = self.lower_kept(a)?;
         if op == Op::Add && ka == Kind::Str {
             return self.extend_text(a, la, b);
         }
-        let (lb, kb) = self.lower_expr(b)?;
+        let (lb, kb) = self.lower_kept(b)?;
+        if ka == Kind::Int
+            && kb == Kind::Int
+            && (self.tagged.contains(&la) || self.tagged.contains(&lb))
+            && let Some(done) = self.unsigned_binop(op, la, lb, b)
+        {
+            return Ok(done);
+        }
+        for v in [la, lb] {
+            if self.tagged.contains(&v) {
+                self.below_two_to_63(v);
+            }
+        }
         if op == Op::Add && kb == Kind::Str {
             return self.prefix_text(la, ka, b, lb);
         }
@@ -3210,15 +3995,15 @@ impl Lower<'_, '_> {
         let magnitude = self.fb.ins().fabs(v);
         let lim = self.f64c(EXACT_INT_LIMIT);
         let past = self.fb.ins().fcmp(FloatCC::GreaterThanOrEqual, magnitude, lim);
-        let held = self.fb.use_var(noted);
+        let held = self.get(noted);
         let either = self.fb.ins().bor(held, past);
-        self.fb.def_var(noted, either);
+        self.set(noted, either);
         Some(past)
     }
 
     fn store_note(&mut self) {
         let Some(noted) = self.noted else { return };
-        let held = self.fb.use_var(noted);
+        let held = self.get(noted);
         let note = self.fb.create_block();
         let cont = self.fb.create_block();
         self.fb.set_cold_block(note);
@@ -3318,6 +4103,9 @@ impl Lower<'_, '_> {
         }
         if let Some(done) = self.lower_reduction(name, args)? {
             return Ok(done);
+        }
+        if VALUE_BUILTINS.contains(&name) {
+            return self.value_call(name, args);
         }
         match (name, args) {
             ("push", [items, value]) => self.push_onto(items, value, None),
@@ -3675,6 +4463,35 @@ impl Lower<'_, '_> {
     }
 }
 
+fn nest_size(inner_bound: &str) -> Result<Option<i128>, String> {
+    let source = format!(
+        "fn f(xs, n) {{\n    let s = 0\n    let y = 0\n    while (y < 4) {{\n        let x = 0\n        while (x < {inner_bound}) {{\n            s = s + xs[y * 4 + x]\n            x = x + 1\n        }}\n        y = y + 1\n    }}\n    return s\n}}"
+    );
+    let program = acord_core::interp::parse_program(&source).map_err(|d| d.message)?;
+    match program.first() {
+        Some(Stmt::FnDef { body, .. }) => Ok(unrolled_size(body)),
+        _ => Err(format!("{source:?} opens with no function")),
+    }
+}
+
+fn unrolls_to_48(inner_bound: &str, what: &str) -> Result<(), String> {
+    let got = nest_size(inner_bound);
+    match got == Ok(Some(48)) {
+        true => Ok(()),
+        false => Err(format!("{what}: got {got:?}, wanted Ok(Some(48))")),
+    }
+}
+
+#[sapling::seed(unrolled_size)]
+fn a_four_by_four_nest_unrolls_to_every_statement_of_every_pass() -> Result<(), String> {
+    unrolls_to_48("4", "a 4 by 4 nest of two statements a pass")
+}
+
+#[sapling::breaks(a_four_by_four_nest_unrolls_to_every_statement_of_every_pass)]
+fn a_nest_whose_inner_bound_is_a_parameter_does_not_unroll() -> Result<(), String> {
+    unrolls_to_48("n", "the inner loop bounded by n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::recip_pow2;
@@ -3686,7 +4503,7 @@ mod tests {
         let (mut module, mut optimizer) = crate::decomposer::engine::make_module(&[], true).expect("a module is made");
         let rt = declare_runtime(&mut module).expect("the runtime is declared");
         let layouts = LayoutRegistry::default();
-        let sig = buffered_signature(&module, &[], &layouts, &[]);
+        let sig = buffered_signature(&module);
         let id = module.declare_function("stubbed", Linkage::Local, &sig).expect("the function is declared");
         let mut batch = Batch::default();
         emit_stub(&mut module, id, sig, rt["acord_fail"], super::Kind::Int, &layouts, &mut batch);
@@ -3737,4 +4554,237 @@ mod tests {
         assert!(recip_pow2(5e-324).is_none());
         assert!(recip_pow2(f64::MIN_POSITIVE / 2.0).is_none());
     }
+}
+
+fn shifts_in<'e>(body: &'e [Stmt], out: &mut Vec<&'e str>) {
+    for s in body {
+        match s {
+            Stmt::Let(_, _, e) | Stmt::Assign(_, e) | Stmt::ExprStmt(e) | Stmt::Return(e) => shifts_in_expr(e, out),
+            Stmt::PathAssign(at, e) => {
+                shifts_in_expr(at, out);
+                shifts_in_expr(e, out);
+            }
+            Stmt::While(c, inner) | Stmt::ForLoop(_, c, inner) => {
+                shifts_in_expr(c, out);
+                shifts_in(inner, out);
+            }
+            Stmt::IfElse(c, then, otherwise) => {
+                shifts_in_expr(c, out);
+                shifts_in(then, out);
+                if let Some(otherwise) = otherwise {
+                    shifts_in(otherwise, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn shifts_in_expr<'e>(e: &'e Expr, out: &mut Vec<&'e str>) {
+    match e {
+        Expr::BinOp(Op::Pow, base, exponent) if literal(base) == Some(2) => match &**exponent {
+            Expr::Ident(name) => out.push(name),
+            other => shifts_in_expr(other, out),
+        },
+        Expr::BinOp(_, a, b) | Expr::Index(a, b) => {
+            shifts_in_expr(a, out);
+            shifts_in_expr(b, out);
+        }
+        Expr::UnaryOp(_, a) => shifts_in_expr(a, out),
+        Expr::Call(_, args) => args.iter().for_each(|a| shifts_in_expr(a, out)),
+        _ => {}
+    }
+}
+
+fn prechecked_shifts(step: &str) -> Result<usize, String> {
+    let source = format!(
+        "enable i64\nfn halve(xs, r, n) {{\n    let i = 0\n    while (i < n) {{\n        xs[i] = floor(xs[i] / 2^r)\n        {step}\n        i = i + 1\n    }}\n    return xs\n}}\nfn go(n) {{\n    let xs = map(range(0, 8), |k| k * 100)\n    return halve(xs, xs[1] - n, 8)\n}}\ngo(97)\n"
+    );
+    let program = acord_core::interp::parse_program(&source).map_err(|d| d.message)?;
+    let text = super::engine::Decomposer::disassemble(program, Limits::default())?;
+    let clif = text.split("\n== ").find(|section| section.starts_with("halve") && section.contains("as i64 clif")).ok_or_else(|| format!("no i64 CLIF for halve in:\n{text}"))?;
+    Ok(clif.lines().filter(|line| line.contains(" ule ") && line.contains("= 62")).count())
+}
+
+fn checked_once_before(step: &str, what: &str) -> Result<(), String> {
+    let got = prechecked_shifts(step);
+    match got == Ok(1) {
+        true => Ok(()),
+        false => Err(format!("{what}: got {got:?} prechecks of the shift, wanted Ok(1)")),
+    }
+}
+
+#[sapling::seed(shifts_in)]
+fn a_shift_the_loop_never_changes_is_checked_once_before_the_loop() -> Result<(), String> {
+    checked_once_before("let s = 0", "xs[i] = floor(xs[i] / 2^r) with r left alone")
+}
+
+#[sapling::breaks(a_shift_the_loop_never_changes_is_checked_once_before_the_loop)]
+fn a_shift_the_loop_changes_is_checked_where_it_is_used() -> Result<(), String> {
+    checked_once_before("r = floor(r / 1)", "the same loop setting r again each pass")
+}
+
+fn exits_in_rows(index: &str) -> Result<usize, String> {
+    let source = format!(
+        "enable i64\nfn rows(data, c) {{\n    let s = 0\n    let y = 0\n    while (y < 4) {{\n        let x = 0\n        while (x < 4) {{\n            s = s + data[{index}]\n            x = x + 1\n        }}\n        y = y + 1\n    }}\n    return s\n}}\nfn caller(c) {{\n    return rows(map(range(0, 40), |j| j), c)\n}}\ncaller(3)"
+    );
+    let program = acord_core::interp::parse_program(&source).map_err(|d| d.message)?;
+    let text = crate::decomposer::engine::Decomposer::disassemble_checked(program, Limits::default(), false)?;
+    let start = text.find("== rows<").ok_or("no rows in the disassembly")?;
+    let section = &text[start..];
+    let heading_end = section.find(" as i64 clif ==").ok_or("no integer CLIF for rows")?;
+    let section = &section[heading_end..];
+    let section = &section[..section[1..].find("\n== ").map_or(section.len(), |at| at + 1)];
+    Ok(section.matches(" cold:").count())
+}
+
+fn checked_once_for_the_nest(index: &str, what: &str) -> Result<(), String> {
+    let got = exits_in_rows(index);
+    match got == Ok(5) {
+        true => Ok(()),
+        false => Err(format!("{what}: got {got:?} cold exits, wanted Ok(5): the nest's one precheck and the slow copy's own checks")),
+    }
+}
+
+#[sapling::seed(untouched_boxes)]
+fn a_nest_whose_outer_loop_unrolls_checks_its_reads_once_for_the_whole_nest() -> Result<(), String> {
+    checked_once_for_the_nest("c + y + x * 4", "data[c + y + x * 4] over four unrolled rows")
+}
+
+#[sapling::breaks(a_nest_whose_outer_loop_unrolls_checks_its_reads_once_for_the_whole_nest)]
+fn a_read_no_box_covers_is_checked_in_every_row() -> Result<(), String> {
+    checked_once_for_the_nest("c + y * y + x", "data[c + y * y + x] over four unrolled rows")
+}
+
+fn slot_traffic_in_rows(extra: &str, dir: &str) -> Result<usize, String> {
+    let source = format!(
+        "enable i64\nfn rows(data, c, n) {{\n    let tmp = map(range(0, 16), |k| 0)\n    let y = 0\n    while (y < 4) {{\n        let x = 0\n        while (x < 4) {{\n            tmp[y * 4 + x] = data[c + y + x * 4] % 256\n            x = x + 1\n        }}\n        y = y + 1\n    }}\n    let s = 0\n    let i = 0\n    while (i < 16) {{\n        s = s + tmp[i] * (i + 1)\n        i = i + 1\n    }}\n{extra}    return s\n}}\nfn caller(c) {{\n    return rows(map(range(0, 40), |j| j), 3, c)\n}}\n"
+    );
+    let dir = std::env::temp_dir().join(dir);
+    let _ = std::fs::remove_dir_all(&dir);
+    let program = acord_core::interp::parse_program(&source).map_err(|d| d.message)?;
+    let jit = crate::decomposer::engine::Decomposer::build_recording_passes(program, Limits::default(), dir.clone())?;
+    let mut interp = acord_core::interp::Interpreter::new();
+    interp.exec(&source).map_err(|e| format!("{e:?}"))?;
+    interp.set_compiled_dispatch(std::rc::Rc::new(jit));
+    interp.eval("caller(3)").map_err(|e| format!("{e:?}"))?;
+    let mut found = std::fs::read_dir(&dir).map_err(|e| e.to_string())?.filter_map(|entry| entry.ok()).map(|entry| entry.path());
+    let function = found.find(|path| path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("rows<") && n.ends_with("$int"))).ok_or("rows has no integer build")?;
+    let mut steps: Vec<std::path::PathBuf> = std::fs::read_dir(&function).map_err(|e| e.to_string())?.filter_map(|entry| entry.ok()).map(|entry| entry.path()).filter(|path| path.extension().is_some_and(|e| e == "clif")).collect();
+    steps.sort();
+    let last = steps.last().ok_or("rows has no recorded pass")?;
+    let text = std::fs::read_to_string(last).map_err(|e| e.to_string())?;
+    Ok(text.lines().filter(|line| line.contains("stack_addr")).count())
+}
+
+fn out_of_memory(extra: &str, dir: &str, what: &str) -> Result<(), String> {
+    let got = slot_traffic_in_rows(extra, dir);
+    match got == Ok(0) {
+        true => Ok(()),
+        false => Err(format!("{what}: got {got:?} addresses of a stack slot left in rows, wanted Ok(0)")),
+    }
+}
+
+#[sapling::seed(pinned_everywhere)]
+fn a_small_frame_block_read_only_where_loops_unroll_leaves_memory() -> Result<(), String> {
+    out_of_memory("", "acord-sapling-pinned-tmp", "tmp written in a 4 by 4 nest and read in a loop of 16")
+}
+
+#[sapling::breaks(a_small_frame_block_read_only_where_loops_unroll_leaves_memory)]
+fn a_small_frame_block_read_at_an_unknown_place_stays_in_memory() -> Result<(), String> {
+    out_of_memory("    s = s + tmp[n % 16]\n", "acord-sapling-unpinned-tmp", "the same tmp also read at n % 16")
+}
+
+fn product_checks_in_scaled(other: &str) -> Result<usize, String> {
+    let source = format!(
+        "enable i64\nfn scaled(xs, n, k) {{\n    let s = 0\n    let i = 0\n    while (i < n) {{\n        s = s + xs[i] * {other}\n        i = i + 1\n    }}\n    return s\n}}\nfn caller(v) {{\n    let n = 3\n    return scaled([v, v + 1, v * 2], n, v)\n}}\ncaller(4)"
+    );
+    let program = acord_core::interp::parse_program(&source).map_err(|d| d.message)?;
+    let text = crate::decomposer::engine::Decomposer::disassemble_checked(program, Limits::default(), false)?;
+    let start = text.find("== scaled<").ok_or("no scaled in the disassembly")?;
+    let section = &text[start..];
+    let heading_end = section.find(" as i64 clif ==").ok_or("no integer CLIF for scaled")?;
+    let section = &section[heading_end..];
+    let section = &section[..section[1..].find("\n== ").map_or(section.len(), |at| at + 1)];
+    Ok(section.matches(" cold:").count())
+}
+
+fn product_unchecked(other: &str, what: &str) -> Result<(), String> {
+    let got = product_checks_in_scaled(other);
+    match got == Ok(5) {
+        true => Ok(()),
+        false => Err(format!("{what}: got {got:?} cold exits, wanted Ok(5), with no check on the product")),
+    }
+}
+
+#[sapling::seed(multiplied_arrays)]
+fn an_element_times_a_literal_is_multiplied_unchecked_once_the_element_is_checked_for_32_bits() -> Result<(), String> {
+    product_unchecked("3", "xs[i] * 3, xs made from a parameter")
+}
+
+#[sapling::breaks(an_element_times_a_literal_is_multiplied_unchecked_once_the_element_is_checked_for_32_bits)]
+fn an_element_times_a_parameter_keeps_its_check() -> Result<(), String> {
+    product_unchecked("k", "xs[i] * k, k the caller's parameter")
+}
+
+pub(in crate::decomposer) fn integer_clif_of(function: &str, source: &str) -> Result<String, String> {
+    let program = acord_core::interp::parse_program(source).map_err(|d| d.message)?;
+    let text = crate::decomposer::engine::Decomposer::disassemble_checked(program, Limits::default(), false)?;
+    let named = text.find(&format!("== {function} as i64 clif ==")).or_else(|| text.find(&format!("== {function}<")));
+    let start = named.ok_or_else(|| format!("no integer CLIF for {function}"))?;
+    let section = &text[start..];
+    let heading_end = section.find(" as i64 clif ==").ok_or_else(|| format!("no integer CLIF for {function}"))?;
+    let section = &section[heading_end..];
+    Ok(section[..section[1..].find("\n== ").map_or(section.len(), |at| at + 1)].to_string())
+}
+
+fn differences_checked(right: &str) -> Result<usize, String> {
+    let source = format!(
+        "enable i64\nfn spread(xs, ys, n) {{\n    let t = 0\n    let i = 0\n    while (i < n) {{\n        if (t < 0) {{ return t }}\n        let d = xs[i] - {right}\n        t = d\n        i = i + 1\n    }}\n    return t\n}}\nfn caller(v) {{\n    let xs = map(range(0, 8), |k| k * v)\n    let ys = map(range(0, 8), |k| k + v)\n    return spread(xs, ys, v % 8)\n}}\ncaller(5)"
+    );
+    Ok(integer_clif_of("spread", &source)?.matches("ssub_overflow").count())
+}
+
+fn loads_in_sums(passes: &str) -> Result<usize, String> {
+    let padding: String = (0..84).map(|at| format!("        let pad{at} = k\n")).collect();
+    let source = format!(
+        "enable i64\nfn sums(xs) {{\n    let s = 0\n    let k = 0\n    while (k < {passes}) {{\n{padding}        s = s + xs[k] % 7\n        k = k + 1\n    }}\n    return s\n}}\nfn caller(v) {{\n    return sums(map(range(0, 4), |k| k * v - 9))\n}}\ncaller(5)"
+    );
+    Ok(integer_clif_of("sums", &source)?.matches("load").count())
+}
+
+fn difference_unchecked(right: &str, what: &str) -> Result<(), String> {
+    let got = differences_checked(right);
+    match got == Ok(0) {
+        true => Ok(()),
+        false => Err(format!("{what}: got {got:?} checked subtractions, wanted Ok(0)")),
+    }
+}
+
+#[sapling::seed(multiplied_arrays)]
+fn a_difference_of_two_elements_is_unchecked_once_both_are_checked_for_32_bits() -> Result<(), String> {
+    difference_unchecked("ys[i]", "xs[i] - ys[i], both made from a parameter")
+}
+
+#[sapling::breaks(a_difference_of_two_elements_is_unchecked_once_both_are_checked_for_32_bits)]
+fn an_element_less_a_parameter_keeps_its_check() -> Result<(), String> {
+    difference_unchecked("n", "xs[i] - n, n a parameter")
+}
+
+fn both_passes_read(passes: &str, what: &str) -> Result<(), String> {
+    let got = loads_in_sums(passes);
+    match got == Ok(12) {
+        true => Ok(()),
+        false => Err(format!("{what}: got {got:?} loads, wanted Ok(12), the body's read of xs made once for each pass")),
+    }
+}
+
+#[sapling::seed(unrolls_at)]
+fn a_loop_of_two_passes_unrolls_with_a_body_past_the_size_limit() -> Result<(), String> {
+    both_passes_read("2", "a body of 87 statements, 2 passes")
+}
+
+#[sapling::breaks(a_loop_of_two_passes_unrolls_with_a_body_past_the_size_limit)]
+fn a_loop_of_three_passes_with_the_same_body_stays_a_loop() -> Result<(), String> {
+    both_passes_read("3", "a body of 87 statements, 3 passes")
 }

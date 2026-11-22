@@ -1161,7 +1161,7 @@ fn x64_get_operands(inst: &mut Inst, collector: &mut impl OperandVisitor) {
         Inst::Rets { rets } => {
             // The return value(s) are live-out; we represent this
             // with register uses on the return instruction.
-            for RetPair { vreg, preg, .. } in rets {
+            for RetPair { vreg, preg } in rets {
                 collector.reg_fixed_use(vreg, *preg);
             }
         }
@@ -1308,34 +1308,6 @@ impl MachInst for Inst {
         match self {
             Self::Args { .. } => true,
             _ => false,
-        }
-    }
-
-    fn demands(&self) -> Vec<(Reg, crate::ir::pcc::Fact)> {
-        match self {
-            Self::CallKnown { info } => info.demands.clone(),
-            Self::CallUnknown { info } => info.demands.clone(),
-            Self::Rets { rets } => rets.iter().filter_map(|pair| pair.fact.clone().map(|fact| (pair.vreg, fact))).collect(),
-            _ => Vec::new(),
-        }
-    }
-
-    fn resolve_demands(&mut self, resolve: &mut dyn FnMut(Reg) -> Reg) {
-        let demands = match self {
-            Self::CallKnown { info } => &mut info.demands,
-            Self::CallUnknown { info } => &mut info.demands,
-            _ => return,
-        };
-        for (reg, _) in demands.iter_mut() {
-            *reg = resolve(*reg);
-        }
-    }
-
-    fn call_arguments(&self) -> Vec<Reg> {
-        match self {
-            Self::CallKnown { info } => info.uses.iter().map(|pair| pair.vreg).collect(),
-            Self::CallUnknown { info } => info.uses.iter().map(|pair| pair.vreg).collect(),
-            _ => Vec::new(),
         }
     }
 

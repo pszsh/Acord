@@ -5,6 +5,8 @@ use acord_compile::run_cord;
 use acord_core::eval::DocumentResult;
 use acord_core::interp::Interpreter;
 
+pub mod aliases;
+pub mod as_cargo;
 pub mod backend;
 pub mod call;
 pub mod command;
@@ -60,6 +62,10 @@ extern "C" fn answer_at_start() {
 
 pub fn status(args: &[String]) -> u8 {
     match Call::terminal() {
+        Ok(call) if as_cargo::invoked() => as_cargo::dispatched(args, &call).unwrap_or_else(|why| {
+            call.line(&why);
+            1
+        }),
         Ok(call) => dispatched(args, &call),
         Err(why) => {
             eprintln!("{why}");
@@ -78,20 +84,24 @@ pub fn called(here: &Path, args: &[String], unset: &[&str]) -> Called {
 }
 
 fn dispatched(args: &[String], call: &Call) -> u8 {
-    let outcome = match args.first().map(String::as_str) {
-        Some("run") => run_command(&args[1..], call),
-        Some("build") => build_command(&args[1..], call),
+    dispatch(args, call, None, &mut Vec::new()).unwrap_or_else(|why| {
+        call.line(&why);
+        1
+    })
+}
+
+fn dispatch(args: &[String], call: &Call, base: Option<&Path>, expanding: &mut Vec<String>) -> Result<u8, String> {
+    match args.first().map(String::as_str) {
+        Some("run") => run_command(&args[1..], call, base),
+        Some("build") => build_command(&args[1..], call, base),
+        Some("check") => check_command(&args[1..], call, base),
         Some("clean") => clean_command(&args[1..], call),
         Some("add") => changed("add", &args[1..], workspace::add, call),
         Some("remove") => changed("remove", &args[1..], workspace::remove, call),
         Some("metadata") => metadata_command(&args[1..], call),
-        Some(other) => template_command(other, &args[1..], call),
+        Some(other) => workspace_command(other, &args[1..], call, expanding),
         None => Err("spore needs a command, such as `run` or `build`".to_string()),
-    };
-    outcome.unwrap_or_else(|why| {
-        call.line(&why);
-        1
-    })
+    }
 }
 
 pub fn input(word: Option<&str>, here: &Path) -> Input {
@@ -103,44 +113,141 @@ pub fn input(word: Option<&str>, here: &Path) -> Input {
     } else if located.is_file() || word.chars().any(|c| c == '.' || std::path::is_separator(c)) {
         Input::Cord(located)
     } else {
-        Input::Scope(Scope::Package(word.to_string()))
+        Input::Scope(Scope::Package { at: PathBuf::from("."), names: vec![word.to_string()] })
     }
 }
 
-fn run_command(args: &[String], call: &Call) -> Result<u8, String> {
-    let (inputs, program_args) = match args.iter().position(|arg| arg == "--") {
-        Some(dashes) => (&args[..dashes], &args[dashes + 1..]),
-        None => (args, &[][..]),
-    };
-    if inputs.len() > 1 {
-        return Err("`spore run` takes one Cord, directory, package or crate".to_string());
+#[derive(Debug, Default, PartialEq)]
+pub struct Named {
+    pub word: Option<String>,
+    pub packages: Vec<String>,
+    pub workspace: bool,
+    pub manifest: Option<PathBuf>,
+    pub path: Option<PathBuf>,
+    pub root: Option<PathBuf>,
+    pub release: bool,
+    pub check: bool,
+    pub quiet: bool,
+    pub locked: bool,
+    pub offline: bool,
+    pub program_args: Vec<String>,
+}
+
+impl Named {
+    pub fn settings(&self, call: &Call) -> Settings<'static> {
+        Settings { quiet: self.quiet, locked: self.locked, offline: self.offline, ..Settings::spore(call.clone()) }
     }
-    match input(inputs.first().map(String::as_str), &call.here) {
-        Input::Cord(path) if program_args.is_empty() => Ok(shown(run_file(&path)?, call)),
+}
+
+pub fn named(command: &str, args: &[String], takes: &str) -> Result<Named, String> {
+    let mut named = Named::default();
+    let mut words = args.iter();
+    while let Some(arg) = words.next() {
+        let (flag, joined) = match arg.split_once('=') {
+            Some((flag, value)) if flag.starts_with("--") => (flag, Some(value.to_string())),
+            _ => (arg.as_str(), None),
+        };
+        let mut value = || joined.clone().or_else(|| words.next().cloned()).ok_or_else(|| format!("`{flag}` needs a value"));
+        match flag {
+            "--" if command == "run" => {
+                named.program_args = words.by_ref().cloned().collect();
+            }
+            "--release" | "-r" => named.release = true,
+            "--check" => named.check = true,
+            "--quiet" | "-q" => named.quiet = true,
+            "--locked" => named.locked = true,
+            "--offline" => named.offline = true,
+            "--frozen" => {
+                named.locked = true;
+                named.offline = true;
+            }
+            "--package" | "-p" => named.packages.push(value()?),
+            "--workspace" | "--all" if command == "build" => named.workspace = true,
+            "--manifest-path" => named.manifest = Some(PathBuf::from(value()?)),
+            "--path" if command == "install" => named.path = Some(PathBuf::from(value()?)),
+            "--root" if command == "install" => named.root = Some(PathBuf::from(value()?)),
+            "--force" | "-f" if command == "install" => {}
+            flag if flag.starts_with('-') => return Err(format!("`spore {command}` does not take `{flag}`")),
+            word if named.word.is_none() => named.word = Some(word.to_string()),
+            _ => return Err(format!("`spore {command}` takes one {takes}")),
+        }
+    }
+    Ok(named)
+}
+
+pub fn named_input(named: &Named, here: &Path, base: Option<&Path>, command: &str, takes: &str) -> Result<Input, String> {
+    let manifest_dir = |manifest: &Path| manifest.parent().map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+    let at = || base.map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+    let names = named.packages.clone();
+    Ok(match (&named.word, names.is_empty(), &named.manifest, named.workspace) {
+        (word, true, None, false) => match input(word.as_deref(), here) {
+            Input::Scope(Scope::Package { names, .. }) => Input::Scope(Scope::Package { at: at(), names }),
+            other => other,
+        },
+        (None, true, None, true) => Input::Scope(Scope::Workspace),
+        (None, false, None, false) => Input::Scope(Scope::Package { at: at(), names }),
+        (None, true, Some(manifest), false) => Input::Scope(Scope::Directory(manifest_dir(manifest))),
+        (None, false, Some(manifest), false) => Input::Scope(Scope::Package { at: manifest_dir(manifest), names }),
+        _ => return Err(format!("`spore {command}` takes one {takes}")),
+    })
+}
+
+pub(crate) const RUN_TAKES: &str = "Cord, directory, package or crate";
+pub(crate) const BUILD_TAKES: &str = "directory, package or crate";
+
+fn run_command(args: &[String], call: &Call, base: Option<&Path>) -> Result<u8, String> {
+    let named = named("run", args, RUN_TAKES)?;
+    acord_compile::check_facts(named.check);
+    let settings = named.settings(call);
+    match named_input(&named, &call.here, base, "run", RUN_TAKES)? {
+        Input::Cord(path) if named.program_args.is_empty() => Ok(shown(run_file(&path)?, call)),
         Input::Cord(path) => Err(format!("{} is a Cord, and a Cord takes no arguments after `--`", path.display())),
         Input::Scope(scope) => {
-            let built = workspace::build(Task::Run, &scope, &spore_compiler(call)?, &Settings::spore(call.clone()))?;
-            Ok(exit_code(workspace::run(&built, program_args, call)?))
+            let built = workspace::build(Task::Run, &scope, &spore_compiler(call)?, &settings)?;
+            Ok(exit_code(workspace::run(&built, &named.program_args, call)?))
         }
     }
 }
 
-fn build_command(args: &[String], call: &Call) -> Result<u8, String> {
+fn build_command(args: &[String], call: &Call, base: Option<&Path>) -> Result<u8, String> {
     let (llvm_for, args) = match args {
         [flag, package, rest @ ..] if flag == "--llvm" => (Some(package.clone()), rest),
         [flag] if flag == "--llvm" => return Err("`--llvm` needs the package to compile with LLVM".to_string()),
         _ => (None, args),
     };
-    if args.len() > 1 {
-        return Err("`spore build` takes one directory, package or crate".to_string());
-    }
-    match input(args.first().map(String::as_str), &call.here) {
+    let named = named("build", args, BUILD_TAKES)?;
+    acord_compile::check_facts(named.check);
+    let settings = named.settings(call);
+    match named_input(&named, &call.here, base, "build", BUILD_TAKES)? {
         Input::Cord(path) => {
             Err(format!("`spore build` takes a directory, package or crate, and {} is none of those", path.display()))
         }
         Input::Scope(scope) => {
             let compiler = Compiler { llvm_for, ..spore_compiler(call)? };
-            workspace::build(Task::Build, &scope, &compiler, &Settings::spore(call.clone()))?;
+            workspace::build(Task::Build, &scope, &compiler, &settings)?;
+            Ok(0)
+        }
+    }
+}
+
+fn check_command(args: &[String], call: &Call, base: Option<&Path>) -> Result<u8, String> {
+    let named = named("check", args, RUN_TAKES)?;
+    acord_compile::check_facts(true);
+    let settings = named.settings(call);
+    match named_input(&named, &call.here, base, "check", RUN_TAKES)? {
+        Input::Cord(path) => {
+            let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let stmts = acord_core::interp::parse_program(&acord_core::doc::cordial_source(&text)).map_err(|e| format!("{}: {e}", path.display()))?;
+            match acord_compile::Decomposer::build(stmts, acord_core::interp::limits::Limits::default()) {
+                Ok(_) => {
+                    call.line(&format!("{} checked", path.display()));
+                    Ok(0)
+                }
+                Err(why) => Err(format!("{}: {why}", path.display())),
+            }
+        }
+        Input::Scope(scope) => {
+            workspace::build(Task::Build, &scope, &spore_compiler(call)?, &settings)?;
             Ok(0)
         }
     }
@@ -235,7 +342,7 @@ pub fn spore_compiler(call: &Call) -> Result<Compiler, String> {
     Ok(Compiler { sysroot: Some(sysroot), ..fork })
 }
 
-fn plain_compiler(call: &Call) -> Result<Compiler, String> {
+pub(crate) fn plain_compiler(call: &Call) -> Result<Compiler, String> {
     toolchain::provide(call)?;
     Ok(Compiler {
         rustc: toolchain::rustc(call)?,
@@ -246,15 +353,28 @@ fn plain_compiler(call: &Call) -> Result<Compiler, String> {
     })
 }
 
-fn template_command(command: &str, args: &[String], call: &Call) -> Result<u8, String> {
+fn workspace_command(command: &str, args: &[String], call: &Call, expanding: &mut Vec<String>) -> Result<u8, String> {
     let home = spore_home()?;
-    let (root, target) = workspace::located(&plain_compiler(call)?, &Settings::spore(call.clone()))?;
-    let mut bash = templates::prepare(&home, &root, &target, command, args, call)?;
-    let status = call.shown(&mut bash).map_err(|e| format!("spore could not start bash: {e}"))?;
-    Ok(exit_code(status))
+    let call = &as_cargo::standing_in(call, &home)?;
+    match aliases::found(command, args, call, &home)? {
+        aliases::Found::Bash(mut bash) => {
+            let status = call.shown(&mut bash).map_err(|e| format!("spore could not start bash: {e}"))?;
+            Ok(exit_code(status))
+        }
+        aliases::Found::Alias(alias, args) => aliased(&alias, &args, call, expanding),
+    }
 }
 
-fn spore_home() -> Result<PathBuf, String> {
+fn aliased(alias: &aliases::Alias, args: &[String], call: &Call, expanding: &mut Vec<String>) -> Result<u8, String> {
+    if expanding.contains(&alias.name) {
+        expanding.push(alias.name.clone());
+        return Err(format!("the cargo alias `{}` expands back to itself: {}", alias.name, expanding.join(" → ")));
+    }
+    expanding.push(alias.name.clone());
+    dispatch(&alias.expanded(args), call, Some(&alias.base), expanding)
+}
+
+pub(crate) fn spore_home() -> Result<PathBuf, String> {
     std::env::var_os("HOME")
         .map(|home| PathBuf::from(home).join(".spore"))
         .ok_or_else(|| "spore keeps its templates in ~/.spore, and HOME is not set".to_string())

@@ -567,7 +567,7 @@ mod feel {
     }
 
     #[test]
-    fn a_slow_notch_moves_one_line_and_a_fast_turn_moves_by_paragraphs() {
+    fn a_slow_notch_moves_one_line_and_a_fast_turn_settles_on_a_paragraph() {
         let paragraphs: String = (0..20).map(|p| rows(5).replace("row", &format!("p{p:02}"))).collect::<Vec<_>>().join("\n\n");
         let mut editor = Window::open(&paragraphs, RenderMode::Editor);
         let line_h = editor.ed.line_height();
@@ -577,12 +577,12 @@ mod feel {
         is(hundredths(editor.ed.viewing.map.offset), hundredths(line_h), "one notch down")
             .expect("a single notch moves the document one line");
 
-        for at in [250, 270, 290] {
-            editor.ed.turn_wheel(ScrollDelta::Lines { x: 0.0, y: -1.0 }, start + Duration::from_millis(at));
+        for i in 0..12 {
+            editor.ed.turn_wheel(ScrollDelta::Lines { x: 0.0, y: -1.0 }, start + Duration::from_millis(400 + i * 20));
         }
         editor.frames(3);
         let map = &editor.ed.viewing.map;
-        is(hundredths(map.offset), hundredths(map.lines[12].top - map.inset), "three more notches, the last two 20 ms apart")
-            .expect("a line, then two paragraph steps, put the third paragraph's first line at the top");
+        is(hundredths(map.offset), hundredths(map.lines[12].top - map.inset), "twelve more notches, 20 ms apart")
+            .expect("seven line steps, a two-line stride and a three-line stride put the third paragraph's first line at the top");
     }
 }

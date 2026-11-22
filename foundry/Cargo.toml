@@ -1,0 +1,17 @@
+[package]
+name = "foundry"
+version = "0.1.0"
+edition = "2024"
+description = "Draws Acord's own fonts with a pen and builds them"
+repository = "https://git.else-if.org/jess/Acord"
+license-file = "../LICENCE"
+publish = false
+
+[dependencies]
+awoff2 = { path = "../awoff2" }
+sapling = { path = "../sapling" }
+ttf-parser = "0.25"
+
+[dev-dependencies]
+swash = "0.2"
+image = { version = "0.25", default-features = false, features = ["png"] }

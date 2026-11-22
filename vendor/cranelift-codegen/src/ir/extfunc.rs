@@ -387,7 +387,7 @@ mod tests {
         assert_eq!(t.to_string(), "i32");
         let mut t = t.uext();
         assert_eq!(t.to_string(), "i32 uext");
-        assert_eq!(t.sext().to_string(), "i32 sext");
+        assert_eq!(t.clone().sext().to_string(), "i32 sext");
         t.purpose = ArgumentPurpose::StructReturn;
         assert_eq!(t.to_string(), "i32 uext sret");
     }

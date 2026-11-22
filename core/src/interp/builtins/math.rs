@@ -102,6 +102,7 @@ fn call_binary(
         return match name {
             "pow" => {
                 let exp = second.unwrap_or(Value::Number(2.0));
+                interp.within_number_limit(Op::Pow, &raw, &exp)?;
                 value_tower::eval_binop_tower(Op::Pow, &raw, &exp)
             }
             "log" => {

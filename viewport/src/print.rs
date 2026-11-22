@@ -145,7 +145,7 @@ fn wrap_lines(text: &str, font: BuiltinFont, size_pt: f32, max_w_pt: f32) -> Vec
                 current = candidate;
             } else if current.is_empty() {
                 out.push(word.to_string());
-                current = String::new();
+                current.clear();
             } else {
                 out.push(current);
                 current = word.to_string();

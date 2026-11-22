@@ -13,11 +13,12 @@ esac
 
 APP="$ROOT/build/bin/Acord.app"
 
-export MACOSX_DEPLOYMENT_TARGET=14.0
+TOOLS=""
+for package in ${ACORD_TOOL_PACKAGES:-}; do TOOLS="$TOOLS -p $package"; done
 
 echo "Building Rust workspace (release)..."
-cargo build --release -p acord-shell
+cargo build --release -p acord-shell -p acord-quicklook $TOOLS
 
-bundle_app "$CARGO_TARGET_DIR/release/acord" "$APP"
+bundle_app "$CARGO_TARGET_DIR/release/acord" "$CARGO_TARGET_DIR/release/acord-preview" "$APP"
 
 echo "Built: $APP"

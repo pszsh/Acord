@@ -59,3 +59,5 @@ cranelift-assembler-x64 = { path = "../cranelift-assembler-x64" }
 cranelift-assembler-x64-meta = { path = "../cranelift-assembler-x64-meta" }
 cranelift-codegen = { path = "../cranelift-codegen" }
 cranelift-codegen-meta = { path = "../cranelift-codegen-meta" }
+cranelift-reader = { path = "../cranelift-reader" }
+regalloc2 = { path = "../regalloc2" }

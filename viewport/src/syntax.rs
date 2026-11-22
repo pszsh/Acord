@@ -7,6 +7,8 @@ use iced_wgpu::core::{Color, Font};
 use iced_wgpu::core::font::{Weight, Style as FontStyle};
 use acord_core::highlight::{self, HighlightSpan};
 use acord_core::doc::{classify_document, LineKind};
+use acord_core::markup::inline::{inline_spans, Inline};
+use acord_core::markup::style;
 use crate::editor::{RESULT_PREFIX, ERROR_PREFIX};
 use crate::fonts::{CODE_FONT, HEADING_FONT, TEXT_FONT};
 use crate::palette;
@@ -72,6 +74,8 @@ const MD_TASK_OPEN: u8 = 42;
 const MD_TASK_DONE: u8 = 43;
 const MD_BOLD_ITALIC: u8 = 44;
 const MD_TASK_TEXT_DONE: u8 = 45;
+const MD_NOTE: u8 = 46;
+const MD_STYLE_TAG: u8 = 47;
 
 #[derive(Clone)]
 pub struct SyntaxSettings {
@@ -372,7 +376,7 @@ impl SyntaxHighlighter {
         }
         parse_inline(line_text, 0)
             .into_iter()
-            .filter(|(_, h)| h.kind == MD_FORMAT_MARKER)
+            .filter(|(_, h)| matches!(h.kind, MD_FORMAT_MARKER | MD_LINK_URL))
             .map(|(r, _)| r)
             .collect()
     }
@@ -786,7 +790,7 @@ enum Naming {
 
 fn is_cordial_keyword(w: &str) -> bool {
     matches!(w, "let" | "const" | "fn" | "if" | "else" | "while" | "for" | "in"
-        | "return" | "use" | "enable" | "disable" | "is" | "true" | "false" | "and" | "or" | "not"
+        | "return" | "use" | "enable" | "disable" | "is" | "true" | "false" | "and" | "or" | "not" | "xor"
         | "solve" | "where" | "from" | "pub")
 }
 
@@ -966,175 +970,184 @@ fn list_marker_info(trimmed: &str) -> Option<ListKind> {
 }
 
 fn parse_inline(text: &str, base: usize) -> Vec<(Range<usize>, SyntaxHighlight)> {
-    let bytes = text.as_bytes();
-    let len = bytes.len();
-    let mut spans = Vec::new();
-    let mut i = 0;
-
-    while i < len {
-        if bytes[i] == b'\\' && i + 1 < len && is_md_punctuation(bytes[i + 1]) {
-            i += 2;
-            continue;
-        }
-
-        // workaround: extend bold/italic spans to cover opening markers,
-        // counteracting cosmic-text's partial reshape glyph-attr drop.
-
-        if i + 2 < len && bytes[i] == b'*' && bytes[i + 1] == b'*' && bytes[i + 2] == b'*'
-            && let Some(end) = find_triple_star(bytes, i + 3) {
-                spans.push((base + i..base + i + 3, SyntaxHighlight { kind: MD_FORMAT_MARKER }));
-                spans.push((base + end..base + end + 3, SyntaxHighlight { kind: MD_FORMAT_MARKER }));
-                if i + 3 < end {
-                    spans.push((base + i..base + end + 3, SyntaxHighlight { kind: MD_BOLD_ITALIC }));
-                }
-                i = end + 3;
-                continue;
-            }
-
-        if i + 1 < len && bytes[i] == b'*' && bytes[i + 1] == b'*'
-            && let Some(end) = find_closing(bytes, i + 2, b'*', b'*') {
-                spans.push((base + i..base + i + 2, SyntaxHighlight { kind: MD_FORMAT_MARKER }));
-                spans.push((base + end..base + end + 2, SyntaxHighlight { kind: MD_FORMAT_MARKER }));
-                if i + 2 < end {
-                    let inner = parse_inline(&text[i + 2..end], base + i + 2);
-                    if inner.is_empty() {
-                        spans.push((base + i..base + end + 2, SyntaxHighlight { kind: MD_BOLD }));
-                    } else {
-                        spans.push((base + i..base + i + 2, SyntaxHighlight { kind: MD_BOLD }));
-                        for (r, h) in inner {
-                            let kind = if h.kind == MD_ITALIC { MD_BOLD_ITALIC } else { h.kind };
-                            spans.push((r, SyntaxHighlight { kind }));
-                        }
-                        spans.push((base + end..base + end + 2, SyntaxHighlight { kind: MD_BOLD }));
-                    }
-                }
-                i = end + 2;
-                continue;
-            }
-
-        if bytes[i] == b'*' && (i + 1 >= len || bytes[i + 1] != b'*')
-            && let Some(end) = find_single_closing(bytes, i + 1, b'*')
-            && end > i + 1 && bytes[end - 1] != b'*'
-        {
-            spans.push((base + i..base + i + 1, SyntaxHighlight { kind: MD_FORMAT_MARKER }));
-            spans.push((base + end..base + end + 1, SyntaxHighlight { kind: MD_FORMAT_MARKER }));
-            if i + 1 < end {
-                spans.push((base + i..base + end + 1, SyntaxHighlight { kind: MD_ITALIC }));
-            }
-            i = end + 1;
-            continue;
-        }
-
-        if bytes[i] == b'`' {
-            let tick_count = count_backticks(bytes, i);
-            if let Some(end) = find_backtick_close(bytes, i + tick_count, tick_count) {
-                spans.push((base + i..base + i + tick_count, SyntaxHighlight { kind: MD_FORMAT_MARKER }));
-                if i + tick_count < end {
-                    spans.push((base + i + tick_count..base + end, SyntaxHighlight { kind: MD_INLINE_CODE }));
-                }
-                spans.push((base + end..base + end + tick_count, SyntaxHighlight { kind: MD_FORMAT_MARKER }));
-                i = end + tick_count;
-                continue;
-            }
-        }
-
-        if bytes[i] == b'['
-            && let Some((text_end, url_end)) = find_link(bytes, i) {
-                spans.push((base + i..base + i + 1, SyntaxHighlight { kind: MD_FORMAT_MARKER }));
-                if i + 1 < text_end {
-                    spans.push((base + i + 1..base + text_end, SyntaxHighlight { kind: MD_LINK_TEXT }));
-                }
-                spans.push((base + text_end..base + text_end + 2, SyntaxHighlight { kind: MD_FORMAT_MARKER }));
-                if text_end + 2 < url_end {
-                    spans.push((base + text_end + 2..base + url_end, SyntaxHighlight { kind: MD_LINK_URL }));
-                }
-                spans.push((base + url_end..base + url_end + 1, SyntaxHighlight { kind: MD_FORMAT_MARKER }));
-                i = url_end + 1;
-                continue;
-            }
-
-        i += 1;
-    }
-
+    let mut spans: Vec<(Range<usize>, SyntaxHighlight)> = inline_spans(text, base)
+        .into_iter()
+        .map(|(range, inline)| {
+            let kind = match inline {
+                Inline::Marker => MD_FORMAT_MARKER,
+                Inline::Bold => MD_BOLD,
+                Inline::Italic => MD_ITALIC,
+                Inline::BoldItalic => MD_BOLD_ITALIC,
+                Inline::Code => MD_INLINE_CODE,
+                Inline::LinkText => MD_LINK_TEXT,
+                Inline::LinkUrl => MD_LINK_URL,
+                Inline::Note => MD_NOTE,
+            };
+            (range, SyntaxHighlight { kind })
+        })
+        .collect();
+    spans.extend(style_tag_spans(text, base));
     spans
 }
 
-fn is_md_punctuation(b: u8) -> bool {
-    matches!(b, b'\\' | b'`' | b'*' | b'_' | b'{' | b'}' | b'[' | b']'
-        | b'(' | b')' | b'#' | b'+' | b'-' | b'.' | b'!' | b'|')
-}
+const STYLE_KEYWORDS: &[&str] = &["style", "rule", "table"];
+const STYLE_SELECTORS: &[&str] = &["col", "row", "cell", "body", "header"];
+const CSS_PROPERTY: u8 = 18;
+const CSS_VALUE: u8 = 6;
 
-fn find_triple_star(bytes: &[u8], start: usize) -> Option<usize> {
-    let mut i = start;
-    while i + 2 < bytes.len() {
-        if bytes[i] == b'*' && bytes[i + 1] == b'*' && bytes[i + 2] == b'*' {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
-}
-
-fn count_backticks(bytes: &[u8], start: usize) -> usize {
-    let mut n = 0;
-    while start + n < bytes.len() && bytes[start + n] == b'`' { n += 1; }
-    n
-}
-
-fn find_backtick_close(bytes: &[u8], start: usize, count: usize) -> Option<usize> {
-    if count == 0 { return None; }
-    let mut i = start;
-    while i + count <= bytes.len() {
-        if count_backticks(bytes, i) == count {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
-}
-
-fn find_closing(bytes: &[u8], start: usize, c1: u8, c2: u8) -> Option<usize> {
-    let mut i = start;
-    while i + 1 < bytes.len() {
-        if bytes[i] == c1 && bytes[i + 1] == c2 {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
-}
-
-fn find_single_closing(bytes: &[u8], start: usize, ch: u8) -> Option<usize> {
-    let mut i = start;
+fn highlight_style(line: &str) -> Vec<(Range<usize>, SyntaxHighlight)> {
+    let bytes = line.as_bytes();
+    let mut spans: Vec<(Range<usize>, SyntaxHighlight)> = Vec::new();
+    let mut push = |range: Range<usize>, kind: u8| spans.push((range, SyntaxHighlight { kind }));
+    let trimmed = line.trim();
+    let mut css = !trimmed.starts_with(['"', '.', '_', '\\', '}'])
+        && trimmed.contains(':')
+        && !trimmed.contains("=>")
+        && !STYLE_KEYWORDS.iter().any(|k| trimmed.starts_with(k));
+    let mut css_depth = usize::from(css);
+    let mut naming = false;
+    let mut opens_css = false;
+    let mut value = false;
+    let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == ch {
-            return Some(i);
+        let b = bytes[i];
+        let rest = &line[i..];
+        if !css && rest.starts_with("//") {
+            push(i..line.len(), COR_COMMENT);
+            break;
         }
-        i += 1;
-    }
-    None
-}
-
-fn find_link(bytes: &[u8], open: usize) -> Option<(usize, usize)> {
-    let mut i = open + 1;
-    while i < bytes.len() {
-        if bytes[i] == b']' {
-            if i + 1 < bytes.len() && bytes[i + 1] == b'(' {
-                let text_end = i;
-                let mut j = i + 2;
-                while j < bytes.len() {
-                    if bytes[j] == b')' {
-                        return Some((text_end, j));
-                    }
-                    j += 1;
+        if rest.starts_with("\\style") {
+            push(i..i + 6, COR_KEYWORD);
+            i += 6;
+            continue;
+        }
+        if rest.starts_with("}\\") {
+            push(i..i + 2, COR_BRACKET);
+            i += 2;
+            continue;
+        }
+        if b == b'"' {
+            let end = line[i + 1..].find('"').map(|k| i + 1 + k + 1).unwrap_or(line.len());
+            push(i..end, COR_STRING);
+            i = end;
+            continue;
+        }
+        if css {
+            match b {
+                b'}' => {
+                    push(i..i + 1, COR_BRACKET);
+                    css_depth = css_depth.saturating_sub(1);
+                    css = css_depth > 0;
+                    value = false;
+                    i += 1;
+                }
+                b':' | b';' => {
+                    push(i..i + 1, COR_OPERATOR);
+                    value = b == b':';
+                    i += 1;
+                }
+                b if b.is_ascii_whitespace() => i += 1,
+                _ => {
+                    let stop = line[i..].find([';', '}', ':']).map(|k| i + k).unwrap_or(line.len());
+                    let end = match value {
+                        true => stop,
+                        false => i + line[i..stop].trim_end().len(),
+                    };
+                    let end = end.max(i + 1);
+                    push(i..end, if value { CSS_VALUE } else { CSS_PROPERTY });
+                    i = end;
                 }
             }
-            return None;
+            continue;
         }
-        if bytes[i] == b'\n' { return None; }
-        i += 1;
+        if b.is_ascii_digit() || b == b'-' && bytes.get(i + 1).is_some_and(u8::is_ascii_digit) {
+            let mut end = i + 1;
+            while end < bytes.len()
+                && (bytes[end].is_ascii_digit() || bytes[end] == b'.' && bytes.get(end + 1).is_some_and(u8::is_ascii_digit))
+            {
+                end += 1;
+            }
+            push(i..end, COR_NUMBER);
+            let spaced = end + (line[end..].len() - line[end..].trim_start_matches([' ', '\t']).len());
+            let unit: usize = line[spaced..]
+                .chars()
+                .take_while(|c| c.is_alphabetic() || "µ°%Ω²³".contains(*c))
+                .map(char::len_utf8)
+                .sum();
+            if unit > 0 {
+                push(spaced..spaced + unit, COR_TYPE_ANN);
+                end = spaced + unit;
+            }
+            i = end;
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let end = i + line[i..].bytes().take_while(|c| c.is_ascii_alphanumeric() || *c == b'_').count();
+            let word = &line[i..end];
+            let kind = if STYLE_KEYWORDS.contains(&word) {
+                naming = true;
+                opens_css = word == "style";
+                COR_KEYWORD
+            } else if naming {
+                naming = false;
+                COR_DEFINITION
+            } else if STYLE_SELECTORS.contains(&word) {
+                COR_BUILTIN_FN
+            } else if word == "_" {
+                COR_OPERATOR
+            } else {
+                COR_TYPE_NAME
+            };
+            push(i..end, kind);
+            i = end;
+            continue;
+        }
+        if let Some(op) = ["..=", "=>", "..", "()", "|", "+", ",", "*"].iter().find(|op| rest.starts_with(*op)) {
+            push(i..i + op.len(), COR_OPERATOR);
+            i += op.len();
+            continue;
+        }
+        if matches!(b, b'{' | b'}' | b'(' | b')') {
+            push(i..i + 1, COR_BRACKET);
+            if b == b'{' && opens_css {
+                opens_css = false;
+                css = true;
+                css_depth = 1;
+            }
+            naming = false;
+            i += 1;
+            continue;
+        }
+        i += rest.chars().next().map(char::len_utf8).unwrap_or(1);
     }
-    None
+    spans
+}
+
+fn style_tag_spans(text: &str, base: usize) -> Vec<(Range<usize>, SyntaxHighlight)> {
+    let tag = SyntaxHighlight { kind: MD_STYLE_TAG };
+    if style::block_tag(text).is_some() {
+        let lead = text.len() - text.trim_start().len();
+        return vec![(base + lead..base + text.trim_end().len(), tag)];
+    }
+    let bytes = text.as_bytes();
+    let mut spans = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'`' | b'$' => i = style::skip_span(text, i),
+            b'\\' => match style::scan_tag(text, i) {
+                Some(found) => {
+                    spans.push((base + found.range.start..base + found.content.start, tag));
+                    spans.push((base + found.content.end..base + found.range.end, tag));
+                    spans.extend(style_tag_spans(&text[found.content.clone()], base + found.content.start));
+                    i = found.range.end;
+                }
+                None => i += 2,
+            },
+            _ => i += 1,
+        }
+    }
+    spans
 }
 
 impl highlighter::Highlighter for SyntaxHighlighter {
@@ -1193,6 +1206,10 @@ impl highlighter::Highlighter for SyntaxHighlighter {
             return highlight_cordial(line, &self.user_idents, &self.rules).into_iter();
         }
 
+        if !is_pure_code && self.line_kinds.get(ln) == Some(&LineKind::Style) {
+            return highlight_style(line).into_iter();
+        }
+
         if !is_pure_code
             && ln < self.line_kinds.len()
             && matches!(self.line_kinds[ln], LineKind::Cordial | LineKind::Eval | LineKind::Comment | LineKind::Doc)
@@ -1230,6 +1247,39 @@ impl highlighter::Highlighter for SyntaxHighlighter {
     fn current_line(&self) -> usize {
         self.current_line
     }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShownLine {
+    pub text: String,
+    pub spans: Vec<(Range<usize>, u8)>,
+    pub hidden: Vec<Range<usize>>,
+    pub decor: LineDecor,
+}
+
+pub fn shown_lines(source: &str, lang: &str, user_idents: HashMap<String, u8>, conceal: bool) -> Vec<ShownLine> {
+    use highlighter::Highlighter as _;
+    let settings = SyntaxSettings {
+        lang: lang.to_string(),
+        source: source.to_string(),
+        user_idents,
+        rules: SyntaxRules::cordial(),
+        highlights: Arc::new(BlockHighlights::of(source, lang, 0, &|_| highlight::Choice::Auto)),
+    };
+    let mut highlighter = SyntaxHighlighter::new(&settings);
+    source
+        .split('\n')
+        .enumerate()
+        .map(|(i, line)| {
+            let spans = highlighter.highlight_line(line).map(|(range, SyntaxHighlight { kind })| (range, kind)).collect();
+            let hidden = match conceal {
+                true => highlighter.line_marker_ranges(i, line),
+                false => Vec::new(),
+            };
+            let decor = highlighter.line_decors.get(i).copied().unwrap_or(LineDecor::None);
+            ShownLine { text: line.to_string(), spans, hidden, decor }
+        })
+        .collect()
 }
 
 pub fn highlight_color(kind: u8) -> Color {
@@ -1312,6 +1362,8 @@ pub fn highlight_color(kind: u8) -> Color {
         MD_TASK_OPEN => p.overlay2,
         MD_TASK_DONE => p.green,
         MD_TASK_TEXT_DONE => p.overlay1,
+        MD_NOTE => p.sapphire,
+        MD_STYLE_TAG => p.pink,
         MD_BOLD_ITALIC => p.text,
         _  => p.text,
     }
@@ -1719,5 +1771,80 @@ mod inline_doc_tests {
     #[test]
     fn pub_is_a_keyword() {
         assert_eq!(kinds_of("pub fn"), vec![("pub".to_string(), COR_KEYWORD), ("fn".to_string(), COR_KEYWORD)]);
+    }
+}
+
+#[cfg(test)]
+mod style_block_tests {
+    use super::*;
+    use iced_wgpu::core::text::Highlighter;
+
+    fn kinds(source: &str) -> Vec<Vec<(String, u8)>> {
+        let mut h = SyntaxHighlighter::new(&SyntaxSettings {
+            lang: String::new(),
+            source: source.to_string(),
+            user_idents: HashMap::new(),
+            rules: SyntaxRules::cordial(),
+            highlights: BlockHighlights::none(),
+        });
+        source
+            .split('\n')
+            .map(|line| h.highlight_line(line).map(|(r, k)| (line[r].to_string(), k.kind)).collect())
+            .collect()
+    }
+
+    fn is<T: PartialEq + std::fmt::Debug>(got: T, wanted: T, what: &str) -> Result<(), String> {
+        if got == wanted {
+            return Ok(());
+        }
+        Err(format!("{what}: got {got:?}, wanted {wanted:?}"))
+    }
+
+    const RULE: &str = "    rule status { \"[x]\" | ..1 GHz => Bad, }";
+
+    #[test]
+    fn a_rule_inside_a_style_block_reads_in_cordial_s_own_kinds_and_the_same_words_outside_are_prose() {
+        let inside = kinds(&format!("\\style {{\n{RULE}\n}}\\"));
+        let s = |t: &str| t.to_string();
+        is(
+            inside[1].clone(),
+            vec![
+                (s("rule"), COR_KEYWORD),
+                (s("status"), COR_DEFINITION),
+                (s("{"), COR_BRACKET),
+                (s("\"[x]\""), COR_STRING),
+                (s("|"), COR_OPERATOR),
+                (s(".."), COR_OPERATOR),
+                (s("1"), COR_NUMBER),
+                (s("GHz"), COR_TYPE_ANN),
+                (s("=>"), COR_OPERATOR),
+                (s("Bad"), COR_TYPE_NAME),
+                (s(","), COR_OPERATOR),
+                (s("}"), COR_BRACKET),
+            ],
+            "a rule line between `\\style {` and `}\\`",
+        )
+        .expect("keyword, its name, the token, the range with its unit, and the style it names");
+        is(kinds(RULE)[0].iter().any(|(_, k)| *k == COR_KEYWORD), false, "the same line with no block around it")
+            .expect("outside a style block the words are prose, not syntax");
+    }
+
+    #[test]
+    fn a_style_s_body_reads_as_css_properties_and_values() {
+        let lines = kinds("\\style {\n    style Good { background: #45e08b; }\n}\\");
+        let css: Vec<(String, u8)> = lines[1].iter().filter(|(_, k)| matches!(*k, CSS_PROPERTY | CSS_VALUE)).cloned().collect();
+        is(
+            css,
+            vec![("background".to_string(), CSS_PROPERTY), ("#45e08b".to_string(), CSS_VALUE)],
+            "a one-line style",
+        )
+        .expect("the declaration's property and its value");
+    }
+
+    #[test]
+    fn a_style_tag_in_prose_marks_its_delimiters_and_leaves_its_words() {
+        let line = "is \\Bad{really slow}\\ here";
+        let tags: Vec<String> = kinds(line)[0].iter().filter(|(_, k)| *k == MD_STYLE_TAG).map(|(t, _)| t.clone()).collect();
+        is(tags, vec!["\\Bad{".to_string(), "}\\".to_string()], "an inline tag").expect("only the delimiters are the tag");
     }
 }

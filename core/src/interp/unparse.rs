@@ -7,7 +7,47 @@ pub(crate) fn expr(e: &Expr) -> Result<String, String> {
     emit(e, 0)
 }
 
+thread_local! {
+    static RUST_LINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 pub(crate) fn stmt(s: &Stmt, indent: usize) -> Result<String, String> {
+    let rust = line_exprs(s).into_iter().any(holds_rust_not);
+    let outer = RUST_LINE.replace(rust);
+    let written = stmt_text(s, indent);
+    RUST_LINE.set(outer);
+    written.map(|text| if rust { text + ";" } else { text })
+}
+
+fn line_exprs(s: &Stmt) -> Vec<&Expr> {
+    match s {
+        Stmt::Let(_, _, e) | Stmt::Const(_, _, e) | Stmt::Assign(_, e) | Stmt::Return(e) | Stmt::ExprStmt(e) => vec![e],
+        Stmt::PathAssign(lhs, e) => vec![lhs, e],
+        Stmt::While(c, _) | Stmt::IfElse(c, _, _) | Stmt::ForLoop(_, c, _) => vec![c],
+        Stmt::CellAssign { value, .. } => vec![value],
+        _ => Vec::new(),
+    }
+}
+
+fn holds_rust_not(e: &Expr) -> bool {
+    match e {
+        Expr::UnaryOp(Op::BitNot, _) => true,
+        Expr::Lambda(def) => matches!(def.body.as_slice(), [Stmt::Return(body)] if holds_rust_not(body)),
+        Expr::If(c, then_body, else_body) => {
+            holds_rust_not(c) || then_body.iter().chain(else_body).flat_map(line_exprs).any(holds_rust_not)
+        }
+        Expr::ComplexPair(a, b) | Expr::BinOp(_, a, b) | Expr::Index(a, b) | Expr::Range(a, b) => holds_rust_not(a) || holds_rust_not(b),
+        Expr::UnaryOp(_, a) | Expr::IsCheck(a, _) | Expr::Field(a, _) => holds_rust_not(a),
+        Expr::Call(_, items) | Expr::Array(items) | Expr::StaticCall(_, _, items) => items.iter().any(holds_rust_not),
+        Expr::MethodCall(receiver, _, items) => holds_rust_not(receiver) || items.iter().any(holds_rust_not),
+        Expr::Struct(fields) => fields.iter().any(|(_, v)| holds_rust_not(v)),
+        Expr::Path { args, .. } => args.iter().flatten().any(holds_rust_not),
+        Expr::Num(_) | Expr::BigInt(_) | Expr::Rational(_) | Expr::Spice(_, _) | Expr::Str(_) | Expr::Bool(_)
+        | Expr::Ident(_) | Expr::CellRef { .. } | Expr::SolveMacro { .. } | Expr::Qualified(_, _) => false,
+    }
+}
+
+fn stmt_text(s: &Stmt, indent: usize) -> Result<String, String> {
     let pad = "    ".repeat(indent);
     let out = match s {
         Stmt::Let(name, ann, e) => format!("{}let {}{} = {}", pad, name, annotation(ann), expr(e)?),
@@ -292,7 +332,7 @@ fn guarded(src: String) -> String {
 fn lambda_source(def: &LambdaDef) -> Result<String, String> {
     let head = format!("|{}|", def.params.join(", "));
     match def.body.as_slice() {
-        [Stmt::Return(e)] => Ok(format!("{} {}", head, emit(e, 1)?)),
+        [Stmt::Return(e)] if !holds_rust_not(e) => Ok(format!("{} {}", head, emit(e, 1)?)),
         stmts => Ok(format!("{} {{\n{}\n}}", head, block(stmts, 1)?)),
     }
 }
@@ -326,6 +366,7 @@ fn emit_inner(e: &Expr) -> Result<String, String> {
     match e {
         Expr::Num(n) => fmt_num(*n),
         Expr::Lambda(def) => lambda_source(def),
+        Expr::If(c, then_body, else_body) => if_source(c, then_body, else_body),
         Expr::ComplexPair(l, r) => Ok(format!("{} ;; {}", emit(l, 1)?, emit(r, 1)?)),
         Expr::BigInt(i) => Ok(i.to_string()),
         Expr::Rational(r) => Ok(r.to_string()),
@@ -339,10 +380,14 @@ fn emit_inner(e: &Expr) -> Result<String, String> {
             let (lp, rp) = if right_assoc { (p + 1, p) } else { (p, p + 1) };
             Ok(format!("{} {} {}", emit(l, lp)?, op_glyph(*op), emit(r, rp)?))
         }
-        Expr::UnaryOp(op, x) => Ok(format!("{}{}", op_glyph(*op), emit(x, 7)?)),
+        Expr::UnaryOp(Op::BitNot, _) if !RUST_LINE.get() => {
+            Err("Rust's `!` can only be written back inside a statement".to_string())
+        }
+        Expr::UnaryOp(Op::Not, x) if RUST_LINE.get() => Ok(format!("not {}", emit(x, UNARY)?)),
+        Expr::UnaryOp(op, x) => Ok(format!("{}{}", op_glyph(*op), emit(x, UNARY)?)),
         Expr::Call(name, args) => Ok(format!("{}({})", name, emit_args(args)?)),
         Expr::Array(items) => Ok(format!("[{}]", emit_args(items)?)),
-        Expr::Index(base, idx) => Ok(format!("{}[{}]", emit(base, 8)?, emit(idx, 0)?)),
+        Expr::Index(base, idx) => Ok(format!("{}[{}]", emit(base, ATOM)?, emit(idx, 0)?)),
         Expr::Range(s, e) => Ok(format!("{}..{}", emit(s, 1)?, emit(e, 1)?)),
         Expr::IsCheck(x, ty) => Ok(format!("{} is {}", emit(x, 4)?, ty)),
         Expr::CellRef { block, table, target } => Ok(cell_ref(block.as_deref(), table.as_deref(), target)),
@@ -354,9 +399,9 @@ fn emit_inner(e: &Expr) -> Result<String, String> {
             }
             Ok(format!("{{{}}}", parts.join(", ")))
         }
-        Expr::Field(base, name) => Ok(format!("{}.{}", emit(base, 8)?, name)),
+        Expr::Field(base, name) => Ok(format!("{}.{}", emit(base, ATOM)?, name)),
         Expr::MethodCall(recv, method, args) => {
-            Ok(format!("{}.{}({})", emit(recv, 8)?, method, emit_args(args)?))
+            Ok(format!("{}.{}({})", emit(recv, ATOM)?, method, emit_args(args)?))
         }
         Expr::StaticCall(ty, method, args) => {
             Ok(format!("{}::{}({})", ty, method, emit_args(args)?))
@@ -375,6 +420,24 @@ fn emit_inner(e: &Expr) -> Result<String, String> {
     }
 }
 
+fn if_source(cond: &Expr, then_body: &[Stmt], else_body: &[Stmt]) -> Result<String, String> {
+    let otherwise = match else_body {
+        [Stmt::ExprStmt(Expr::If(c, t, e))] => if_source(c, t, e)?,
+        _ => branch_source(else_body)?,
+    };
+    Ok(format!("if {} {} else {}", emit(cond, 0)?, branch_source(then_body)?, otherwise))
+}
+
+fn branch_source(body: &[Stmt]) -> Result<String, String> {
+    if let [only] = body {
+        let line = stmt(only, 0)?;
+        if !line.contains('\n') {
+            return Ok(format!("{{ {line} }}"));
+        }
+    }
+    Ok(format!("{{\n{}\n}}", block(body, 1)?))
+}
+
 fn emit_args(args: &[Expr]) -> Result<String, String> {
     let parts: Result<Vec<String>, String> = args.iter().map(|a| emit(a, 0)).collect();
     Ok(parts?.join(", "))
@@ -385,25 +448,32 @@ fn prec(e: &Expr) -> u8 {
         Expr::Range(_, _) => 0,
         Expr::ComplexPair(_, _) => 0,
         Expr::BinOp(op, _, _) => op_level(*op),
-        Expr::UnaryOp(_, _) => 7,
+        Expr::UnaryOp(_, _) => UNARY,
         Expr::IsCheck(_, _) => 3,
-        _ => 8,
+        _ => ATOM,
     }
 }
+
+const UNARY: u8 = 11;
+const ATOM: u8 = 12;
 
 fn op_level(op: Op) -> u8 {
     match op {
         Op::Or => 1,
         Op::And => 2,
         Op::Eq | Op::Neq | Op::Lt | Op::Gt | Op::Lte | Op::Gte => 3,
-        Op::Add | Op::Sub => 4,
-        Op::Mul | Op::Div | Op::Mod => 5,
-        Op::Pow => 6,
-        Op::Not | Op::Neg | Op::Strip => 7,
+        Op::BitOr => 4,
+        Op::Xor => 5,
+        Op::BitAnd => 6,
+        Op::Shl | Op::Shr => 7,
+        Op::Add | Op::Sub => 8,
+        Op::Mul | Op::Div | Op::Mod => 9,
+        Op::Pow => 10,
+        Op::Not | Op::Neg | Op::Strip | Op::BitNot => UNARY,
     }
 }
 
-fn op_glyph(op: Op) -> &'static str {
+pub(crate) fn op_glyph(op: Op) -> &'static str {
     match op {
         Op::Add => "+",
         Op::Sub => "-",
@@ -422,6 +492,12 @@ fn op_glyph(op: Op) -> &'static str {
         Op::Not => "!",
         Op::Neg => "-",
         Op::Strip => "~",
+        Op::BitAnd => "&",
+        Op::BitOr => "|",
+        Op::Xor => "xor",
+        Op::Shl => "<<",
+        Op::Shr => ">>",
+        Op::BitNot => "!",
     }
 }
 
@@ -518,4 +594,50 @@ fn col_to_letters(mut col: u32) -> String {
         col = col / 26 - 1;
     }
     s
+}
+
+fn written_back(source: &str) -> Result<String, String> {
+    match crate::interp::parse_program(source).map_err(|d| d.message)?.as_slice() {
+        [Stmt::ExprStmt(e)] => expr(e),
+        other => Err(format!("{source}: parsed as {other:?}, not one expression")),
+    }
+}
+
+#[sapling::seed(expr)]
+fn an_or_under_an_and_keeps_its_parentheses() -> Result<(), String> {
+    crate::interp::is(written_back("(a | b) & c"), Ok("(a | b) & c".to_string()), "(a | b) & c written back")
+}
+
+#[sapling::breaks(an_or_under_an_and_keeps_its_parentheses)]
+fn an_and_under_an_or_needs_none() -> Result<(), String> {
+    crate::interp::is(written_back("a | b & c"), Ok("(a | b) & c".to_string()), "a | b & c written back")
+}
+
+fn statement_written_back(source: &str) -> Result<String, String> {
+    match crate::interp::parse_program(source).map_err(|d| d.message)?.as_slice() {
+        [s] => stmt(s, 0),
+        other => Err(format!("{source}: parsed as {other:?}, not one statement")),
+    }
+}
+
+#[sapling::seed(stmt)]
+fn a_rust_line_is_written_back_with_its_semicolon_and_its_word_not() -> Result<(), String> {
+    crate::interp::is(statement_written_back("let m = !x && not y;"), Ok("let m = !x && not y;".to_string()), "let m = !x && not y; written back")
+}
+
+#[sapling::seed(stmt)]
+fn an_if_used_as_a_value_is_written_back_with_its_else_if_chain() -> Result<(), String> {
+    let line = "let s = if a { 1 } else if b { -x } else { 3 }";
+    crate::interp::is(statement_written_back(line), Ok(line.to_string()), "an else if chain in a let written back")
+}
+
+#[sapling::breaks(an_if_used_as_a_value_is_written_back_with_its_else_if_chain)]
+fn a_branch_of_two_lines_is_written_back_over_lines() -> Result<(), String> {
+    let line = "let s = if a {\n    let t = 1\n    t\n} else if b { -x } else { 3 }";
+    crate::interp::is(statement_written_back(line), Ok("let s = if a { t } else if b { -x } else { 3 }".to_string()), "a two-line branch in a let written back")
+}
+
+#[sapling::breaks(a_rust_line_is_written_back_with_its_semicolon_and_its_word_not)]
+fn a_cordial_line_is_written_back_with_bangs_and_no_semicolon() -> Result<(), String> {
+    crate::interp::is(statement_written_back("let m = !x && not y"), Ok("let m = !x && not y;".to_string()), "let m = !x && not y written back")
 }

@@ -21,5 +21,6 @@ sleep 0.5
 echo "Installing to $DEST..."
 rm -rf "$DEST"
 cp -R "$ROOT/build/bin/Acord.app" "$DEST"
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$DEST"
 
 echo "Installed: $DEST"

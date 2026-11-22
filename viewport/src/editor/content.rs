@@ -200,6 +200,16 @@ impl super::EditorState {
         self.text_parts().into_iter().map(|(_, md)| md).collect::<Vec<_>>().join("\n")
     }
 
+    pub(super) fn block_line_starts(&self) -> HashMap<crate::selection::BlockId, usize> {
+        let mut line = 0;
+        let mut starts = HashMap::new();
+        for (id, md) in self.text_parts() {
+            starts.insert(id, line);
+            line += md.split('\n').count();
+        }
+        starts
+    }
+
     pub(super) fn block_offsets(&self) -> HashMap<crate::selection::BlockId, usize> {
         let mut offset = 0;
         let mut offsets = HashMap::new();

@@ -1,12 +1,337 @@
 use iced_runtime::user_interface::{self, UserInterface};
 use iced_wgpu::core::renderer::Style;
 use iced_wgpu::core::time::Instant;
-use iced_wgpu::core::{clipboard, keyboard, mouse, window, Color, Event, Pixels, Point, Size, Theme};
+use iced_wgpu::core::{clipboard, keyboard, mouse, window, Color, Element, Event, Pixels, Point, Size, Theme};
 
-use crate::editor::{EditorState, Message, RenderMode};
+use crate::dock::{panel_header, Dock, Pane, Place, Side};
+use crate::file_tree::{FileTree, FileTreeMessage};
+use crate::editor::{EditorState, Message, RenderMode, ShellAction};
 use crate::gpu::Gpu;
+use crate::macros::{Fed, Macro, Macros};
 use crate::palette;
 use crate::table_block::TableMessage;
+#[cfg(not(target_os = "ios"))]
+use crate::terminal::{keys::Typed, Terminal, TerminalMessage, TerminalView};
+
+pub type Waker = std::sync::Arc<dyn Fn() + Send + Sync>;
+
+const BOTTOM_SHARE: f32 = 0.35;
+const SIDE_SHARE: f32 = 0.3;
+
+#[derive(Debug, Clone)]
+pub enum WindowMessage {
+    Document(Message),
+    #[cfg(not(target_os = "ios"))]
+    Terminal(TerminalMessage),
+    Files(FileTreeMessage),
+    Share(Place, f32),
+    Press(Pane),
+    Close(Place),
+    ToggleTerminal,
+}
+
+enum Panel {
+    #[cfg(not(target_os = "ios"))]
+    Terminal(Terminal),
+    Files(FileTree),
+}
+
+struct Panels {
+    macros: Macros,
+    side: Side,
+    side_panel: Option<Panel>,
+    bottom_panel: Option<Panel>,
+    side_share: f32,
+    bottom_share: f32,
+    keyboard: Pane,
+    waker: Waker,
+}
+
+impl Panels {
+    fn new() -> Panels {
+        Panels {
+            macros: Macros::default(),
+            side: Side::default(),
+            side_panel: None,
+            bottom_panel: None,
+            side_share: SIDE_SHARE,
+            bottom_share: BOTTOM_SHARE,
+            keyboard: Pane::Document,
+            waker: std::sync::Arc::new(|| {}),
+        }
+    }
+
+    fn slot(&mut self, place: Place) -> &mut Option<Panel> {
+        match place {
+            Place::Side => &mut self.side_panel,
+            Place::Bottom => &mut self.bottom_panel,
+        }
+    }
+
+    fn holding(&self, place: Place) -> Option<&Panel> {
+        match place {
+            Place::Side => self.side_panel.as_ref(),
+            Place::Bottom => self.bottom_panel.as_ref(),
+        }
+    }
+
+    #[cfg(not(target_os = "ios"))]
+    fn terminal(&self) -> Option<(Place, &Terminal)> {
+        [Place::Side, Place::Bottom].into_iter().find_map(|place| match self.holding(place) {
+            Some(Panel::Terminal(terminal)) => Some((place, terminal)),
+            _ => None,
+        })
+    }
+
+    #[cfg(not(target_os = "ios"))]
+    fn terminal_mut(&mut self) -> Option<&mut Terminal> {
+        [&mut self.side_panel, &mut self.bottom_panel].into_iter().find_map(|slot| match slot {
+            Some(Panel::Terminal(terminal)) => Some(terminal),
+            _ => None,
+        })
+    }
+
+    fn files(&mut self) -> Option<&mut FileTree> {
+        match &mut self.side_panel {
+            Some(Panel::Files(tree)) => Some(tree),
+            _ => None,
+        }
+    }
+
+    #[cfg(not(target_os = "ios"))]
+    fn typing(&self) -> bool {
+        self.terminal().is_some_and(|(place, _)| self.keyboard == Pane::Docked(place))
+    }
+
+    #[cfg(target_os = "ios")]
+    fn typing(&self) -> bool {
+        false
+    }
+
+    fn close(&mut self, place: Place) {
+        *self.slot(place) = None;
+        if self.keyboard == Pane::Docked(place) {
+            self.keyboard = Pane::Document;
+        }
+    }
+
+    fn run(&mut self, ran: Macro, folder: Option<&std::path::Path>) {
+        match ran {
+            Macro::Terminal(place) => self.open_terminal(place, folder),
+            Macro::Files => self.open_files(folder),
+        }
+    }
+
+    fn start_in(&mut self, folder: Option<&std::path::Path>, what: &str) -> Option<std::path::PathBuf> {
+        let found = folder.map(std::path::Path::to_path_buf).or_else(dirs::home_dir);
+        if found.is_none() {
+            self.macros.say(format!("The {what} needs a folder to start in, and this note has none."));
+        }
+        found
+    }
+
+    #[cfg(not(target_os = "ios"))]
+    fn open_terminal(&mut self, place: Place, folder: Option<&std::path::Path>) {
+        let held = match self.terminal() {
+            Some((at, _)) => self.slot(at).take(),
+            None => {
+                let Some(folder) = self.start_in(folder, "terminal") else { return };
+                match Terminal::spawn(&folder, self.waker.clone()) {
+                    Ok(terminal) => Some(Panel::Terminal(terminal)),
+                    Err(why) => {
+                        self.macros.say(format!("The terminal did not start: {why}"));
+                        return;
+                    }
+                }
+            }
+        };
+        *self.slot(place) = held;
+        self.keyboard = Pane::Docked(place);
+    }
+
+    #[cfg(target_os = "ios")]
+    fn open_terminal(&mut self, _place: Place, _folder: Option<&std::path::Path>) {
+        self.macros.say(String::from("There is no terminal on iOS."));
+    }
+
+    fn open_files(&mut self, folder: Option<&std::path::Path>) {
+        if self.files().is_some() {
+            return;
+        }
+        let Some(root) = self.start_in(folder, "file tree") else { return };
+        if let Err(why) = self.place_tree(root) {
+            self.macros.say(format!("The file tree could not read its folder: {why}"));
+        }
+    }
+
+    fn place_tree(&mut self, root: std::path::PathBuf) -> std::io::Result<()> {
+        if self.files().is_some_and(|tree| tree.root() == root) {
+            return Ok(());
+        }
+        let tree = FileTree::new(root)?;
+        if self.files().is_some() {
+            self.side_panel = Some(Panel::Files(tree));
+            return Ok(());
+        }
+        let side = self.side_panel.replace(Panel::Files(tree));
+        if side.is_some() {
+            self.bottom_panel = side;
+            if self.keyboard == Pane::Docked(Place::Side) {
+                self.keyboard = Pane::Docked(Place::Bottom);
+            }
+        }
+        Ok(())
+    }
+
+    fn files_message(&mut self, message: FileTreeMessage) -> Option<ShellAction> {
+        match message {
+            FileTreeMessage::Open(path) => Some(ShellAction::OpenPath(path)),
+            FileTreeMessage::Menu(path) => {
+                if let Some(tree) = self.files() {
+                    tree.menu_for(path);
+                }
+                None
+            }
+            FileTreeMessage::Revert(path) => {
+                self.files().map(FileTree::close_menu);
+                Some(ShellAction::Revert(path))
+            }
+            FileTreeMessage::ShowChanges(path) => {
+                self.files().map(FileTree::close_menu);
+                Some(ShellAction::ShowChanges(path))
+            }
+            FileTreeMessage::Toggle(folder) => {
+                let toggled = self.files().map(|tree| tree.toggle(&folder));
+                if let Some(Err(why)) = toggled {
+                    self.macros.say(format!("{} could not be read: {why}", folder.display()));
+                }
+                None
+            }
+        }
+    }
+
+    fn panel_view<'a>(&'a self, place: Place, #[cfg_attr(target_os = "ios", allow(unused_variables))] state: &'a EditorState) -> Option<(f32, Element<'a, WindowMessage, Theme, iced_wgpu::Renderer>)> {
+        let panel = self.holding(place)?;
+        let (title, content): (String, Element<'a, WindowMessage, Theme, iced_wgpu::Renderer>) = match panel {
+            #[cfg(not(target_os = "ios"))]
+            Panel::Terminal(terminal) => {
+                let view = TerminalView::new(terminal, state.font_size, self.keyboard == Pane::Docked(place), 0.0);
+                (String::from("Terminal"), Element::from(view).map(WindowMessage::Terminal))
+            }
+            Panel::Files(tree) => {
+                let name = tree.root().file_name().map(|name| name.to_string_lossy().into_owned());
+                (name.unwrap_or_else(|| tree.root().display().to_string()), tree.view().map(WindowMessage::Files))
+            }
+        };
+        let (share, top) = match place {
+            Place::Side => (self.side_share, crate::editor::TITLE_BAR_H),
+            Place::Bottom => (self.bottom_share, 0.0),
+        };
+        let header = panel_header(title, top, WindowMessage::Close(place));
+        Some((share, iced_widget::column![header, content].into()))
+    }
+
+    fn view<'a>(&'a self, state: &'a EditorState) -> Element<'a, WindowMessage, Theme, iced_wgpu::Renderer> {
+        let document = state.document_view().map(WindowMessage::Document);
+        let side = self.panel_view(Place::Side, state);
+        let bottom = self.panel_view(Place::Bottom, state);
+        let middle = Dock::new(document, self.side, side, bottom, WindowMessage::Share, WindowMessage::Press).into();
+        state.framed(middle, self.macros.status(), self.status_controls(), WindowMessage::Document)
+    }
+
+    #[cfg(not(target_os = "ios"))]
+    fn status_controls<'a>(&self) -> Vec<Element<'a, WindowMessage, Theme, iced_wgpu::Renderer>> {
+        vec![crate::dock::terminal_toggle(self.terminal().is_some(), WindowMessage::ToggleTerminal)]
+    }
+
+    #[cfg(target_os = "ios")]
+    fn status_controls<'a>(&self) -> Vec<Element<'a, WindowMessage, Theme, iced_wgpu::Renderer>> {
+        Vec::new()
+    }
+
+    #[cfg(not(target_os = "ios"))]
+    fn toggle_terminal(&mut self, folder: Option<&std::path::Path>) {
+        match self.terminal() {
+            Some((place, _)) => self.close(place),
+            None => self.open_terminal(Place::Bottom, folder),
+        }
+    }
+
+    #[cfg(target_os = "ios")]
+    fn toggle_terminal(&mut self, _folder: Option<&std::path::Path>) {}
+
+    fn share(&mut self, place: Place, share: f32) {
+        match place {
+            Place::Side => self.side_share = share,
+            Place::Bottom => self.bottom_share = share,
+        }
+    }
+
+    #[cfg(not(target_os = "ios"))]
+    fn terminal_message(&mut self, message: TerminalMessage) {
+        let Some(terminal) = self.terminal_mut() else { return };
+        match message {
+            TerminalMessage::Resize(cells, cell) => terminal.resize(cells, cell),
+            TerminalMessage::Scroll(lines) => terminal.scroll(lines),
+            TerminalMessage::Input(bytes) => terminal.write(bytes),
+            TerminalMessage::SelectFrom { row, column, side } => terminal.select_from(row, column, side),
+            TerminalMessage::SelectTo { row, column, side } => terminal.select_to(row, column, side),
+        }
+    }
+
+    #[cfg(not(target_os = "ios"))]
+    fn type_into(&self, events: &mut Vec<Event>, clipboard: &mut dyn clipboard::Clipboard) {
+        let Some((_, terminal)) = self.terminal() else { return };
+        let mode = terminal.mode();
+        for event in events.iter() {
+            let Event::Keyboard(keyboard::Event::KeyPressed { key, modified_key, text, modifiers, .. }) = event else { continue };
+            match crate::terminal::keys::typed(key, modified_key, text.as_deref(), *modifiers, mode) {
+                Typed::Bytes(bytes) => terminal.write(bytes),
+                Typed::Copy => {
+                    if let Some(selected) = terminal.selected() {
+                        clipboard.write(clipboard::Kind::Standard, selected);
+                    }
+                }
+                Typed::Paste => {
+                    if let Some(pasted) = clipboard.read(clipboard::Kind::Standard) {
+                        terminal.paste(&pasted);
+                    }
+                }
+                Typed::Nothing => {}
+            }
+        }
+        events.retain(|event| !matches!(event, Event::Keyboard(keyboard::Event::KeyPressed { .. } | keyboard::Event::KeyReleased { .. })));
+    }
+
+    #[cfg(target_os = "ios")]
+    fn type_into(&self, _events: &mut Vec<Event>, _clipboard: &mut dyn clipboard::Clipboard) {}
+
+    #[cfg(not(target_os = "ios"))]
+    fn settle(&mut self) -> bool {
+        let Some((place, terminal)) = self.terminal() else { return false };
+        if terminal.exited() {
+            self.close(place);
+            return true;
+        }
+        terminal.answer_queries();
+        terminal.take_fresh()
+    }
+
+    #[cfg(target_os = "ios")]
+    fn settle(&mut self) -> bool {
+        false
+    }
+
+    #[cfg(not(target_os = "ios"))]
+    fn is_fresh(&self) -> bool {
+        self.terminal().is_some_and(|(_, terminal)| terminal.is_fresh() || terminal.exited())
+    }
+
+    #[cfg(target_os = "ios")]
+    fn is_fresh(&self) -> bool {
+        false
+    }
+}
 
 pub struct ViewportHandle {
     gpu: Gpu,
@@ -15,6 +340,7 @@ pub struct ViewportHandle {
     events: Vec<Event>,
     cursor: mouse::Cursor,
     needs_redraw: bool,
+    panels: Panels,
 }
 
 impl ViewportHandle {
@@ -31,7 +357,52 @@ impl ViewportHandle {
             events: focusing_press(focus_point),
             cursor: mouse::Cursor::Available(focus_point),
             needs_redraw: true,
+            panels: Panels::new(),
         })
+    }
+
+    pub fn set_waker(&mut self, waker: Waker) {
+        self.panels.waker = waker;
+    }
+
+    pub fn open_files_at(&mut self, root: std::path::PathBuf) -> std::io::Result<()> {
+        self.panels.place_tree(root)?;
+        self.needs_redraw = true;
+        Ok(())
+    }
+
+    pub fn set_file_marks(&mut self, marks: crate::workspace::Marks) -> std::io::Result<()> {
+        if let Some(tree) = self.panels.files() {
+            tree.set_marks(marks)?;
+            self.needs_redraw = true;
+        }
+        Ok(())
+    }
+
+    pub fn set_side(&mut self, side: Side) {
+        self.panels.side = side;
+        self.needs_redraw = true;
+    }
+
+    pub fn typing_to_panel(&self) -> bool {
+        self.panels.typing()
+    }
+
+    fn apply(&mut self, message: WindowMessage) {
+        match message {
+            WindowMessage::Document(message) => self.state.update(message),
+            #[cfg(not(target_os = "ios"))]
+            WindowMessage::Terminal(message) => self.panels.terminal_message(message),
+            WindowMessage::Files(message) => {
+                if let Some(action) = self.panels.files_message(message) {
+                    self.state.pending_shell_action = Some(action);
+                }
+            }
+            WindowMessage::Share(place, share) => self.panels.share(place, share),
+            WindowMessage::Press(pane) => self.panels.keyboard = pane,
+            WindowMessage::Close(place) => self.panels.close(place),
+            WindowMessage::ToggleTerminal => self.panels.toggle_terminal(self.state.doc_dir()),
+        }
     }
 
     pub fn state(&self) -> &EditorState {
@@ -55,8 +426,12 @@ impl ViewportHandle {
         if let Event::Mouse(mouse::Event::CursorMoved { position }) = event {
             self.cursor = mouse::Cursor::Available(position);
         }
-        self.events.push(event);
         self.needs_redraw = true;
+        match self.panels.macros.feed(&event, std::time::Instant::now()) {
+            Fed::Passed => self.events.push(event),
+            Fed::Taken => {}
+            Fed::Ran(ran) => self.panels.run(ran, self.state.doc_dir()),
+        }
     }
 
     pub fn resize(&mut self, width: f32, height: f32, scale: f32) {
@@ -74,7 +449,7 @@ impl ViewportHandle {
     }
 
     pub fn wants_frame(&self) -> bool {
-        self.needs_redraw || !self.events.is_empty() || self.state.has_pending_eval()
+        self.needs_redraw || !self.events.is_empty() || self.state.has_pending_eval() || self.panels.is_fresh()
     }
 
     pub fn pdf(&self, title: &str) -> Vec<u8> {
@@ -534,7 +909,10 @@ pub(crate) fn route_keys(state: &EditorState, events: &[Event]) -> Routed {
                 modifiers,
                 ..
             }) if !modifiers.control() => {
-                if state.context_menu.is_some() {
+                if !state.previews.is_empty() {
+                    messages.push(Message::ClosePreviews);
+                    consumed.push(ev_idx);
+                } else if state.context_menu.is_some() {
                     messages.push(Message::HideContextMenu);
                     consumed.push(ev_idx);
                 } else if state.find.visible {
@@ -660,13 +1038,18 @@ pub(crate) fn flush_clipboard(state: &mut EditorState) {
 }
 
 fn render(handle: &mut ViewportHandle) {
+    let panel_moved = handle.panels.settle();
     let pending_events = !handle.events.is_empty();
-    if !handle.needs_redraw && !handle.state.has_pending_eval() && !pending_events {
+    if !handle.needs_redraw && !handle.state.has_pending_eval() && !pending_events && !panel_moved {
         return;
     }
-    let Routed { mut messages, consumed, latest_mods, cmd_a: new_cmd_a_armed } =
+    let mut clipboard = clipboard();
+    if handle.panels.typing() {
+        handle.panels.type_into(&mut handle.events, &mut clipboard);
+    }
+    let Routed { messages, consumed, latest_mods, cmd_a: new_cmd_a_armed } =
         route_keys(&handle.state, &handle.events);
-    let state = &mut handle.state;
+    let mut messages: Vec<WindowMessage> = messages.into_iter().map(WindowMessage::Document).collect();
 
     let frame = match handle.gpu.surface.get_current_texture() {
         Ok(f) => f,
@@ -675,20 +1058,11 @@ fn render(handle: &mut ViewportHandle) {
     let view = frame.texture.create_view(&Default::default());
 
     let logical_size = handle.gpu.viewport.logical_size();
+    let size = Size::new(logical_size.width, logical_size.height);
 
     handle
         .events
         .push(Event::Window(window::Event::RedrawRequested(Instant::now())));
-
-    let cache = std::mem::take(&mut handle.cache);
-    let mut ui = UserInterface::build(
-        state.view(),
-        Size::new(logical_size.width, logical_size.height),
-        cache,
-        &mut handle.gpu.renderer,
-    );
-
-    let mut clipboard = clipboard();
 
     if !consumed.is_empty() {
         let consumed_set: std::collections::HashSet<usize> = consumed.into_iter().collect();
@@ -701,19 +1075,14 @@ fn render(handle: &mut ViewportHandle) {
         handle.events = filtered;
     }
 
-    let _ = ui.update(
-        &handle.events,
-        handle.cursor,
-        &mut handle.gpu.renderer,
-        &mut clipboard,
-        &mut messages,
-    );
-    handle.events.clear();
-
+    let events = std::mem::take(&mut handle.events);
+    let cache = std::mem::take(&mut handle.cache);
+    let mut ui = UserInterface::build(handle.panels.view(&handle.state), size, cache, &mut handle.gpu.renderer);
+    let _ = ui.update(&events, handle.cursor, &mut handle.gpu.renderer, &mut clipboard, &mut messages);
     let focused_id = focused_widget(&mut ui, &handle.gpu.renderer);
-
     let cache = ui.into_cache();
 
+    let state = &mut handle.state;
     if let Some(mods) = latest_mods {
         state.mods = mods;
     }
@@ -731,10 +1100,11 @@ fn render(handle: &mut ViewportHandle) {
     }
     state.sync_focused_cell(focused_id.as_ref());
 
-    for msg in messages.drain(..) {
-        state.update(msg);
+    for message in messages {
+        handle.apply(message);
     }
 
+    let state = &mut handle.state;
     flush_clipboard(state);
 
     state.tick();
@@ -765,12 +1135,7 @@ fn render(handle: &mut ViewportHandle) {
         }
     }
 
-    let mut ui = UserInterface::build(
-        state.view(),
-        Size::new(logical_size.width, logical_size.height),
-        cache,
-        &mut handle.gpu.renderer,
-    );
+    let mut ui = UserInterface::build(handle.panels.view(&handle.state), size, cache, &mut handle.gpu.renderer);
 
     if let Some(focus_id) = pending_focus {
         use iced_wgpu::core::widget::operation::focusable;
@@ -779,7 +1144,7 @@ fn render(handle: &mut ViewportHandle) {
     }
 
     if viewing.settle(&outline, &mut ui, &handle.gpu.renderer) {
-        ui = ui.relayout(Size::new(logical_size.width, logical_size.height), &mut handle.gpu.renderer);
+        ui = ui.relayout(size, &mut handle.gpu.renderer);
     }
 
     for id in &frames {
@@ -795,7 +1160,7 @@ fn render(handle: &mut ViewportHandle) {
 
     frame.present();
 
-    handle.needs_redraw = !frames.is_empty();
+    handle.needs_redraw = !frames.is_empty() || panel_moved;
 }
 
 #[cfg(test)]

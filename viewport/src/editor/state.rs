@@ -28,6 +28,10 @@ pub struct EditorState {
     pub preview: bool,
     pub render_mode: RenderMode,
     pub parsed: Vec<markdown::Item>,
+    pub markup: acord_core::markup::Markup,
+    pub(super) markup_starts: HashMap<crate::selection::BlockId, usize>,
+    pub previews: Vec<crate::editor::types::NotePreview>,
+    pub(super) doc_dir: Option<std::path::PathBuf>,
     pub lang: Option<String>,
     pub(super) lang_ext: Option<String>,
     pub source_file: bool,
@@ -69,10 +73,11 @@ pub struct EditorState {
     pub(super) acts: Vec<acord_core::interp::Act>,
     pub(super) refused_act: Option<String>,
     pub link_line: Option<usize>,
+    pub changed_lines: Vec<(usize, crate::workspace::LineChange)>,
     pub(super) conflict: Option<super::conflict::Conflict>,
     pub(super) review: Option<super::review::Review>,
     pub(super) ask: Option<super::ask::Ask>,
-    pub(super) held: Vec<String>,
+    pub(super) held: super::ask::Docket,
     pub(super) expanded_errors: std::collections::HashSet<(crate::selection::BlockId, usize)>,
     pub(super) notices: Vec<crate::editor::types::Notice>,
     pub(super) cargo_output: HashMap<String, (bool, String)>,
@@ -120,6 +125,7 @@ pub struct EditorState {
     pub pending_shell_action: Option<ShellAction>,
     pub settings_open: bool,
     pub settings_view: SettingsView,
+    pub settings_tab: super::types::SettingsTab,
 
     pub color_picker: Option<super::types::ColorPickerState>,
     pub free_placements: HashMap<FreeNodeId, FreePlacement>,
@@ -170,6 +176,10 @@ impl EditorState {
             preview: false,
             render_mode: RenderMode::Live,
             parsed: Vec::new(),
+            markup: Default::default(),
+            markup_starts: HashMap::new(),
+            previews: Vec::new(),
+            doc_dir: None,
             lang: None,
             lang_ext: None,
             source_file: false,
@@ -197,10 +207,11 @@ impl EditorState {
             acts: Vec::new(),
             refused_act: None,
             link_line: None,
+            changed_lines: Vec::new(),
             conflict: None,
             review: None,
             ask: None,
-            held: Vec::new(),
+            held: super::ask::Docket::default(),
             expanded_errors: std::collections::HashSet::new(),
             notices: Vec::new(),
             cargo_output: HashMap::new(),
@@ -236,6 +247,7 @@ impl EditorState {
             pending_shell_action: None,
             settings_open: false,
             settings_view: SettingsView::default(),
+            settings_tab: Default::default(),
             color_picker: None,
             free_placements: HashMap::new(),
             object_modes: HashMap::new(),
@@ -264,6 +276,27 @@ impl EditorState {
 
     pub fn set_crate_cache_dir<P: Into<std::path::PathBuf>>(&mut self, dir: P) {
         self.crate_cache_dir = Some(dir.into());
+    }
+
+    pub fn doc_dir(&self) -> Option<&std::path::Path> {
+        self.doc_dir.as_deref()
+    }
+
+    pub fn set_doc_dir(&mut self, dir: Option<std::path::PathBuf>) {
+        self.doc_dir = dir;
+    }
+
+    pub(super) fn table_cells(&self, block_id: crate::selection::BlockId) -> Option<&[Vec<acord_core::markup::Cell>]> {
+        let start = self.markup_starts.get(&block_id)?;
+        self.markup.tables.get(start).map(Vec::as_slice)
+    }
+
+    pub(super) fn block_markup(&self, block_id: crate::selection::BlockId, line_count: usize) -> &[acord_core::markup::LineMarkup] {
+        let lines = &self.markup.lines;
+        match self.markup_starts.get(&block_id) {
+            Some(&start) if start + line_count <= lines.len() => &lines[start..start + line_count],
+            _ => &[],
+        }
     }
 
     pub fn set_spore(&mut self, spore: super::eval::Spore) {
@@ -383,7 +416,7 @@ impl EditorState {
 
     pub fn set_lang_from_ext(&mut self, ext: &str) {
         self.lang_ext = super::lang_from_extension(ext);
-        self.source_file = self.lang_ext.is_some() || matches!(ext, "cord" | "cordial");
+        self.source_file = super::is_source_extension(ext);
         let text = self.get_clean_text();
         self.resolve_lang(&text);
     }
@@ -399,8 +432,16 @@ impl EditorState {
         self.lang.clone().unwrap_or_default()
     }
 
+    pub(super) fn is_code(&self) -> bool {
+        self.source_file || self.lang.is_some()
+    }
+
+    pub(super) fn conceals(&self) -> bool {
+        self.render_mode.conceals_source() && !self.is_code()
+    }
+
     pub fn text_font(&self) -> iced_wgpu::core::Font {
-        match self.source_file || self.lang.is_some() {
+        match self.is_code() {
             true => crate::fonts::CODE_FONT,
             false => crate::fonts::TEXT_FONT,
         }
@@ -461,7 +502,7 @@ mod limits {
     #[test]
     fn a_host_sets_its_own_limits_over_the_editors() {
         let mut ed = EditorState::new();
-        ed.set_interpreter_setup(|i| i.set_limits(Limits { call_depth: None, iterations: Some(5) }));
+        ed.set_interpreter_setup(|i| i.set_limits(Limits { call_depth: None, iterations: Some(5), number_digits: None }));
         assert_eq!(ran(&ed, RUNAWAY), Err("loop exceeded 5 iterations".to_string()));
     }
 }

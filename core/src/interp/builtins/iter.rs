@@ -130,7 +130,10 @@ fn call_flatten(interp: &mut Interpreter, args: &[Expr], depth: u32) -> Result<V
 
 fn call_distinct(interp: &mut Interpreter, name: &str, args: &[Expr], depth: u32) -> Result<Value, String> {
     if args.len() != 1 { return Err(format!("{}() expects 1 argument", name)); }
-    let arr_val = interp.eval_expr(&args[0], depth)?;
+    distinct_of(name, interp.eval_expr(&args[0], depth)?)
+}
+
+pub(crate) fn distinct_of(name: &str, arr_val: Value) -> Result<Value, String> {
     let items = match arr_val {
         Value::Array(a) => a,
         _ => return Err(format!("{}() expects an array", name)),

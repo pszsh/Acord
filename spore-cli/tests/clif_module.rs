@@ -165,7 +165,7 @@ fn called_through_the_unit_pass(name: &str, attribute: &str) -> (usize, i64) {
     let (caller, func) = caller(&mut module, weighted);
     let mut units = units(adopted);
     units.push(Unit { id: caller.as_u32(), func, limit: CALLEE_LIMIT, overlaps: Overlaps::default() });
-    inline_bottom_up(&mut units, &*isa("speed"), &mut HashMap::new());
+    inline_bottom_up(&mut units, &*isa("speed"), &mut HashMap::new(), &mut |_, _, _| {});
     let left = calls_to(&units.last().expect("the caller is a unit").func, weighted);
     (left, ran(module, units, caller, 2))
 }

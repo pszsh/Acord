@@ -222,6 +222,10 @@ pub struct RtSym {
     pub returns_int: bool,
 }
 
+pub fn returns_text(name: &str) -> bool {
+    matches!(name, "acord_str_num" | "acord_str_bool" | "acord_str_append" | "acord_str_prepend" | "acord_str_char" | "acord_str_from_raw")
+}
+
 pub fn symbols() -> Vec<RtSym> {
     vec![
         RtSym { name: "acord_str_num", ptr: str_num as *const u8, int_params: 0, float_params: 1, returns_int: true },

@@ -9,7 +9,7 @@ use acord_core::interp::{
 use super::callrt::{fail_with, CallState};
 use super::strrt::RtSym;
 
-pub const OPS: [Op; 17] = [
+pub const OPS: [Op; 23] = [
     Op::Add,
     Op::Sub,
     Op::Mul,
@@ -27,6 +27,12 @@ pub const OPS: [Op; 17] = [
     Op::Not,
     Op::Neg,
     Op::Strip,
+    Op::BitAnd,
+    Op::BitOr,
+    Op::Xor,
+    Op::Shl,
+    Op::Shr,
+    Op::BitNot,
 ];
 
 pub const UNTYPED: i64 = 0;
@@ -60,7 +66,7 @@ pub fn unboxed(h: i64) -> Value {
     *unsafe { Box::from_raw(h as *mut Value) }
 }
 
-fn held<'a>(h: i64) -> &'a Value {
+pub(super) fn held<'a>(h: i64) -> &'a Value {
     unsafe { &*(h as *const Value) }
 }
 
@@ -75,7 +81,10 @@ fn held_array<'a>(h: i64) -> &'a mut Vec<Value> {
     }
 }
 
-fn text<'a>(ptr: i64, len: i64) -> &'a str {
+pub(super) fn text<'a>(ptr: i64, len: i64) -> &'a str {
+    if len <= 0 {
+        return "";
+    }
     let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, len as usize) };
     std::str::from_utf8(bytes).expect("the lowering embeds only utf-8 text")
 }
@@ -508,4 +517,61 @@ pub fn symbols() -> Vec<RtSym> {
         int("acord_dyn_refuse", refuse as *const u8, 3),
         int("acord_dyn_sort_by_keys", sort_by_keys as *const u8, 3),
     ]
+}
+
+const PACKED: &str = "fn packed(x) {\n    return ((x >> 3) & 255) xor (x << 2)\n}";
+
+fn compiled_call(program: &str, name: &str, x: f64) -> Result<String, String> {
+    let parsed = acord_core::interp::parse_program(program).map_err(|d| d.message)?;
+    let jit = super::engine::Decomposer::build(parsed, acord_core::interp::limits::Limits::default())?;
+    let mut interp = Interpreter::new();
+    interp.exec(program).map_err(|d| d.message)?;
+    match acord_core::interp::CompiledDispatch::call(&jit, &mut interp, 0, name, &[Value::Number(x)]) {
+        Some(ran) => ran.map(|v| v.display()),
+        None => Err(format!("{name} was not compiled")),
+    }
+}
+
+fn packed_compiled(x: f64) -> Result<String, String> {
+    compiled_call(PACKED, "packed", x)
+}
+
+fn flipped_compiled(ending: &str) -> Result<String, String> {
+    compiled_call(&format!("fn flipped(x) {{\n    let m = !x{ending}\n    return m\n}}"), "flipped", 5.0)
+}
+
+#[sapling::seed(op_code)]
+fn compiled_rust_bang_flips_every_bit() -> Result<(), String> {
+    let got = flipped_compiled(";");
+    match got == Ok("-6".to_string()) {
+        true => Ok(()),
+        false => Err(format!("flipped(5) compiled, its !x ending in ;: got {got:?}, wanted -6")),
+    }
+}
+
+#[sapling::breaks(compiled_rust_bang_flips_every_bit)]
+fn compiled_cordial_bang_answers_whether_it_is_untrue() -> Result<(), String> {
+    let got = flipped_compiled("");
+    match got == Ok("-6".to_string()) {
+        true => Ok(()),
+        false => Err(format!("flipped(5) compiled, its !x with no ;: got {got:?}, wanted -6")),
+    }
+}
+
+#[sapling::seed(op_code)]
+fn compiled_shifts_and_masks_give_the_interpreters_answer() -> Result<(), String> {
+    let got = packed_compiled(-1000.0);
+    match got == Ok("-3869".to_string()) {
+        true => Ok(()),
+        false => Err(format!("packed(-1000) compiled: got {got:?}, wanted -3869")),
+    }
+}
+
+#[sapling::breaks(compiled_shifts_and_masks_give_the_interpreters_answer)]
+fn compiled_shifts_refuse_a_fraction() -> Result<(), String> {
+    let got = packed_compiled(-1000.5);
+    match got == Ok("-3869".to_string()) {
+        true => Ok(()),
+        false => Err(format!("packed(-1000.5) compiled: got {got:?}, wanted -3869")),
+    }
 }

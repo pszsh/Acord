@@ -3214,20 +3214,38 @@
 (rule 2 (lower_branch branch @ (brif flag @ (sadd_overflow (ty_32_or_64 ty) a b) _ _)
                       (two_targets taken not_taken))
   (if-let checked (flag_beside_branch branch flag))
-  (emit_side_effect (branch_on_overflow checked (add_checked ty a b) taken not_taken)))
+  (emit_side_effect (branch_on_overflow checked (add_checked ty a b) (Cond.Vs) taken not_taken)))
 
 (rule 2 (lower_branch branch @ (brif flag @ (ssub_overflow (ty_32_or_64 ty) a b) _ _)
                       (two_targets taken not_taken))
   (if-let checked (flag_beside_branch branch flag))
-  (emit_side_effect (branch_on_overflow checked (sub_checked ty a b) taken not_taken)))
+  (emit_side_effect (branch_on_overflow checked (sub_checked ty a b) (Cond.Vs) taken not_taken)))
 
-(decl branch_on_overflow (Inst ProducesFlags MachLabel MachLabel) SideEffectNoResult)
+(rule 2 (lower_branch branch @ (brif flag @ (uadd_overflow (ty_32_or_64 ty) a b) _ _)
+                      (two_targets taken not_taken))
+  (if-let checked (flag_beside_branch branch flag))
+  (emit_side_effect (branch_on_overflow checked (add_with_flags_paired ty a b) (Cond.Hs) taken not_taken)))
+
+(rule 2 (lower_branch branch @ (brif flag @ (usub_overflow (ty_32_or_64 ty) a b) _ _)
+                      (two_targets taken not_taken))
+  (if-let checked (flag_beside_branch branch flag))
+  (emit_side_effect (branch_on_overflow checked (sub_with_flags_paired ty a b) (Cond.Lo) taken not_taken)))
+
+(rule 2 (lower_branch branch @ (brif flag @ (umul_overflow $I64 a b) _ _)
+                      (two_targets taken not_taken))
+  (if-let checked (flag_beside_branch branch flag))
+  (let ((product Reg (madd $I64 a b (zero_reg)))
+        (_ Unit (sink_into_branch checked product))
+        (high Reg (umulh $I64 a b)))
+    (emit_side_effect (a64_br_not_zero high (OperandSize.Size64) taken not_taken))))
+
+(decl branch_on_overflow (Inst ProducesFlags Cond MachLabel MachLabel) SideEffectNoResult)
 (rule (branch_on_overflow checked
         (ProducesFlags.ProducesFlagsReturnsResultWithConsumer operation result)
-        taken not_taken)
+        cond taken not_taken)
   (let ((_ Unit (sink_into_branch checked result)))
     (with_flags_side_effect (ProducesFlags.ProducesFlagsSideEffect operation)
-                            (a64_br_cond (Cond.Vs) taken not_taken))))
+                            (a64_br_cond cond taken not_taken))))
 
 (decl add_checked (Type Value Value) ProducesFlags)
 (rule 0 (add_checked ty a b) (add_with_flags_paired ty a b))

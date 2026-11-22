@@ -4,13 +4,12 @@ use acord_core::interp::{Expr, Op, Stmt};
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{InstBuilder, Value};
 
-use super::arrays::{is_array, is_buffer, whole_product, written_in_body};
+use super::arrays::{is_array, is_buffer, whole_product, written_in_body, Access, Reach};
 use super::bounds::{reads, rising_step};
-use super::{holds_loop, Kind, Lower, Width, UNROLLED_PASSES, UNROLLED_SIZE};
-use crate::decomposer::inline::size;
+use super::{holds_loop, unrolled_size, unrolls_at, Kind, Lower, Width, UNROLLED_PASSES};
 use crate::decomposer::interval::literal;
 
-const HOISTED: usize = 8;
+const HOISTED: usize = 16;
 
 #[derive(Clone)]
 pub(super) struct Hoist {
@@ -52,7 +51,7 @@ fn unrolled_counter(before: Option<&Stmt>, cond: &Expr, body: &[Stmt]) -> Option
     let step = rising_step(name, body).filter(|&s| s >= 1)?;
     let values: Vec<i64> = (from..to).step_by(step as usize).collect();
     let passes = values.len() as i128;
-    let unrolled = (1..=UNROLLED_PASSES).contains(&passes) && size(body) as i128 * passes <= UNROLLED_SIZE && !holds_loop(body);
+    let unrolled = (1..=UNROLLED_PASSES).contains(&passes) && unrolled_size(body).is_some_and(|n| unrolls_at(passes, n)) && !holds_loop(body);
     unrolled.then(|| Counter { name: name.clone(), values })
 }
 
@@ -70,6 +69,7 @@ fn substituted(e: &Expr, name: &str, value: i64) -> Expr {
     match e {
         Expr::Ident(n) if n == name => Expr::Num(value as f64),
         Expr::BinOp(op, a, b) => Expr::BinOp(*op, Box::new(substituted(a, name, value)), Box::new(substituted(b, name, value))),
+        Expr::Index(a, b) => Expr::Index(Box::new(substituted(a, name, value)), Box::new(substituted(b, name, value))),
         Expr::UnaryOp(op, a) => Expr::UnaryOp(*op, Box::new(substituted(a, name, value))),
         other => other.clone(),
     }
@@ -96,6 +96,78 @@ fn holds_closure(body: &[Stmt]) -> bool {
         Stmt::ForLoop(_, iter, inner) => in_expr(iter) || holds_closure(inner),
         _ => true,
     })
+}
+
+fn unrolled_in(body: &[Stmt], out: &mut Vec<Counter>) {
+    for (at, s) in body.iter().enumerate() {
+        match s {
+            Stmt::While(c, inner) => {
+                let before = at.checked_sub(1).and_then(|b| body.get(b));
+                out.extend(unrolled_counter(before, c, inner));
+                unrolled_in(inner, out);
+            }
+            Stmt::IfElse(_, then, els) => {
+                unrolled_in(then, out);
+                if let Some(els) = els {
+                    unrolled_in(els, out);
+                }
+            }
+            Stmt::ForLoop(_, _, inner) => unrolled_in(inner, out),
+            _ => {}
+        }
+    }
+}
+
+pub(super) fn reads_an_element(e: &Expr) -> bool {
+    match e {
+        Expr::Index(..) => true,
+        Expr::BinOp(_, a, b) => reads_an_element(a) || reads_an_element(b),
+        Expr::UnaryOp(_, a) => reads_an_element(a),
+        _ => false,
+    }
+}
+
+pub(super) fn per_pass(body: &[Stmt], reaches: Vec<Reach>) -> Vec<Reach> {
+    let mut counters = Vec::new();
+    unrolled_in(body, &mut counters);
+    let mut out = Vec::new();
+    for reach in reaches {
+        if !reads_an_element(&reach.base) {
+            out.push(reach);
+            continue;
+        }
+        let used: Vec<&Counter> = counters.iter().filter(|c| reads(&reach.base, &c.name)).collect();
+        let mut expanded = vec![reach];
+        for counter in used {
+            expanded = expanded
+                .iter()
+                .flat_map(|r| {
+                    counter.values.iter().map(|&v| Reach {
+                        array: r.array.clone(),
+                        base: substituted(&r.base, &counter.name, v),
+                        scale: r.scale.clone(),
+                        read: substituted(&r.read, &counter.name, v),
+                        computed: substituted(&r.computed, &counter.name, v),
+                    })
+                })
+                .collect();
+        }
+        out.extend(expanded);
+    }
+    out
+}
+
+pub(super) fn pinned(e: &Expr, exact: &dyn Fn(&str) -> Option<i64>) -> Expr {
+    match e {
+        Expr::Ident(n) => match exact(n) {
+            Some(v) => Expr::Num(v as f64),
+            None => e.clone(),
+        },
+        Expr::BinOp(op, a, b) => Expr::BinOp(*op, Box::new(pinned(a, exact)), Box::new(pinned(b, exact))),
+        Expr::UnaryOp(op, a) => Expr::UnaryOp(*op, Box::new(pinned(a, exact))),
+        Expr::Index(a, b) => Expr::Index(a.clone(), Box::new(pinned(b, exact))),
+        other => other.clone(),
+    }
 }
 
 struct Hoisting<'a> {
@@ -205,7 +277,7 @@ impl Lower<'_, '_> {
             if kind != Kind::Int {
                 continue;
             }
-            let len = self.fb.use_var(self.spans[hoist.array.as_str()].len);
+            let len = self.get(self.spans[hoist.array.as_str()].len);
             checks.push(self.fb.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, at, 0));
             checks.push(self.fb.ins().icmp(IntCC::SignedLessThan, at, len));
             kept.push(hoist);
@@ -218,9 +290,20 @@ impl Lower<'_, '_> {
             let kind = self.kind_of(&hoist.array);
             let elem = self.element(kind).ok_or_else(|| format!("'{}' is not an array", hoist.array))?;
             self.array_var(&hoist.array)?;
-            let data = self.fb.use_var(self.spans[hoist.array.as_str()].data);
+            let data = self.get(self.spans[hoist.array.as_str()].data);
             let (at, _) = self.lower_expr(&hoist.index)?;
-            let value = (self.load_element(data, at, kind), elem);
+            let access = self.access(&hoist.array, &hoist.index);
+            if let Access::Unknown(class) = access {
+                self.leave_for_two_slots(class);
+            }
+            let loaded = match access {
+                Access::Raw => self.load_element(data, at, kind),
+                _ => self.read_element(Some(&hoist.array), data, at, kind),
+            };
+            if access == Access::Raw {
+                self.tagged.insert(loaded);
+            }
+            let value = (loaded, elem);
             self.hoisted.push(Hoisted { array: hoist.array, key: format!("{:?}", hoist.index), counters: hoist.counters, value });
         }
         Ok(())
@@ -233,7 +316,7 @@ impl Lower<'_, '_> {
                 return None;
             }
             let mut concrete = index.clone();
-            for counter in &h.counters {
+            for counter in h.counters.iter().filter(|c| reads(index, c)) {
                 let known = self.interval_of(&Expr::Ident(counter.clone()));
                 let (Some(least), Some(most)) = (known.least, known.most) else { return None };
                 if least != most {
@@ -244,4 +327,36 @@ impl Lower<'_, '_> {
             (format!("{concrete:?}") == h.key).then_some(h.value)
         })
     }
+}
+
+fn exits_in_taps(written: &str) -> Result<usize, String> {
+    let source = format!(
+        "enable i64\nfn taps(hor, ptrs, n) {{\n    let s = 0\n    let i = 0\n    while (i < n) {{\n        let k = 0\n        while (k < 3) {{\n            s = s + hor[ptrs[k] + i]\n            k = k + 1\n        }}\n{written}        i = i + 1\n    }}\n    return s\n}}\nfn caller(n) {{\n    return taps(map(range(0, 40), |j| j), [0, 10, 20], n)\n}}\ncaller(5)"
+    );
+    let program = acord_core::interp::parse_program(&source).map_err(|d| d.message)?;
+    let text = crate::decomposer::engine::Decomposer::disassemble_checked(program, acord_core::interp::limits::Limits::default(), false)?;
+    let start = text.find("== taps<").ok_or("no taps in the disassembly")?;
+    let section = &text[start..];
+    let heading_end = section.find(" as i64 clif ==").ok_or("no integer CLIF for taps")?;
+    let section = &section[heading_end..];
+    let section = &section[..section[1..].find("\n== ").map_or(section.len(), |at| at + 1)];
+    Ok(section.matches(" cold:").count())
+}
+
+fn exits_once_per_overflow(written: &str, what: &str) -> Result<(), String> {
+    let got = exits_in_taps(written);
+    match got == Ok(7) {
+        true => Ok(()),
+        false => Err(format!("{what}: got {got:?} cold exits, wanted Ok(7): the overflow of each pass's sum in both copies of the loop and the read of ptrs where nothing is hoisted")),
+    }
+}
+
+#[sapling::seed(per_pass)]
+fn a_read_past_a_base_the_loop_reads_from_an_array_it_never_writes_is_checked_once_for_each_pass() -> Result<(), String> {
+    exits_once_per_overflow("", "hor[ptrs[k] + i] with k unrolled and ptrs never written")
+}
+
+#[sapling::breaks(a_read_past_a_base_the_loop_reads_from_an_array_it_never_writes_is_checked_once_for_each_pass)]
+fn a_base_read_from_an_array_the_loop_writes_keeps_a_check_at_every_read() -> Result<(), String> {
+    exits_once_per_overflow("        ptrs[0] = ptrs[0]\n", "hor[ptrs[k] + i] with ptrs written in the loop")
 }

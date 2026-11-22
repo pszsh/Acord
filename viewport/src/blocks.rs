@@ -2,6 +2,8 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use acord_core::markup::table;
+
 use crate::block::Block;
 use crate::editor::Message;
 use crate::heading_block::{HeadingBlock, HeadingLevel};
@@ -18,7 +20,7 @@ pub fn next_id() -> u64 {
 }
 
 /// splits text into lines, preserving trailing empty lines.
-fn split_lines(text: &str) -> Vec<&str> {
+pub fn split_lines(text: &str) -> Vec<&str> {
     let mut lines: Vec<&str> = text.lines().collect();
     if text.ends_with('\n') {
         lines.push("");
@@ -27,7 +29,7 @@ fn split_lines(text: &str) -> Vec<&str> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SpanKind {
+pub enum SpanKind {
     Text,
     Table,
     HorizontalRule,
@@ -55,70 +57,19 @@ fn heading_prefix(line: &str) -> Option<(u8, &str)> {
     Some((level, &trimmed[level as usize + 1..]))
 }
 
-fn is_table_start(lines: &[&str], idx: usize) -> bool {
-    if idx + 1 >= lines.len() {
-        return false;
-    }
-    let line = lines[idx].trim();
-    let next = lines[idx + 1].trim();
-    if !line.starts_with('|') || !next.starts_with('|') {
-        return false;
-    }
-    let inner = next.strip_prefix('|').unwrap_or(next);
-    let inner = inner.strip_suffix('|').unwrap_or(inner);
-    inner.split('|').all(|seg| {
-        let s = seg.trim();
-        !s.is_empty() && s.chars().all(|c| c == '-' || c == ':')
-    })
-}
-
-/// keeps an escaped pipe as a literal pipe
-fn split_table_row(line: &str) -> Vec<String> {
-    let trimmed = line.trim();
-    let mut cells: Vec<String> = Vec::new();
-    let mut cell = String::new();
-    let mut chars = trimmed.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '\\' if chars.peek() == Some(&'|') => {
-                cell.push('|');
-                chars.next();
-            }
-            '|' => cells.push(std::mem::take(&mut cell)),
-            _ => cell.push(ch),
-        }
-    }
-    cells.push(cell);
-    if trimmed.starts_with('|') {
-        cells.remove(0);
-    }
-    if trimmed.ends_with('|') && !trimmed.ends_with("\\|") {
-        cells.pop();
-    }
-    cells.iter().map(|c| c.trim().to_string()).collect()
-}
-
 fn consume_table(lines: &[&str], start: usize) -> (Vec<Vec<String>>, usize) {
-    let mut rows = vec![split_table_row(lines[start])];
-    let mut end = start + 2; // skip header + separator
-    while end < lines.len() {
-        let trimmed = lines[end].trim();
-        if trimmed.is_empty() || !trimmed.contains('|') {
-            break;
-        }
-        rows.push(split_table_row(lines[end]));
-        end += 1;
-    }
+    let end = table::table_end(lines, start);
+    let rows = std::iter::once(start).chain(start + 2..end).map(|i| table::split_row(lines[i])).collect();
     (rows, end)
 }
 
-struct BlockSpan {
-    kind: SpanKind,
-    start: usize,
-    end: usize, // exclusive
-    heading_level: u8,
-    heading_text: String,
-    table_rows: Vec<Vec<String>>,
+pub struct BlockSpan {
+    pub kind: SpanKind,
+    pub start: usize,
+    pub end: usize,
+    pub heading_level: u8,
+    pub heading_text: String,
+    pub table_rows: Vec<Vec<String>>,
 }
 
 impl BlockSpan {
@@ -127,7 +78,7 @@ impl BlockSpan {
     }
 }
 
-fn classify_spans(lines: &[&str]) -> Vec<BlockSpan> {
+pub fn classify_spans(lines: &[&str]) -> Vec<BlockSpan> {
     let mut spans = Vec::new();
     let mut i = 0;
     let mut text_start: Option<usize> = None;
@@ -184,7 +135,7 @@ fn classify_spans(lines: &[&str]) -> Vec<BlockSpan> {
                 table_rows: Vec::new(),
             });
             i += 1;
-        } else if is_table_start(lines, i) {
+        } else if table::is_table_start(lines, i) {
             flush_text(&mut text_start, i, &mut spans);
             let (rows, end) = consume_table(lines, i);
             spans.push(BlockSpan {

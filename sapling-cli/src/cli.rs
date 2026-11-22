@@ -193,21 +193,38 @@ fn test(args: &[&str]) -> Result<(), String> {
     let at = here()?;
     let stage = Stage::open(&at)?;
     let mut planted = stage.planted()?;
-    if planted.is_empty() {
-        return Err(format!(
-            "no seeds are planted yet. Root one with `sapling seed path::to::function`, and its note lands in {}",
-            stage.dir.display()
-        ));
-    }
-
-    let known: Vec<String> = planted.iter().map(|p| p.label.clone()).collect();
-    if let Some(name) = wanted
-        && !known.iter().any(|k| k == name)
-    {
-        return Err(format!("`{name}` is not a seed here. These are: {}", known.join(", ")));
-    }
     let root = stage.root.display().to_string();
     let files = read_rust_files(&[root.as_str()])?;
+    let known: Vec<String> = planted.iter().map(|p| p.label.clone()).collect();
+    let point = match wanted {
+        Some(name) if !known.iter().any(|k| k == name) => {
+            let packages = crate::ordinary::packages(&files)?;
+            Some(crate::ordinary::point(name, &packages).ok_or_else(|| {
+                format!(
+                    "`{name}` is neither a seed nor a place in the tree. Seeds: {}. Places start with a package: {}, then a module path, or name a source file.",
+                    known.join(", "),
+                    packages.keys().cloned().collect::<Vec<_>>().join(", ")
+                )
+            })?)
+        }
+        _ => None,
+    };
+    let wanted = wanted.filter(|_| point.is_none());
+    let in_reach = |p: &crate::stage::Planted| point.as_ref().is_none_or(|at| at.holds_seed(p));
+    if !planted.iter().any(in_reach) {
+        if wanted.is_some() {
+            return Err(format!(
+                "no seeds are planted yet. Root one with `sapling seed path::to::function`, and its note lands in {}",
+                stage.dir.display()
+            ));
+        }
+        let passed = ordinary(&stage, &files, &[], point.as_ref())?;
+        if !passed {
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
     let surface = Surface::scan(&files)?;
     let mut found = crate::extract::find(&files)?;
     let seeded_now = seed_what_tests_name(&stage, &surface, &found, &mut planted)?;
@@ -223,10 +240,12 @@ fn test(args: &[&str]) -> Result<(), String> {
     }
     let chosen: Vec<crate::stage::Planted> = planted
         .iter()
-        .filter(|p| wanted.is_none_or(|w| w == p.label) || seeded_now.contains(&p.label))
+        .filter(|p| in_reach(p) && (wanted.is_none_or(|w| w == p.label) || seeded_now.contains(&p.label)))
         .cloned()
         .collect();
     let chosen_labels: Vec<String> = chosen.iter().map(|p| p.label.clone()).collect();
+    let all_labels: Vec<String> = planted.iter().map(|p| p.label.clone()).collect();
+    let found = sandbox::in_this_run(&found, &all_labels, &chosen_labels);
     let paired = sandbox::pair(&found, &chosen_labels)?;
     crate::connecting::check(&surface, &found, &planted, &paired)?;
     if paired.is_empty() {
@@ -244,7 +263,9 @@ fn test(args: &[&str]) -> Result<(), String> {
 
     let mut raise: Vec<String> = found.iter().map(|f| f.name.clone()).collect();
     raise.extend(chosen.iter().filter_map(|p| p.path.rsplit("::").next().map(str::to_string)));
-    let box_ = sandbox::build(&stage.root, &raise)?;
+    let holding: Vec<std::path::PathBuf> =
+        found.iter().map(|f| &f.source).chain(chosen.iter().map(|p| &p.source)).map(std::path::PathBuf::from).collect();
+    let box_ = sandbox::build(&stage.root, &raise, &holding)?;
     sandbox::plant_harness(&box_, &stage.root, &chosen, &paired, surface.total_debt())?;
 
     let carried = match crate::prepare::declared(&stage.dir) {
@@ -296,11 +317,33 @@ fn test(args: &[&str]) -> Result<(), String> {
         println!();
         println!("{} of {total} settled. The rest are open in {}", settled, where_.display());
     }
+    let passed = match wanted {
+        Some(_) => true,
+        None => {
+            let sapling: Vec<String> = found.iter().map(|f| f.name.clone()).collect();
+            ordinary(&stage, &files, &sapling, point.as_ref())?
+        }
+    };
     open_session(&where_, &box_.dir)?;
-    if settled < total {
+    if settled < total || !passed {
         std::process::exit(1);
     }
     Ok(())
+}
+
+fn ordinary(stage: &Stage, files: &[crate::SourceFile], sapling: &[String], at: Option<&crate::ordinary::Point>) -> Result<bool, String> {
+    let scanned = crate::ordinary::find(files, sapling)?;
+    let ran = crate::ordinary::run(&stage.root, at)?;
+    let tree = crate::ordinary::grouped(&scanned, &ran, sapling);
+    println!();
+    print!("{}", crate::ordinary::text(&tree));
+    let session = stage.dir.join("session");
+    for note in [session.join(crate::session::PLOT_NOTE), session.join("as-found").join(crate::session::PLOT_NOTE)] {
+        if let Ok(was) = std::fs::read_to_string(&note) {
+            std::fs::write(&note, format!("{was}{}", crate::ordinary::markdown(&tree))).map_err(|e| format!("{}: {e}", note.display()))?;
+        }
+    }
+    Ok(crate::ordinary::passed(&tree))
 }
 
 fn seed_what_tests_name(

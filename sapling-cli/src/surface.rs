@@ -26,6 +26,7 @@ pub struct Item {
     pub name: String,
     pub owner: Option<String>,
     pub module: String,
+    pub owner_module: Option<String>,
     pub visibility: Visibility,
     pub params: usize,
     pub type_params: usize,
@@ -96,9 +97,41 @@ pub struct Surface {
     pub items: Vec<Item>,
     pub calls: Vec<CallSite>,
     pub types: HashSet<String>,
+    pub declared: HashMap<String, Vec<String>>,
     pub bindings: HashMap<(String, String), String>,
     pub free_elsewhere: HashMap<String, String>,
     pub field_types: HashMap<(String, String), String>,
+}
+
+pub fn nearest(from: &str, files: &[String]) -> Option<String> {
+    let shared = |file: &str| {
+        let dir = |f: &str| std::path::Path::new(f).parent().map(|p| p.components().map(|c| c.as_os_str().to_owned()).collect::<Vec<_>>()).unwrap_or_default();
+        dir(from).iter().zip(dir(file).iter()).take_while(|(a, b)| a == b).count()
+    };
+    let deepest = files.iter().map(|f| shared(f)).max()?;
+    match files.iter().filter(|f| shared(f) == deepest).collect::<Vec<_>>().as_slice() {
+        [only] => Some((*only).clone()),
+        _ => None,
+    }
+}
+
+#[sapling::seed(surface::nearest)]
+fn a_type_declared_twice_is_taken_from_the_declaration_nearest_the_impl() -> Result<(), String> {
+    nearest_of(&["/c/src/markup/style.rs", "/c/src/interp/parse/mod.rs"], Some("/c/src/interp/parse/mod.rs"))
+}
+
+#[sapling::breaks(a_type_declared_twice_is_taken_from_the_declaration_nearest_the_impl)]
+fn two_declarations_equally_near_the_impl_name_neither() -> Result<(), String> {
+    nearest_of(&["/c/src/interp/parse/mod.rs", "/c/src/interp/parse/other.rs"], Some("/c/src/interp/parse/mod.rs"))
+}
+
+fn nearest_of(files: &[&str], wanted: Option<&str>) -> Result<(), String> {
+    let files: Vec<String> = files.iter().map(|f| f.to_string()).collect();
+    let got = nearest("/c/src/interp/parse/expr.rs", &files);
+    match got.as_deref() == wanted {
+        true => Ok(()),
+        false => Err(format!("nearest to parse/expr.rs among {files:?}: got {got:?}, wanted {wanted:?}")),
+    }
 }
 
 impl Surface {
@@ -112,6 +145,7 @@ impl Surface {
             items: Vec::new(),
             calls: Vec::new(),
             types: HashSet::new(),
+            declared: HashMap::new(),
             bindings: HashMap::new(),
             free_elsewhere: HashMap::new(),
             field_types: HashMap::new(),
@@ -130,6 +164,10 @@ impl Surface {
                 publishable: f.publishable,
             };
             walk.node(tree.root_node(), &mut s);
+        }
+        for item in s.items.iter_mut() {
+            let declared = item.owner.as_ref().and_then(|o| s.declared.get(o));
+            item.owner_module = declared.and_then(|files| nearest(&item.module, files));
         }
         let mut seen: HashMap<String, Vec<String>> = HashMap::new();
         for i in s.items.iter().filter(|i| i.owner.is_none()) {
@@ -244,6 +282,7 @@ impl Walk<'_> {
                 if let Some(name) = n.child_by_field_name("name") {
                     let owner = self.text(name);
                     s.types.insert(owner.clone());
+                    s.declared.entry(owner.clone()).or_default().push(self.module.to_string());
                     self.fields(n, &owner, s);
                 }
             }
@@ -446,6 +485,7 @@ impl Walk<'_> {
             name,
             owner: self.owner.last().cloned().filter(|o| !o.is_empty()),
             module: self.module.to_string(),
+            owner_module: None,
             visibility,
             params,
             type_params,

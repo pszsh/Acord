@@ -7,6 +7,7 @@ pub enum LineKind {
     Eval,
     Comment,
     Doc,
+    Style,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -206,8 +207,14 @@ pub fn classify_document_with(
     let mut result = Vec::new();
     let mut comment_depth: usize = 0;
     let mut brace_depth: i32 = 0;
+    let lines: Vec<&str> = text.lines().collect();
+    let styles = crate::markup::style_blocks(&lines);
 
-    for (i, line) in text.lines().enumerate() {
+    for (i, line) in lines.iter().copied().enumerate() {
+        if styles.iter().any(|block| block.contains(&i)) {
+            result.push(ClassifiedLine { index: i, kind: LineKind::Style, content: line.to_string() });
+            continue;
+        }
         let was_in_comment = comment_depth > 0;
         comment_depth = scan_comment_depth(line, comment_depth);
 

@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use acord_viewport::browser::BrowserMessage;
-use acord_viewport::editor::{LayoutMode, Review, ReviewStep};
+use acord_viewport::editor::{Docket, LayoutMode, Review, ReviewStep};
 use acord_viewport::{BrowserHandle, Message, RenderMode, ShellAction};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
@@ -21,6 +21,9 @@ use crate::{Action, Wake};
 
 #[cfg(not(target_os = "ios"))]
 use crate::dialog::{Asked, Dialogs};
+
+mod diffs;
+mod workspaces;
 
 const TICK: Duration = Duration::from_millis(100);
 
@@ -63,8 +66,9 @@ pub struct App {
     held: Vec<WindowId>,
     review: Reviewing,
     prompts: HashMap<WindowId, Prompt>,
+    workspaces: Vec<workspaces::Opened>,
+    diffs: Vec<diffs::Diff>,
     discarding: bool,
-    opening: Vec<PathBuf>,
     started: bool,
     next_tick: Instant,
     #[cfg(not(target_os = "ios"))]
@@ -85,8 +89,9 @@ impl App {
             held: Vec::new(),
             review: Reviewing::default(),
             prompts: HashMap::new(),
+            workspaces: Vec::new(),
+            diffs: Vec::new(),
             discarding: false,
-            opening: std::env::args_os().skip(1).map(PathBuf::from).filter(|path| path.is_file()).collect(),
             started: false,
             next_tick: Instant::now(),
         }
@@ -135,6 +140,11 @@ impl App {
             return;
         };
         let id = editor.window.id();
+        let proxy = self.proxy.clone();
+        let mut editor = editor;
+        editor.viewport.set_waker(Arc::new(move || {
+            let _ = proxy.send_event(Wake::Output);
+        }));
         self.editors.push(editor);
         self.front = Some(id);
         if let Some(path) = path {
@@ -145,6 +155,7 @@ impl App {
 
     fn load(&mut self, id: WindowId, path: &Path) {
         let notes = self.notes_dir();
+        self.remember(path);
         let Some(editor) = self.editor(id) else { return };
         if let Err(Unread::NotText) = editor.load(path, &notes) {
             let name = crate::files::display_name(path);
@@ -152,13 +163,21 @@ impl App {
         }
     }
 
+    fn open_path(&mut self, event_loop: &ActiveEventLoop, path: &Path, main: bool) {
+        match path.is_dir() {
+            true => self.open_workspace(event_loop, path, main),
+            false => self.spawn(event_loop, Some(path), main),
+        }
+    }
+
     fn open_in_front(&mut self, event_loop: &ActiveEventLoop, path: &Path) {
+        let front = self.front_editor().map(|editor| editor.window.id());
+        self.open_in(event_loop, front, path);
+    }
+
+    fn open_in(&mut self, event_loop: &ActiveEventLoop, id: Option<WindowId>, path: &Path) {
         let notes = self.notes_dir();
-        let front = match self.front_editor() {
-            Some(editor) => (!editor.has_unsaved(&notes)).then(|| editor.window.id()),
-            None => None,
-        };
-        match front {
+        match id.filter(|id| self.editor(*id).is_some_and(|editor| !editor.has_unsaved(&notes))) {
             Some(id) => {
                 self.show(id);
                 self.load(id, path);
@@ -182,7 +201,10 @@ impl App {
 
     fn settle(&mut self, id: WindowId, saved: Saved) -> bool {
         match saved {
-            Saved::Written => true,
+            Saved::Written => {
+                self.workspaces_changed();
+                true
+            }
             Saved::Held => false,
             Saved::Refused(why) => {
                 self.refuse(id, &why);
@@ -237,6 +259,7 @@ impl App {
                 return;
             }
         }
+        self.close_workspaces();
         event_loop.exit();
     }
 
@@ -342,6 +365,7 @@ impl App {
     }
 
     fn remove(&mut self, id: WindowId) {
+        self.close_workspace(id);
         self.editors.retain(|e| e.window.id() != id);
         self.held.retain(|w| *w != id);
         self.review.windows.retain(|w| *w != id);
@@ -385,12 +409,21 @@ impl App {
 
     fn refresh_held(&mut self) {
         let held = self.held.clone();
-        let names: Vec<String> = held.iter().filter_map(|id| self.editors.iter().find(|e| e.window.id() == *id)).map(|e| e.name()).collect();
+        let docket = Docket {
+            unsaved: held.iter().filter_map(|id| self.editors.iter().find(|e| e.window.id() == *id)).map(|e| e.name()).collect(),
+            saved: self.saved_in_workspaces().iter().map(|path| crate::files::display_name(path)).collect(),
+        };
         for editor in self.editors.iter_mut().filter(|e| !e.held) {
             #[cfg(target_os = "macos")]
-            editor.title.set_held(&names);
+            editor.title.set_held(&docket);
             #[cfg(not(target_os = "macos"))]
-            editor.viewport.edit().set_held(names.clone());
+            editor.viewport.edit().set_held(docket.clone());
+        }
+    }
+
+    fn open_saved(&mut self, event_loop: &ActiveEventLoop, index: usize) {
+        if let Some(path) = self.saved_in_workspaces().get(index).cloned() {
+            self.open_in_front(event_loop, &path);
         }
     }
 
@@ -494,6 +527,7 @@ impl App {
                 self.show_review();
             }
         }
+        self.show_marks();
     }
 
     fn apply_theme(&mut self) {
@@ -565,6 +599,7 @@ impl App {
             Action::NewWindow => self.spawn(event_loop, None, false),
             Action::ToggleBrowser => self.toggle_browser(event_loop),
             Action::Quit => self.quit(event_loop),
+            Action::Save if let Some(id) = self.diff_focused() => self.hand_over(event_loop, id, true),
             Action::OpenStorage => opener::reveal(&notes),
             Action::Open => self.ask_open(),
             Action::AutoPair(bit) => {
@@ -618,6 +653,7 @@ impl App {
             ShellAction::NewNote => self.act(event_loop, Action::NewNote),
             ShellAction::NewWindow => self.act(event_loop, Action::NewWindow),
             ShellAction::Open => self.act(event_loop, Action::Open),
+            ShellAction::OpenPath(path) => self.open_in(event_loop, Some(id), &path),
             ShellAction::Save => self.act(event_loop, Action::Save),
             ShellAction::SaveAs => self.act(event_loop, Action::SaveAs),
             ShellAction::Print => self.act(event_loop, Action::Print),
@@ -641,7 +677,21 @@ impl App {
                 self.config.set("unsavedOnQuit", &policy);
                 self.apply_settings();
             }
+            ShellAction::SetSidePane(side) => {
+                self.config.set("sidePane", &side);
+                self.apply_settings();
+            }
             ShellAction::PickAutoSaveDir => self.ask_auto_save_dir(id),
+            ShellAction::EditAssociations => match acord_setup::associations::ensure() {
+                Ok(note) => self.open_path(event_loop, &note, false),
+                Err(why) => self.notice(id, Ask::notice("The associations note could not be opened", Some(&why))),
+            },
+            #[cfg(target_os = "macos")]
+            ShellAction::ApplyAssociations => {
+                if let Err(why) = acord_setup::associations::read().and_then(|extensions| crate::macos::associations::apply(id, extensions)) {
+                    self.notice(id, Ask::notice("Associations were not applied", Some(&why)));
+                }
+            }
             ShellAction::Resolved { choice, conflicted } => {
                 let notes = self.notes_dir();
                 let Some(editor) = self.editor(id) else { return };
@@ -657,6 +707,9 @@ impl App {
                 self.answer(event_loop, id, choice);
             }
             ShellAction::Reopen(index) => self.reopen(index),
+            ShellAction::OpenSaved(index) => self.open_saved(event_loop, index),
+            ShellAction::Revert(path) => self.revert(id, &path),
+            ShellAction::ShowChanges(path) => self.show_changes(event_loop, id, &path),
         }
     }
 
@@ -681,6 +734,7 @@ impl App {
             WindowEvent::Focused(true) => {
                 self.front = Some(id);
                 self.focused = Some(id);
+                self.workspaces_changed();
             }
             WindowEvent::ThemeChanged(_) => self.apply_theme(),
             WindowEvent::RedrawRequested => {
@@ -693,7 +747,7 @@ impl App {
             }
             WindowEvent::KeyboardInput { event: key, .. } if key.state == ElementState::Pressed => {
                 #[cfg(any(target_os = "windows", target_os = "linux"))]
-                if let Some(action) = self.editor(id).and_then(|e| crate::keys::shortcut(e.modifiers, &key.logical_key)) {
+                if let Some(action) = self.editor(id).filter(|e| !e.viewport.typing_to_panel()).and_then(|e| crate::keys::shortcut(e.modifiers, &key.logical_key)) {
                     return self.act(event_loop, action);
                 }
             }
@@ -825,6 +879,7 @@ impl App {
             match asked {
                 Asked::Open => self.spawn(event_loop, Some(&path), false),
                 Asked::SaveAs(id) => {
+                    self.remember(&path);
                     let notes = self.notes_dir();
                     let Some(editor) = self.editor(id) else { continue };
                     let saved = editor.save_as(&path, &notes);
@@ -835,7 +890,7 @@ impl App {
                     Err(why) => self.notice(id, Ask::notice("Print failed", Some(&why.to_string()))),
                 },
                 Asked::AutoSaveDir => {
-                    self.config.set("autoSaveDirectory", &path.to_string_lossy());
+                    self.config.set(acord_setup::record::NOTES_SETTING, &path.to_string_lossy());
                     self.apply_settings();
                 }
             }
@@ -928,6 +983,19 @@ fn browser_attributes() -> WindowAttributes {
     attributes
 }
 
+fn launch_files() -> Vec<PathBuf> {
+    let named = std::env::args_os().skip(1).map(PathBuf::from).filter(|path| path.is_file() || path.is_dir());
+    #[cfg(target_os = "macos")]
+    let named = named.chain(crate::macos::launch_files());
+    let mut files: Vec<PathBuf> = Vec::new();
+    for path in named.map(|path| std::fs::canonicalize(&path).unwrap_or(path)) {
+        if !files.contains(&path) {
+            files.push(path);
+        }
+    }
+    files
+}
+
 impl ApplicationHandler<Wake> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.started {
@@ -937,10 +1005,13 @@ impl ApplicationHandler<Wake> for App {
         #[cfg(target_os = "macos")]
         crate::macos::launched(&self.config);
         acord_viewport::editor::auto_pair::set_flags(self.config.auto_pair_flags());
-        let opening = std::mem::take(&mut self.opening);
-        self.spawn(event_loop, opening.first().map(PathBuf::as_path), true);
+        let opening = launch_files();
+        match opening.first() {
+            Some(first) => self.open_path(event_loop, first, true),
+            None => self.spawn(event_loop, None, true),
+        }
         for path in opening.iter().skip(1) {
-            self.spawn(event_loop, Some(path), false);
+            self.open_path(event_loop, path, false);
         }
         self.apply_theme();
     }
@@ -948,12 +1019,13 @@ impl ApplicationHandler<Wake> for App {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, wake: Wake) {
         match wake {
             Wake::Menu(action) => self.act(event_loop, action),
-            Wake::Opened(paths) if !self.started => self.opening.extend(paths),
             #[cfg(target_os = "ios")]
             Wake::Opened(paths) => paths.iter().for_each(|path| self.open_in_front(event_loop, path)),
             #[cfg(not(target_os = "ios"))]
-            Wake::Opened(paths) => paths.iter().for_each(|path| self.spawn(event_loop, Some(path), false)),
+            Wake::Opened(paths) => paths.iter().for_each(|path| self.open_path(event_loop, path, false)),
             Wake::Reopen(index) => self.reopen(index),
+            Wake::OpenSaved(index) => self.open_saved(event_loop, index),
+            Wake::Git(window, marks) => self.git_answered(window, marks),
             Wake::Answer(id, choice) => self.answer(event_loop, id, choice),
             Wake::Dialog => self.picked(event_loop),
             Wake::Disk(checked) => {
@@ -961,10 +1033,22 @@ impl ApplicationHandler<Wake> for App {
                     editor.checked(checked);
                 }
             }
+            Wake::Output => {}
+            #[cfg(target_os = "macos")]
+            Wake::Associated(id, applied) => {
+                let ask = match applied {
+                    Ok(count) => Ask::notice(&format!("Acord now opens {count} file extensions."), None),
+                    Err(why) => Ask::notice("Some associations were not applied", Some(&why)),
+                };
+                self.notice(id, ask);
+            }
         }
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        if self.is_diff(id) {
+            return self.diff_event(event_loop, id, event);
+        }
         match self.browser.as_ref().is_some_and(|b| b.window.id() == id) {
             true => self.browser_event(event_loop, event),
             false => self.editor_event(event_loop, id, event),
@@ -980,6 +1064,7 @@ impl ApplicationHandler<Wake> for App {
         for editor in self.editors.iter().filter(|e| !e.held && e.viewport.wants_frame()) {
             editor.window.request_redraw();
         }
+        self.redraw_diffs();
         #[cfg(target_os = "macos")]
         if let Some(editor) = self.editors.iter().find(|e| Some(e.window.id()) == self.front) {
             crate::macos::menu::reflect(editor.viewport.state(), self.config.auto_pair_flags());

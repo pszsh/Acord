@@ -42,7 +42,12 @@ pub enum TokenKind {
     And,
     Or,
     Pipe,
+    Amp,
+    Xor,
+    Shl,
+    Shr,
     Bang,
+    Not,
     Tilde,
     Colon,
     DotDot,
@@ -299,7 +304,8 @@ pub fn lex_source(input: &str, lex: Lexicon) -> Result<Lexed, Diagnostic> {
                             TokenKind::Percent | TokenKind::Caret | TokenKind::LParen | TokenKind::LBracket |
                             TokenKind::Comma | TokenKind::Eq | TokenKind::EqEq | TokenKind::BangEq |
                             TokenKind::Lt | TokenKind::Gt | TokenKind::LtEq | TokenKind::GtEq |
-                            TokenKind::And | TokenKind::Or | TokenKind::Pipe | TokenKind::Bang | TokenKind::Tilde |
+                            TokenKind::And | TokenKind::Or | TokenKind::Pipe | TokenKind::Bang | TokenKind::Not | TokenKind::Tilde |
+                            TokenKind::Amp | TokenKind::Xor | TokenKind::Shl | TokenKind::Shr |
                             TokenKind::Newline | TokenKind::Colon
                         ))
                     };
@@ -387,6 +393,12 @@ pub fn lex_source(input: &str, lex: Lexicon) -> Result<Lexed, Diagnostic> {
                     tokens.push(Token::new(TokenKind::Eq, span(start, start + 1))); i += 1;
                 }
             }
+            '<' if i + 1 < len && chars[i + 1] == '<' => {
+                tokens.push(Token::new(TokenKind::Shl, span(start, start + 2))); i += 2;
+            }
+            '>' if i + 1 < len && chars[i + 1] == '>' => {
+                tokens.push(Token::new(TokenKind::Shr, span(start, start + 2))); i += 2;
+            }
             '<' => {
                 if i + 1 < len && chars[i + 1] == '=' {
                     tokens.push(Token::new(TokenKind::LtEq, span(start, start + 2))); i += 2;
@@ -405,7 +417,7 @@ pub fn lex_source(input: &str, lex: Lexicon) -> Result<Lexed, Diagnostic> {
                 if i + 1 < len && chars[i + 1] == '&' {
                     tokens.push(Token::new(TokenKind::And, span(start, start + 2))); i += 2;
                 } else {
-                    return Err(Diagnostic::spanned("unexpected '&', did you mean '&&'?", span(start, start + 1)));
+                    tokens.push(Token::new(TokenKind::Amp, span(start, start + 1))); i += 1;
                 }
             }
             '|' => {
@@ -465,7 +477,8 @@ pub fn lex_source(input: &str, lex: Lexicon) -> Result<Lexed, Diagnostic> {
                     "false" => TokenKind::Bool(false),
                     "and" => TokenKind::And,
                     "or" => TokenKind::Or,
-                    "not" => TokenKind::Bang,
+                    "not" => TokenKind::Not,
+                    "xor" => TokenKind::Xor,
                     "is" => TokenKind::Is,
                     "use" => TokenKind::Use,
                     "impl" => TokenKind::Impl,

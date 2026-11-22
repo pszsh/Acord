@@ -342,7 +342,7 @@ fn folder_preview(
     let p = palette::current();
     container(
         row![
-            text("\u{1F4C1}").size(24.0 * scale).color(p.blue),
+            text("\u{1F4C1}").font(crate::fonts::CODE_FONT).size(24.0 * scale).color(p.blue),
             text(summary.to_string()).size(10.0 * scale).color(p.subtext0),
         ]
         .spacing(8.0 * scale)

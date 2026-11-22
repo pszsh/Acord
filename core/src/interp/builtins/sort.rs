@@ -23,7 +23,10 @@ pub(crate) fn try_call(
 
 fn call_sort(interp: &mut Interpreter, args: &[Expr], depth: u32) -> Result<Value, String> {
     if args.len() != 1 { return Err("sort() expects 1 argument".into()); }
-    let arr_val = interp.eval_expr(&args[0], depth)?;
+    sorted(interp.eval_expr(&args[0], depth)?)
+}
+
+pub(crate) fn sorted(arr_val: Value) -> Result<Value, String> {
     let mut items = match arr_val {
         Value::Array(a) => a,
         _ => return Err("sort() expects an array".into()),

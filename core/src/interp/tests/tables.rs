@@ -208,7 +208,7 @@ use super::helpers::*;
 fn a_cell_range_is_refused_past_the_iteration_limit_and_read_within_it() {
     let read = |range: &str| {
         let mut i = Interpreter::new();
-        i.set_limits(crate::interp::limits::Limits { call_depth: None, iterations: Some(10) });
+        i.set_limits(crate::interp::limits::Limits { call_depth: None, iterations: Some(10), number_digits: None });
         i.register_table("t", vec![vec!["1".into()], vec!["2".into()]]);
         i.eval(&format!("len({range})")).map(|v| v.display()).map_err(|e| e.to_string())
     };

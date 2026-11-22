@@ -9,6 +9,7 @@ mod eval;
 mod find;
 mod free_layer;
 mod mode;
+mod notes_view;
 mod placement;
 mod review;
 mod styles;
@@ -24,9 +25,11 @@ pub use state::EditorState;
 pub use placement::{Outline, Viewing};
 #[cfg(all(not(target_os = "ios"), feature = "native-shell"))]
 pub use sidecar_io::write_clipboard_image_to_cache;
-pub use ask::Ask;
+pub use ask::{Ask, Docket};
 pub use conflict::Choice;
 pub use review::{Review, ReviewStep};
+
+pub(crate) const STATUS_TEXT: f32 = 11.0;
 
 #[cfg(not(target_os = "macos"))]
 pub(super) const TITLE_BAR_H: f32 = 0.0;
@@ -37,7 +40,7 @@ pub use types::{
     Anchor, ColorPickerState, ComputedImage, ComputedTable, ComputedTree, ContextMenuState, CtxTarget, FindState,
     FreeNodeId, FreePlacement, ImageCacheEntry, InlinePressState, InlineResult, Notice, ResultKind,
     LayoutMode, LineIndicator, MenuCategory, Message, PromoteDragState, RenderMode,
-    ResizeDragState, SettingsView, ShellAction, Slice, SliceLayout, TableIndex,
+    ResizeDragState, SettingsTab, SettingsView, ShellAction, Slice, SliceLayout, TableIndex,
     ERROR_PREFIX, RESULT_PREFIX,
 };
 use types::{
@@ -72,7 +75,15 @@ use crate::syntax::{self, SyntaxHighlighter, SyntaxSettings, compute_line_decors
 use crate::table_block::{self, TableBlock, TableMessage};
 use crate::text_block::TextBlock;
 use crate::tree_block::TreeMessage;
+use crate::keymap;
 use crate::widgets::{dialog, menu, style, wheel};
+
+fn note_message(event: text_widget::NoteEvent) -> Message {
+    match event {
+        text_widget::NoteEvent::Hover(over) => Message::HoverPreview(over),
+        text_widget::NoteEvent::Press(entry, at) => Message::OpenPreview { entry, at: Some(at), depth: 0 },
+    }
+}
 
 fn clamp_overlay(pos: f32, size: f32, viewport: f32) -> f32 {
     if viewport <= size {
@@ -83,14 +94,38 @@ fn clamp_overlay(pos: f32, size: f32, viewport: f32) -> f32 {
 
 impl EditorState {
     pub fn view(&self) -> Element<'_, Message, Theme, iced_wgpu::Renderer> {
-        let beneath = self.view_beneath_ask();
-        match self.ask_layer() {
-            Some(ask) => iced_widget::stack![beneath, ask].width(Length::Fill).height(Length::Fill).into(),
-            None => beneath,
-        }
+        self.framed(self.document_view(), None, Vec::new(), |m| m)
     }
 
-    fn view_beneath_ask(&self) -> Element<'_, Message, Theme, iced_wgpu::Renderer> {
+    pub(crate) fn framed<'a, M: 'a>(
+        &'a self,
+        middle: Element<'a, M, Theme, iced_wgpu::Renderer>,
+        line: Option<String>,
+        trailing: Vec<Element<'a, M, Theme, iced_wgpu::Renderer>>,
+        lift: fn(Message) -> M,
+    ) -> Element<'a, M, Theme, iced_wgpu::Renderer> {
+        let status = self.status_bar(line, trailing);
+        #[cfg(target_os = "macos")]
+        let items: Vec<Element<'a, M, Theme, iced_wgpu::Renderer>> = vec![middle, status];
+        #[cfg(not(target_os = "macos"))]
+        let items: Vec<Element<'a, M, Theme, iced_wgpu::Renderer>> = vec![self.menu_strip().map(lift), middle, status];
+        let body = iced_widget::column(items).width(Length::Fill).height(Length::Fill);
+
+        let mut layers: Vec<Element<'a, M, Theme, iced_wgpu::Renderer>> = vec![body.into()];
+        if self.settings_open {
+            layers.push(self.settings_panel().map(lift));
+        }
+        #[cfg(not(target_os = "macos"))]
+        if !self.settings_open && let Some(cat) = self.menu_open {
+            layers.push(self.menu_dropdown(cat).map(lift));
+        }
+        if let Some(ask) = self.ask_layer() {
+            layers.push(ask.map(lift));
+        }
+        iced_widget::stack(layers).width(Length::Fill).height(Length::Fill).into()
+    }
+
+    pub(crate) fn document_view(&self) -> Element<'_, Message, Theme, iced_wgpu::Renderer> {
         let main_content: Element<'_, Message, Theme, iced_wgpu::Renderer> = if self.preview {
             let settings = markdown::Settings::with_text_size(self.font_size, md_style());
             let preview = markdown::view(&self.parsed, settings)
@@ -130,37 +165,51 @@ impl EditorState {
                 .unwrap_or_else(empty_layer);
             let review = self.review_layer().unwrap_or_else(empty_layer);
             let conflict = self.conflict_layer().unwrap_or_else(empty_layer);
-            iced_widget::stack![editor, free_overlay, review, context_menu, color_picker, conflict]
+            let previews = self.preview_layer().unwrap_or_else(empty_layer);
+            iced_widget::stack![editor, free_overlay, review, previews, context_menu, color_picker, conflict]
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .into()
         };
 
+        let mut items: Vec<Element<'_, Message, Theme, iced_wgpu::Renderer>> = vec![main_content];
+        if self.find.visible {
+            items.push(self.find_bar());
+        }
+        iced_widget::column(items).width(Length::Fill).height(Length::Fill).into()
+    }
+
+    fn status_bar<'a, M: 'a>(
+        &'a self,
+        line: Option<String>,
+        trailing: Vec<Element<'a, M, Theme, iced_wgpu::Renderer>>,
+    ) -> Element<'a, M, Theme, iced_wgpu::Renderer> {
         let mode_label = match self.render_mode {
             RenderMode::Live => "Live",
             RenderMode::Editor => "Editor",
             RenderMode::View => "View",
         };
         let cursor = self.content().cursor();
-        let line = cursor.position.line + 1;
+        let line_no = cursor.position.line + 1;
         let col = cursor.position.column + 1;
 
         let render_mode = self.render_mode;
-        let status_text = match (&self.refused_act, self.eval_results.iter().any(|r| r.is_error())) {
-            (Some(refused), _) => format!("{mode_label}  Ln {line}, Col {col}   {refused}"),
-            (None, true) => format!(
-                "{mode_label}  Ln {line}, Col {col}   Hint: double click on an error to see full explanation"
+        let status_text = match (line, &self.refused_act, self.eval_results.iter().any(|r| r.is_error())) {
+            (Some(line), _, _) => line,
+            (None, Some(refused), _) => format!("{mode_label}  Ln {line_no}, Col {col}   {refused}"),
+            (None, None, true) => format!(
+                "{mode_label}  Ln {line_no}, Col {col}   Hint: double click on an error to see full explanation"
             ),
-            (None, false) => format!("{mode_label}  Ln {line}, Col {col}"),
+            (None, None, false) => format!("{mode_label}  Ln {line_no}, Col {col}"),
         };
+        let text: Element<'a, M, Theme, iced_wgpu::Renderer> = iced_widget::text(status_text)
+            .font(crate::fonts::TEXT_FONT)
+            .size(STATUS_TEXT)
+            .color(oklab::lighten_for_size(Color::WHITE, STATUS_TEXT))
+            .width(Length::Fill)
+            .into();
         let status_bar = iced_widget::container(
-            iced_widget::row([
-                iced_widget::text(status_text)
-                    .font(crate::fonts::TEXT_FONT)
-                    .size(11.0)
-                    .color(oklab::lighten_for_size(Color::WHITE, 11.0))
-                    .into(),
-            ])
+            iced_widget::row(std::iter::once(text).chain(trailing)).align_y(iced_wgpu::core::alignment::Vertical::Center)
         )
         .width(Length::Fill)
         .padding(Padding { top: 3.0, right: 10.0, bottom: 3.0, left: 10.0 })
@@ -178,41 +227,7 @@ impl EditorState {
                 snap: false,
             }
         });
-
-        let mut col_items: Vec<Element<'_, Message, Theme, iced_wgpu::Renderer>> = Vec::new();
-
-        #[cfg(not(target_os = "macos"))]
-        col_items.push(self.menu_strip());
-
-        col_items.push(main_content);
-
-        if self.find.visible {
-            col_items.push(self.find_bar());
-        }
-
-        col_items.push(status_bar.into());
-
-        let body: Element<'_, Message, Theme, iced_wgpu::Renderer> = iced_widget::column(col_items)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into();
-
-        if self.settings_open {
-            return iced_widget::stack![body, self.settings_panel()]
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into();
-        }
-
-        #[cfg(not(target_os = "macos"))]
-        if let Some(cat) = self.menu_open {
-            return iced_widget::stack![body, self.menu_dropdown(cat)]
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into();
-        }
-
-        body
+        status_bar.into()
     }
 
     fn view_blocks(&self) -> Element<'_, Message, Theme, iced_wgpu::Renderer> {
@@ -278,12 +293,15 @@ impl EditorState {
                         .inline_math(self.build_inline_math(tb.id))
                         .tasks(self.build_tasks(&tb.content.text()))
                         .wrap_cutouts(self.anchored_walls())
-                        .conceal(self.render_mode.conceals_source())
+                        .conceal(self.conceals())
+                        .markup(self.block_markup(tb.id, tb.content.line_count()))
+                        .on_note(note_message)
                         .show_gutter(true)
                         .gutter_offset(0)
                         .focused(is_focused)
                         .cursor_line(if is_focused { Some(cursor_line) } else { None })
                         .link_line(self.link_line)
+                        .changed_lines(self.changed_lines.clone())
                         .line_indicator(self.line_indicator)
                         .gutter_rainbow(self.gutter_rainbow)
                         .line_decors(decors)
@@ -339,6 +357,7 @@ impl EditorState {
                         editing_cell,
                         self.font_size,
                         &self.computed_cells,
+                        self.table_cells(tab.id),
                         move |tmsg| Message::TableMsg(block_idx, tmsg),
                     ),
                 ));
@@ -655,7 +674,8 @@ impl EditorState {
         let lh = self.line_height();
         let items = self.collect_layer_items(block_id);
         let mut anchored = self.section_labels(block_id);
-        anchored.reserve(items.len());
+        anchored.reserve(items.len() + 1);
+        anchored.extend(self.notes_lists(block_id));
 
         for (after_line, item) in &items {
             match item {
@@ -774,7 +794,7 @@ impl EditorState {
                                 .padding(Padding { top: IMAGE_VPAD, right: 8.0, bottom: IMAGE_VPAD, left: 40.0 })
                                 .width(Length::Fill)
                                 .into()
-                        } else if let Some(ImageCacheEntry::Picture(picture)) = self.image_cache.get(&img.src) {
+                        } else if let Some(ImageCacheEntry::Picture(picture)) = self.picture(img) {
                             iced_widget::container(
                                 iced_widget::image(picture.handle.clone())
                                     .width(Length::Fill)
@@ -871,7 +891,9 @@ impl EditorState {
             .inline_math(self.build_inline_math(tb.id))
             .tasks(self.build_tasks(&tb.content.text()))
             .wrap_cutouts(self.anchored_walls())
-            .conceal(self.render_mode.conceals_source())
+            .conceal(self.conceals())
+            .markup(self.block_markup(tb.id, tb.content.line_count()))
+            .on_note(note_message)
             .show_gutter(true)
             .gutter_offset(this_global_line)
             .focused(is_focused)
@@ -921,7 +943,7 @@ impl EditorState {
         if img.slices.is_empty() {
             return None;
         }
-        let Some(ImageCacheEntry::Page(cut)) = self.image_cache.get(&img.src) else {
+        let Some(ImageCacheEntry::Page(cut)) = self.picture(img) else {
             return None;
         };
         let p = palette::current();
@@ -1119,34 +1141,36 @@ impl EditorState {
     #[cfg(not(target_os = "macos"))]
     fn menu_dropdown(&self, cat: MenuCategory) -> Element<'_, Message, Theme, iced_wgpu::Renderer> {
         let spacing = self.spacing();
-        let item = |label: &str, shortcut: &str, msg: Message| menu::Row::item(label, shortcut, msg);
+        fn item(label: &str, shortcut: impl Into<String>, msg: Message) -> menu::Row<Message> {
+            menu::Row::item(label, shortcut, msg)
+        }
         let sep = || menu::Row::separator();
 
         let rows: Vec<menu::Row<Message>> = match cat {
             MenuCategory::File => vec![
-                item("New Window",              "Ctrl+N",       Message::Shell(ShellAction::NewWindow)),
-                item("New Note",                "Ctrl+Shift+N", Message::Shell(ShellAction::NewNote)),
-                item("Open...",                 "Ctrl+O",       Message::Shell(ShellAction::Open)),
-                item("Documents...",            "Alt+B",        Message::Shell(ShellAction::ToggleBrowser)),
+                item("New Window", keymap::chord("New Window").label(), Message::Shell(ShellAction::NewWindow)),
+                item("New Note", keymap::chord("New Note").label(), Message::Shell(ShellAction::NewNote)),
+                item("Open...", keymap::chord("Open").label(), Message::Shell(ShellAction::Open)),
+                item("Documents...", keymap::chord("Document Browser").label(), Message::Shell(ShellAction::ToggleBrowser)),
                 sep(),
-                item("Save",                    "Ctrl+S",       Message::Shell(ShellAction::Save)),
-                item("Save As...",              "Ctrl+Shift+S", Message::Shell(ShellAction::SaveAs)),
+                item("Save", keymap::chord("Save").label(), Message::Shell(ShellAction::Save)),
+                item("Save As...", keymap::chord("Save As").label(), Message::Shell(ShellAction::SaveAs)),
                 sep(),
-                item("Print...",                "Ctrl+P",       Message::Shell(ShellAction::Print)),
+                item("Print...", keymap::chord("Print").label(), Message::Shell(ShellAction::Print)),
                 sep(),
-                item("Settings...",             "Ctrl+,",       Message::Shell(ShellAction::Settings)),
-                item("Quit",                    "Ctrl+Q",       Message::Shell(ShellAction::Quit)),
+                item("Settings...", keymap::chord("Settings").label(), Message::Shell(ShellAction::Settings)),
+                item("Quit", keymap::chord("Quit").label(), Message::Shell(ShellAction::Quit)),
             ],
             MenuCategory::Edit => vec![
-                item("Undo",                    "Ctrl+Z",       Message::Undo),
-                item("Redo",                    "Ctrl+Shift+Z", Message::Redo),
+                item("Undo", keymap::chord("Undo").label(), Message::Undo),
+                item("Redo", keymap::chord("Redo").label(), Message::Redo),
                 sep(),
-                item("Bold",                    "Ctrl+B",       Message::ToggleBold),
-                item("Italic",                  "Ctrl+I",       Message::ToggleItalic),
-                item("Clear Style",             "Ctrl+E",       Message::ClearStyle),
-                item("Insert Table",            "Ctrl+T",       Message::InsertTable),
+                item("Bold", keymap::chord("Bold").label(), Message::ToggleBold),
+                item("Italic", keymap::chord("Italic").label(), Message::ToggleItalic),
+                item("Clear Style", keymap::chord("Clear Style").label(), Message::ClearStyle),
+                item("Insert Table", keymap::chord("Insert Table").label(), Message::InsertTable),
                 sep(),
-                item("Find...",                 "Ctrl+F",       Message::ToggleFind),
+                item("Find...", keymap::chord("Find").label(), Message::ToggleFind),
             ],
             MenuCategory::Render => vec![
                 item("Live",                    "",             Message::SetRenderMode(RenderMode::Live)),
@@ -1163,16 +1187,15 @@ impl EditorState {
                 item("Snapping", if self.snapping { "✓" } else { "" }, Message::ToggleSnapping),
             ],
             MenuCategory::View => vec![
-                item("Zoom In",                 "Ctrl+=",       Message::ZoomIn),
-                item("Zoom Out",                "Ctrl+-",       Message::ZoomOut),
-                item("Reset Zoom",              "Ctrl+Shift+0", Message::ZoomReset),
+                item("Zoom In", keymap::chord("Zoom In").label(), Message::ZoomIn),
+                item("Zoom Out", keymap::chord("Zoom Out").label(), Message::ZoomOut),
+                item("Reset Zoom", keymap::chord("Actual Size").label(), Message::ZoomReset),
             ],
-            MenuCategory::Held => self
-                .held
-                .iter()
-                .enumerate()
-                .map(|(index, name)| item(name, "", Message::Shell(ShellAction::Reopen(index))))
-                .collect(),
+            MenuCategory::Held => {
+                let unsaved = self.held.unsaved.iter().enumerate().map(|(index, name)| item(name, "unsaved", Message::Shell(ShellAction::Reopen(index))));
+                let saved = self.held.saved.iter().enumerate().map(|(index, name)| item(name, "saved", Message::Shell(ShellAction::OpenSaved(index))));
+                unsaved.chain(saved).collect()
+            }
         };
 
         let x_offset: f32 = match cat {
@@ -1204,6 +1227,107 @@ impl EditorState {
             .size(spacing.title())
             .font(crate::fonts::TEXT_FONT)
             .color(p.text);
+
+        let tabs = dialog::segments(
+            &[
+                ("General", SettingsTab::General),
+                ("Keys", SettingsTab::Keys),
+                ("Macros", SettingsTab::Macros),
+                ("Associations", SettingsTab::Associations),
+            ],
+            |tab| tab == self.settings_tab,
+            spacing,
+            Message::ShowSettingsTab,
+        );
+
+        let close_btn = iced_widget::button(
+            iced_widget::text("Close")
+                .size(label_size)
+                .font(crate::fonts::TEXT_FONT)
+        )
+        .padding(spacing.action_padding())
+        .on_press(Message::Shell(ShellAction::Settings))
+        .style(style::menu_item);
+
+        let mut rows: Vec<Element<'_, Message, Theme, iced_wgpu::Renderer>> = vec![title.into(), tabs];
+        rows.extend(match self.settings_tab {
+            SettingsTab::General => self.general_settings(),
+            SettingsTab::Keys => self.key_settings(),
+            SettingsTab::Macros => self.macro_settings(),
+            SettingsTab::Associations => self.association_settings(),
+        });
+        rows.push(
+            iced_widget::row![
+                iced_widget::Space::new().width(Length::Fill).height(Length::Shrink),
+                close_btn,
+            ]
+            .into(),
+        );
+        dialog::overlay(rows, spacing)
+    }
+
+    fn settings_line(&self, name: String, value: String) -> Element<'_, Message, Theme, iced_wgpu::Renderer> {
+        let p = palette::current();
+        let label_size = self.spacing().label();
+        iced_widget::row![
+            iced_widget::text(name).size(label_size).font(crate::fonts::TEXT_FONT).color(p.text).width(Length::Fill),
+            iced_widget::text(value).size(label_size).font(crate::fonts::TEXT_FONT).color(p.subtext0),
+        ]
+        .spacing(self.spacing().gap())
+        .into()
+    }
+
+    fn settings_note(&self, note: String) -> Element<'_, Message, Theme, iced_wgpu::Renderer> {
+        iced_widget::text(note)
+            .size(self.spacing().label())
+            .font(crate::fonts::TEXT_FONT)
+            .color(palette::current().subtext0)
+            .into()
+    }
+
+    fn settings_button(&self, label: &str, message: Message) -> Element<'_, Message, Theme, iced_wgpu::Renderer> {
+        let spacing = self.spacing();
+        iced_widget::button(iced_widget::text(label.to_string()).size(spacing.label()).font(crate::fonts::TEXT_FONT))
+            .padding(spacing.action_padding())
+            .on_press(message)
+            .style(style::menu_item)
+            .into()
+    }
+
+    fn key_settings(&self) -> Vec<Element<'_, Message, Theme, iced_wgpu::Renderer>> {
+        let spacing = self.spacing();
+        let lines: Vec<Element<'_, Message, Theme, iced_wgpu::Renderer>> = keymap::BINDINGS
+            .iter()
+            .map(|binding| self.settings_line(binding.name.to_string(), binding.chord.label()))
+            .collect();
+        let list = iced_widget::column(lines).spacing(spacing.stack_gap());
+        vec![iced_widget::scrollable(list).height(Length::Fixed(spacing.panel_width() * 0.75)).into()]
+    }
+
+    fn macro_settings(&self) -> Vec<Element<'_, Message, Theme, iced_wgpu::Renderer>> {
+        let mut rows = vec![self.settings_note("Tap Option twice, then a key.".to_string())];
+        rows.extend(crate::macros::MACROS.iter().map(|(key, ran)| self.settings_line(ran.name().to_string(), key.to_string())));
+        rows
+    }
+
+    fn association_settings(&self) -> Vec<Element<'_, Message, Theme, iced_wgpu::Renderer>> {
+        let spacing = self.spacing();
+        let buttons = [
+            self.settings_button("Edit Note", Message::Shell(ShellAction::EditAssociations)),
+            #[cfg(target_os = "macos")]
+            self.settings_button("Apply", Message::Shell(ShellAction::ApplyAssociations)),
+        ];
+        vec![
+            self.settings_note("Every extension listed in this note opens in Acord.".to_string()),
+            self.settings_note(self.settings_view.associations_note.clone()),
+            iced_widget::row(buttons).spacing(spacing.inline_gap()).into(),
+        ]
+    }
+
+    fn general_settings(&self) -> Vec<Element<'_, Message, Theme, iced_wgpu::Renderer>> {
+        let p = palette::current();
+        let spacing = self.spacing();
+        let label_size = spacing.label();
 
         let theme_row = dialog::segmented_row(
             "Theme",
@@ -1240,6 +1364,17 @@ impl EditorState {
             |v| Message::Shell(ShellAction::SetGutterRainbow(v == "true")),
         );
 
+        let side_row = dialog::segmented_row(
+            "Side pane",
+            &[
+                ("Left", "left"),
+                ("Right", "right"),
+            ],
+            &self.settings_view.side_pane,
+            spacing,
+            |v| Message::Shell(ShellAction::SetSidePane(v.to_string())),
+        );
+
         let quit_row = self.settings_view.unsaved_on_quit.as_deref().map(|current| {
             dialog::segmented_row(
                 "Unsaved files on quit",
@@ -1264,14 +1399,7 @@ impl EditorState {
             .font(crate::fonts::TEXT_FONT)
             .color(p.subtext0)
             .width(Length::Fill);
-        let dir_btn = iced_widget::button(
-            iced_widget::text("Choose…")
-                .size(label_size)
-                .font(crate::fonts::TEXT_FONT)
-        )
-        .padding(spacing.action_padding())
-        .on_press(Message::Shell(ShellAction::PickAutoSaveDir))
-        .style(style::menu_item);
+        let dir_btn = self.settings_button("Choose…", Message::Shell(ShellAction::PickAutoSaveDir));
         let dir_row: Element<'_, Message, Theme, iced_wgpu::Renderer> = iced_widget::column![
             dir_label,
             iced_widget::row![dir_value, dir_btn].spacing(spacing.inline_gap()),
@@ -1279,27 +1407,11 @@ impl EditorState {
         .spacing(spacing.stack_gap())
         .into();
 
-        let close_btn = iced_widget::button(
-            iced_widget::text("Close")
-                .size(label_size)
-                .font(crate::fonts::TEXT_FONT)
-        )
-        .padding(spacing.action_padding())
-        .on_press(Message::Shell(ShellAction::Settings))
-        .style(style::menu_item);
-
         let mut rows: Vec<Element<'_, Message, Theme, iced_wgpu::Renderer>> =
-            vec![title.into(), theme_row, line_row, rainbow_row];
+            vec![theme_row, line_row, rainbow_row, side_row];
         rows.extend(quit_row);
         rows.push(dir_row);
-        rows.push(
-            iced_widget::row![
-                iced_widget::Space::new().width(Length::Fill).height(Length::Shrink),
-                close_btn,
-            ]
-            .into(),
-        );
-        dialog::overlay(rows, spacing)
+        rows
     }
 
     fn find_bar(&self) -> Element<'_, Message, Theme, iced_wgpu::Renderer> {
@@ -1517,8 +1629,12 @@ fn macos_key_binding(key_press: KeyPress) -> Option<Binding<Message>> {
     }
 }
 
-fn lang_from_extension(ext: &str) -> Option<String> {
+pub fn lang_from_extension(ext: &str) -> Option<String> {
     acord_core::highlight::resolve(ext).map(str::to_string)
+}
+
+pub fn is_source_extension(ext: &str) -> bool {
+    lang_from_extension(ext).is_some() || matches!(ext, "cord" | "cordial")
 }
 
 
@@ -1536,7 +1652,7 @@ const SEXP_ROOTS: &[&str] = &[
     "export",
 ];
 
-fn lang_from_text(text: &str) -> Option<String> {
+pub fn lang_from_text(text: &str) -> Option<String> {
     let rest = text.trim_start().strip_prefix('(')?;
     let head = rest.split(|c: char| c.is_whitespace() || c == '(' || c == ')').next()?;
     SEXP_ROOTS.contains(&head).then(|| "kicad".to_string())

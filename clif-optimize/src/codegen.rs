@@ -251,3 +251,134 @@ fn a_choice_whose_arm_is_a_checked_add_of_one_is_a_conditional_increment() {
     assert_eq!(selects(&machine_code(ARM, &chosen_against(2, SUM_ARM))), ["csel"]);
     assert_eq!(selects(&machine_code(ARM, &chosen_against(1, FLAG_ARM))), ["csel"]);
 }
+
+const INVARIANTS_READ_IN_A_LOOP: &str = "
+function u0:0(i64, i64) -> i64 {
+block0(v0: i64, v1: i64):
+    v2 = imul v0, v0
+    v3 = iconst.i64 129
+    v4 = iadd v2, v3
+    v5 = iconst.i64 0
+    jump block1(v5, v5)
+
+block1(v6: i64, v7: i64):
+    v8 = iadd v4, v6
+    v9 = iconst.i64 300
+    v10 = isub v9, v6
+    v11 = iadd v7, v8
+    v12 = imul v11, v10
+    v13 = iconst.i64 1
+    v14 = iadd v6, v13
+    v15 = icmp ult v14, v1
+    brif v15, block1(v14, v12), block2
+
+block2:
+    v16 = iadd v4, v12
+    return v16
+}
+";
+
+fn optimized(text: &str) -> String {
+    let func = cranelift_reader::parse_functions(text).expect("the test's CLIF parses").remove(0);
+    let mut flags = settings::builder();
+    flags.set("opt_level", "speed").expect("opt_level is a Cranelift setting");
+    let isa = cranelift_codegen::isa::lookup_by_name(ARM)
+        .expect("the target's backend is built")
+        .finish(settings::Flags::new(flags))
+        .expect("the target's ISA builds");
+    let mut ctx = Context::for_function(func);
+    ctx.optimize(&*isa, &mut ControlPlane::default()).expect("the function optimizes");
+    ctx.func.display().to_string()
+}
+
+fn read_on_both_sides_of_a_branch(values: usize, carried: bool) -> String {
+    let held = |k: usize| if carried { 400 + k } else { 100 + k };
+    let names = |first: usize| -> String { (0..values).map(|k| format!(", v{}", first + k)).collect() };
+    let loads: String = (0..values).map(|k| format!("    v{} = load.i64 notrap aligned v0+{}\n", 100 + k, 8 * k)).collect();
+    let params: String = match carried {
+        true => (0..values).map(|k| format!(", v{}: i64", 400 + k)).collect(),
+        false => String::new(),
+    };
+    let (passed, next, stepped) = match carried {
+        true => (names(100), (0..values).map(|k| format!("    v{} = iadd v{}, v8\n", 500 + k, 400 + k)).collect(), names(500)),
+        false => (String::new(), String::new(), String::new()),
+    };
+    let folded = |op: &str, first: usize| -> String {
+        (0..values)
+            .map(|k| {
+                let into = if k == 0 { "v5".to_string() } else { format!("v{}", first + k - 1) };
+                format!("    v{} = {op} {into}, v{}\n", first + k, held(k))
+            })
+            .collect()
+    };
+    format!(
+        "
+function u0:0(i64, i64, i64) -> i64 {{
+block0(v0: i64, v1: i64, v2: i64):
+{loads}    v3 = iconst.i64 0
+    jump block1(v3, v3{passed})
+
+block1(v4: i64, v5: i64{params}):
+    v6 = band v4, v2
+    brif v6, block2, block3
+
+block2:
+{added}    jump block4(v{last_added})
+
+block3:
+{mixed}    jump block4(v{last_mixed})
+
+block4(v7: i64):
+    v8 = iconst.i64 1
+    v9 = iadd v4, v8
+{next}    v10 = icmp ult v9, v1
+    brif v10, block1(v9, v7{stepped}), block5
+
+block5:
+    return v7
+}}
+",
+        added = folded("iadd", 200),
+        mixed = folded("bxor", 300),
+        last_added = 200 + values - 1,
+        last_mixed = 300 + values - 1,
+    )
+}
+
+fn stack_stores_in_the_loop(code: &str) -> usize {
+    code.lines()
+        .skip_while(|line| !line.starts_with("block1:"))
+        .take_while(|line| !line.starts_with("block6:"))
+        .filter(|line| line.trim_start().starts_with("str ") && line.contains("[sp"))
+        .count()
+}
+
+#[test]
+fn a_value_reloaded_on_every_way_into_a_block_is_not_stored_back_and_one_the_loop_changes_is() {
+    let unchanged = stack_stores_in_the_loop(&machine_code(ARM, &read_on_both_sides_of_a_branch(26, false)));
+    let changed = stack_stores_in_the_loop(&machine_code(ARM, &read_on_both_sides_of_a_branch(23, true)));
+    assert_eq!(unchanged, 0, "twenty-six values the loop only reads");
+    assert_eq!(changed, 1, "twenty-three values the loop adds one to");
+}
+
+fn blocks_computing(text: &str, wanted: impl Fn(&str) -> bool) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut block = "";
+    for line in text.lines() {
+        if line.starts_with("block") && line.ends_with(':') {
+            block = line.split(['(', ':']).next().expect("a block line starts with its label");
+        } else if wanted(line.trim()) && found.last().is_none_or(|last: &String| last != block) {
+            found.push(block.to_string());
+        }
+    }
+    found
+}
+
+#[test]
+fn an_invariant_plus_a_constant_stays_above_the_loop_while_a_constant_is_copied_into_it() {
+    let code = optimized(INVARIANTS_READ_IN_A_LOOP);
+    let plus_129 = blocks_computing(&code, |line| line.contains("= iadd") && line.ends_with("= 129"));
+    let three_hundred = blocks_computing(&code, |line| line.ends_with("= iconst.i64 300"));
+    assert_eq!(plus_129, ["block0", "block2"], "the sum is copied below the loop and never into it");
+    assert_eq!(three_hundred, ["block0", "block1"], "the constant is copied into the loop");
+}

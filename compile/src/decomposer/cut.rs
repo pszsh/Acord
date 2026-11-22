@@ -5,6 +5,7 @@ use std::rc::Rc;
 use acord_core::interp::{Expr, Op, Stmt};
 
 use super::integral::address;
+use super::interval::Interval;
 use super::lower::{Width, EXACT_DIV};
 use super::resolve::Kind;
 
@@ -15,11 +16,19 @@ pub struct Owner {
     pub body: Rc<Vec<Stmt>>,
     pub kinds: HashMap<String, Kind>,
     pub ret: Kind,
+    pub unsigned: Unsigned,
+}
+
+#[derive(Clone, Default, PartialEq, Eq, Debug)]
+pub struct Unsigned {
+    pub names: HashSet<String>,
+    pub fields: HashSet<(usize, i64)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Target {
     Wide,
+    Narrow,
     Big,
 }
 
@@ -51,8 +60,16 @@ pub struct Site {
     pub width: Width,
     pub target: Target,
     pub expects: Kind,
-    pub learns: Option<usize>,
+    pub learns: Option<Learn>,
     pub enters: bool,
+    pub given: Vec<Interval>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Learn {
+    TwoSlots(usize),
+    Field(usize, i64),
+    Unguarded(usize),
 }
 
 pub const CARRIED: &str = "ret$";
@@ -78,6 +95,7 @@ pub fn entry_site(sites: &RefCell<Vec<Rc<Site>>>, owner: &Rc<Owner>, expects: Ki
         expects,
         learns: None,
         enters: true,
+        given: Vec::new(),
     };
     let mut sites = sites.borrow_mut();
     sites.push(Rc::new(site));
@@ -97,7 +115,7 @@ pub fn cut(site: &Site, target: Target) -> Cut {
     let mut frames = site.frames.iter();
     let body = cut_block(&site.owner.body, &site.path, &mut frames, site.call.as_ref().map(|c| c.at));
     let body = match target {
-        Target::Wide => body,
+        Target::Wide | Target::Narrow => body,
         Target::Big => body.iter().map(unmark_stmt).collect(),
     };
     Cut { params, body }
@@ -142,6 +160,17 @@ fn cut_block(
     };
     out.extend(block[path[0] + 1..].iter().cloned());
     out
+}
+
+pub fn statement_at<'a>(block: &'a [Stmt], path: &[usize]) -> &'a Stmt {
+    let here = &block[path[0]];
+    match (path.get(1), here) {
+        (None, _) => here,
+        (Some(0), Stmt::IfElse(_, then, _)) => statement_at(then, &path[2..]),
+        (Some(_), Stmt::IfElse(_, _, els)) => statement_at(els.as_ref().expect("the path names an else branch that exists"), &path[2..]),
+        (Some(_), Stmt::While(_, body) | Stmt::ForLoop(_, _, body)) => statement_at(body, &path[2..]),
+        _ => unreachable!(),
+    }
 }
 
 fn resumed(here: &Stmt, call: Option<usize>) -> Vec<Stmt> {
@@ -200,7 +229,7 @@ fn swap(e: &Expr, at: usize) -> Expr {
     rebuild(e, &mut |child| swap(child, at))
 }
 
-fn rebuild(e: &Expr, each: &mut dyn FnMut(&Expr) -> Expr) -> Expr {
+pub(super) fn rebuild(e: &Expr, each: &mut dyn FnMut(&Expr) -> Expr) -> Expr {
     match e {
         Expr::BinOp(op, a, b) => Expr::BinOp(*op, Box::new(each(a)), Box::new(each(b))),
         Expr::UnaryOp(op, a) => Expr::UnaryOp(*op, Box::new(each(a))),
@@ -208,8 +237,15 @@ fn rebuild(e: &Expr, each: &mut dyn FnMut(&Expr) -> Expr) -> Expr {
         Expr::Array(items) => Expr::Array(items.iter().map(&mut *each).collect()),
         Expr::Index(a, b) => Expr::Index(Box::new(each(a)), Box::new(each(b))),
         Expr::Range(a, b) => Expr::Range(Box::new(each(a)), Box::new(each(b))),
+        Expr::ComplexPair(a, b) => Expr::ComplexPair(Box::new(each(a)), Box::new(each(b))),
         Expr::Struct(fields) => Expr::Struct(fields.iter().map(|(n, v)| (n.clone(), each(v))).collect()),
         Expr::Field(a, name) => Expr::Field(Box::new(each(a)), name.clone()),
+        Expr::IsCheck(a, kind) => Expr::IsCheck(Box::new(each(a)), kind.clone()),
+        Expr::MethodCall(recv, name, args) => Expr::MethodCall(Box::new(each(recv)), name.clone(), args.iter().map(&mut *each).collect()),
+        Expr::StaticCall(of, name, args) => Expr::StaticCall(of.clone(), name.clone(), args.iter().map(&mut *each).collect()),
+        Expr::Path { segments, type_args, args: Some(args) } => {
+            Expr::Path { segments: segments.clone(), type_args: type_args.clone(), args: Some(args.iter().map(&mut *each).collect()) }
+        }
         other => other.clone(),
     }
 }
@@ -230,7 +266,7 @@ fn stmt_live(s: &Stmt, after: HashSet<String>) -> HashSet<String> {
             reads(e, &mut live);
         }
         Stmt::Return(e) => {
-            live = HashSet::new();
+            live.clear();
             reads(e, &mut live);
         }
         Stmt::ExprStmt(e) => reads(e, &mut live),

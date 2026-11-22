@@ -1076,6 +1076,7 @@ mod where_a_seed_lives {
             name: name.to_string(),
             owner: owner.map(str::to_string),
             module: module.to_string(),
+            owner_module: None,
             visibility: Visibility::File,
             params: 1,
             type_params: 0,

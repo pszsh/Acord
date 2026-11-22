@@ -340,6 +340,11 @@ impl<'e> Closures<'e> {
         };
         match e {
             Expr::Ident(name) => value(name),
+            Expr::If(c, then_body, else_body) => {
+                self.need_values_in(c, native, out);
+                self.need_values(then_body, native, out);
+                self.need_values(else_body, native, out);
+            }
             Expr::Call(name, args) if name.eq_ignore_ascii_case("spit") => {
                 value(name);
                 args.iter().for_each(|a| self.need_values_in(a, false, out));

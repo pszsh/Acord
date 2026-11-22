@@ -18,7 +18,7 @@ enum Items {
     Counted { lo: Value },
 }
 
-fn returns_zero(def: &LambdaDef) -> bool {
+pub(super) fn returns_zero(def: &LambdaDef) -> bool {
     matches!(def.body.as_slice(), [Stmt::Return(Expr::Num(n)) | Stmt::ExprStmt(Expr::Num(n))] if *n == 0.0 && n.is_sign_positive())
 }
 
@@ -63,7 +63,7 @@ impl Lower<'_, '_> {
             TypedHigher::Fold => {
                 let (seed, k) = self.lower_expr(&args[1])?;
                 let seed = self.coerce(seed, k, Kind::Num)?;
-                self.fb.def_var(acc, seed);
+                self.set(acc, seed);
             }
             TypedHigher::Reduce => {
                 let filled = self.fb.ins().icmp_imm_s(IntCC::SignedGreaterThan, len, 0);
@@ -71,17 +71,17 @@ impl Lower<'_, '_> {
                 let first = self.fb.ins().iconst(types::I64, 0);
                 let head = self.item(&items, first);
                 let head = self.coerce(head, elem, Kind::Num)?;
-                self.fb.def_var(acc, head);
+                self.set(acc, head);
                 start = 1;
             }
             TypedHigher::All => {
                 let unmet = self.f64c(1.0);
-                self.fb.def_var(acc, unmet);
+                self.set(acc, unmet);
             }
-            TypedHigher::Any => self.fb.def_var(acc, zero),
+            TypedHigher::Any => self.set(acc, zero),
             TypedHigher::Map | TypedHigher::Filter => {
                 let none = self.fb.ins().iconst(types::I64, 0);
-                self.fb.def_var(kept, none);
+                self.set(kept, none);
             }
         }
         let result = self.closure_kind(def, elem)?;
@@ -95,7 +95,7 @@ impl Lower<'_, '_> {
         if matches!(higher, TypedHigher::Map | TypedHigher::Filter) {
             let fresh = self.new_array(len, self.holding(built, &[])?, built);
             self.hidden.insert(made.clone(), built);
-            self.put_array(&made, fresh);
+            self.put_array(&made, fresh)?;
         }
         if higher == TypedHigher::Map && returns_zero(def) {
             self.depth_once_for(len);
@@ -105,13 +105,13 @@ impl Lower<'_, '_> {
             return Ok((self.take_made(&made, kept, false), built));
         }
         let out = match higher {
-            TypedHigher::Map | TypedHigher::Filter => Some(self.fb.use_var(self.spans[&made].data)),
+            TypedHigher::Map | TypedHigher::Filter => Some(self.get(self.spans[&made].data)),
             _ => None,
         };
 
         let index = self.fb.declare_var(types::I64);
         let first = self.fb.ins().iconst(types::I64, start);
-        self.fb.def_var(index, first);
+        self.set(index, first);
         let header = self.fb.create_block();
         let body = self.fb.create_block();
         let next = self.fb.create_block();
@@ -119,7 +119,7 @@ impl Lower<'_, '_> {
         self.fb.ins().jump(header, &[]);
 
         self.fb.switch_to_block(header);
-        let i = self.fb.use_var(index);
+        let i = self.get(index);
         let more = self.fb.ins().icmp(IntCC::SignedLessThan, i, len);
         self.fb.ins().brif(more, body, &[], after, &[]);
 
@@ -141,18 +141,18 @@ impl Lower<'_, '_> {
                 self.fb.ins().brif(holds, keep, &[], next, &[]);
                 self.fb.switch_to_block(keep);
                 self.fb.seal_block(keep);
-                let at = self.fb.use_var(kept);
+                let at = self.get(kept);
                 let out = out.expect("a filter builds an array");
                 let slot = self.slot_in(x, elem, built, class)?;
                 self.store_element(out, at, slot, built);
                 let more = self.fb.ins().iadd_imm_s(at, 1);
-                self.fb.def_var(kept, more);
+                self.set(kept, more);
                 self.fb.ins().jump(next, &[]);
             }
             TypedHigher::Fold | TypedHigher::Reduce => {
-                let held = self.fb.use_var(acc);
+                let held = self.get(acc);
                 let r = self.call_closure(def, result, &[(held, Kind::Num), (x, elem)])?;
-                self.fb.def_var(acc, r);
+                self.set(acc, r);
                 self.fb.ins().jump(next, &[]);
             }
             TypedHigher::All | TypedHigher::Any => {
@@ -166,16 +166,16 @@ impl Lower<'_, '_> {
                 self.fb.switch_to_block(decided);
                 self.fb.seal_block(decided);
                 let answer = self.f64c((higher == TypedHigher::Any) as u8 as f64);
-                self.fb.def_var(acc, answer);
+                self.set(acc, answer);
                 self.fb.ins().jump(after, &[]);
             }
         }
 
         self.fb.switch_to_block(next);
         self.fb.seal_block(next);
-        let i = self.fb.use_var(index);
+        let i = self.get(index);
         let step = self.fb.ins().iadd_imm_s(i, 1);
-        self.fb.def_var(index, step);
+        self.set(index, step);
         self.fb.ins().jump(header, &[]);
         self.fb.seal_block(header);
 
@@ -186,15 +186,15 @@ impl Lower<'_, '_> {
         }
         Ok(match higher {
             TypedHigher::Map | TypedHigher::Filter => (self.take_made(&made, kept, higher == TypedHigher::Filter), built),
-            TypedHigher::Fold | TypedHigher::Reduce => (self.fb.use_var(acc), Kind::Num),
-            TypedHigher::All | TypedHigher::Any => (self.fb.use_var(acc), Kind::Bool),
+            TypedHigher::Fold | TypedHigher::Reduce => (self.get(acc), Kind::Num),
+            TypedHigher::All | TypedHigher::Any => (self.get(acc), Kind::Bool),
         })
     }
 
     fn take_made(&mut self, made: &str, kept: Variable, shortened: bool) -> Value {
         let handle = self.handle(made);
         if shortened {
-            let count = self.fb.use_var(kept);
+            let count = self.get(kept);
             self.fb.ins().store(MemFlagsData::trusted(), count, handle, LEN);
         }
         self.clear_array(made);
@@ -238,18 +238,18 @@ impl Lower<'_, '_> {
                 return Err(format!("the {} '{name}' inside a closure is not lowered", kind.word()));
             }
             let copy = match self.vars.get(&name).copied() {
-                Some(outer) => self.fb.use_var(outer),
+                Some(outer) => self.get(outer),
                 None => self.zero_of(kind),
             };
             let own = self.fb.declare_var(self.ty(kind));
-            self.fb.def_var(own, copy);
+            self.set(own, copy);
             renamed.push((name.clone(), self.vars.insert(name, own)));
         }
         let mut shadowed: Vec<(String, Option<Kind>)> = Vec::new();
         for (param, &(arg, kind)) in def.params.iter().zip(args) {
             shadowed.push((param.clone(), self.bound.insert(param.clone(), kind)));
             let own = self.fb.declare_var(self.ty(kind));
-            self.fb.def_var(own, arg);
+            self.set(own, arg);
             renamed.push((param.clone(), self.vars.insert(param.clone(), own)));
         }
         let limit = self.limits.call_depth.filter(|_| self.tracks_depth());
@@ -264,7 +264,11 @@ impl Lower<'_, '_> {
         let offsets = std::mem::take(&mut self.offsets);
         let boxes = std::mem::take(&mut self.boxes);
         let held = (std::mem::take(&mut self.held), std::mem::take(&mut self.holdable));
-        let lowered = self.lower_seq_tail(&def.body);
+        let lowered = match self.select_returns(&def.body) {
+            Ok(true) => Ok(()),
+            Ok(false) => self.lower_seq_tail(&def.body),
+            Err(e) => Err(e),
+        };
         self.unchecked = unchecked;
         self.offsets = offsets;
         self.boxes = boxes;
@@ -296,6 +300,6 @@ impl Lower<'_, '_> {
         if limit.is_some() {
             self.leave_depth();
         }
-        Ok(self.fb.use_var(value))
+        Ok(self.get(value))
     }
 }

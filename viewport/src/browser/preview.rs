@@ -1,9 +1,5 @@
 use std::ops::Range;
 
-use iced_wgpu::core::text::highlighter::Highlighter;
-
-use crate::syntax::{BlockHighlights, SyntaxHighlight, SyntaxHighlighter, SyntaxSettings};
-
 /// a single highlighted preview line with byte-range spans and a markdown heading level.
 #[derive(Debug, Clone)]
 pub struct PreviewLine {
@@ -14,29 +10,10 @@ pub struct PreviewLine {
 
 /// highlights source line-by-line with a fresh per-preview user-ident rainbow.
 pub fn highlight_preview(source: &str) -> Vec<PreviewLine> {
-    let settings = SyntaxSettings {
-        lang: "rust".to_string(),
-        source: source.to_string(),
-        user_idents: crate::syntax::scan_user_idents_in(source),
-        rules: crate::syntax::SyntaxRules::cordial(),
-        highlights: std::sync::Arc::new(BlockHighlights::of(source, "rust", 0, &|_| acord_core::highlight::Choice::Auto)),
-    };
-    let mut highlighter = SyntaxHighlighter::new(&settings);
-
-    let mut out = Vec::new();
-    for line in source.split('\n') {
-        let spans: Vec<(Range<usize>, u8)> = highlighter
-            .highlight_line(line)
-            .map(|(range, SyntaxHighlight { kind })| (range, kind))
-            .collect();
-        let heading = parse_heading_level(line);
-        out.push(PreviewLine {
-            text: line.to_string(),
-            spans,
-            heading,
-        });
-    }
-    out
+    crate::syntax::shown_lines(source, "rust", crate::syntax::scan_user_idents_in(source), false)
+        .into_iter()
+        .map(|line| PreviewLine { heading: parse_heading_level(&line.text), text: line.text, spans: line.spans })
+        .collect()
 }
 
 /// returns the markdown heading level of the line, capped at 3, or none.

@@ -1,8 +1,8 @@
 use std::path::Path;
 
 use objc2::rc::Retained;
-use objc2_app_kit::{NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication, NSColor, NSView, NSWindow, NSWorkspace};
-use objc2_foundation::{NSString, NSURL};
+use objc2_app_kit::{NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication, NSColor, NSScreen, NSView, NSWindow, NSWorkspace};
+use objc2_foundation::{NSSize, NSString, NSURL};
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::Window;
 
@@ -22,6 +22,7 @@ pub fn configure(window: &Window, autosave: Option<&str>) {
     paint(&ns);
     if let Some(name) = autosave {
         ns.setFrameAutosaveName(&NSString::from_str(name));
+        fit_to_screen(&ns);
     }
     ns.center();
 }
@@ -30,7 +31,19 @@ pub fn configure_browser(window: &Window) {
     let ns = ns_window(window);
     paint(&ns);
     ns.setFrameAutosaveName(&NSString::from_str("AcordBrowser"));
+    fit_to_screen(&ns);
     ns.center();
+}
+
+fn fit_to_screen(ns: &NSWindow) {
+    let screen = NSScreen::mainScreen(main_thread()).expect("a window opens while a screen is attached");
+    let mut frame = ns.frame();
+    frame.size = fitted(frame.size, screen.visibleFrame().size);
+    ns.setFrame_display(frame, false);
+}
+
+fn fitted(window: NSSize, screen: NSSize) -> NSSize {
+    NSSize::new(window.width.min(screen.width), window.height.min(screen.height))
 }
 
 pub fn background(window: &Window) {

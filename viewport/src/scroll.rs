@@ -12,13 +12,12 @@ pub enum Rung {
     Class,
 }
 
-const RUNGS: [Rung; 5] = [Rung::Line, Rung::Paragraph, Rung::Heading, Rung::Function, Rung::Class];
-
-const RUNG_SPEEDS: [f32; 4] = [12.0, 24.0, 40.0, 60.0];
-const SURGE_SPEED: f32 = 90.0;
-const SPEED_WINDOW: Duration = Duration::from_millis(150);
-const SURGE_DOUBLING: Duration = Duration::from_millis(300);
-const SURGE_MOST_DOUBLINGS: u32 = 10;
+const SPEED_WINDOW: Duration = Duration::from_millis(300);
+const SPEED_PER_STRIDE_LINE: f32 = 12.0;
+const MOST_STRIDE: u32 = 8;
+const SURGE_SPEED: f32 = MOST_STRIDE as f32 * SPEED_PER_STRIDE_LINE;
+const SURGE_DOUBLING: Duration = Duration::from_millis(400);
+const SURGE_MOST_DOUBLINGS: u32 = 2;
 
 const FUNCTION_WORDS: [&str; 3] = ["fn ", "def ", "function "];
 const CLASS_WORDS: [&str; 9] = ["struct ", "Struct ", "enum ", "trait ", "impl ", "impl<", "class ", "mod ", "interface "];
@@ -61,10 +60,6 @@ fn strip_definition_prefixes(mut rest: &str) -> &str {
     rest
 }
 
-pub fn ladder(ranks: &[Rung]) -> Vec<Rung> {
-    RUNGS.into_iter().filter(|rung| *rung == Rung::Line || ranks.contains(rung)).collect()
-}
-
 pub fn notches(delta: ScrollDelta, line_h: f32) -> f32 {
     match delta {
         ScrollDelta::Lines { y, .. } => -y,
@@ -72,17 +67,16 @@ pub fn notches(delta: ScrollDelta, line_h: f32) -> f32 {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Step {
-    pub level: usize,
-    pub count: u32,
-    pub down: bool,
+pub fn stride(speed: f32, doublings: u32) -> u32 {
+    let lines = (speed / SPEED_PER_STRIDE_LINE).floor().clamp(1.0, MOST_STRIDE as f32) as u32;
+    lines << doublings
 }
 
-impl Step {
-    pub fn rung(self, ladder: &[Rung]) -> Rung {
-        ladder[self.level.min(ladder.len() - 1)]
-    }
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Step {
+    pub stride: u32,
+    pub count: u32,
+    pub down: bool,
 }
 
 #[derive(Debug, Default)]
@@ -103,30 +97,33 @@ impl Wheel {
         if paused || down != self.down {
             *self = Wheel { down, ..Wheel::default() };
         }
-        self.recent.push_back((at, notches.abs()));
+        let speed = self.speed_after(notches.abs(), at);
+        let doublings = self.surge_doublings(speed, at);
+        let stride = stride(speed, doublings);
+        self.carry += notches.abs() * (1 << doublings) as f32;
+        let count = (self.carry / stride as f32).floor();
+        if count < 1.0 {
+            return None;
+        }
+        self.carry -= count * stride as f32;
+        Some(Step { stride, count: count as u32, down })
+    }
+
+    fn speed_after(&mut self, amount: f32, at: Instant) -> f32 {
+        self.recent.push_back((at, amount));
         while self.recent.front().is_some_and(|(when, _)| at.duration_since(*when) > SPEED_WINDOW) {
             self.recent.pop_front();
         }
-        let speed = self.recent.iter().map(|(_, amount)| amount).sum::<f32>() / SPEED_WINDOW.as_secs_f32();
-        let level = RUNG_SPEEDS.iter().filter(|threshold| speed >= **threshold).count();
-        let surge = match speed >= SURGE_SPEED {
-            true => Some(*self.surge_from.get_or_insert(at)),
-            false => {
-                self.surge_from = None;
-                None
-            }
-        };
-        self.carry += notches.abs();
-        let whole = self.carry.floor();
-        self.carry -= whole;
-        if whole < 1.0 {
-            return None;
+        self.recent.iter().map(|(_, amount)| amount).sum::<f32>() / SPEED_WINDOW.as_secs_f32()
+    }
+
+    fn surge_doublings(&mut self, speed: f32, at: Instant) -> u32 {
+        if speed < SURGE_SPEED {
+            self.surge_from = None;
+            return 0;
         }
-        let doublings = surge
-            .map(|from| (at.duration_since(from).as_secs_f32() / SURGE_DOUBLING.as_secs_f32()) as u32)
-            .unwrap_or(0)
-            .min(SURGE_MOST_DOUBLINGS);
-        Some(Step { level, count: whole as u32 * (1 << doublings), down })
+        let from = *self.surge_from.get_or_insert(at);
+        ((at.duration_since(from).as_secs_f32() / SURGE_DOUBLING.as_secs_f32()) as u32).min(SURGE_MOST_DOUBLINGS)
     }
 }
 
@@ -172,10 +169,9 @@ impl DocMap {
     }
 
     pub fn stepped(&self, step: Step, ranks: &[Rung]) -> f32 {
-        let rung = step.rung(&ladder(ranks));
         let mut offset = self.offset;
         for _ in 0..step.count {
-            let next = self.clamp(self.one_step(offset, rung, ranks, step.down));
+            let next = self.stride_from(offset, step.stride, ranks, step.down);
             if next == offset {
                 break;
             }
@@ -184,24 +180,43 @@ impl DocMap {
         offset
     }
 
-    fn one_step(&self, offset: f32, rung: Rung, ranks: &[Rung], down: bool) -> f32 {
+    fn stride_from(&self, offset: f32, stride: u32, ranks: &[Rung], down: bool) -> f32 {
+        let mut landings: Vec<(f32, Option<Rung>)> = Vec::new();
+        let mut at = offset;
+        for _ in 0..stride {
+            let next = self.clamp(self.line_step(at, down));
+            if next == at {
+                break;
+            }
+            at = next;
+            landings.push((at, self.rank_at(at, ranks)));
+        }
+        let back_half = &landings[landings.len() / 2..];
+        back_half
+            .iter()
+            .enumerate()
+            .max_by_key(|(order, (_, rank))| (*rank, *order))
+            .map_or(offset, |(_, (landing, _))| *landing)
+    }
+
+    fn line_step(&self, offset: f32, down: bool) -> f32 {
         let at = offset + self.inset;
-        let starts = |line: usize| ranks.get(line).is_some_and(|rank| *rank >= rung);
-        let tops = self.lines.iter().enumerate().filter(|(line, _)| starts(*line)).map(|(_, span)| span.top);
-        let boundary = match down {
-            true => tops.filter(|top| *top > at + 0.5).reduce(f32::min),
-            false => tops.filter(|top| *top < at - 0.5).reduce(f32::max),
-        };
-        let target = match (rung, down, boundary) {
-            (Rung::Line, true, Some(top)) => top.min(at + self.line_h),
-            (Rung::Line, true, None) => at + self.line_h,
-            (Rung::Line, false, Some(top)) => top.max(at - self.line_h),
-            (Rung::Line, false, None) => at - self.line_h,
-            (_, true, Some(top)) | (_, false, Some(top)) => top,
-            (_, true, None) => self.max + self.inset,
-            (_, false, None) => self.inset,
+        let tops = self.lines.iter().map(|span| span.top);
+        let target = match down {
+            true => tops.filter(|top| *top > at + 0.5).reduce(f32::min).map_or(at + self.line_h, |top| top.min(at + self.line_h)),
+            false => tops.filter(|top| *top < at - 0.5).reduce(f32::max).map_or(at - self.line_h, |top| top.max(at - self.line_h)),
         };
         target - self.inset
+    }
+
+    fn rank_at(&self, offset: f32, ranks: &[Rung]) -> Option<Rung> {
+        let at = offset + self.inset;
+        self.lines
+            .iter()
+            .zip(ranks)
+            .filter(|(span, _)| (span.top - at).abs() <= 0.5)
+            .map(|(_, rank)| *rank)
+            .max()
     }
 }
 
@@ -253,18 +268,6 @@ mod tests {
             )
             .expect("a definition word counts only followed by a space, and a heading only with a space after its hashes");
         }
-
-        #[test]
-        fn a_document_climbs_only_the_rungs_it_has() {
-            is(ladder(&rank_lines("# A\ntext\n\nmore")), vec![Rung::Line, Rung::Paragraph, Rung::Heading], "a note")
-                .expect("a note has no functions or classes to step by");
-            is(
-                ladder(&rank_lines("struct A {}\nfn b() {}")),
-                vec![Rung::Line, Rung::Function, Rung::Class],
-                "code with no headings and no blank lines",
-            )
-            .expect("code has functions and classes but no headings");
-        }
     }
 
     mod turning {
@@ -283,76 +286,67 @@ mod tests {
                 .collect()
         }
 
-        #[test]
-        fn a_slow_wheel_steps_one_line_a_notch() {
-            is(
-                turned(&[0, 250, 250], 1.0),
-                vec![Some(Step { level: 0, count: 1, down: true }); 3],
-                "three notches a quarter second apart",
-            )
-            .expect("a notch at a time is a line at a time");
-
-            is(
-                turned(&[0, 20, 20], 1.0)[2],
-                Some(Step { level: 1, count: 1, down: true }),
-                "three notches 20 ms apart",
-            )
-            .expect("the same notches turned fast step by paragraphs instead");
+        fn every(gap_ms: u64, count: usize) -> Vec<u64> {
+            std::iter::once(0).chain(std::iter::repeat_n(gap_ms, count - 1)).collect()
         }
 
+        const LINE: Step = Step { stride: 1, count: 1, down: true };
+
         #[test]
-        fn a_pause_drops_straight_back_to_lines() {
-            is(
-                turned(&[0, 20, 20, 20, 20, 151], 1.0)[5],
-                Some(Step { level: 0, count: 1, down: true }),
-                "a fast run of notches, then one after a pause just past the window",
-            )
-            .expect("nothing decays: the first notch after the pause is a line step");
+        fn a_slow_wheel_or_trackpad_steps_one_line_at_a_time() {
+            is(turned(&every(100, 6), 1.0), vec![Some(LINE); 6], "six notches a tenth of a second apart")
+                .expect("a wheel turned ten notches a second moves a line a notch");
 
             is(
-                turned(&[0, 20, 20, 20, 20, 140], 1.0)[5],
-                Some(Step { level: 1, count: 1, down: true }),
-                "the same run with the last notch inside the window",
+                turned(&every(8, 48), 0.125).into_iter().flatten().collect::<Vec<Step>>(),
+                vec![LINE; 6],
+                "48 trackpad deltas of an eighth of a line, 8 ms apart",
             )
-            .expect("inside the window the run still counts toward the speed");
+            .expect("a trackpad moving about 16 lines a second moves a line at a time");
+
+            is(turned(&every(20, 16), 1.0)[15], Some(Step { stride: 4, count: 1, down: true }), "16 notches 20 ms apart")
+                .expect("the same wheel turned fifty notches a second moves four lines a step");
         }
 
         #[test]
         fn turning_back_starts_again_from_lines() {
-            let mut wheel = Wheel::default();
             let start = Instant::now();
-            for i in 0..4 {
-                wheel.turn(1.0, start + Duration::from_millis(i * 20));
-            }
+            let after_run = |notches: f32| {
+                let mut wheel = Wheel::default();
+                for i in 0..10 {
+                    wheel.turn(1.0, start + Duration::from_millis(i * 20));
+                }
+                wheel.turn(notches, start + Duration::from_millis(200))
+            };
             is(
-                wheel.turn(-1.0, start + Duration::from_millis(80)),
-                Some(Step { level: 0, count: 1, down: false }),
-                "a fast run down, then one notch up",
+                (after_run(-1.0), after_run(1.0)),
+                (Some(Step { stride: 1, count: 1, down: false }), None),
+                "ten notches down 20 ms apart, then one notch up, or one more down",
             )
-            .expect("the turn up does not inherit the speed of the run down");
+            .expect("the turn up is a line step, while one more notch down is still gathering a three-line stride");
         }
 
         #[test]
-        fn a_held_surge_doubles_its_steps() {
+        fn a_held_surge_doubles_its_strides() {
             let mut wheel = Wheel::default();
             let start = Instant::now();
             let steps: Vec<Option<Step>> =
-                (0..40).map(|i| wheel.turn(4.0, start + Duration::from_millis(i * 20))).collect();
+                (0..60).map(|i| wheel.turn(4.0, start + Duration::from_millis(i * 20))).collect();
             is(
-                (steps[0], steps[17], steps[18], steps[33]),
+                (steps[0], steps[8], steps[30], steps[50]),
                 (
-                    Some(Step { level: 2, count: 4, down: true }),
-                    Some(Step { level: 4, count: 4, down: true }),
-                    Some(Step { level: 4, count: 8, down: true }),
-                    Some(Step { level: 4, count: 16, down: true }),
+                    Some(Step { stride: 1, count: 4, down: true }),
+                    Some(Step { stride: 8, count: 1, down: true }),
+                    Some(Step { stride: 16, count: 1, down: true }),
+                    Some(Step { stride: 32, count: 1, down: true }),
                 ),
-                "four notches every 20 ms: the first, and 280, 300 and 600 ms into the surge that begins at the fourth",
+                "four notches every 20 ms: the first, the ninth, and 460 and 860 ms into the surge that begins at the eighth",
             )
-            .expect("the surge holds its count for its first doubling period, then each period held doubles it");
+            .expect("the stride grows with speed to eight lines, then doubles for each 400 ms the surge is held, twice at most");
 
             is(
-                wheel.turn(4.0, start + Duration::from_millis(39 * 20 + 151)),
-                Some(Step { level: 2, count: 4, down: true }),
+                wheel.turn(4.0, start + Duration::from_millis(59 * 20 + 301)),
+                Some(Step { stride: 1, count: 4, down: true }),
                 "the same wheel after a pause just past the window",
             )
             .expect("the surge ends at once: no doublings carry over");
@@ -362,7 +356,7 @@ mod tests {
         fn a_trackpad_adds_up_to_whole_steps() {
             is(
                 turned(&[0, 8, 8, 8], 0.3),
-                vec![None, None, None, Some(Step { level: 0, count: 1, down: true })],
+                vec![None, None, None, Some(LINE)],
                 "four small trackpad deltas of three tenths of a line, 8 ms apart",
             )
             .expect("a step is taken only once a whole line of travel has added up");
@@ -403,45 +397,53 @@ mod tests {
             }
             map.max += 480.0;
             let ranks = vec![Rung::Line; 10];
-            let step = |offset: f32| DocMap { offset, ..map.clone() }.stepped(Step { level: 0, count: 1, down: true }, &ranks);
+            let step = |offset: f32| DocMap { offset, ..map.clone() }.stepped(Step { stride: 1, count: 1, down: true }, &ranks);
             is((step(0.0), step(60.0), step(80.0)), (20.0, 80.0, 100.0), "line steps from the top, before and inside tall output after line 3")
                 .expect("a line step goes to the next line, and through tall output a line height at a time");
         }
 
-        #[test]
-        fn a_coarse_step_lands_on_the_next_line_of_its_rung_or_higher() {
-            let map = even_map(40, 20.0, 200.0, 0.0);
-            let mut ranks = vec![Rung::Line; 40];
-            ranks[5] = Rung::Paragraph;
-            ranks[12] = Rung::Heading;
-            ranks[20] = Rung::Paragraph;
-            ranks[30] = Rung::Heading;
-            let heading = Step { level: 2, count: 1, down: true };
-            let paragraph = Step { level: 1, count: 2, down: true };
-            is(
-                (map.stepped(heading, &ranks), map.stepped(paragraph, &ranks)),
-                (12.0 * 20.0, 12.0 * 20.0),
-                "a heading step, and two paragraph steps, from the top",
-            )
-            .expect("a heading step passes the paragraph at 5, and a paragraph step stops at the heading as a paragraph");
-
-            let back = DocMap { offset: 29.0 * 20.0, ..map.clone() };
-            is(back.stepped(Step { level: 2, count: 1, down: false }, &ranks), 12.0 * 20.0, "a heading step up from line 29")
-                .expect("stepping up lands on the heading above");
+        fn with_table() -> (DocMap, Vec<Rung>) {
+            let rows: Vec<String> = (0..9).map(|i| format!("| {i} | {i} |")).collect();
+            let prose: Vec<String> = (0..40).map(|i| format!("line {i}")).collect();
+            let text = format!("a\nb\nc\nd\ne\n\n| x | y |\n{}\n\n{}", rows.join("\n"), prose.join("\n"));
+            let ranks = rank_lines(&text);
+            let mut lines: Vec<LineSpan> = (0..6).map(|i| LineSpan { top: 38.0 + i as f32 * 20.0, height: 20.0 }).collect();
+            lines.push(LineSpan { top: 158.0, height: 280.0 });
+            lines.extend((0..9).map(|_| LineSpan { top: 158.0, height: 0.0 }));
+            lines.extend((0..41).map(|i| LineSpan { top: 438.0 + i as f32 * 20.0, height: 20.0 }));
+            let end = 438.0 + 41.0 * 20.0;
+            (DocMap { lines, offset: 120.0, view: 300.0, inset: 38.0, max: end - 300.0, line_h: 20.0 }, ranks)
         }
 
         #[test]
-        fn a_step_past_the_rungs_a_document_has_uses_its_highest() {
+        fn over_a_table_a_slow_step_moves_a_line_and_a_fast_one_moves_its_stride() {
+            let (map, ranks) = with_table();
+            is((ranks[6], ranks[7], ranks[17]), (Rung::Paragraph, Rung::Line, Rung::Paragraph), "the table's ranks")
+                .expect("the table opens a paragraph and the prose after it opens the next");
+            let at = |speed: f32| map.stepped(Step { stride: stride(speed, 0), count: 1, down: true }, &ranks);
+            is(
+                (at(10.0), at(60.0)),
+                (140.0, 220.0),
+                "a table 280 high under the top of the view, stepped at 10 and at 60 lines a second",
+            )
+            .expect("slow moves one line into the table and fast moves five, where the table's end is at 400");
+        }
+
+        #[test]
+        fn a_long_stride_settles_on_the_highest_line_in_its_back_half() {
             let map = even_map(40, 20.0, 200.0, 0.0);
             let mut ranks = vec![Rung::Line; 40];
+            ranks[2] = Rung::Heading;
+            ranks[5] = Rung::Paragraph;
             ranks[10] = Rung::Heading;
-            ranks[25] = Rung::Heading;
+            ranks[11] = Rung::Paragraph;
+            let six = Step { stride: 6, count: 1, down: true };
             is(
-                map.stepped(Step { level: 4, count: 1, down: true }, &ranks),
-                10.0 * 20.0,
-                "a class-speed step in a note with headings only",
+                (map.stepped(six, &ranks), DocMap { offset: 100.0, ..map.clone() }.stepped(six, &ranks)),
+                (100.0, 200.0),
+                "six-line strides from line 0 and from line 5",
             )
-            .expect("the step goes by the highest rung the note has, its headings, rather than to the end");
+            .expect("the first passes the heading on line 2 and settles on the paragraph on line 5; the second settles on the heading on line 10 before the paragraph on 11");
         }
     }
 }

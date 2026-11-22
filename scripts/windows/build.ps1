@@ -4,7 +4,8 @@ $root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 Set-Location $root
 
 Write-Host "Building Rust workspace (release)..."
-cargo build --release -p acord-shell
+$tools = @("$env:ACORD_TOOL_PACKAGES" -split " " | Where-Object { $_ } | ForEach-Object { "-p", $_ })
+cargo build --release -p acord-shell @tools
 if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
 
 $exe = Join-Path $root "target\release\acord.exe"

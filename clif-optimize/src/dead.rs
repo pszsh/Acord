@@ -113,7 +113,7 @@ block0(v0: i64):
             unit.limit = limit;
         }
         let isa = cranelift_native::builder().expect("a host ISA").finish(cranelift_codegen::settings::Flags::new(cranelift_codegen::settings::builder())).expect("the host ISA builds");
-        crate::inline_bottom_up(&mut units, &*isa, &mut std::collections::HashMap::new());
+        crate::inline_bottom_up(&mut units, &*isa, &mut std::collections::HashMap::new(), &mut |_, _, _| {});
         dead(&units, &[true, false])
     }
 

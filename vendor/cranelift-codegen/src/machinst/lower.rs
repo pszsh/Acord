@@ -7,7 +7,6 @@
 
 use crate::entity::SecondaryMap;
 use crate::inst_predicates::{has_lowering_side_effect, is_constant_64bit};
-use crate::ir::pcc::{Fact, FactContext, PccError, PccResult};
 use crate::ir::{
     ArgumentPurpose, Block, BlockArg, Constant, ConstantData, DataFlowGraph, ExternalName,
     Function, GlobalValue, GlobalValueData, Immediate, Inst, InstructionData, RelSourceLoc, SigRef,
@@ -149,22 +148,6 @@ pub trait LowerBackend {
     fn maybe_pinned_reg(&self) -> Option<Reg> {
         None
     }
-
-    /// The type of state carried between `check_fact` invocations.
-    type FactFlowState: Default + Clone + Debug;
-
-    /// Check any facts about an instruction, given VCode with facts
-    /// on VRegs. Takes mutable `VCode` so that it can propagate some
-    /// kinds of facts automatically.
-    fn check_fact(
-        &self,
-        _ctx: &FactContext<'_>,
-        _vcode: &mut VCode<Self::MInst>,
-        _inst: InsnIndex,
-        _state: &mut Self::FactFlowState,
-    ) -> PccResult<()> {
-        Err(PccError::UnimplementedBackend)
-    }
 }
 
 /// Machine-independent lowering driver / machine-instruction container. Maintains a correspondence
@@ -215,8 +198,6 @@ pub struct Lower<'func, I: VCodeInst> {
     ///
     /// See doc comment on `ValueUseState` for more details.
     value_ir_uses: SecondaryMap<Value, ValueUseState>,
-
-    pending_demands: Vec<(Reg, Fact)>,
 
     /// Actual uses of each SSA value so far, incremented while lowering.
     value_lowered_uses: SecondaryMap<Value, u32>,
@@ -412,7 +393,7 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
             for &param in f.dfg.block_params(bb) {
                 let ty = f.dfg.value_type(param);
                 if value_regs[param].is_invalid() {
-                    let regs = vregs.alloc_with_maybe_fact(ty, f.dfg.facts[param].clone())?;
+                    let regs = vregs.alloc(ty)?;
                     value_regs[param] = regs;
                     trace!("bb {} param {}: regs {:?}", bb, param, regs);
                 }
@@ -421,20 +402,8 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
                 for &result in f.dfg.inst_results(inst) {
                     let ty = f.dfg.value_type(result);
                     if value_regs[result].is_invalid() && !ty.is_invalid() {
-                        let regs = vregs.alloc_with_maybe_fact(ty, f.dfg.facts[result].clone())?;
+                        let regs = vregs.alloc(ty)?;
                         value_regs[result] = regs;
-                        let axiom = match f.dfg.insts[inst] {
-                            InstructionData::UnaryGlobalValue { global_value, .. } => f.global_value_facts[global_value].clone(),
-                            InstructionData::StackAddr {
-                                opcode: crate::ir::Opcode::StackAddr,
-                                stack_slot,
-                                offset,
-                            } if i32::from(offset) == 0 => f.sized_stack_slots[stack_slot].fact.clone(),
-                            _ => None,
-                        };
-                        if let (Some(fact), Some(reg)) = (axiom, regs.only_reg()) {
-                            vregs.set_fact(reg.into(), fact);
-                        }
                         trace!(
                             "bb {} inst {} ({:?}): result {} regs {:?}",
                             bb, inst, f.dfg.insts[inst], result, regs,
@@ -516,13 +485,6 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
         }
 
         let value_ir_uses = compute_use_states(f, sret_param);
-        if let Some(entry) = f.layout.entry_block() {
-            for (param, abi) in f.dfg.block_params(entry).iter().zip(&f.signature.params) {
-                if let (Some(fact), Some(reg)) = (abi.fact.clone(), value_regs[*param].only_reg()) {
-                    vregs.set_fact(reg.into(), fact);
-                }
-            }
-        }
 
         Ok(Lower {
             f,
@@ -533,7 +495,6 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
             block_end_colors,
             side_effect_inst_entry_colors,
             value_ir_uses,
-            pending_demands: Vec::new(),
             value_lowered_uses: SecondaryMap::default(),
             inst_sunk: FxHashSet::default(),
             cur_scan_entry_color: None,
@@ -627,10 +588,7 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
                 regs,
                 &mut self.vregs,
             );
-            out_rets.extend(regs.into_iter().map(|mut pair| {
-                pair.fact = ret.fact.clone();
-                pair
-            }));
+            out_rets.extend(regs);
             for insn in insns {
                 self.emit(insn);
             }
@@ -669,11 +627,6 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
 
     /// Set up arguments values `args` for a call with signature `sig`.
     pub fn gen_call_args(&mut self, sig: Sig, args: &[ValueRegs<Reg>]) -> CallArgList {
-        for (fact, arg) in self.vcode.sigs().arg_facts(sig).iter().zip(args) {
-            if let (Some(fact), Some(reg)) = (fact, arg.only_reg()) {
-                self.pending_demands.push((reg, fact.clone()));
-            }
-        }
         let (uses, insts) = self.vcode.abi().gen_call_args(
             self.vcode.sigs(),
             sig,
@@ -735,7 +688,7 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
         try_call_info: Option<TryCallInfo>,
         patchable: bool,
     ) -> CallInfo<T> {
-        let mut info = self.vcode.abi().gen_call_info(
+        self.vcode.abi().gen_call_info(
             self.vcode.sigs(),
             sig,
             dest,
@@ -743,9 +696,7 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
             defs,
             try_call_info,
             patchable,
-        );
-        info.demands = core::mem::take(&mut self.pending_demands);
-        info
+        )
     }
 
     /// Has this instruction been sunk to a use-site (i.e., away from its
@@ -1793,20 +1744,6 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
             let new_reg = self.alloc_tmp(ty).only_reg().unwrap();
             self.emit(I::gen_move(new_reg, reg, ty));
             new_reg.to_reg()
-        }
-    }
-
-    /// Add a range fact to a register, if no other fact is present.
-    pub fn add_range_fact(&mut self, reg: Reg, bit_width: u16, min: u64, max: u64) {
-        if self.flags.enable_pcc() {
-            self.vregs.set_fact_if_missing(
-                reg.to_virtual_reg().unwrap(),
-                Fact::Range {
-                    bit_width,
-                    min,
-                    max,
-                },
-            );
         }
     }
 }

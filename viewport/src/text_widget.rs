@@ -31,6 +31,7 @@
 //!     }
 //! }
 //! ```
+use acord_core::markup::{Band, LineMarkup, Look, Mark};
 use iced_wgpu::core::alignment;
 use iced_wgpu::core::clipboard::{self, Clipboard};
 use iced_wgpu::core::input_method;
@@ -50,7 +51,7 @@ use iced_wgpu::core::widget::operation;
 use iced_wgpu::core::widget::{self, Widget};
 use iced_wgpu::core::window;
 use iced_wgpu::core::{
-    Background, Border, Color, Element, Event, Font, InputMethod, Length,
+    border, Background, Border, Color, Element, Event, Font, InputMethod, Length,
     Padding, Pixels, Point, Rectangle, Shell, Size, SmolStr, Theme, Vector,
 };
 
@@ -138,6 +139,11 @@ const SCROLLBAR_REVEAL_MS: u128 = 900;
 const LINK_BAND_ALPHA: f32 = 0.16;
 const CURSOR_LINE_ALPHA: f32 = 0.14;
 const LINK_BAR_WIDTH: f32 = 3.0;
+const BAND_ALPHA: f32 = 0.07;
+const BAND_RADIUS: f32 = 10.0;
+const BAND_PAD: f32 = 6.0;
+const STRIPE_WIDTH: f32 = 2.0;
+const STRIPE_INSET: f32 = 0.6;
 
 pub fn wheel_lines(delta: mouse::ScrollDelta) -> f32 {
     match delta {
@@ -179,21 +185,33 @@ fn scroll_plan(tops: &[f32], offset: f32, vertical: f32, line_h: f32) -> ScrollP
     }
 }
 
+fn gap_above(text: &str, collapsed: bool, accent_gap: f32) -> f32 {
+    match !collapsed && crate::fonts::reaches_over_capitals(text) {
+        true => accent_gap,
+        false => 0.0,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn line_spans(
     buffer: &cosmic_text::Buffer,
     metrics: &[LineMetric],
     scroll_line: usize,
     children: &[(usize, f32)],
     line_h: f32,
+    accent_gap: f32,
     top: f32,
+    collapsed: &dyn Fn(usize) -> bool,
 ) -> (Vec<crate::scroll::LineSpan>, f32) {
     let mut y = top;
     let mut child = 0;
     let mut spans = Vec::with_capacity(buffer.lines.len());
     for line in 0..buffer.lines.len() {
-        let rows = match line >= scroll_line {
-            true => metrics.get(line).map_or(1, |m| m.visual_rows),
-            false => rows_of(buffer, line),
+        y += gap_above(buffer.lines[line].text(), collapsed(line), accent_gap);
+        let rows = match (line >= scroll_line, collapsed(line)) {
+            (true, _) => metrics.get(line).map_or(1, |m| m.visual_rows),
+            (false, true) => 0,
+            (false, false) => rows_of(buffer, line),
         };
         let height = rows as f32 * line_h;
         spans.push(crate::scroll::LineSpan { top: y, height });
@@ -245,17 +263,79 @@ pub struct LineMetric {
     pub viewport_y: f32,
     /// visual rows after wrap.
     pub visual_rows: usize,
+    pub shift: f32,
 }
 
 /// translates cosmic-reported y into widget-y for cursor/selection rendering.
-fn cosmic_y_to_widget_y(metrics: &[LineMetric], cosmic_y: f32, _line_h: f32) -> f32 {
+fn cosmic_y_to_widget_y(metrics: &[LineMetric], cosmic_y: f32, line_h: f32) -> f32 {
     if metrics.is_empty() { return cosmic_y; }
     for i in (0..metrics.len() - 1).rev() {
         if metrics[i].viewport_y <= cosmic_y {
-            return metrics[i].widget_y + (cosmic_y - metrics[i].viewport_y);
+            let m = &metrics[i];
+            let room = (m.visual_rows as f32 * line_h - m.shift).max(0.0);
+            let within = (cosmic_y - m.viewport_y).min(room);
+            return m.widget_y + m.shift.min(m.visual_rows as f32 * line_h) + within;
         }
     }
     metrics[0].widget_y + (cosmic_y - metrics[0].viewport_y)
+}
+
+fn collapsed_at(metrics: &[LineMetric], cosmic_y: f32) -> bool {
+    let Some(last) = metrics.len().checked_sub(1) else { return false };
+    (0..last)
+        .rev()
+        .find(|&i| metrics[i].viewport_y <= cosmic_y)
+        .is_some_and(|i| metrics[i].visual_rows == 0 && metrics[i + 1].viewport_y > cosmic_y)
+}
+
+#[derive(Clone, Copy)]
+struct SpanInk {
+    size: f32,
+    line_h: f32,
+    fallback: Color,
+}
+
+fn decorate_spans(
+    renderer: &mut iced_wgpu::Renderer,
+    paragraph: &iced_graphics::text::Paragraph,
+    spans: &[Span<'_, usize, Font>],
+    origin: Point,
+    ink: SpanInk,
+    notes: &mut Vec<(Rectangle, usize)>,
+) {
+    let SpanInk { size, line_h, fallback } = ink;
+    let baseline = size + (line_h - size) / 2.0;
+    for (index, span) in spans.iter().enumerate() {
+        if span.highlight.is_none() && !span.underline && !span.strikethrough && span.link.is_none() {
+            continue;
+        }
+        let regions = paragraph.span_bounds(index);
+        let offset = origin - Point::ORIGIN;
+        if let Some(entry) = span.link {
+            notes.extend(regions.iter().map(|region| (*region + offset, entry)));
+        }
+        if let Some(highlight) = span.highlight {
+            for region in &regions {
+                renderer.fill_quad(
+                    renderer::Quad { bounds: *region + offset, border: highlight.border, ..renderer::Quad::default() },
+                    highlight.background,
+                );
+            }
+        }
+        let color = span.color.unwrap_or(fallback);
+        let rule = |region: &Rectangle, lift: f32| Rectangle::new(
+            Point::new(region.x, region.y + baseline - lift) + offset,
+            Size::new(region.width, 1.0),
+        );
+        for region in &regions {
+            if span.underline {
+                renderer.fill_quad(renderer::Quad { bounds: rule(region, size * 0.08), ..renderer::Quad::default() }, color);
+            }
+            if span.strikethrough {
+                renderer.fill_quad(renderer::Quad { bounds: rule(region, size / 2.0), ..renderer::Quad::default() }, color);
+            }
+        }
+    }
 }
 
 /// translates widget-y (mouse coords) back into cosmic-text y for click/drag actions.
@@ -269,11 +349,11 @@ fn widget_y_to_cosmic_y(metrics: &[LineMetric], widget_y: f32, line_h: f32) -> f
             if widget_y < line_top {
                 return metrics[i].viewport_y;
             }
-            return metrics[i].viewport_y + (widget_y - line_top);
+            return metrics[i].viewport_y + (widget_y - line_top - metrics[i].shift).max(0.0);
         }
         let next_top = metrics[i + 1].widget_y;
         if widget_y < next_top {
-            return metrics[i].viewport_y + metrics[i].visual_rows as f32 * line_h;
+            return metrics[i].viewport_y + metrics[i].visual_rows as f32 * line_h - metrics[i].shift;
         }
     }
     let tail = metrics.last().unwrap();
@@ -400,7 +480,8 @@ fn build_color_spans<'a>(
     attrs_list: &cosmic_text::AttrsList,
     font_size_px: f32,
     marker_ranges: &[std::ops::Range<usize>],
-) -> Vec<Span<'a>> {
+    marks: &[Mark],
+) -> Vec<Span<'a, usize>> {
     fn cosmic_to_iced(c: cosmic_text::Color, font_size_px: f32) -> Color {
         let raw = Color::from_rgba8(c.r(), c.g(), c.b(), c.a() as f32 / 255.0);
         crate::oklab::lighten_for_size(raw, font_size_px)
@@ -410,18 +491,53 @@ fn build_color_spans<'a>(
 
     let font_at = |byte_idx: usize| crate::fonts::of_attrs(&attrs_list.get_span(byte_idx));
 
-    let push_span = |spans: &mut Vec<Span<'a>>,
+    let look_at = |range: &std::ops::Range<usize>| {
+        marks.iter().fold(Look::default(), |look, mark| match mark {
+            Mark::Paint { range: painted, look: paint } if painted.start <= range.start && range.end <= painted.end => {
+                look.over(*paint)
+            }
+            _ => look,
+        })
+    };
+
+    let push_span = |spans: &mut Vec<Span<'a, usize>>,
                      range: std::ops::Range<usize>,
                      key: StyleKey| {
         if range.start >= range.end || range.end > text.len() {
             return;
         }
+        let look = look_at(&range);
         let mut span = Span::new(&text[range]);
         if let Some(raw) = key.0 {
             let c = cosmic_text::Color(raw);
             span = span.color(cosmic_to_iced(c, font_size_px));
         }
-        spans.push(span.font(key.1));
+        spans.push(crate::looks::dress(span.font(key.1), &look));
+    };
+
+    let mut cuts: Vec<usize> = marks
+        .iter()
+        .filter_map(|m| match m {
+            Mark::Paint { range, .. } => Some([range.start, range.end]),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    cuts.sort_unstable();
+    cuts.dedup();
+    let mut replacements: Vec<(usize, Span<'a, usize>)> = marks
+        .iter()
+        .filter_map(|m| match m {
+            Mark::Replace { range, text, kind, entry } => Some((range.start, crate::looks::note_span(text.clone(), *kind, *entry, font_size_px))),
+            _ => None,
+        })
+        .collect();
+    replacements.sort_by_key(|(at, _)| *at);
+    let mut replacements = replacements.into_iter().peekable();
+    let mut take_replacements = |upto: usize, spans: &mut Vec<Span<'a, usize>>| {
+        while let Some((_, span)) = replacements.next_if(|(at, _)| *at <= upto) {
+            spans.push(span);
+        }
     };
 
     let whole_text = 0..text.len();
@@ -447,21 +563,32 @@ fn build_color_spans<'a>(
         }
         segs
     };
+    let visible_segments: Vec<std::ops::Range<usize>> = visible_segments
+        .into_iter()
+        .flat_map(|seg| {
+            let inner: Vec<usize> = cuts.iter().copied().filter(|&c| c > seg.start && c < seg.end).collect();
+            let edges: Vec<usize> = std::iter::once(seg.start).chain(inner).chain(std::iter::once(seg.end)).collect();
+            edges.windows(2).map(|w| w[0]..w[1]).collect::<Vec<_>>()
+        })
+        .collect();
 
     if glyphs.is_empty() {
         let key: StyleKey = (None, font_at(0));
         let mut spans = Vec::new();
         for seg in &visible_segments {
+            take_replacements(seg.start, &mut spans);
             push_span(&mut spans, seg.clone(), key);
         }
+        take_replacements(usize::MAX, &mut spans);
         if spans.is_empty() {
             spans.push(Span::new(text));
         }
         return spans;
     }
 
-    let mut spans: Vec<Span<'a>> = Vec::new();
+    let mut spans: Vec<Span<'a, usize>> = Vec::new();
     for seg in &visible_segments {
+        take_replacements(seg.start, &mut spans);
         let mut seg_start = seg.start;
         let mut cur_key: Option<StyleKey> = None;
         for glyph in glyphs {
@@ -486,6 +613,7 @@ fn build_color_spans<'a>(
             push_span(&mut spans, seg_start..seg.end, key);
         }
     }
+    take_replacements(usize::MAX, &mut spans);
 
     if spans.is_empty() {
         spans.push(Span::new(text));
@@ -565,6 +693,7 @@ pub struct TextEditor<
     show_gutter: bool,
     cursor_line: Option<usize>,
     link_line: Option<usize>,
+    changed_lines: Vec<(usize, crate::workspace::LineChange)>,
     line_indicator: crate::editor::LineIndicator,
     gutter_rainbow: bool,
     line_decors: Vec<crate::syntax::LineDecor>,
@@ -573,6 +702,14 @@ pub struct TextEditor<
     wrap_cutouts: Vec<iced_wgpu::core::Rectangle>,
     diagnostics: Vec<DiagUnderline>,
     conceal: bool,
+    markup: &'a [LineMarkup],
+    on_note: Option<Box<dyn Fn(NoteEvent) -> Message + 'a>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum NoteEvent {
+    Hover(Option<(usize, Rectangle)>),
+    Press(usize, Rectangle),
 }
 
 type KeyBinder<'a, Message> = Box<dyn Fn(KeyPress) -> Option<Binding<Message>> + 'a>;
@@ -611,6 +748,7 @@ where
             show_gutter: false,
             cursor_line: None,
             link_line: None,
+            changed_lines: Vec::new(),
             line_indicator: crate::editor::LineIndicator::On,
             gutter_rainbow: false,
             line_decors: Vec::new(),
@@ -619,6 +757,8 @@ where
             wrap_cutouts: Vec::new(),
             diagnostics: Vec::new(),
             conceal: true,
+            markup: &[],
+            on_note: None,
         }
     }
 
@@ -749,6 +889,7 @@ where
             show_gutter: self.show_gutter,
             cursor_line: self.cursor_line,
             link_line: self.link_line,
+            changed_lines: self.changed_lines,
             line_indicator: self.line_indicator,
             gutter_rainbow: self.gutter_rainbow,
             line_decors: self.line_decors,
@@ -757,6 +898,8 @@ where
             wrap_cutouts: self.wrap_cutouts,
             diagnostics: self.diagnostics,
             conceal: self.conceal,
+            markup: self.markup,
+            on_note: self.on_note,
         }
     }
 
@@ -824,9 +967,90 @@ where
         self
     }
 
+    pub fn markup(mut self, lines: &'a [LineMarkup]) -> Self {
+        self.markup = lines;
+        self
+    }
+
+    pub fn on_note(mut self, on_note: impl Fn(NoteEvent) -> Message + 'a) -> Self {
+        self.on_note = Some(Box::new(on_note));
+        self
+    }
+
     fn conceals_line(&self, line_i: usize) -> bool {
         let editing_this_line = self.is_focused_block && self.cursor_line == Some(line_i);
         self.conceal && !editing_this_line
+    }
+
+    fn collapses_line(&self, line_i: usize) -> bool {
+        self.conceals_line(line_i) && self.markup.get(line_i).is_some_and(|m| m.collapse)
+    }
+
+    fn band_of(&self, line_i: usize) -> Option<Band> {
+        match self.conceal {
+            true => self.markup.get(line_i).and_then(|m| m.band),
+            false => None,
+        }
+    }
+
+    fn stripe_x(&self, buffer: &cosmic_text::Buffer, line_i: usize, font_size: f32) -> Option<f32> {
+        let child = self.band_of(line_i)?.child?;
+        let opening = (0..=line_i).rev().find(|&l| {
+            self.band_of(l).is_some_and(|b| b.child == Some(child) && b.opens_child)
+        })?;
+        let text = buffer.lines[opening].text();
+        let first = text.len() - text.trim_start().len();
+        let glyph = buffer.lines[opening].layout_opt()?.iter().flat_map(|l| l.glyphs.iter()).find(|g| g.start >= first)?;
+        Some((glyph.x - font_size * STRIPE_INSET).max(0.0))
+    }
+
+    fn draw_band(
+        &self,
+        renderer: &mut iced_wgpu::Renderer,
+        band: Band,
+        row: Rectangle,
+        stripe: Option<f32>,
+        round_bottom: bool,
+    ) {
+        let radius = |on: bool| if on { BAND_RADIUS } else { 0.0 };
+        let tint = crate::looks::ink(acord_core::markup::Ink::Slot(band.group));
+        renderer.fill_quad(
+            renderer::Quad {
+                bounds: row,
+                border: Border {
+                    radius: border::Radius {
+                        top_left: radius(band.top),
+                        top_right: radius(band.top),
+                        bottom_right: radius(round_bottom),
+                        bottom_left: radius(round_bottom),
+                    },
+                    ..Border::default()
+                },
+                ..renderer::Quad::default()
+            },
+            Background::Color(Color { a: BAND_ALPHA, ..tint }),
+        );
+        if let (Some(child), Some(x)) = (band.child, stripe) {
+            let line = crate::looks::ink(acord_core::markup::Ink::Slot(child));
+            renderer.fill_quad(
+                renderer::Quad {
+                    bounds: Rectangle::new(Point::new(x, row.y), Size::new(STRIPE_WIDTH, row.height)),
+                    ..renderer::Quad::default()
+                },
+                Background::Color(line),
+            );
+        }
+    }
+
+    fn lifts_line(&self, line_i: usize) -> bool {
+        self.conceals_line(line_i) && self.markup.get(line_i).is_some_and(|m| m.lead.is_some())
+    }
+
+    fn line_marks(&self, line_i: usize) -> &'a [Mark] {
+        match self.conceals_line(line_i) {
+            true => self.markup.get(line_i).map(|m| m.marks.as_slice()).unwrap_or_default(),
+            false => &[],
+        }
     }
 
     fn hidden_ranges(
@@ -838,9 +1062,16 @@ where
         if !self.conceals_line(line_i) {
             return Vec::new();
         }
-        syntax
+        let mut hidden = syntax
             .map(|h| h.line_marker_ranges(line_i, line_text))
-            .unwrap_or_default()
+            .unwrap_or_default();
+        for mark in self.line_marks(line_i) {
+            match mark {
+                Mark::Hide(range) | Mark::Replace { range, .. } => hidden.push(range.clone()),
+                Mark::Paint { .. } => {}
+            }
+        }
+        hidden
     }
 
     /// sets the global line offset for gutter numbering.
@@ -869,6 +1100,11 @@ where
 
     pub fn link_line(mut self, line: Option<usize>) -> Self {
         self.link_line = line;
+        self
+    }
+
+    pub fn changed_lines(mut self, lines: Vec<(usize, crate::workspace::LineChange)>) -> Self {
+        self.changed_lines = lines;
         self
     }
 
@@ -1238,6 +1474,8 @@ pub struct State<Highlighter: text::Highlighter> {
     scrollbar_drag: std::cell::Cell<Option<f32>>,
     scrollbar_shown_at: std::cell::Cell<Option<Instant>>,
     geometry: Geometry,
+    note_regions: RefCell<Vec<(Rectangle, usize)>>,
+    hovered_note: std::cell::Cell<Option<usize>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -1334,6 +1572,8 @@ where
             scrollbar_drag: std::cell::Cell::new(None),
             scrollbar_shown_at: std::cell::Cell::new(None),
             geometry: Geometry::default(),
+            note_regions: RefCell::new(Vec::new()),
+            hovered_note: std::cell::Cell::new(None),
         })
     }
 
@@ -1423,7 +1663,8 @@ where
             );
         }
 
-        let inline_gap = crate::spacing::Spacing::of(f32::from(self.text_size.unwrap_or_else(|| renderer.default_size()))).inline_gap();
+        let spacing = crate::spacing::Spacing::of(f32::from(self.text_size.unwrap_or_else(|| renderer.default_size())));
+        let (inline_gap, accent_gap) = (spacing.inline_gap(), spacing.accent_gap());
 
         let mut child_nodes = Vec::with_capacity(self.anchored_children.len());
         let child_limits = layout::Limits::new(
@@ -1438,7 +1679,7 @@ where
         let mut widget_y = -scroll.vertical - tail;
         let mut viewport_y = -scroll.vertical;
         for _ in 0..scroll.line.min(line_count) {
-            metrics.push(LineMetric { widget_y, viewport_y, visual_rows: 0 });
+            metrics.push(LineMetric { widget_y, viewport_y, visual_rows: 0, shift: 0.0 });
         }
         let content_w = limits.shrink(effective_padding).max().width;
         let walls: Vec<Rectangle> = match state.last_bounds.get() {
@@ -1481,8 +1722,10 @@ where
                 .map(|v| v.len())
                 .unwrap_or(1)
                 .max(1);
-            let mut visual_rows = cosmic_rows;
-            if !walls.is_empty() {
+            let collapsed = self.collapses_line(line);
+            widget_y += gap_above(text_line.text(), collapsed, accent_gap);
+            let mut visual_rows = if collapsed { 0 } else { cosmic_rows };
+            if !walls.is_empty() && !collapsed {
                 let line_bot = widget_y + cosmic_rows as f32 * line_h;
                 let hit = walls.iter().any(|w| w.y < line_bot && w.y + w.height > widget_y);
                 if hit {
@@ -1500,10 +1743,15 @@ where
                     }
                 }
             }
-            metrics.push(LineMetric { widget_y, viewport_y, visual_rows });
+            let lifted = !collapsed && !plans.contains_key(&line) && self.lifts_line(line);
+            if lifted {
+                visual_rows += 1;
+            }
+            let shift = if lifted { line_h } else { 0.0 };
+            metrics.push(LineMetric { widget_y, viewport_y, visual_rows, shift });
             let line_visual_h = visual_rows as f32 * line_h;
             widget_y += line_visual_h;
-            viewport_y += line_visual_h;
+            viewport_y += if collapsed || lifted { cosmic_rows as f32 * line_h } else { line_visual_h };
             let last_row_y = widget_y - line_h;
             let mut row_end = match plans.contains_key(&line) {
                 true => f32::INFINITY,
@@ -1520,8 +1768,8 @@ where
                 );
                 let width = node.bounds().width;
                 let beside = match child.placement {
-                    Placement::LineEnd => beside_line_end(row_end, inline_gap, width, content_w),
-                    Placement::Below => None,
+                    Placement::LineEnd if !collapsed => beside_line_end(row_end, inline_gap, width, content_w),
+                    Placement::LineEnd | Placement::Below => None,
                 };
                 let node = match beside {
                     Some(x) => {
@@ -1556,7 +1804,7 @@ where
             child_nodes.push(node);
             next_child += 1;
         }
-        metrics.push(LineMetric { widget_y, viewport_y, visual_rows: 0 });
+        metrics.push(LineMetric { widget_y, viewport_y, visual_rows: 0, shift: 0.0 });
         assert_eq!(
             child_nodes.len(),
             self.anchored_children.len(),
@@ -1569,7 +1817,7 @@ where
             state.tail = (tail + state.below).max(0.0);
         }
         let heights: Vec<(usize, f32)> = self.anchored_children.iter().map(|child| (child.after_line, child.height)).collect();
-        let (lines, end) = line_spans(buffer, &metrics, scroll.line, &heights, line_h, self.padding.top);
+        let (lines, end) = line_spans(buffer, &metrics, scroll.line, &heights, line_h, accent_gap, self.padding.top, &|line| self.collapses_line(line));
         let scrolls = matches!(self.height, Length::Fill | Length::FillPortion(_) | Length::Fixed(_));
         let bounds_h = limits.max().height;
         state.geometry = Geometry {
@@ -1646,6 +1894,27 @@ where
         };
 
         let state = tree.state.downcast_mut::<State<Highlighter>>();
+        if let Some(on_note) = self.on_note.as_ref() {
+            let over = cursor
+                .position()
+                .and_then(|p| state.note_regions.borrow().iter().find(|(region, _)| region.contains(p)).copied());
+            match event {
+                Event::Mouse(mouse::Event::CursorMoved { .. }) => {
+                    let entry = over.map(|(_, entry)| entry);
+                    if state.hovered_note.replace(entry) != entry {
+                        shell.publish(on_note(NoteEvent::Hover(over.map(|(region, entry)| (entry, region)))));
+                    }
+                }
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                    if let Some((region, entry)) = over {
+                        shell.publish(on_note(NoteEvent::Press(entry, region)));
+                        shell.capture_event();
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
         let is_redraw = matches!(
             event,
             Event::Window(window::Event::RedrawRequested(_now)),
@@ -2077,6 +2346,25 @@ where
             let plan_map = state.flow_plans.borrow();
             let mut paras = state.retained_paragraphs.borrow_mut();
             paras.clear();
+            state.note_regions.borrow_mut().clear();
+            let span_ink = SpanInk { size: font_size_px, line_h, fallback: style.value };
+            let below_after = |line: usize| {
+                self.anchored_children.iter().any(|c| c.after_line == line && c.placement == Placement::Below)
+            };
+            for (i, child) in self.anchored_children.iter().enumerate() {
+                let Some(band) = self.band_of(child.after_line) else { continue };
+                let node = children_layouts[i].bounds();
+                if child.placement != Placement::Below || node.height <= 0.0 {
+                    continue;
+                }
+                let last = !self.anchored_children[i + 1..].iter().any(|c| c.after_line == child.after_line);
+                let row = Rectangle::new(
+                    Point::new(text_bounds.x - BAND_PAD, node.y),
+                    Size::new(text_bounds.width + BAND_PAD, node.height),
+                );
+                let stripe = self.stripe_x(buffer, child.after_line, font_size_px).map(|x| text_bounds.x + x);
+                self.draw_band(renderer, Band { top: false, ..band }, row, stripe, band.bottom && last);
+            }
 
             let view_top = viewport.y;
             let view_bot = viewport.y + viewport.height;
@@ -2103,6 +2391,7 @@ where
                             .unwrap_or_default();
                     let concealed = self.conceals_line(line_i);
                     let marker_ranges = self.hidden_ranges(line_i, line_text, syntax_highlighter);
+                    let line_marks = self.line_marks(line_i);
                     if self.is_focused_block
                         && self.cursor_line == Some(line_i)
                         && self.line_indicator != crate::editor::LineIndicator::Off
@@ -2118,6 +2407,28 @@ where
                                 ..renderer::Quad::default()
                             },
                             Background::Color(band),
+                        );
+                    }
+                    if let Some((_, change)) = self.changed_lines.iter().find(|(line, _)| *line == line_i) {
+                        let tint = match change {
+                            crate::workspace::LineChange::Gone => p.red,
+                            crate::workspace::LineChange::Came => p.green,
+                        };
+                        renderer.fill_quad(
+                            renderer::Quad {
+                                bounds: Rectangle::new(Point::new(bounds.x, y), Size::new(bounds.width, row_h)),
+                                border: Border::default(),
+                                ..renderer::Quad::default()
+                            },
+                            Background::Color(Color { a: LINK_BAND_ALPHA, ..tint }),
+                        );
+                        renderer.fill_quad(
+                            renderer::Quad {
+                                bounds: Rectangle::new(Point::new(bounds.x, y), Size::new(LINK_BAR_WIDTH, row_h)),
+                                border: Border::default(),
+                                ..renderer::Quad::default()
+                            },
+                            Background::Color(tint),
                         );
                     }
                     if self.link_line == Some(line_i) {
@@ -2139,6 +2450,15 @@ where
                         );
                     }
 
+                    if let Some(band) = self.band_of(line_i) {
+                        let row = Rectangle::new(
+                            Point::new(text_bounds.x - BAND_PAD, y),
+                            Size::new(text_bounds.width + BAND_PAD, row_h),
+                        );
+                        let stripe = self.stripe_x(buffer, line_i, font_size_px).map(|x| text_bounds.x + x);
+                        self.draw_band(renderer, band, row, stripe, band.bottom && !below_after(line_i));
+                    }
+
                     if self.show_gutter {
                         self.draw_gutter_line(renderer, line_i, bounds, y, line_h, gw, p, font_size_px);
                     }
@@ -2150,8 +2470,17 @@ where
                                 let mut markers = marker_ranges.clone();
                                 if seg.start > 0 { markers.push(0..seg.start); }
                                 if seg.end < line_len { markers.push(seg.end..line_len); }
+                                let seg_marks: Vec<Mark> = line_marks
+                                    .iter()
+                                    .filter(|mark| match mark {
+                                        Mark::Hide(r) | Mark::Replace { range: r, .. } | Mark::Paint { range: r, .. } => {
+                                            r.start >= seg.start && r.start < seg.end
+                                        }
+                                    })
+                                    .cloned()
+                                    .collect();
                                 let spans = build_color_spans(
-                                    line_text, &glyphs, attrs_list, font_size_px, &markers,
+                                    line_text, &glyphs, attrs_list, font_size_px, &markers, &seg_marks,
                                 );
                                 let justify = seg.end != line_len;
                                 let (align, seg_w) = if justify {
@@ -2170,39 +2499,59 @@ where
                                     shaping: text::Shaping::Advanced,
                                     wrapping: self.wrapping,
                                 }));
+                                let origin = Point::new(text_bounds.x + seg.x, y + seg.row as f32 * line_h);
+                                decorate_spans(renderer, paras.last().unwrap(), &spans, origin, span_ink, &mut state.note_regions.borrow_mut());
                                 renderer.fill_paragraph(
                                     paras.last().unwrap(),
-                                    Point::new(text_bounds.x + seg.x, y + seg.row as f32 * line_h),
+                                    origin,
                                     style.value,
                                     text_bounds,
                                 );
                             }
                         }
                         _ => {
-                            let spans = build_color_spans(
-                                line_text,
-                                &glyphs,
-                                attrs_list,
-                                font_size_px,
-                                &marker_ranges,
-                            );
-                            paras.push(iced_graphics::text::Paragraph::with_spans(Text {
-                                content: spans.as_slice(),
-                                bounds: Size::new(text_bounds.width, m.visual_rows as f32 * line_h),
-                                size: text_size,
-                                line_height: self.line_height,
-                                font,
-                                align_x: text::Alignment::Default,
-                                align_y: alignment::Vertical::Top,
-                                shaping: text::Shaping::Advanced,
-                                wrapping: self.wrapping,
-                            }));
-                            renderer.fill_paragraph(
-                                paras.last().unwrap(),
-                                Point::new(text_bounds.x, y),
-                                style.value,
-                                text_bounds,
-                            );
+                            let lead = (m.shift > 0.0).then(|| self.markup.get(line_i).and_then(|lm| lm.lead.clone())).flatten();
+                            let starts_in = |mark: &Mark, window: &ops::Range<usize>| match mark {
+                                Mark::Hide(r) | Mark::Replace { range: r, .. } | Mark::Paint { range: r, .. } => window.contains(&r.start),
+                            };
+                            let rows: Vec<(ops::Range<usize>, Point, Size)> = match &lead {
+                                Some(lead) => {
+                                    let indent = glyphs.iter().find(|g| g.start >= lead.start).map_or(0.0, |g| g.x);
+                                    vec![
+                                        (0..lead.end, Point::new(text_bounds.x, y), Size::new(text_bounds.width, line_h)),
+                                        (
+                                            lead.end..line_len,
+                                            Point::new(text_bounds.x + indent, y + m.shift),
+                                            Size::new((text_bounds.width - indent).max(1.0), row_h - m.shift),
+                                        ),
+                                    ]
+                                }
+                                None => vec![(0..line_len, Point::new(text_bounds.x, y), Size::new(text_bounds.width, row_h))],
+                            };
+                            for (window, origin, size) in rows {
+                                let mut hidden = marker_ranges.clone();
+                                hidden.extend([0..window.start, window.end..line_len]);
+                                let marks: Vec<Mark> = line_marks.iter().filter(|mk| starts_in(mk, &window)).cloned().collect();
+                                let spans = build_color_spans(line_text, &glyphs, attrs_list, font_size_px, &hidden, &marks);
+                                paras.push(iced_graphics::text::Paragraph::with_spans(Text {
+                                    content: spans.as_slice(),
+                                    bounds: size,
+                                    size: text_size,
+                                    line_height: self.line_height,
+                                    font,
+                                    align_x: text::Alignment::Default,
+                                    align_y: alignment::Vertical::Top,
+                                    shaping: text::Shaping::Advanced,
+                                    wrapping: self.wrapping,
+                                }));
+                                decorate_spans(renderer, paras.last().unwrap(), &spans, origin, span_ink, &mut state.note_regions.borrow_mut());
+                                renderer.fill_paragraph(
+                                    paras.last().unwrap(),
+                                    origin,
+                                    style.value,
+                                    text_bounds,
+                                );
+                            }
                         }
                     }
 
@@ -2466,7 +2815,8 @@ where
                     }
                 }
                 Selection::Range(ranges) => {
-                    for range in ranges.into_iter().map(|r| {
+                    let shown = ranges.into_iter().filter(|r| !collapsed_at(&metrics_for_cursor, r.y + line_h * 0.5));
+                    for range in shown.map(|r| {
                         let adjusted = Rectangle::new(
                             adjust_y(r.position()),
                             r.size(),
@@ -2990,6 +3340,36 @@ pub fn convert_macos_shortcut(
     Some(keyboard::Key::Named(key))
 }
 
+fn tops_of_two_lines(first: &str) -> Vec<f32> {
+    crate::fonts::install();
+    let mut system = iced_graphics::text::font_system().write().expect("the font system lock");
+    let system = system.raw();
+    let mut buffer = cosmic_text::Buffer::new(system, cosmic_text::Metrics::new(14.0, 20.0));
+    let attrs = iced_graphics::text::to_attributes(crate::fonts::TEXT_FONT);
+    buffer.set_rich_text(system, [(format!("{first}\nb").as_str(), attrs.clone())], &attrs, cosmic_text::Shaping::Advanced, None);
+    buffer.shape_until_scroll(system, false);
+    let shown = |widget_y: f32| LineMetric { widget_y, viewport_y: widget_y, visual_rows: 1, shift: 0.0 };
+    line_spans(&buffer, &[shown(0.0), shown(20.0), LineMetric::default()], 0, &[], 20.0, 3.0, 0.0, &|_| false).0.iter().map(|span| span.top).collect()
+}
+
+fn starts_three_lower(first: &str) -> Result<(), String> {
+    let got = tops_of_two_lines(first);
+    match got == [3.0, 23.0] {
+        true => Ok(()),
+        false => Err(format!("tops of \"{first}\" and \"b\" with an accent gap of 3: got {got:?}, wanted [3.0, 23.0]")),
+    }
+}
+
+#[sapling::seed(line_spans)]
+fn a_line_holding_an_accented_capital_starts_an_accent_gap_lower() -> Result<(), String> {
+    starts_three_lower("Été")
+}
+
+#[sapling::breaks(a_line_holding_an_accented_capital_starts_an_accent_gap_lower)]
+fn a_line_whose_accents_are_all_lowercase_keeps_its_place() -> Result<(), String> {
+    starts_three_lower("été")
+}
+
 #[cfg(test)]
 mod anchor_slot_tests {
     use super::*;
@@ -3096,6 +3476,91 @@ mod scrolling_past_the_text {
 }
 
 #[cfg(test)]
+mod collapsed_lines {
+    use super::{collapsed_at, cosmic_y_to_widget_y, widget_y_to_cosmic_y, LineMetric};
+
+    const LINE: f32 = 20.0;
+
+    fn metrics() -> Vec<LineMetric> {
+        vec![
+            LineMetric { widget_y: 0.0, viewport_y: 0.0, visual_rows: 1, shift: 0.0 },
+            LineMetric { widget_y: 20.0, viewport_y: 20.0, visual_rows: 0, shift: 0.0 },
+            LineMetric { widget_y: 20.0, viewport_y: 60.0, visual_rows: 1, shift: 0.0 },
+            LineMetric { widget_y: 40.0, viewport_y: 80.0, visual_rows: 0, shift: 0.0 },
+        ]
+    }
+
+    fn is<T: PartialEq + std::fmt::Debug>(got: T, wanted: T, what: &str) -> Result<(), String> {
+        if got == wanted {
+            return Ok(());
+        }
+        Err(format!("{what}: got {got:?}, wanted {wanted:?}"))
+    }
+
+    #[test]
+    fn a_point_inside_a_collapsed_line_lands_on_its_top_and_one_on_the_next_line_keeps_its_offset() {
+        let m = metrics();
+        is(
+            (cosmic_y_to_widget_y(&m, 30.0, LINE), cosmic_y_to_widget_y(&m, 65.0, LINE)),
+            (20.0, 25.0),
+            "a point 10 into a two-row line collapsed to nothing, and 5 into the line after it",
+        )
+        .expect("a collapsed line has no height to be inside of, and the next line is unaffected");
+        is((collapsed_at(&m, 30.0), collapsed_at(&m, 65.0)), (true, false), "the same two points")
+            .expect("only the first sits on a collapsed line");
+    }
+
+    fn tops_with(collapsed: impl Fn(usize) -> bool) -> Vec<f32> {
+        crate::fonts::install();
+        let mut system = iced_graphics::text::font_system().write().expect("the font system lock");
+        let system = system.raw();
+        let mut buffer = cosmic_text::Buffer::new(system, cosmic_text::Metrics::new(14.0, LINE));
+        let attrs = iced_graphics::text::to_attributes(crate::fonts::TEXT_FONT);
+        buffer.set_rich_text(system, [("a\nb\nc", attrs.clone())], &attrs, cosmic_text::Shaping::Advanced, None);
+        buffer.shape_until_scroll(system, false);
+        let shown = LineMetric { widget_y: 0.0, viewport_y: 0.0, visual_rows: 1, shift: 0.0 };
+        let metrics = vec![LineMetric::default(), LineMetric::default(), shown, LineMetric::default()];
+        super::line_spans(&buffer, &metrics, 2, &[], LINE, 0.0, 0.0, &collapsed).0.iter().map(|span| span.top).collect()
+    }
+
+    #[test]
+    fn a_collapsed_line_scrolled_above_the_view_counts_no_height() {
+        is(
+            (tops_with(|line| line == 0), tops_with(|_| false)),
+            (vec![0.0, 0.0, 20.0], vec![0.0, 20.0, 40.0]),
+            "three lines scrolled to the third, the first collapsed and not",
+        )
+        .expect("a collapsed line above the view takes no room, so what follows it starts where it would have");
+    }
+
+    #[test]
+    fn a_lifted_line_draws_its_text_a_row_down_and_a_click_on_its_lead_reaches_the_line_s_start() {
+        let lifted = vec![
+            LineMetric { widget_y: 0.0, viewport_y: 0.0, visual_rows: 3, shift: LINE },
+            LineMetric { widget_y: 60.0, viewport_y: 40.0, visual_rows: 0, shift: 0.0 },
+        ];
+        is(
+            (cosmic_y_to_widget_y(&lifted, 0.0, LINE), cosmic_y_to_widget_y(&lifted, 25.0, LINE)),
+            (20.0, 45.0),
+            "the top of a two-row line lifted one row, and a point 25 into it",
+        )
+        .expect("the line's own text sits one row below its lead");
+        is(
+            (widget_y_to_cosmic_y(&lifted, 10.0, LINE), widget_y_to_cosmic_y(&lifted, 45.0, LINE)),
+            (0.0, 25.0),
+            "a click on the lead row and one 25 into the text below it",
+        )
+        .expect("the lead row is the line's start and the text keeps its offset");
+    }
+
+    #[test]
+    fn a_click_on_the_line_after_a_collapsed_one_reaches_that_line() {
+        is(widget_y_to_cosmic_y(&metrics(), 25.0, LINE), 65.0, "a click 5 into the visible line after a collapsed one")
+            .expect("the click passes over the collapsed rows to the line drawn there");
+    }
+}
+
+#[cfg(test)]
 mod concealment {
     use super::*;
     use crate::editor::RenderMode;
@@ -3103,31 +3568,87 @@ mod concealment {
 
     const SOURCE: &str = "spore ***run***\nspore ***run***";
 
-    fn drawn_lines(mode: RenderMode) -> Vec<String> {
-        let content = Content::with_text(SOURCE);
+    fn drawn_spans(source: &str, markup: &[LineMarkup], mode: RenderMode) -> Vec<Vec<(String, bool)>> {
+        let content = Content::with_text(source);
         let editor = TextEditor::<highlighter::PlainText, (), Theme>::new(&content)
             .focused(true)
             .cursor_line(Some(0))
-            .conceal(mode.conceals_source());
+            .conceal(mode.conceals_source())
+            .markup(markup);
         let syntax = SyntaxHighlighter::new(&SyntaxSettings {
             lang: String::new(),
-            source: SOURCE.to_string(),
+            source: source.to_string(),
             user_idents: Default::default(),
             rules: SyntaxRules::cordial(),
             highlights: crate::syntax::BlockHighlights::none(),
         });
         let attrs = cosmic_text::AttrsList::new(&cosmic_text::Attrs::new());
-        SOURCE
+        source
             .split('\n')
             .enumerate()
             .map(|(line_i, line)| {
                 let hidden = editor.hidden_ranges(line_i, line, Some(&syntax));
-                build_color_spans(line, &[], &attrs, 14.0, &hidden)
+                build_color_spans(line, &[], &attrs, 14.0, &hidden, editor.line_marks(line_i))
                     .iter()
-                    .map(|span| span.text.as_ref())
+                    .map(|span| (span.text.to_string(), span.highlight.is_some()))
                     .collect()
             })
             .collect()
+    }
+
+    fn drawn_text(source: &str, markup: &[LineMarkup], mode: RenderMode) -> Vec<String> {
+        drawn_spans(source, markup, mode)
+            .into_iter()
+            .map(|spans| spans.into_iter().map(|(text, _)| text).collect())
+            .collect()
+    }
+
+    fn drawn_lines(mode: RenderMode) -> Vec<String> {
+        drawn_text(SOURCE, &[], mode)
+    }
+
+    #[test]
+    fn a_cited_note_draws_its_number_and_a_link_its_text_away_from_the_cursor() {
+        let line = "a claim[^x] and [link](https://u)";
+        let cited = LineMarkup {
+            collapse: false,
+            marks: vec![Mark::Replace { range: 7..11, text: "[1]".to_string(), kind: acord_core::markup::NoteKind::Source, entry: 0 }],
+            ..LineMarkup::default()
+        };
+        let both = [cited.clone(), cited];
+        is(
+            drawn_text(&format!("{line}\n{line}"), &both, RenderMode::Live),
+            vec![line.to_string(), "a claim[1] and link".to_string()],
+            "the same cited, linked line twice in Live mode, the cursor on the first",
+        )
+        .expect("the cursor line keeps its source and the other draws the number and the link's text");
+        let content = Content::with_text(line);
+        let editor = TextEditor::<highlighter::PlainText, (), Theme>::new(&content).markup(&both[..1]);
+        let attrs = cosmic_text::AttrsList::new(&cosmic_text::Attrs::new());
+        let links: Vec<Option<usize>> =
+            build_color_spans(line, &[], &attrs, 14.0, &editor.hidden_ranges(0, line, None), editor.line_marks(0))
+                .iter()
+                .map(|s| s.link)
+                .collect();
+        is(links, vec![None, Some(0), None], "the drawn spans of the line away from the cursor")
+            .expect("only the number carries its entry, which is what a hover over it opens");
+    }
+
+    #[test]
+    fn a_painted_range_draws_on_its_background_only_where_the_line_is_concealed() {
+        let tagged = "\\Good{yes}\\";
+        let look = Look { background: Some(acord_core::markup::Rgba::opaque(0x45, 0xe0, 0x8b)), ..Look::default() };
+        let painted = LineMarkup {
+            collapse: false,
+            marks: vec![Mark::Hide(0..6), Mark::Hide(9..11), Mark::Paint { range: 6..9, look }],
+            ..LineMarkup::default()
+        };
+        is(
+            drawn_spans(&format!("{tagged}\n{tagged}"), &[painted.clone(), painted], RenderMode::Live),
+            vec![vec![(tagged.to_string(), false)], vec![("yes".to_string(), true)]],
+            "a styled word on the cursor line and off it",
+        )
+        .expect("off the cursor the tag goes and the word sits on its background; on it the source is plain");
     }
 
     fn is<T: PartialEq + fmt::Debug>(got: T, wanted: T, what: &str) -> Result<(), String> {
@@ -3190,7 +3711,7 @@ mod drawn_fonts {
 
     fn drawn_width(laid: &LaidOut, pieces: &[(&str, Font)]) -> f32 {
         let line = pieces.iter().map(|(piece, _)| *piece).collect::<String>();
-        let spans = build_color_spans(&line, &laid.glyphs, &laid.attrs, SIZE, &[]);
+        let spans = build_color_spans(&line, &laid.glyphs, &laid.attrs, SIZE, &[], &[]);
         iced_graphics::text::Paragraph::with_spans(Text {
             content: spans.as_slice(),
             bounds: Size::INFINITE,

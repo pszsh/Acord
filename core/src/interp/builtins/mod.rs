@@ -1,4 +1,5 @@
 pub(crate) mod agg;
+pub(crate) mod bits;
 pub(crate) mod checks;
 pub(crate) mod files;
 pub(crate) mod collection;
@@ -14,6 +15,16 @@ pub(crate) mod tower;
 
 pub use random::seed_rng;
 pub use sort::sorted_by_keys;
+
+pub fn builtin_on_values(name: &str, mut args: Vec<crate::interp::Value>) -> Option<Result<crate::interp::Value, String>> {
+    let [arg] = args.as_mut_slice() else { return None };
+    let arg = std::mem::replace(arg, crate::interp::Value::Void);
+    match name {
+        "sort" => Some(sort::sorted(arg)),
+        "distinct" | "unique" => Some(iter::distinct_of(name, arg)),
+        _ => None,
+    }
+}
 
 use crate::interp::ast::Expr;
 use crate::interp::ring::builtins as ring_builtins;

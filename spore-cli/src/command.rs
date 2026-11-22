@@ -40,8 +40,16 @@ pub struct Invocation {
 
 impl Invocation {
     pub fn line(&self) -> String {
+        self.joined(|_| true)
+    }
+
+    pub fn output_line(&self) -> String {
+        self.joined(|arg| arg != "--color=always")
+    }
+
+    fn joined(&self, kept: impl Fn(&std::ffi::OsStr) -> bool) -> String {
         std::iter::once(self.program.as_os_str())
-            .chain(self.args.iter().map(OsString::as_os_str))
+            .chain(self.args.iter().map(OsString::as_os_str).filter(|arg| kept(arg)))
             .map(|part| part.to_string_lossy().into_owned())
             .collect::<Vec<String>>()
             .join(" ")
@@ -202,6 +210,15 @@ impl<'a> Plan<'a> {
 
     fn standard_unit(&self, unit: &Unit) -> bool {
         self.read.standard && unit.role == units::Role::Normal
+    }
+
+    fn lto_for(&self, unit: &Unit) -> Lto {
+        let through_cranelift = self.rustflags(unit).iter().any(|flag| flag.starts_with("-Zcodegen-backend="));
+        match (&unit.lto, through_cranelift) {
+            (Lto::Run(_), true) => Lto::Off,
+            (Lto::OnlyBitcode, true) => Lto::OnlyObject,
+            (lto, _) => lto.clone(),
+        }
     }
 
     pub fn rustflags(&self, unit: &Unit) -> Vec<String> {
@@ -432,7 +449,7 @@ impl<'a> Plan<'a> {
             arg("-Z");
             arg("unstable-options");
         }
-        match &unit.lto {
+        match &self.lto_for(unit) {
             Lto::Run(None) => {
                 arg("-C");
                 arg("lto");
@@ -732,4 +749,33 @@ fn cfg_env(cfg: &[Cfg], features: &[String], debug_assertions: bool) -> Vec<(Str
         }
     }
     map.into_iter().map(|(key, values)| (format!("CARGO_CFG_{}", envify(&key)), values.join(","))).collect()
+}
+
+fn lto_asked_of_rustc(name: &str, on_llvm: bool) -> Result<Vec<String>, String> {
+    let dir = std::env::temp_dir().join("spore-lto").join(name);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src")).map_err(|e| e.to_string())?;
+    let manifest = format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[profile.release]\nlto = true\n");
+    std::fs::write(dir.join("Cargo.toml"), manifest).map_err(|e| e.to_string())?;
+    std::fs::write(dir.join("src/main.rs"), "fn main() {}\n").map_err(|e| e.to_string())?;
+    let call = Call::kept(&dir, &["CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR"])?;
+    let compiler = Compiler { llvm_for: on_llvm.then(|| name.to_string()), ..crate::spore_compiler(&call)? };
+    let settings = crate::workspace::Settings { target_dir: Some(dir.join("target")), ..crate::workspace::Settings::spore(call.clone()) };
+    let built = crate::workspace::build(crate::workspace::Task::Build, &crate::workspace::Scope::Directory(dir.clone()), &compiler, &settings)
+        .map_err(|why| format!("{why}\n{}", call.said()))?;
+    let line = built.compiles.iter().find(|line| line.contains(&format!("--crate-name {name} "))).ok_or_else(|| format!("{name} was not compiled"))?;
+    let words: Vec<&str> = line.split_whitespace().collect();
+    Ok(words.windows(2).filter(|pair| pair[0] == "-C" && pair[1].starts_with("lto")).map(|pair| pair[1].to_string()).collect())
+}
+
+#[sapling::seed(lto_for)]
+fn a_release_profile_asking_for_lto_builds_through_cranelift_without_it() -> Result<(), String> {
+    let got = lto_asked_of_rustc("lto_cranelift", false);
+    if got == Ok(vec!["lto=off".to_string()]) { Ok(()) } else { Err(format!("the LTO a release build with `lto = true` asks of rustc through Cranelift: got {got:?}, wanted [\"lto=off\"]")) }
+}
+
+#[sapling::breaks(a_release_profile_asking_for_lto_builds_through_cranelift_without_it)]
+fn a_package_left_on_llvm_keeps_its_lto() -> Result<(), String> {
+    let got = lto_asked_of_rustc("lto_llvm", true);
+    if got == Ok(vec!["lto=off".to_string()]) { Ok(()) } else { Err(format!("the LTO the same build asks of rustc with the package on LLVM: got {got:?}, wanted [\"lto=off\"]")) }
 }

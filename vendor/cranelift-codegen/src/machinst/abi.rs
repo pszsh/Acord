@@ -132,8 +132,6 @@ pub struct ArgPair {
 /// pseudoinst. The pseudoinst holds a vec of `RetPair` structs.
 #[derive(Clone, Debug)]
 pub struct RetPair {
-    /// The contract the returned value owes.
-    pub fact: Option<ir::pcc::Fact>,
     /// The vreg that is returned by this pseudionst.
     pub vreg: Reg,
     /// The preg that the arg is returned through; this constrains the vreg's
@@ -640,8 +638,6 @@ pub trait ABIMachineSpec {
 /// Out-of-line data for calls, to keep the size of `Inst` down.
 #[derive(Clone, Debug)]
 pub struct CallInfo<T> {
-    /// The contracts the arguments owe.
-    pub demands: Vec<(Reg, ir::pcc::Fact)>,
     /// Receiver of this call
     pub dest: T,
     /// Register uses of this call.
@@ -705,7 +701,6 @@ impl<T> CallInfo<T> {
             callee_pop_size: 0,
             try_call_info: None,
             patchable: false,
-            demands: Vec::new(),
         }
     }
 }
@@ -816,8 +811,6 @@ pub struct SigSet {
     /// this allocation.
     abi_args: Vec<ABIArg>,
 
-    facts: Vec<Option<ir::pcc::Fact>>,
-
     /// The actual ABI signatures, keyed by `Sig`.
     sigs: PrimaryMap<Sig, SigData>,
 }
@@ -835,7 +828,6 @@ impl SigSet {
             ir_signature_to_abi_sig: FxHashMap::default(),
             ir_sig_ref_to_abi_sig: SecondaryMap::with_capacity(func.dfg.signatures.len()),
             abi_args: Vec::with_capacity(arg_estimate),
-            facts: Vec::new(),
             sigs: PrimaryMap::with_capacity(1 + func.dfg.signatures.len()),
         };
 
@@ -937,7 +929,6 @@ impl SigSet {
         // NOTE: We rely on the order of the args (rets -> args) inserted to compute the offsets in
         // `SigSet::args()` and `SigSet::rets()`. Therefore, we cannot change the two
         // compute_arg_locs order.
-        let rets_start = self.abi_args.len();
         let (sized_stack_ret_space, _) = M::compute_arg_locs(
             sig.call_conv,
             flags,
@@ -987,14 +978,6 @@ impl SigSet {
             need_stack_return_area,
         );
 
-        self.facts.resize(self.abi_args.len(), None);
-        for (slot, param) in self.facts[rets_start..].iter_mut().zip(returns) {
-            *slot = param.fact.clone();
-        }
-        let args_start = usize::try_from(rets_end).unwrap();
-        for (slot, param) in self.facts[args_start..].iter_mut().zip(&sig.params) {
-            *slot = param.fact.clone();
-        }
         let stack_ret_arg = stack_ret_arg.map(|s| u16::try_from(s).unwrap());
         Ok(SigData {
             args_end,
@@ -1038,20 +1021,6 @@ impl SigSet {
         let start = usize::try_from(sig.prev().map_or(0, |prev| self.sigs[prev].args_end)).unwrap();
         let end = usize::try_from(sig_data.rets_end).unwrap();
         &self.abi_args[start..end]
-    }
-
-    pub(crate) fn arg_facts(&self, sig: Sig) -> &[Option<ir::pcc::Fact>] {
-        let sig_data = &self.sigs[sig];
-        let start = usize::try_from(sig_data.rets_end).unwrap();
-        let end = usize::try_from(sig_data.args_end).unwrap();
-        &self.facts[start..end]
-    }
-
-    pub(crate) fn ret_facts(&self, sig: Sig) -> &[Option<ir::pcc::Fact>] {
-        let sig_data = &self.sigs[sig];
-        let start = usize::try_from(sig.prev().map_or(0, |prev| self.sigs[prev].args_end)).unwrap();
-        let end = usize::try_from(sig_data.rets_end).unwrap();
-        &self.facts[start..end]
     }
 
     /// Get information specifying how to pass one return value.
@@ -1755,7 +1724,6 @@ impl<M: ABIMachineSpec> Callee<M> {
                             reg_pairs.push(RetPair {
                                 vreg,
                                 preg: Reg::from(reg),
-                                fact: None,
                             });
                         }
                         &ABIArgSlot::Stack {
@@ -2062,9 +2030,6 @@ impl<M: ABIMachineSpec> Callee<M> {
                     }
                     let retval_regs = outputs.next().unwrap();
                     assert_eq!(retval_regs.len(), slots.len());
-                    if let (Some(fact), Some(reg)) = (sigs.ret_facts(sig)[idx].clone(), retval_regs.only_reg()) {
-                        vregs.set_fact(reg.into(), fact);
-                    }
                     for (slot, retval_reg) in slots.iter().zip(retval_regs.regs().iter()) {
                         // We do not perform any extension because we're copying out, not in,
                         // and we ignore high bits in our own registers by convention.  However,
@@ -2234,7 +2199,6 @@ impl<M: ABIMachineSpec> Callee<M> {
             callee_pop_size,
             try_call_info,
             patchable,
-            demands: Vec::new(),
         }
     }
 

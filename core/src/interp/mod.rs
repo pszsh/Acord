@@ -32,7 +32,7 @@ pub(crate) mod value;
 pub(crate) mod value_tower;
 
 pub use ast::{assigned_root, path_links, path_root, CellRefTarget, Doc, Expr, LambdaDef, Op, PathLink, Stmt};
-pub use builtins::{builtin_claims, seed_rng, sorted_by_keys};
+pub use builtins::{builtin_claims, builtin_on_values, seed_rng, sorted_by_keys};
 pub use diagnostic::{Diagnostic, Span};
 pub use eval::{index_slot, is_complex_annotation, iteration_items, write_path, write_through, Frame, Step};
 pub use docs::inner_doc;
@@ -42,7 +42,7 @@ pub use formulas::{parse_formula, parse_formula_with, FormulaRef, ParsedFormula}
 pub use hooks::{DisplayFormat, InterpreterHook};
 pub use jit::{
     definition_fingerprints, definition_hash, definition_name, dirty_definitions, fn_identity,
-    is_pure_numeric_body, typed_higher, CompiledDispatch, CompiledTypes, TypedHigher,
+    is_pure_numeric_body, typed_higher, CompiledDispatch, CompiledTypes, TypedHigher, DISPATCH_BUILTINS, PURE_BUILTINS, VALUE_BUILTINS,
 };
 pub use module_paths::ModuleRegistry;
 pub use modules::{extract_use_declarations, read_module_source, ModuleExports, UseDecl};
@@ -831,6 +831,19 @@ pub fn interpret_document_with(interp: &mut Interpreter, lines: &[(usize, &str, 
     }
 
     results
+}
+
+pub(crate) fn is<T: PartialEq + std::fmt::Debug>(got: T, wanted: T, what: &str) -> Result<(), String> {
+    match got == wanted {
+        true => Ok(()),
+        false => Err(format!("{what}: got {got:?}, wanted {wanted:?}")),
+    }
+}
+
+pub(crate) fn shown_after(program: &str, expr: &str) -> Result<String, String> {
+    let mut interp = Interpreter::new();
+    interp.exec(program).map_err(|d| d.message)?;
+    interp.eval(expr).map(|v| v.display()).map_err(|d| d.message)
 }
 
 #[cfg(test)]

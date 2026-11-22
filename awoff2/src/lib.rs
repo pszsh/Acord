@@ -1,4 +1,9 @@
+mod encode;
 mod glyf;
+pub mod sfnt;
+
+pub use encode::encode;
+pub use sfnt::Sfnt;
 
 use std::io::Read;
 
@@ -29,6 +34,7 @@ pub enum Error {
     TooLarge,
     BadGlyfStream,
     UnsupportedTransform(String),
+    NotSfnt,
 }
 
 impl std::fmt::Display for Error {
@@ -45,6 +51,7 @@ impl std::fmt::Display for Error {
             Error::UnsupportedTransform(tag) => {
                 write!(f, "WOFF2 table '{}' uses a transform that is not decoded yet", tag)
             }
+            Error::NotSfnt => write!(f, "not a TrueType or OpenType font"),
         }
     }
 }
@@ -243,15 +250,14 @@ pub fn decode(data: &[u8]) -> Result<Vec<u8>, Error> {
     if rebuilt_loca.is_some() {
         return Err(Error::BadGlyfStream);
     }
-    set_long_loca(&mut built);
+    if tables.iter().any(|t| &t.tag == b"glyf" && t.is_transformed()) {
+        set_long_loca(&mut built);
+    }
 
     Ok(assemble_sfnt(flavor, &built))
 }
 
 fn set_long_loca(tables: &mut [([u8; 4], Vec<u8>)]) {
-    if !tables.iter().any(|(tag, _)| tag == b"glyf") {
-        return;
-    }
     for (tag, data) in tables.iter_mut() {
         if tag == b"head" && data.len() >= 52 {
             data[50..52].copy_from_slice(&1i16.to_be_bytes());

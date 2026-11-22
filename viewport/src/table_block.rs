@@ -75,6 +75,7 @@ pub enum Line {
 
 #[derive(Debug, Clone)]
 pub enum TableMessage {
+    OpenPreview(usize),
     CellChanged(usize, usize, String),
     FocusCell(usize, usize),
     /// single-cell selection without entering edit mode.
@@ -643,6 +644,7 @@ impl TableBlock {
         #[cfg(debug_assertions)]
         println!("Table {:?} got message: {:?}", self.id, msg);
         match msg {
+            TableMessage::OpenPreview(_) => {}
             TableMessage::CellChanged(row, col, val) => {
                 if self.read_only {
                     return;
@@ -1200,7 +1202,7 @@ impl<Message: Clone + 'static> Block<Message> for TableBlock {
             _ => None,
         };
 
-        let element = table_view(self, editing_cell, ctx.font_size, ctx.computed_cells, on_msg);
+        let element = table_view(self, editing_cell, ctx.font_size, ctx.computed_cells, None, on_msg);
         LayeredView::just(element)
     }
 
@@ -1332,6 +1334,7 @@ pub fn table_view<'a, Message, F>(
     editing_cell: Option<(usize, usize)>,
     font_size: f32,
     computed_cells: &std::collections::HashMap<(BlockId, u32, u32), acord_core::interp::Value>,
+    cells: Option<&'a [Vec<acord_core::markup::Cell>]>,
     on_msg: F,
 ) -> Element<'a, Message, Theme, iced_wgpu::Renderer>
 where
@@ -1622,21 +1625,42 @@ where
                 } else {
                     palette::widget_surface().body_text
                 };
-                let display_text: String = if cell.trim_start().starts_with("/=") {
-                    match computed_cells.get(&(block_id, ci as u32, ri as u32)) {
-                        Some(v) => v.display(),
-                        None => cell.clone(),
+                let formula = cell.trim_start().starts_with("/=");
+                let drawn = cells.and_then(|rows| rows.get(ri)).and_then(|row| row.get(ci)).filter(|_| !formula);
+                let look = drawn.map(|d| d.look).unwrap_or_default();
+                let label_color = look.color.map(crate::looks::ink).unwrap_or(label_color);
+                let wrapping = if block.wrap { Wrapping::Word } else { Wrapping::None };
+                let display: Element<'a, Message, Theme, iced_wgpu::Renderer> = match drawn {
+                    Some(drawn) => {
+                        let ink = oklab::lighten_for_size(label_color, font_size);
+                        iced_widget::text::Rich::<usize, Message, Theme, iced_wgpu::Renderer>::with_spans(
+                            crate::looks::piece_spans(&drawn.pieces, font, font_size, ink),
+                        )
+                        .size(font_size)
+                        .font(font)
+                        .wrapping(wrapping)
+                        .on_link_click(move |entry| on_msg(TableMessage::OpenPreview(entry)))
+                        .into()
                     }
-                } else {
-                    cell.clone()
+                    None => {
+                        let display_text: String = match formula {
+                            true => match computed_cells.get(&(block_id, ci as u32, ri as u32)) {
+                                Some(v) => v.display(),
+                                None => cell.clone(),
+                            },
+                            false => cell.clone(),
+                        };
+                        text(display_text)
+                            .size(font_size)
+                            .font(font)
+                            .color(oklab::lighten_for_size(label_color, font_size))
+                            .wrapping(wrapping)
+                            .into()
+                    }
                 };
-                let display = text(display_text)
-                    .size(font_size)
-                    .font(font)
-                    .color(oklab::lighten_for_size(label_color, font_size))
-                    .wrapping(if block.wrap { Wrapping::Word } else { Wrapping::None });
 
                 let is_eval = read_only;
+                let styled = look.background.map(crate::looks::rgba);
                 let container_style = move |_theme: &Theme| {
                     let ws = palette::widget_surface();
                     let p = palette::current();
@@ -1644,7 +1668,7 @@ where
                     let background = if is_focused_this {
                         Some(Background::Color(Color { a: 0.45, ..p.blue }))
                     } else {
-                        Some(Background::Color(surface_fill))
+                        Some(Background::Color(styled.unwrap_or(surface_fill)))
                     };
                     container::Style {
                         background,

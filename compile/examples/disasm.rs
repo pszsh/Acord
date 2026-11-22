@@ -29,6 +29,7 @@ fn main() {
     let limits = Limits {
         call_depth: limit(args.next()).map(|n| n as u32),
         iterations: limit(args.next()).map(|n| n as usize),
+        number_digits: None,
     };
     match Decomposer::disassemble(parse_program(&src).expect("parse"), limits) {
         Ok(text) => print!("{text}"),

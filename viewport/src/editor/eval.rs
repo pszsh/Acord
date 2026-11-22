@@ -407,6 +407,8 @@ impl super::EditorState {
     pub(super) fn reparse(&mut self) {
         let text = self.get_clean_text();
         self.parsed = markdown::parse(&text).collect();
+        self.markup = acord_core::markup::compute(&text);
+        self.markup_starts = self.block_line_starts();
         self.rebuild_modules();
         self.refresh_text_caches();
         self.heavy_pending = true;
@@ -1116,8 +1118,8 @@ impl super::EditorState {
         match job.phase {
             ShimPhase::Probe => {
                 let mut calls = job.calls;
-                unsafe { acord_compile::crate_shim::classify_arg_kinds_from_path(&lib_path, &mut calls) };
-                let rettypes = unsafe { acord_compile::crate_shim::query_rettypenames_from_path(&lib_path, &calls) };
+                acord_compile::crate_shim::classify_arg_kinds_from_path(&lib_path, &mut calls);
+                let rettypes = acord_compile::crate_shim::query_rettypenames_from_path(&lib_path, &calls);
                 let methods =
                     acord_compile::crate_shim::collect_method_wrappers(&job.stmts, &rettypes);
                 calls.extend(methods);
@@ -1140,7 +1142,7 @@ impl super::EditorState {
             }
             ShimPhase::Real => {
                 let mangled: Vec<String> = job.calls.iter().map(|c| c.mangled.clone()).collect();
-                match unsafe { acord_compile::LoadedShim::load(&lib_path, &mangled) } {
+                match acord_compile::LoadedShim::load(&lib_path, &mangled) {
                     Ok(shim) => {
                         self.crate_shim = Some((shim, job.calls_key));
                             self.crate_error = None;

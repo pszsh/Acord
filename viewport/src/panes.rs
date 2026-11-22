@@ -29,7 +29,7 @@ pub enum Share {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Control {
     Checkbox { label: String, value: bool, act: String },
-    Choice { options: Vec<String>, chosen: usize, act: String },
+    Choice { label: Option<String>, options: Vec<String>, chosen: usize, act: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -72,8 +72,8 @@ pub enum PaneMessage {
     Choose(usize, usize),
 }
 
-struct Clip<'a> {
-    content: Element<'a, PaneMessage, Theme, iced_wgpu::Renderer>,
+pub(crate) struct Clip<'a, M> {
+    pub(crate) content: Element<'a, M, Theme, iced_wgpu::Renderer>,
 }
 
 fn inside(cursor: mouse::Cursor, bounds: Rectangle) -> mouse::Cursor {
@@ -83,7 +83,7 @@ fn inside(cursor: mouse::Cursor, bounds: Rectangle) -> mouse::Cursor {
     }
 }
 
-impl Widget<PaneMessage, Theme, iced_wgpu::Renderer> for Clip<'_> {
+impl<M> Widget<M, Theme, iced_wgpu::Renderer> for Clip<'_, M> {
     fn size(&self) -> Size<Length> {
         self.content.as_widget().size()
     }
@@ -138,7 +138,7 @@ impl Widget<PaneMessage, Theme, iced_wgpu::Renderer> for Clip<'_> {
         cursor: mouse::Cursor,
         renderer: &iced_wgpu::Renderer,
         clipboard: &mut dyn Clipboard,
-        shell: &mut Shell<'_, PaneMessage>,
+        shell: &mut Shell<'_, M>,
         _viewport: &Rectangle,
     ) {
         let bounds = layout.bounds();
@@ -173,13 +173,13 @@ impl Widget<PaneMessage, Theme, iced_wgpu::Renderer> for Clip<'_> {
         renderer: &iced_wgpu::Renderer,
         viewport: &Rectangle,
         translation: Vector,
-    ) -> Option<overlay::Element<'b, PaneMessage, Theme, iced_wgpu::Renderer>> {
+    ) -> Option<overlay::Element<'b, M, Theme, iced_wgpu::Renderer>> {
         self.content.as_widget_mut().overlay(&mut tree.children[0], layout, renderer, viewport, translation)
     }
 }
 
-impl<'a> From<Clip<'a>> for Element<'a, PaneMessage, Theme, iced_wgpu::Renderer> {
-    fn from(clip: Clip<'a>) -> Self {
+impl<'a, M: 'a> From<Clip<'a, M>> for Element<'a, M, Theme, iced_wgpu::Renderer> {
+    fn from(clip: Clip<'a, M>) -> Self {
         Element::new(clip)
     }
 }
@@ -226,14 +226,14 @@ pub fn fraction_at(start: f32, total: f32, at: f32) -> f32 {
     ((at - start - HANDLE / 2.0) / room).clamp(LEAST_SHARE, 1.0 - LEAST_SHARE)
 }
 
-fn along(axis: Axis, rect: Rectangle) -> (f32, f32) {
+pub(crate) fn along(axis: Axis, rect: Rectangle) -> (f32, f32) {
     match axis {
         Axis::Rows => (rect.y, rect.height),
         Axis::Columns => (rect.x, rect.width),
     }
 }
 
-fn cut(axis: Axis, at: Rectangle, first: f32) -> (Rectangle, Rectangle, Rectangle) {
+pub(crate) fn cut(axis: Axis, at: Rectangle, first: f32) -> (Rectangle, Rectangle, Rectangle) {
     match axis {
         Axis::Rows => (
             Rectangle { height: first, ..at },
@@ -655,7 +655,7 @@ impl Panes {
                     .size(CONTROL_TEXT + 2.0)
                     .on_toggle(move |v| PaneMessage::Control(k, v))
                     .into(),
-                Control::Choice { options, chosen, .. } => choice(k, options, *chosen),
+                Control::Choice { label, options, chosen, .. } => choice(k, label.as_deref(), options, *chosen),
             });
         }
         container(iced_widget::row(items).spacing(16.0))
@@ -675,9 +675,13 @@ impl Panes {
 }
 
 fn handle<'a>(axis: Axis, at: Rectangle) -> Element<'a, PaneMessage, Theme, iced_wgpu::Renderer> {
+    divider(axis, Length::Fixed(at.width), Length::Fixed(at.height))
+}
+
+pub(crate) fn divider<'a, M: 'a + Clone>(axis: Axis, width: Length, height: Length) -> Element<'a, M, Theme, iced_wgpu::Renderer> {
     let bar = container(iced_widget::Space::new())
-        .width(Length::Fixed(at.width))
-        .height(Length::Fixed(at.height))
+        .width(width)
+        .height(height)
         .style(|_theme: &Theme| container::Style {
             background: Some(Background::Color(palette::current().surface1)),
             ..container::Style::default()
@@ -690,7 +694,7 @@ fn handle<'a>(axis: Axis, at: Rectangle) -> Element<'a, PaneMessage, Theme, iced
         .into()
 }
 
-fn choice<'a>(k: usize, options: &'a [String], chosen: usize) -> Element<'a, PaneMessage, Theme, iced_wgpu::Renderer> {
+fn choice<'a>(k: usize, label: Option<&'a str>, options: &'a [String], chosen: usize) -> Element<'a, PaneMessage, Theme, iced_wgpu::Renderer> {
     let buttons: Vec<Element<'a, PaneMessage, Theme, iced_wgpu::Renderer>> = options
         .iter()
         .enumerate()
@@ -716,7 +720,11 @@ fn choice<'a>(k: usize, options: &'a [String], chosen: usize) -> Element<'a, Pan
                 .into()
         })
         .collect();
-    iced_widget::row(buttons).spacing(2.0).into()
+    let buttons = iced_widget::row(buttons).spacing(2.0);
+    match label {
+        Some(label) => iced_widget::row![iced_widget::text(label).size(CONTROL_TEXT), buttons].spacing(6.0).align_y(iced_wgpu::core::alignment::Vertical::Center).into(),
+        None => buttons.into(),
+    }
 }
 
 fn label(text: &str, at: Rectangle) -> Element<'_, PaneMessage, Theme, iced_wgpu::Renderer> {

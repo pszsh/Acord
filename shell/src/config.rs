@@ -41,6 +41,10 @@ impl Config {
         self.get("unsavedOnQuit", "ask")
     }
 
+    pub fn side_pane(&self) -> &str {
+        self.get("sidePane", "right")
+    }
+
     pub fn gutter_rainbow(&self) -> bool {
         self.get("gutterRainbow", "true") != "false"
     }
@@ -50,11 +54,7 @@ impl Config {
     }
 
     pub fn notes_dir(&self) -> PathBuf {
-        let default = acord_dir().join("notes");
-        match self.data.get("autoSaveDirectory").map(|s| PathBuf::from(s.trim())) {
-            Some(dir) if dir.is_dir() => dir,
-            _ => default,
-        }
+        acord_setup::record::notes_dir_from(self.data.get(acord_setup::record::NOTES_SETTING).map(String::as_str))
     }
 }
 

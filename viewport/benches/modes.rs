@@ -216,15 +216,17 @@ fn main() {
                 }
                 None if arg == "native" => native(program, &truth),
                 None if arg == "jit" => {
-                    jit(program, "jit i64", "", &truth);
+                    jit(program, "jit i64", "enable i64\n", &truth);
+                    jit(program, "jit a64", "", &truth);
                     jit(program, "jit f64", "enable f64\n", &truth);
                 }
+                None if arg == "jit-i64" => jit(program, "jit i64", "enable i64\n", &truth),
                 None if arg == "runtimes" => {
                     for rt in &RUNTIMES {
                         runtime(program, rt, &dir, &truth);
                     }
                 }
-                _ => panic!("unknown mode {arg:?}: native, jit, runtimes, spore=<label>:<path> or only=<program>,…"),
+                _ => panic!("unknown mode {arg:?}: native, jit, jit-i64, runtimes, spore=<label>:<path> or only=<program>,…"),
             }
         }
     }

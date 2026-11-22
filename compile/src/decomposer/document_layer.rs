@@ -98,7 +98,7 @@ impl DocumentLayer {
             .map_err(|e| e.to_string())?;
         let (crate_layer, jit) = match &self.shim {
             Some(shim) => {
-                let loaded = unsafe { LoadedShim::load(&shim.path, &shim.mangled)? };
+                let loaded = LoadedShim::load(&shim.path, &shim.mangled)?;
                 let layer = loaded.layer();
                 let jit = Decomposer::build_with_shim(stmts, &loaded, limits);
                 (Some(layer), jit)

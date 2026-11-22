@@ -10,6 +10,10 @@ use cranelift_codegen::isa::TargetIsa;
 use super::promote::promote_stack_slots;
 use super::share::{Inlined, Overlaps, share_stack_slots};
 use super::decided::decide;
+use super::edges::{pass_known_constants, settle_constant_params, share_splits};
+use super::folded::fold_constants;
+use super::forward::forward_slot_values;
+use super::ranges::prove_ranges;
 use super::thread::thread;
 
 pub const CALLEE_LIMIT: usize = 240;
@@ -23,12 +27,25 @@ pub struct Unit {
     pub overlaps: Overlaps,
 }
 
+const RANGE_ROUNDS: usize = 3;
+
 pub struct Body {
     func: Function,
     overlaps: Overlaps,
 }
 
-pub fn inline_bottom_up(units: &mut [Unit], isa: &dyn TargetIsa, bodies: &mut HashMap<u32, Body>) {
+pub type Watch<'w> = dyn FnMut(u32, &str, &Function) + 'w;
+
+type Fold = (&'static str, fn(&mut Function) -> usize);
+
+const FOLDS: [Fold; 4] = [
+    ("fold constants", fold_constants),
+    ("pass known constants", pass_known_constants),
+    ("settle constant params", settle_constant_params),
+    ("share splits", share_splits),
+];
+
+pub fn inline_bottom_up(units: &mut [Unit], isa: &dyn TargetIsa, bodies: &mut HashMap<u32, Body>, watch: &mut Watch<'_>) {
     assert_eq!(
         isa.endianness(),
         Endianness::Little,
@@ -37,16 +54,20 @@ pub fn inline_bottom_up(units: &mut [Unit], isa: &dyn TargetIsa, bodies: &mut Ha
     let index: HashMap<u32, usize> = units.iter().enumerate().map(|(at, unit)| (unit.id, at)).collect();
     let calls: Vec<Vec<usize>> = units.iter().map(|unit| callees(&unit.func, &index)).collect();
     for at in post_order(&calls) {
+        let id = units[at].id;
         let func = std::mem::replace(&mut units[at].func, Function::new());
+        watch(id, "start", &func);
         let budget = CALLER_LIMIT.saturating_sub(size(&func));
         let mut context = Context::for_function(func);
         let mut inliner = Inliner { bodies, budget, copies: Vec::new() };
         context.inline(&mut inliner).expect("a function of the unit takes its callees' bodies");
+        watch(id, "inline", &context.func);
         if thread(&mut context.func) > 0 {
             context.compute_cfg();
             context.compute_domtree();
             context.eliminate_unreachable_code(isa).expect("a threaded function drops the blocks it no longer reaches");
         }
+        watch(id, "thread", &context.func);
         let copies: Vec<Inlined<'_>> = inliner
             .copies
             .iter()
@@ -57,16 +78,50 @@ pub fn inline_bottom_up(units: &mut [Unit], isa: &dyn TargetIsa, bodies: &mut Ha
             .collect();
         let mut overlaps = units[at].overlaps.with_inlined(&copies);
         promote_stack_slots(&mut context.func);
+        watch(id, "promote stack slots", &context.func);
         context.optimize(isa, &mut ControlPlane::default()).expect("a function of the unit optimizes");
+        watch(id, "optimize", &context.func);
         if promote_stack_slots(&mut context.func) > 0 {
+            watch(id, "promote stack slots", &context.func);
             context.optimize(isa, &mut ControlPlane::default()).expect("a function of the unit optimizes");
+            watch(id, "optimize", &context.func);
+        }
+        loop {
+            let mut changed = 0;
+            for (pass, run) in FOLDS {
+                changed += run(&mut context.func);
+                watch(id, pass, &context.func);
+            }
+            if changed == 0 {
+                break;
+            }
+            context.optimize(isa, &mut ControlPlane::default()).expect("a folded function optimizes");
+            watch(id, "optimize", &context.func);
+        }
+        if forward_slot_values(&mut context.func) > 0 {
+            watch(id, "forward slot values", &context.func);
+            context.optimize(isa, &mut ControlPlane::default()).expect("a function with forwarded slot values optimizes");
+            watch(id, "optimize", &context.func);
+        }
+        for _ in 0..RANGE_ROUNDS {
+            if prove_ranges(&mut context.func) == 0 {
+                break;
+            }
+            watch(id, "prove ranges", &context.func);
+            context.compute_cfg();
+            context.compute_domtree();
+            context.eliminate_unreachable_code(isa).expect("a function with proved ranges drops the blocks it no longer reaches");
+            context.optimize(isa, &mut ControlPlane::default()).expect("a function with proved ranges optimizes");
+            watch(id, "optimize", &context.func);
         }
         if decide(&mut context.func) > 0 {
             context.compute_cfg();
             context.compute_domtree();
             context.eliminate_unreachable_code(isa).expect("a decided function drops the blocks it no longer reaches");
         }
+        watch(id, "decide", &context.func);
         share_stack_slots(&mut context.func, &mut overlaps);
+        watch(id, "share stack slots", &context.func);
         let func = context.func;
         if size(&func) <= units[at].limit {
             bodies.insert(units[at].id, Body { func: func.clone(), overlaps });
@@ -235,7 +290,7 @@ mod tests {
         flags.set("opt_level", "speed").expect("opt_level is a Cranelift setting");
         let flags = settings::Flags::new(flags);
         let isa = cranelift_native::builder().expect("a host ISA").finish(flags.clone()).expect("the host ISA builds");
-        inline_bottom_up(&mut units, &*isa, bodies);
+        inline_bottom_up(&mut units, &*isa, bodies, &mut |_, _, _| {});
         for unit in &units {
             cranelift_codegen::verify_function(&unit.func, &flags).expect("every function passes the verifier after inlining");
         }
@@ -720,4 +775,46 @@ block0(v0: i64):
         is((calls(caller), slot_bytes(caller), run(&units, "u0:42", 3)), (3, 32, 16), "the same callee inlined")
             .expect("the place holding the early slot and a late one is live beside the other late slot, so the copy keeps both places and the sum");
     }
+}
+
+fn host_isa() -> Result<cranelift_codegen::isa::OwnedTargetIsa, String> {
+    use cranelift_codegen::settings::{self, Configurable};
+    let mut flags = settings::builder();
+    flags.set("opt_level", "speed").map_err(|e| e.to_string())?;
+    cranelift_codegen::isa::lookup_by_name(std::env::consts::ARCH).map_err(|e| e.to_string())?.finish(settings::Flags::new(flags)).map_err(|e| e.to_string())
+}
+
+fn after_inlining(text: &str) -> Result<Function, String> {
+    let func = cranelift_reader::parse_functions(text).map_err(|e| format!("{text}: {e}"))?.remove(0);
+    let mut units = vec![Unit { id: 0, func, limit: 0, overlaps: Overlaps::default() }];
+    inline_bottom_up(&mut units, &*host_isa()?, &mut HashMap::new(), &mut |_, _, _| {});
+    Ok(units.remove(0).func)
+}
+
+fn counted(func: &Function, opcode: Opcode) -> usize {
+    func.layout.blocks().flat_map(|block| func.layout.block_insts(block)).filter(|&inst| func.dfg.insts[inst].opcode() == opcode).count()
+}
+
+fn read_twice_in_a_loop(between: &str) -> String {
+    format!(
+        "function u0:0(i64, i64, i64) -> i64 {{\nblock0(v0: i64, v1: i64, v30: i64):\n    v2 = iconst.i64 0\n    jump block1(v2)\nblock1(v3: i64):\n    v4 = iconst.i64 3\n    v5 = ishl v3, v4\n    v6 = iadd v0, v5\n    v7 = load.i64 notrap aligned v6\n    v8 = iconst.i64 0\n    v9 = icmp slt v7, v8\n    brif v9, block3, block2\nblock3 cold:\n    return v8\nblock2:\n{between}    v10 = load.i64 notrap aligned v6\n    v11 = iadd v10, v7\n    store notrap aligned v11, v6\n    v12 = iconst.i64 1\n    v13 = iadd v3, v12\n    v14 = icmp slt v13, v1\n    brif v14, block1(v13), block4\nblock4:\n    return v13\n}}\n"
+    )
+}
+
+fn read_once(between: &str, what: &str) -> Result<(), String> {
+    let loads = after_inlining(&read_twice_in_a_loop(between)).map(|func| counted(&func, Opcode::Load));
+    match loads == Ok(1) {
+        true => Ok(()),
+        false => Err(format!("{what}: got {loads:?} loads, wanted Ok(1)")),
+    }
+}
+
+#[sapling::seed(inline_bottom_up)]
+fn an_element_read_again_past_a_guard_in_a_loop_that_stores_is_loaded_once() -> Result<(), String> {
+    read_once("", "the same element read again just past the guard")
+}
+
+#[sapling::breaks(an_element_read_again_past_a_guard_in_a_loop_that_stores_is_loaded_once)]
+fn an_element_read_again_past_a_store_somewhere_unknown_is_loaded_twice() -> Result<(), String> {
+    read_once("    store notrap aligned v1, v30\n", "the same element read again after a store through another address")
 }

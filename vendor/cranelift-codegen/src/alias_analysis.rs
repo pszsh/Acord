@@ -711,6 +711,12 @@ impl<'a> AliasAnalysis<'a> {
     fn compute_block_input_states(&mut self, func: &Function) {
         let mut queue = vec![];
         let mut queue_set = FxHashSet::default();
+        let mut ways_in: FxHashMap<Block, u32> = FxHashMap::default();
+        for block in func.layout.blocks() {
+            visit_block_succs(func, block, |_inst, succ, _from_table| {
+                *ways_in.entry(succ).or_insert(0) += 1;
+            });
+        }
         let entry = func.layout.entry_block().unwrap();
         queue.push(entry);
         queue_set.insert(entry);
@@ -734,7 +740,13 @@ impl<'a> AliasAnalysis<'a> {
 
             visit_block_succs(func, block, |_inst, succ, _from_table| {
                 let succ_first_inst = func.layout.block_insts(succ).next().unwrap();
+                let only_way_in = succ != entry && ways_in.get(&succ) == Some(&1);
                 let updated = match self.block_input.get_mut(&succ) {
+                    Some(succ_state) if only_way_in => {
+                        let changed = *succ_state != state;
+                        *succ_state = state.clone();
+                        changed
+                    }
                     Some(succ_state) => succ_state.meet_from(
                         func,
                         &state,

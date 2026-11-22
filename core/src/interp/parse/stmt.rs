@@ -283,7 +283,7 @@ impl Parser {
         Ok(Stmt::While(cond, body))
     }
 
-    fn parse_if(&mut self) -> Result<Stmt, Diagnostic> {
+    fn parse_if_head(&mut self) -> Result<(Expr, Vec<Stmt>), Diagnostic> {
         self.expect(&TokenKind::If)?;
         let has_paren = if self.peek() == &TokenKind::LParen {
             self.advance();
@@ -300,6 +300,25 @@ impl Parser {
         self.skip_newlines();
         let then_body = self.parse_block()?;
         self.skip_newlines();
+        Ok((cond, then_body))
+    }
+
+    pub(super) fn parse_if_value(&mut self) -> Result<Expr, Diagnostic> {
+        let (cond, then_body) = self.parse_if_head()?;
+        if self.peek() != &TokenKind::Else {
+            return self.err_here("an `if` used as a value needs an `else`".to_string());
+        }
+        self.advance();
+        self.skip_newlines();
+        let else_body = match self.peek() {
+            TokenKind::If => vec![Stmt::ExprStmt(self.parse_if_value()?)],
+            _ => self.parse_block()?,
+        };
+        Ok(Expr::If(Box::new(cond), then_body, else_body))
+    }
+
+    fn parse_if(&mut self) -> Result<Stmt, Diagnostic> {
+        let (cond, then_body) = self.parse_if_head()?;
         let else_body = if self.peek() == &TokenKind::Else {
             self.advance();
             self.skip_newlines();
@@ -570,4 +589,29 @@ impl Parser {
         };
         Ok((name, ty))
     }
+}
+
+fn refusal(source: &str) -> Result<String, String> {
+    match crate::interp::parse_program(source) {
+        Ok(parsed) => Err(format!("{source}: parsed as {parsed:?}")),
+        Err(refused) => Ok(refused.message),
+    }
+}
+
+#[sapling::seed(parse_if_value)]
+fn an_if_used_as_a_value_without_an_else_is_refused() -> Result<(), String> {
+    crate::interp::is(
+        refusal("let su = if (p) { -1 }\nlet q = 2"),
+        Ok("an `if` used as a value needs an `else`".to_string()),
+        "a let whose if has no else",
+    )
+}
+
+#[sapling::breaks(an_if_used_as_a_value_without_an_else_is_refused)]
+fn an_else_if_chain_ending_in_else_parses() -> Result<(), String> {
+    crate::interp::is(
+        refusal("let su = if (p) { -1 } else if (q) { 0 } else { 1 }"),
+        Ok("an `if` used as a value needs an `else`".to_string()),
+        "a let whose if ends in else",
+    )
 }

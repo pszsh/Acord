@@ -5,7 +5,7 @@ use acord_core::interp::{Expr, Op, Stmt};
 use super::{Kind, Lower, Width, EXACT_DIV};
 use crate::decomposer::integral::exponent_literal;
 use crate::decomposer::interval::{
-    blended, bound, combined, divided, flipped, literal, negated, negative, power, quotient, remainder, remainder_by_any, two_to,
+    blended, toward, bound, combined, divided, flipped, literal, negated, negative, power, quotient, remainder, remainder_by_any, two_to,
 };
 pub(super) use crate::decomposer::interval::{range_ends, Interval};
 
@@ -18,10 +18,42 @@ pub(super) fn meet(a: &Bounds, b: &Bounds) -> Bounds {
         .collect()
 }
 
-enum Assigned<'e> {
+pub enum Assigned<'e> {
     To(&'e Expr),
     Over(&'e Expr, &'e Expr),
     Unknown,
+}
+
+fn copy_sets<'e>(found: &[(&'e str, Assigned<'e>)]) -> Vec<HashSet<&'e str>> {
+    let changed: HashSet<&str> = found.iter().map(|(name, _)| *name).collect();
+    let mut groups: Vec<HashSet<&str>> = Vec::new();
+    for (name, assigned) in found {
+        let Assigned::To(Expr::Ident(from)) = assigned else { continue };
+        if !changed.contains(from.as_str()) {
+            continue;
+        }
+        let joined: Vec<usize> = groups.iter().enumerate().filter(|(_, g)| g.contains(name) || g.contains(from.as_str())).map(|(at, _)| at).collect();
+        let mut group: HashSet<&str> = [*name, from.as_str()].into_iter().collect();
+        for at in joined.into_iter().rev() {
+            group.extend(groups.remove(at));
+        }
+        groups.push(group);
+    }
+    groups
+}
+
+fn values_read(e: &Expr, out: &mut Vec<String>) {
+    match e {
+        Expr::Ident(name) => out.push(name.clone()),
+        Expr::Index(..) => {}
+        Expr::BinOp(_, a, b) => {
+            values_read(a, out);
+            values_read(b, out);
+        }
+        Expr::UnaryOp(_, a) => values_read(a, out),
+        Expr::Call(_, args) => args.iter().for_each(|a| values_read(a, out)),
+        _ => out.push(String::new()),
+    }
 }
 
 fn assignments<'e>(body: &'e [Stmt], out: &mut Vec<(&'e str, Assigned<'e>)>) {
@@ -151,7 +183,7 @@ pub(super) enum Repeats<'e> {
 pub(in crate::decomposer) fn moved(entry: Interval, passes: i128, least: i128, most: i128) -> Option<Interval> {
     let low = i128::from(entry.least?).checked_add(passes.checked_mul(least)?)?;
     let high = i128::from(entry.most?).checked_add(passes.checked_mul(most)?)?;
-    Some(Interval { least: Some(i64::try_from(low).ok()?), most: Some(i64::try_from(high).ok()?) })
+    Some(Interval::new(Some(i64::try_from(low).ok()?), Some(i64::try_from(high).ok()?)))
 }
 
 pub(in crate::decomposer) fn multiplied(entry: Interval, passes: i128, by: i128) -> Option<Interval> {
@@ -160,7 +192,7 @@ pub(in crate::decomposer) fn multiplied(entry: Interval, passes: i128, by: i128)
     for _ in 0..passes {
         most = most.checked_mul(by).filter(|&k| k <= i128::from(i64::MAX))?;
     }
-    Some(Interval { least: Some(least), most: Some(i64::try_from(most).ok()?) })
+    Some(Interval::new(Some(least), Some(i64::try_from(most).ok()?)))
 }
 
 pub(in crate::decomposer) fn reads(e: &Expr, name: &str) -> bool {
@@ -384,15 +416,19 @@ impl Lower<'_, '_> {
             Expr::Ident(name) => {
                 let known = bounds.get(name).copied().unwrap_or_default();
                 match self.width != Width::Wide && self.kind_of(name) == Kind::Int {
-                    true => Interval { least: known.least.or(Some(i64::MIN)), most: known.most.or(Some(i64::MAX)) },
+                    true => Interval::new(known.least.or(Some(i64::MIN)), known.most.or(Some(i64::MAX))),
                     false => known,
                 }
             }
             Expr::UnaryOp(Op::Neg, a) => negative(of(a)),
             Expr::BinOp(op @ (Op::Add | Op::Sub), a, b) => {
                 let summed = combined(*op, self.chained(a, bounds), self.chained(b, bounds));
-                match blended(e, &mut |term| self.interval_in(term, bounds)) {
+                let summed = match blended(e, &mut |term| self.interval_in(term, bounds)) {
                     Some(blend) => summed.tightened(blend),
+                    None => summed,
+                };
+                match toward(e, &mut |term| self.interval_in(term, bounds)) {
+                    Some(between) => summed.tightened(between),
                     None => summed,
                 }
             }
@@ -407,11 +443,30 @@ impl Lower<'_, '_> {
                 (None, x) if x.is_unknown() => x,
                 (None, x) => remainder_by_any(x, of(b), true),
             },
-            Expr::Index(base, _) => match &**base {
-                Expr::Ident(array) if let Kind::IntArray(stored) = self.kind_of(array) => match self.width {
-                    Width::Narrow => Interval::held_by(stored).tightened(self.ranges.held(self.fn_name, array)),
-                    _ => Interval::held_by(stored),
-                },
+            Expr::Index(base, at) => match &**base {
+                Expr::Ident(array) if let Kind::IntArray(stored) = self.kind_of(array) => {
+                    let field = self.ranges.field(self.fn_name, array, at);
+                    match self.width {
+                        Width::Narrow => {
+                            let held = Interval::held_by(stored).tightened(self.ranges.held(self.fn_name, array)).tightened(field);
+                            let held = match self.elements_in_32_bits(array) {
+                                Some(_) => held.tightened(Interval::between(i64::from(i32::MIN), i64::from(i32::MAX))),
+                                None => held,
+                            };
+                            let within = |run: &crate::decomposer::ranges::OffsetRun, offset: &Expr| {
+                                let given = self.interval_in(offset, bounds);
+                                given.least.is_some_and(|k| k >= run.least) && given.most.is_some_and(|k| k <= run.most)
+                            };
+                            let rung = self.ranges.rung(self.fn_name, array, at).filter(|_| self.ranges.rung_trusted(self.fn_name, array));
+                            let run = self.offset_within(array, at).filter(|(run, offset)| within(run, offset)).map(|(run, _)| run.values);
+                            match rung.or(run) {
+                                Some(rung) => held.tightened(rung),
+                                None => held,
+                            }
+                        }
+                        _ => Interval::held_by(stored).tightened(field),
+                    }
+                }
                 _ => Interval::default(),
             },
             Expr::Call(name, args) if self.width != Width::Float && self.typed.contains(name) => {
@@ -421,7 +476,10 @@ impl Lower<'_, '_> {
             Expr::Call(name, args) => match (name.as_str(), args.as_slice()) {
                 ("floor", [Expr::BinOp(Op::Div, a, b)]) => self.floored(a, b, bounds),
                 (EXACT_DIV, [a, b]) => self.floored(a, b, bounds),
-                ("len", [_]) => Interval { least: Some(0), most: Some(i64::MAX) },
+                ("len", [_]) => Interval::new(Some(0), Some(i64::MAX)),
+                ("abs", [x]) => crate::decomposer::interval::magnitude(of(x)),
+                ("min", [x, y]) => crate::decomposer::interval::least_of(of(x), of(y)),
+                ("max", [x, y]) => crate::decomposer::interval::most_of(of(x), of(y)),
                 _ => Interval::default(),
             },
             _ => Interval::default(),
@@ -441,10 +499,7 @@ impl Lower<'_, '_> {
     }
 
     fn over(&self, from: &Expr, to: &Expr, bounds: &Bounds) -> Interval {
-        Interval {
-            least: self.interval_in(from, bounds).least,
-            most: self.interval_in(to, bounds).most.and_then(|k| k.checked_sub(1)),
-        }
+        Interval::new(self.interval_in(from, bounds).least, self.interval_in(to, bounds).most.and_then(|k| k.checked_sub(1)))
     }
 
     pub(super) fn decided(&self, cond: &Expr) -> Option<bool> {
@@ -523,19 +578,20 @@ impl Lower<'_, '_> {
         let mut found = Vec::new();
         assignments(body, &mut found);
         let mut kept = self.bounds.clone();
+        for (name, held) in self.copy_groups(&found) {
+            kept.insert(name, held);
+        }
         loop {
             let mut changed = false;
+            let seen = self.with_locals(&found, &kept);
             for (name, assigned) in &found {
                 let Some(&held) = kept.get(*name) else { continue };
                 let got = match assigned {
-                    Assigned::To(e) => self.interval_in(e, &kept),
+                    Assigned::To(e) => self.interval_in(e, &seen),
                     Assigned::Over(from, to) => self.over(from, to, &kept),
                     Assigned::Unknown => Interval::default(),
                 };
-                let still = Interval {
-                    least: held.least.filter(|&k| got.least.is_some_and(|g| g >= k)),
-                    most: held.most.filter(|&k| got.most.is_some_and(|g| g <= k)),
-                };
+                let still = Interval::new(held.least.filter(|&k| got.least.is_some_and(|g| g >= k)), held.most.filter(|&k| got.most.is_some_and(|g| g <= k)));
                 if still != held {
                     changed = true;
                     match still.is_unknown() {
@@ -548,6 +604,69 @@ impl Lower<'_, '_> {
                 return kept;
             }
         }
+    }
+
+    fn copy_groups<'e>(&self, found: &[(&'e str, Assigned<'e>)]) -> Vec<(String, Interval)> {
+        let changed: HashSet<&str> = found.iter().map(|(name, _)| *name).collect();
+        let copied = |e: &'e Expr| -> Option<&'e str> {
+            match e {
+                Expr::Ident(from) if changed.contains(from.as_str()) => Some(from.as_str()),
+                _ => None,
+            }
+        };
+        let groups = copy_sets(found);
+        let mut out = Vec::new();
+        for group in groups {
+            let hull = group.iter().try_fold(None::<Interval>, |hull, &member| {
+                let entry = *self.bounds.get(member)?;
+                entry.least.zip(entry.most)?;
+                let mut hull = Some(hull.map_or(entry, |h| h.widened(entry)));
+                for (_, assigned) in found.iter().filter(|(n, _)| *n == member) {
+                    let Assigned::To(e) = assigned else { return None };
+                    if copied(e).is_some_and(|from| group.contains(from)) {
+                        continue;
+                    }
+                    let mut read = Vec::new();
+                    values_read(e, &mut read);
+                    if read.iter().any(|n| changed.contains(n.as_str())) {
+                        return None;
+                    }
+                    let got = self.interval_in(e, &self.bounds);
+                    got.least.zip(got.most)?;
+                    hull = hull.map(|h| h.widened(got));
+                }
+                Some(hull)
+            });
+            if let Some(Some(hull)) = hull {
+                out.extend(group.iter().map(|member| (member.to_string(), hull)));
+            }
+        }
+        out
+    }
+
+    fn with_locals(&self, found: &[(&str, Assigned)], kept: &Bounds) -> Bounds {
+        let changed: HashSet<&str> = found.iter().map(|(name, _)| *name).collect();
+        let mut seen = kept.clone();
+        for &name in &changed {
+            if kept.contains_key(name) {
+                continue;
+            }
+            let held = found.iter().filter(|(n, _)| *n == name).try_fold(None::<Interval>, |hull, (_, assigned)| {
+                let Assigned::To(e) = assigned else { return None };
+                let mut read = Vec::new();
+                values_read(e, &mut read);
+                if read.iter().any(|n| changed.contains(n.as_str())) {
+                    return None;
+                }
+                let got = self.interval_in(e, kept);
+                got.least.zip(got.most)?;
+                Some(Some(hull.map_or(got, |h| h.widened(got))))
+            });
+            if let Some(Some(held)) = held {
+                seen.insert(name.to_string(), held);
+            }
+        }
+        seen
     }
 
     pub(super) fn carried_through(&self, repeats: Repeats, body: &[Stmt]) -> Bounds {
@@ -707,7 +826,9 @@ impl Lower<'_, '_> {
     }
 
     pub(super) fn fits(&self, op: Op, a: &Expr, b: &Expr) -> bool {
-        combined(op, self.interval_of(a), self.interval_of(b)).fits()
+        let (ia, ib) = (self.interval_of(a), self.interval_of(b));
+        let switch = |i: Interval| i.least.is_some_and(|k| k >= 0) && i.most.is_some_and(|k| k <= 1);
+        (op == Op::Mul && (switch(ia) || switch(ib))) || combined(op, ia, ib).fits()
     }
 
     pub(super) fn nonnegative(&self, e: &Expr) -> bool {
@@ -717,4 +838,152 @@ impl Lower<'_, '_> {
     pub(super) fn positive(&self, e: &Expr) -> bool {
         self.interval_of(e).least.is_some_and(|k| k >= 1)
     }
+}
+
+fn checked_products(switch: &str) -> Result<usize, String> {
+    let source = format!(
+        "enable i64\nfn pick(x, c) {{\n    let r = 0\n    if (c > 0) {{ r = {switch} }}\n    return r * x\n}}\npick(3, 1)"
+    );
+    let program = acord_core::interp::parse_program(&source).map_err(|d| d.message)?;
+    let text = crate::decomposer::engine::Decomposer::disassemble(program, acord_core::interp::limits::Limits::default())?;
+    let heading = "== pick as i64 clif ==";
+    let start = text.find(heading).ok_or_else(|| format!("no {heading} in the disassembly"))?;
+    let section = &text[start + heading.len()..];
+    let section = &section[..section.find("\n== ").unwrap_or(section.len())];
+    Ok(section.matches("= smulhi").count())
+}
+
+fn multiplies_unchecked(switch: &str, what: &str) -> Result<(), String> {
+    let got = checked_products(switch);
+    match got == Ok(0) {
+        true => Ok(()),
+        false => Err(format!("{what}: got {got:?} overflow checks, wanted Ok(0)")),
+    }
+}
+
+#[sapling::seed(combined)]
+fn a_product_by_a_value_that_is_zero_or_one_is_never_checked() -> Result<(), String> {
+    multiplies_unchecked("1", "r * x with r 0 or 1")
+}
+
+#[sapling::breaks(a_product_by_a_value_that_is_zero_or_one_is_never_checked)]
+fn a_product_by_a_value_that_is_zero_or_two_is_checked() -> Result<(), String> {
+    multiplies_unchecked("2", "r * x with r 0 or 2")
+}
+
+fn divisions_by(step: &str) -> Result<usize, String> {
+    let source = format!(
+        "enable i64\nfn bits(vm) {{\n    let y = 1\n    let n = 0\n    while (vm >= y) {{\n        if (floor(vm / y) % 2 == 1) {{ n = n + 1 }}\n        y = y * {step}\n    }}\n    return n\n}}\nbits(5)"
+    );
+    let program = acord_core::interp::parse_program(&source).map_err(|d| d.message)?;
+    let text = crate::decomposer::engine::Decomposer::disassemble(program, acord_core::interp::limits::Limits::default())?;
+    let heading = "== bits as i64 clif ==";
+    let start = text.find(heading).ok_or_else(|| format!("no {heading} in the disassembly"))?;
+    let section = &text[start + heading.len()..];
+    let section = &section[..section.find("\n== ").unwrap_or(section.len())];
+    Ok(section.matches("= sdiv").count() + section.matches("= udiv").count())
+}
+
+fn divides_nowhere(step: &str, what: &str) -> Result<(), String> {
+    let got = divisions_by(step);
+    match got == Ok(0) {
+        true => Ok(()),
+        false => Err(format!("{what}: got {got:?} division instructions, wanted Ok(0)")),
+    }
+}
+
+#[sapling::seed(powers_of_two)]
+fn a_division_by_a_name_that_only_doubles_is_a_shift_however_many_passes_it_takes() -> Result<(), String> {
+    divides_nowhere("2", "floor(vm / y) with y doubling while vm >= y")
+}
+
+#[sapling::breaks(a_division_by_a_name_that_only_doubles_is_a_shift_however_many_passes_it_takes)]
+fn a_division_by_a_name_that_triples_divides() -> Result<(), String> {
+    divides_nowhere("3", "floor(vm / y) with y tripling while vm >= y")
+}
+
+fn exits_in(function: &str, source: &str) -> Result<usize, String> {
+    let program = acord_core::interp::parse_program(source).map_err(|d| d.message)?;
+    let text = crate::decomposer::engine::Decomposer::disassemble_checked(program, acord_core::interp::limits::Limits::default(), false)?;
+    let named = text.find(&format!("== {function} as i64 clif ==")).or_else(|| text.find(&format!("== {function}<")));
+    let start = named.ok_or_else(|| format!("no integer CLIF for {function}"))?;
+    let section = &text[start..];
+    let heading_end = section.find(" as i64 clif ==").ok_or_else(|| format!("no integer CLIF for {function}"))?;
+    let section = &section[heading_end..];
+    let section = &section[..section[1..].find("\n== ").map_or(section.len(), |at| at + 1)];
+    Ok(section.matches("ssub_overflow").count())
+}
+
+fn spread_exits(diff: &str) -> Result<usize, String> {
+    exits_in("run", &format!(
+        "enable i64\nfn imin(a, b) {{\n    if (a < b) {{ return a }}\n    return b\n}}\nfn imax(a, b) {{\n    if (a > b) {{ return a }}\n    return b\n}}\nfn constrain(diff, threshold, shift) {{\n    let adiff = abs(diff)\n    let v = imin(adiff, imax(0, threshold - floor(adiff / 2^shift)))\n    if (diff < 0) {{ return 0 - v }}\n    return v\n}}\nfn run(xs, n, t, s) {{\n    let sum = 0\n    let i = 0\n    while (i < n) {{\n        sum = sum + constrain({diff}, t, s)\n        i = i + 1\n    }}\n    return sum\n}}\nfn caller(n) {{\n    let xs = map(range(0, 8), |k| (k * 37 + n) % 256)\n    return run(xs, 8, n % 4 + 1, n % 3)\n}}\ncaller(5)"
+    ))
+}
+
+fn one_checked_subtraction(diff: &str, what: &str) -> Result<(), String> {
+    let got = spread_exits(diff);
+    match got == Ok(1) {
+        true => Ok(()),
+        false => Err(format!("{what}: got {got:?} checked subtractions, wanted Ok(1), the sum's own")),
+    }
+}
+
+#[sapling::seed(magnitude)]
+fn the_magnitude_of_a_bounded_difference_is_bounded_so_the_threshold_less_its_quotient_is_unchecked() -> Result<(), String> {
+    one_checked_subtraction("xs[i] - xs[0]", "constrain(xs[i] - xs[0], t, s) with xs holding bytes")
+}
+
+#[sapling::breaks(the_magnitude_of_a_bounded_difference_is_bounded_so_the_threshold_less_its_quotient_is_unchecked)]
+fn the_magnitude_of_an_unbounded_difference_keeps_the_threshold_less_its_quotient_checked() -> Result<(), String> {
+    one_checked_subtraction("xs[i] - xs[0] + sum", "constrain(xs[i] - xs[0] + sum, t, s), sum unbounded")
+}
+
+fn window_checks(next: &str) -> Result<usize, String> {
+    let source = format!(
+        "enable i64\nfn win(xs, n, m) {{\n    let d = xs[0]\n    let p = 0\n    let i = 0\n    while (i < n) {{\n        let e = {next}\n        p = d * 1099511627776\n        d = e\n        i = i + 1\n    }}\n    return p\n}}\nfn caller(v) {{\n    return win(map(range(0, 8), |k| (k * v) % 256), v % 8, v)\n}}\ncaller(5)"
+    );
+    Ok(super::integer_clif_of("caller", &source)?.matches(" cold:").count())
+}
+
+fn rotation_checks(last: &str) -> Result<usize, String> {
+    let source = format!(
+        "enable i64\nfn rot(h, w) {{\n    let r0 = 0\n    let r1 = 0\n    let r2 = 1\n    let r3 = 2\n    let r4 = 3\n    let ab0 = 0\n    let ab1 = 1\n    let t0 = 0\n    let t1 = 0\n    let s = 0\n    while (h > 0) {{\n        s = (s + r3 * 400 + ab1 * 400) % w\n        t0 = r0\n        t1 = r1\n        r0 = r2\n        r1 = r3\n        r2 = r4\n        r3 = t0\n        r4 = {last}\n        t0 = ab0\n        ab0 = ab1\n        ab1 = t0\n        h = h - 1\n    }}\n    return s\n}}\nfn caller(v) {{\n    return rot(v, v % 1000 + 1)\n}}\ncaller(5)"
+    );
+    Ok(super::integer_clif_of("caller", &source)?.matches(" cold:").count())
+}
+
+fn window_bounded(next: &str, what: &str) -> Result<(), String> {
+    let got = window_checks(next);
+    match got == Ok(1) {
+        true => Ok(()),
+        false => Err(format!("{what}: got {got:?} cold exits, wanted Ok(1), the loop's own and none for d * 2^40")),
+    }
+}
+
+#[sapling::seed(values_read)]
+fn a_name_copied_each_pass_from_a_bounded_local_keeps_its_bound() -> Result<(), String> {
+    window_bounded("xs[i]", "d = e each pass, e = xs[i] with xs holding bytes")
+}
+
+#[sapling::breaks(a_name_copied_each_pass_from_a_bounded_local_keeps_its_bound)]
+fn a_name_copied_from_a_local_holding_a_parameter_loses_its_bound() -> Result<(), String> {
+    window_bounded("m", "d = e each pass, e = m, an unbounded parameter")
+}
+
+fn rotation_bounded(last: &str, what: &str) -> Result<(), String> {
+    let got = rotation_checks(last);
+    match got == Ok(4) {
+        true => Ok(()),
+        false => Err(format!("{what}: got {got:?} cold exits, wanted Ok(4), none for r3 * 400")),
+    }
+}
+
+#[sapling::seed(copy_sets)]
+fn names_rotated_among_themselves_hold_the_hull_of_their_starts() -> Result<(), String> {
+    rotation_bounded("t1", "r0 to r4 and ab0, ab1 rotated through t0 and t1, starting at 0 to 3")
+}
+
+#[sapling::breaks(names_rotated_among_themselves_hold_the_hull_of_their_starts)]
+fn a_rotation_one_member_of_which_takes_a_changing_sum_holds_no_hull() -> Result<(), String> {
+    rotation_bounded("t1 + h", "the same rotation with r4 = t1 + h")
 }

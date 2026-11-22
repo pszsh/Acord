@@ -17,12 +17,39 @@ pub struct Ask {
     pub buttons: Vec<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Docket {
+    pub unsaved: Vec<String>,
+    pub saved: Vec<String>,
+}
+
+impl Docket {
+    pub fn only(&self) -> Option<super::ShellAction> {
+        match (self.unsaved.len(), self.saved.len()) {
+            (1, 0) => Some(super::ShellAction::Reopen(0)),
+            (0, 1) => Some(super::ShellAction::OpenSaved(0)),
+            _ => None,
+        }
+    }
+
+    pub fn label(&self) -> Option<String> {
+        match (self.unsaved.as_slice(), self.saved.as_slice()) {
+            ([], []) => None,
+            ([only], []) => Some(only.clone()),
+            ([], [only]) => Some(format!("{only} (saved)")),
+            (unsaved, []) => Some(format!("{} unsaved", unsaved.len())),
+            ([], saved) => Some(format!("{} saved", saved.len())),
+            (unsaved, saved) => Some(format!("{} unsaved, {} saved", unsaved.len(), saved.len())),
+        }
+    }
+}
+
 impl super::EditorState {
     pub fn set_ask(&mut self, ask: Option<Ask>) {
         self.ask = ask;
     }
 
-    pub fn set_held(&mut self, held: Vec<String>) {
+    pub fn set_held(&mut self, held: Docket) {
         self.held = held;
     }
 
@@ -32,11 +59,7 @@ impl super::EditorState {
 
     #[cfg(not(target_os = "macos"))]
     pub(super) fn held_label(&self) -> Option<String> {
-        match self.held.len() {
-            0 => None,
-            1 => Some(self.held[0].clone()),
-            n => Some(format!("{n} unsaved")),
-        }
+        self.held.label()
     }
 
     pub(super) fn ask_layer(&self) -> Option<Drawn<'_>> {

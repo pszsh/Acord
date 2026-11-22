@@ -12,20 +12,21 @@ case "$(uname -s)" in
 esac
 
 APP="$ROOT/build/bin/Acord.app"
-export MACOSX_DEPLOYMENT_TARGET=14.0
 
 echo "Building Rust workspace (Universal)..."
 rustup target add aarch64-apple-darwin x86_64-apple-darwin
 
-cargo build --release -p acord-shell --target aarch64-apple-darwin
-cargo build --release -p acord-shell --target x86_64-apple-darwin
+cargo build --release -p acord-shell -p acord-quicklook --target aarch64-apple-darwin
+cargo build --release -p acord-shell -p acord-quicklook --target x86_64-apple-darwin
 
 mkdir -p "$CARGO_TARGET_DIR/universal"
-lipo -create \
-  "$CARGO_TARGET_DIR/aarch64-apple-darwin/release/acord" \
-  "$CARGO_TARGET_DIR/x86_64-apple-darwin/release/acord" \
-  -output "$CARGO_TARGET_DIR/universal/acord"
+for binary in acord acord-preview; do
+    lipo -create \
+      "$CARGO_TARGET_DIR/aarch64-apple-darwin/release/$binary" \
+      "$CARGO_TARGET_DIR/x86_64-apple-darwin/release/$binary" \
+      -output "$CARGO_TARGET_DIR/universal/$binary"
+done
 
-bundle_app "$CARGO_TARGET_DIR/universal/acord" "$APP"
+bundle_app "$CARGO_TARGET_DIR/universal/acord" "$CARGO_TARGET_DIR/universal/acord-preview" "$APP"
 
 echo "Built Universal App: $APP"

@@ -37,8 +37,11 @@ pub fn enter() -> bool {
     })
 }
 
-pub fn leave() {
-    ENTRIES.with(|e| e.set(e.get() - 1));
+pub fn leave() -> bool {
+    ENTRIES.with(|e| {
+        e.set(e.get() - 1);
+        e.get() == 0
+    })
 }
 
 pub const STATUS_OFFSET: i32 = 0;
@@ -82,6 +85,7 @@ pub const NOT_COMPILED: i64 = 19;
 pub const INDEX_NOT_WHOLE: i64 = 20;
 pub const RANGE_BOUND_NOT_WHOLE: i64 = 21;
 pub const MODULO_BY_ZERO: i64 = 22;
+pub const LENGTH_NOT_PROVED: i64 = 23;
 
 pub enum Carried {
     Wide(i128),
@@ -182,6 +186,7 @@ fn message(code: i64, a: f64, b: f64) -> String {
         NOT_COMPILED => "this function did not compile".to_string(),
         INDEX_NOT_WHOLE => errors::index_not_whole(&Value::Number(a).display()),
         RANGE_BOUND_NOT_WHOLE => errors::range_bound_not_whole(&Value::Number(a).display()),
+        LENGTH_NOT_PROVED => format!("an array of length {} reached code compiled for arrays of length {}", a as i64, b as i64),
         other => unreachable!("the lowering emits no failure code {other}"),
     }
 }
@@ -200,6 +205,11 @@ fn record(ctx: *mut CallState, code: i64, text: impl FnOnce() -> String) {
 
 pub fn fail_with(ctx: *mut CallState, message: String) {
     record(ctx, INTERPRETER_ERROR, || message);
+}
+
+pub fn hand_back(ctx: *mut CallState, message: String) {
+    fail_with(ctx, message);
+    unsafe { (*ctx).past_exact = 1 };
 }
 
 extern "C" fn fail(ctx: *mut CallState, code: i64, a: f64, b: f64) -> i64 {

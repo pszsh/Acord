@@ -8,6 +8,7 @@ use super::types::{
     PageEdit, Picture, Slice, SliceLayout, IMAGE_MAX_H, IMAGE_PADDING, IMAGE_PLACEHOLDER_H, IMAGE_VPAD,
 };
 use super::{strip_result_lines, RenderMode};
+use acord_core::markup::image::{self as picture, image_ref};
 
 /// serializes a layout mode to a config string.
 fn mode_to_str(m: LayoutMode) -> &'static str {
@@ -68,6 +69,7 @@ fn sidecar_placements_to_parked(
 
 impl super::EditorState {
     pub fn load_doc(&mut self, text: &str) {
+        self.image_cache.retain(|_, entry| !matches!(entry, ImageCacheEntry::Missing));
         // drops placements carried from the previously loaded note
         self.free_placements.clear();
         self.object_modes.clear();
@@ -406,6 +408,14 @@ impl super::EditorState {
         }
     }
 
+    pub(super) fn picture_location(&self, name: &str) -> Option<String> {
+        locate_picture(name, self.doc_dir.as_deref(), crate::palette::is_dark())
+    }
+
+    pub(super) fn picture(&self, img: &ComputedImage) -> Option<&ImageCacheEntry> {
+        self.image_cache.get(img.location.as_ref()?)
+    }
+
     /// scans text blocks for image references and populates the image cache
     pub(super) fn scan_images(
         &mut self,
@@ -426,9 +436,9 @@ impl super::EditorState {
                 continue;
             };
             for (line_idx, line) in text.lines().enumerate() {
-                if let Some((alt, src)) = parse_image_ref(line) {
+                if let Some(found) = image_ref(line, |name| self.picture_location(name).is_some()) {
                     let anchor = Anchor { block_id, after_line: line_idx };
-                    new_srcs.push((anchor, src, alt));
+                    new_srcs.push((anchor, found.src, found.alt));
                 }
             }
         }
@@ -437,13 +447,16 @@ impl super::EditorState {
         let mut pages: Vec<PageEdit> = Vec::new();
 
         for (anchor, src, alt) in new_srcs {
-            if !self.image_cache.contains_key(&src)
-                && let Some(entry) = load_image_from_path(&src)
+            let location = self.picture_location(&src);
+            if let Some(at) = &location
+                && !self.image_cache.contains_key(at)
             {
-                self.image_cache.insert(src.clone(), entry);
+                let entry = load_image_from_path(at).unwrap_or(ImageCacheEntry::Missing);
+                self.image_cache.insert(at.clone(), entry);
             }
             let max_w = (editor_w - IMAGE_PADDING).max(1.0);
-            let slices = match self.image_cache.get(&src) {
+            let cached = location.as_ref().and_then(|at| self.image_cache.get(at));
+            let slices = match cached {
                 Some(ImageCacheEntry::Page(cut)) => {
                     pages.push(PageEdit {
                         block_id: anchor.block_id,
@@ -454,7 +467,7 @@ impl super::EditorState {
                 }
                 _ => Vec::new(),
             };
-            let display_height = match (self.image_cache.get(&src), slices.is_empty()) {
+            let display_height = match (cached, slices.is_empty()) {
                 (_, false) => slices.iter().map(slice_height).sum::<f32>() + IMAGE_VPAD * 2.0,
                 (Some(ImageCacheEntry::Picture(picture)), _) => {
                     let aspect = picture.height as f32 / picture.width.max(1) as f32;
@@ -468,6 +481,7 @@ impl super::EditorState {
             self.computed_images.push(ComputedImage {
                 anchor,
                 src,
+                location,
                 alt,
                 display_height,
                 slices,
@@ -638,19 +652,38 @@ pub(super) fn parse_display_math(line: &str) -> Option<String> {
     None
 }
 
-/// parses a markdown image reference ![alt](src) from a line
-pub(super) fn parse_image_ref(line: &str) -> Option<(String, String)> {
-    let trimmed = line.trim_start();
-    if !trimmed.starts_with("![") { return None; }
-    let after_bang = &trimmed[2..];
-    let close_bracket = after_bang.find(']')?;
-    let alt = after_bang[..close_bracket].to_string();
-    let rest = &after_bang[close_bracket + 1..];
-    if !rest.starts_with('(') { return None; }
-    let close_paren = rest.find(')')?;
-    let src = rest[1..close_paren].trim().to_string();
-    if src.is_empty() { return None; }
-    Some((alt, src))
+pub(super) fn locate_picture(name: &str, doc_dir: Option<&std::path::Path>, dark: bool) -> Option<String> {
+    if picture::is_url(name) {
+        return Some(match name.ends_with("?svg") && !dark {
+            true => format!("{name}=light"),
+            false => name.to_string(),
+        });
+    }
+    let path = match name.strip_prefix("~/") {
+        Some(rest) => dirs::home_dir()?.join(rest),
+        None if std::path::Path::new(name).is_absolute() => std::path::PathBuf::from(name),
+        None => doc_dir?.join(name),
+    };
+    let found = match path.extension() {
+        Some(_) => path.is_file().then_some(path)?,
+        None => newest_with_stem(&path)?,
+    };
+    Some(found.to_string_lossy().into_owned())
+}
+
+fn newest_with_stem(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    let stem = path.file_name()?.to_str()?.to_lowercase();
+    std::fs::read_dir(path.parent()?)
+        .ok()?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|p| p.is_file())
+        .filter(|p| {
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            let same_stem = p.file_stem().and_then(|s| s.to_str()).is_some_and(|s| s.to_lowercase() == stem);
+            same_stem && picture::names_picture_file(name)
+        })
+        .max_by_key(|p| p.metadata().and_then(|m| m.modified()).ok())
 }
 
 /// loads an image from a local path or http(s) URL
@@ -729,6 +762,17 @@ fn svg_fonts() -> std::sync::Arc<resvg::usvg::fontdb::Database> {
         .get_or_init(|| {
             let mut db = resvg::usvg::fontdb::Database::new();
             db.load_system_fonts();
+            let installed: Vec<resvg::usvg::fontdb::ID> = db
+                .faces()
+                .filter(|face| face.families.iter().any(|(name, _)| crate::fonts::ours(name)))
+                .map(|face| face.id)
+                .collect();
+            for id in installed {
+                db.remove_face(id);
+            }
+            for sfnt in (0..).map_while(crate::fonts::decoded) {
+                db.load_font_data(sfnt);
+            }
             std::sync::Arc::new(db)
         })
         .clone()
@@ -978,7 +1022,7 @@ pub(super) fn page_markdown(src: &str, cut: &[Slice]) -> String {
     cut.iter()
         .map(|slice| match slice {
             Slice::Prose(prose) => prose.clone(),
-            Slice::Art { file, .. } => format!("![{src}]({file})"),
+            Slice::Art { file, .. } => format!("![{file}]({src})"),
         })
         .collect::<Vec<_>>()
         .join("\n\n")
@@ -1091,7 +1135,7 @@ mod svg_text_rendering {
                 })
                 .collect::<Vec<_>>()
                 .join("\n"),
-            ImageCacheEntry::Picture(_) => String::new(),
+            ImageCacheEntry::Picture(_) | ImageCacheEntry::Missing => String::new(),
         }
     }
 
@@ -1132,9 +1176,15 @@ mod svg_text_rendering {
             },
             Slice::Prose("the caption\n\nthe body".into()),
         ];
+        let written = page_markdown("https://host/eq4.svg", &cut);
+        assert_eq!(written, "![~/.acord/cache/images/beef.png](https://host/eq4.svg)\n\nthe caption\n\nthe body");
+        let cached = |name: &str| name.starts_with("~/.acord/cache/");
+        let read_back = image_ref(written.lines().next().expect("the slice's line"), cached).map(|r| r.src);
+        let old_form = image_ref("![https://host/eq4.svg](~/.acord/cache/images/beef.png)", cached).map(|r| r.src);
         assert_eq!(
-            page_markdown("https://host/eq4.svg", &cut),
-            "![https://host/eq4.svg](~/.acord/cache/images/beef.png)\n\nthe caption\n\nthe body"
+            (read_back, old_form),
+            (Some("~/.acord/cache/images/beef.png".to_string()), Some("https://host/eq4.svg".to_string())),
+            "the written slice reads back as its cached picture, where the old form would fetch the page again"
         );
     }
 
@@ -1142,7 +1192,7 @@ mod svg_text_rendering {
     fn settling_a_page_swaps_the_link_in_the_document() {
         let mut ed = crate::editor::EditorState::new();
         ed.set_text("![](https://host/eq4.svg)");
-        let replacement = "![https://host/eq4.svg](~/.acord/cache/images/beef.png)\n\nthe body";
+        let replacement = "![~/.acord/cache/images/beef.png](https://host/eq4.svg)\n\nthe body";
         ed.pending_pages = vec![PageEdit {
             block_id: ed.layout[0],
             line: 0,

@@ -41,6 +41,7 @@ const TABLE_PLUS: f32 = 0.85;
 const CHECKBOX: f32 = 0.82;
 const CHECKBOX_LEAST: f32 = 8.0;
 const BLANK_LINE: f32 = 0.6;
+const ACCENT_GAP: f32 = 0.2;
 
 fn padding((y, x): (f32, f32), size: f32) -> Padding {
     Padding { top: y * size, right: x * size, bottom: y * size, left: x * size }
@@ -169,5 +170,9 @@ impl Spacing {
 
     pub fn blank_line(self) -> f32 {
         self.size * BLANK_LINE
+    }
+
+    pub fn accent_gap(self) -> f32 {
+        self.size * ACCENT_GAP
     }
 }

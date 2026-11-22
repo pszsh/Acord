@@ -8,3 +8,7 @@ export ACORD_BUILD_DIRS_DONE=1
 
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/tmp/acord/target}"
 mkdir -p "$CARGO_TARGET_DIR"
+
+if [ "$(uname -s)" = Darwin ]; then
+    export MACOSX_DEPLOYMENT_TARGET=14.0
+fi

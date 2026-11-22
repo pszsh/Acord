@@ -8,14 +8,17 @@ mod dynlower;
 mod dynrt;
 pub mod crate_shim;
 mod engine;
+mod if_values;
 mod imports;
 mod inline;
 mod integral;
 mod interval;
 mod mathrt;
+mod methods;
 mod program;
 #[cfg(test)]
 mod proof;
+mod purity;
 mod ranges;
 mod region;
 pub mod foreign_hook;
@@ -24,6 +27,10 @@ mod resolve;
 mod specialize;
 mod strrt;
 mod structrt;
+mod table;
+mod unswitch;
+mod valuert;
+mod webs;
 mod widert;
 
 pub use engine::{check_facts, Decomposer, LoadedShim};

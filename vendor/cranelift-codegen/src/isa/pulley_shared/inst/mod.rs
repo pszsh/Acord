@@ -123,7 +123,7 @@ fn pulley_get_operands(inst: &mut Inst, collector: &mut impl OperandVisitor) {
             }
         }
         Inst::Rets { rets } => {
-            for RetPair { vreg, preg, .. } in rets {
+            for RetPair { vreg, preg } in rets {
                 collector.reg_fixed_use(vreg, *preg);
             }
         }

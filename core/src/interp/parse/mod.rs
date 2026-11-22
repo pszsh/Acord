@@ -6,7 +6,7 @@ mod stmt;
 use std::collections::HashSet;
 use std::rc::Rc;
 
-use super::ast::Stmt;
+use super::ast::{Expr, Op, Stmt};
 use super::diagnostic::{Diagnostic, Span};
 use super::hooks::InterpreterHook;
 use super::token::{lex_source, InlineDoc, Lexicon, Token, TokenKind};
@@ -17,6 +17,7 @@ pub struct Parser {
     pub(super) tokens: Vec<Token>,
     pub(super) pos: usize,
     pub(super) group_depth: usize,
+    pub(super) rust_line: bool,
     pub(super) hooks: Vec<Rc<dyn InterpreterHook>>,
     pub(super) inline_docs: Vec<InlineDoc>,
     pub(super) body_docs: Vec<BodyDocs>,
@@ -39,6 +40,7 @@ impl Parser {
             tokens,
             pos: 0,
             group_depth: 0,
+            rust_line: false,
             hooks,
             inline_docs: Vec::new(),
             body_docs: Vec::new(),
@@ -252,7 +254,7 @@ impl Parser {
         self.end_stmt();
         while self.peek() != &TokenKind::Eof {
             let from = self.pos;
-            let stmt = self.parse_stmt()?;
+            let stmt = self.parse_stmt_in_its_mode()?;
             stmts.push((stmt, self.source_span(from, self.pos)));
             self.end_stmt();
         }
@@ -263,6 +265,38 @@ impl Parser {
             }
         }
         Ok(stmts)
+    }
+
+    fn parse_stmt_in_its_mode(&mut self) -> Result<Stmt, Diagnostic> {
+        let rust = self.ends_in_semicolon();
+        let outer = std::mem::replace(&mut self.rust_line, rust);
+        let stmt = self.parse_stmt();
+        self.rust_line = outer;
+        stmt
+    }
+
+    fn ends_in_semicolon(&self) -> bool {
+        let mut depth = 0usize;
+        let mut previous: Option<&TokenKind> = None;
+        for (at, token) in self.tokens.iter().enumerate().skip(self.pos) {
+            match &token.kind {
+                TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => depth += 1,
+                TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace if depth == 0 => return false,
+                TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace => depth -= 1,
+                TokenKind::Semicolon if depth == 0 => return true,
+                TokenKind::Newline if depth == 0 && !previous.is_some_and(owes_an_operand) && !self.dot_after(at) => return false,
+                TokenKind::Eof => return false,
+                _ => {}
+            }
+            if token.kind != TokenKind::Newline {
+                previous = Some(&token.kind);
+            }
+        }
+        false
+    }
+
+    fn dot_after(&self, at: usize) -> bool {
+        self.tokens[at..].iter().find(|t| t.kind != TokenKind::Newline).is_some_and(|t| t.kind == TokenKind::Dot)
     }
 
     pub fn parse_block(&mut self) -> Result<Vec<Stmt>, Diagnostic> {
@@ -277,12 +311,23 @@ impl Parser {
         self.end_stmt();
         let mut stmts = Vec::new();
         while self.peek() != &TokenKind::RBrace && self.peek() != &TokenKind::Eof {
-            stmts.push(self.parse_stmt()?);
+            stmts.push(self.parse_stmt_in_its_mode()?);
             self.end_stmt();
         }
         self.expect(&TokenKind::RBrace)?;
         Ok(stmts)
     }
+}
+
+fn owes_an_operand(kind: &TokenKind) -> bool {
+    matches!(
+        kind,
+        TokenKind::Plus | TokenKind::Minus | TokenKind::Star | TokenKind::Slash | TokenKind::Percent | TokenKind::Caret
+            | TokenKind::Eq | TokenKind::EqEq | TokenKind::BangEq | TokenKind::Lt | TokenKind::Gt | TokenKind::LtEq
+            | TokenKind::GtEq | TokenKind::And | TokenKind::Or | TokenKind::Pipe | TokenKind::Amp | TokenKind::Xor
+            | TokenKind::Shl | TokenKind::Shr | TokenKind::Bang | TokenKind::Not | TokenKind::Tilde | TokenKind::DotDot
+            | TokenKind::Pair | TokenKind::Arrow | TokenKind::Comma | TokenKind::Colon | TokenKind::Dot
+    )
 }
 
 pub fn parse_program(source: &str) -> Result<Vec<Stmt>, Diagnostic> {
@@ -293,4 +338,45 @@ pub fn parse_program(source: &str) -> Result<Vec<Stmt>, Diagnostic> {
     let lexed = lex_source(trimmed, Lexicon::for_source(trimmed))?;
     let mut parser = Parser::new(lexed.tokens).with_inline_docs(lexed.inline_docs);
     parser.parse_program()
+}
+
+fn negation_in_first_statement(source: &str) -> Result<Op, String> {
+    match parse_program(source).map_err(|d| d.message)?.first() {
+        Some(Stmt::Let(_, _, Expr::UnaryOp(op, _))) => Ok(*op),
+        Some(Stmt::Let(_, _, Expr::BinOp(_, _, right))) => match &**right {
+            Expr::UnaryOp(op, _) => Ok(*op),
+            other => Err(format!("{source}: the right side is {other:?}, not a negation")),
+        },
+        other => Err(format!("{source}: begins with {other:?}, not a let")),
+    }
+}
+
+#[sapling::seed(ends_in_semicolon)]
+fn a_bang_on_a_line_ending_in_a_semicolon_is_rusts() -> Result<(), String> {
+    crate::interp::is(negation_in_first_statement("let m = !x;"), Ok(Op::BitNot), "let m = !x;")
+}
+
+#[sapling::breaks(a_bang_on_a_line_ending_in_a_semicolon_is_rusts)]
+fn a_bang_on_a_line_without_one_is_cordials() -> Result<(), String> {
+    crate::interp::is(negation_in_first_statement("let m = !x"), Ok(Op::BitNot), "let m = !x")
+}
+
+#[sapling::seed(a_bang_on_a_line_ending_in_a_semicolon_is_rusts)]
+fn a_statement_continued_past_an_operator_is_one_rust_line() -> Result<(), String> {
+    crate::interp::is(negation_in_first_statement("let m = 1 +\n    !x;"), Ok(Op::BitNot), "let m = 1 +, then !x; on the next line")
+}
+
+#[sapling::breaks(a_statement_continued_past_an_operator_is_one_rust_line)]
+fn a_statement_ended_by_its_newline_is_not_the_next_lines() -> Result<(), String> {
+    crate::interp::is(negation_in_first_statement("let m = 1 + !x\nlet n = 2;"), Ok(Op::BitNot), "let m = 1 + !x, then let n = 2;")
+}
+
+#[sapling::seed(a_bang_on_a_line_ending_in_a_semicolon_is_rusts)]
+fn the_word_not_stays_cordials_on_a_rust_line() -> Result<(), String> {
+    crate::interp::is(negation_in_first_statement("let m = not x;"), Ok(Op::Not), "let m = not x;")
+}
+
+#[sapling::breaks(the_word_not_stays_cordials_on_a_rust_line)]
+fn the_bang_beside_it_is_rusts() -> Result<(), String> {
+    crate::interp::is(negation_in_first_statement("let m = !x;"), Ok(Op::Not), "let m = !x;")
 }

@@ -10,14 +10,16 @@ use super::{declare_entry, define_dynamic, is_buffer, is_whole, Candidate, Decom
 use crate::decomposer::accumulate;
 use crate::decomposer::batch::Batch;
 use crate::decomposer::callrt::{self, carry, take_carried, take_failure, CallState, Carried, CarriedArray, CARRIED, PENDING};
-use crate::decomposer::cut::{self, entry_site, mark_exact, Owner, Site, Target};
+use crate::decomposer::cut::{self, entry_site, mark_exact, Learn, Owner, Site, Target, Unsigned};
 use crate::decomposer::dynlower::{Annotations, DynPlan};
-use crate::decomposer::arrt::{fits_width, from_wholes, into_width, release, width_of, Stored};
+use crate::decomposer::arrt::{fits_width, from_wholes, into_width, release, wholes, width_of, Stored};
 use crate::decomposer::dynrt::{boxed, unboxed};
 use crate::decomposer::lower::{
     buffered_signature, define_entry, lent_params, lower_function, signature_at, signature_with, FnPlan, Lent, LowerCtx, Width,
 };
-use crate::decomposer::resolve::{variant_name, Kind, Resolved};
+use crate::decomposer::interval::Interval;
+use crate::decomposer::ranges::Ranges;
+use crate::decomposer::resolve::{globals_read, holds_values, variant_name, Kind, Resolved};
 use crate::decomposer::strrt::RtSym;
 
 const TRIAL_NS: u128 = 100_000;
@@ -39,7 +41,7 @@ pub(super) struct WholeEntry {
     pub ret: Kind,
 }
 
-pub(super) struct WholeTarget {
+pub struct WholeTarget {
     key: String,
     entry: *const u8,
     params: Vec<Kind>,
@@ -94,7 +96,7 @@ pub(super) struct Planned {
     pub entries: Vec<(String, FuncId)>,
 }
 
-enum WholeArgs {
+pub enum WholeArgs {
     Narrow(Vec<u64>, Vec<i64>),
     Wide(Vec<u128>, Vec<i64>),
 }
@@ -160,6 +162,14 @@ fn write<T>(base: *mut u8, v: T) {
     unsafe { (base as *mut T).write_unaligned(v) }
 }
 
+pub(super) struct WholeInputs {
+    pub candidates: Vec<Candidate>,
+    pub clean: HashSet<String>,
+    pub kinds: HashMap<String, HashMap<String, Kind>>,
+    pub fn_ret: HashMap<String, Kind>,
+    pub fn_ids: HashMap<String, FuncId>,
+}
+
 pub(super) struct Built<'a> {
     pub module: &'a mut JITModule,
     pub disasm: Option<&'a std::cell::RefCell<Vec<(String, String)>>>,
@@ -169,11 +179,16 @@ pub(super) struct Built<'a> {
     pub fn_ret: &'a HashMap<String, Kind>,
     pub fn_ids: &'a HashMap<String, FuncId>,
     pub batch: &'a mut Batch,
+    pub generation: u32,
 }
 
 impl Decomposer {
     pub(super) fn plan_whole(&self, built: Built) -> Result<Planned, String> {
-        let Built { module, disasm, candidates, clean, kinds, fn_ret, fn_ids, batch } = built;
+        let Built { module, disasm, candidates, clean, kinds, fn_ret, fn_ids, batch, generation } = built;
+        let symbol = |name: &str| match generation {
+            0 => format!("{name}$int"),
+            n => format!("{name}$int@{n}"),
+        };
         let crates = reaching_crates(candidates);
         let mut planned: Vec<Rc<Owner>> = Vec::new();
         for c in candidates {
@@ -183,8 +198,7 @@ impl Decomposer {
             let (Some(resolved), Some(&ret)) = (kinds.get(&c.name), fn_ret.get(&c.name)) else { continue };
             let var_kinds = self.whole_kinds(&c.of, &c.params, resolved);
             let ret = self.whole_result(&c.of, ret);
-            let whole = |k: &Kind| matches!(k, Kind::Int | Kind::IntArray(_));
-            if !whole(&ret) && !var_kinds.values().any(whole) {
+            if !self.takes_integers(&c.name, &c.params, &c.body, &var_kinds, ret, fn_ret) {
                 continue;
             }
             let body = mark_exact(&c.body, &self.integral.exact_divisions(&c.of));
@@ -195,15 +209,18 @@ impl Decomposer {
                 body: Rc::new(body),
                 kinds: var_kinds,
                 ret,
+                unsigned: Unsigned::default(),
             };
             planned.push(Rc::new(owner));
         }
 
         let mut whole_ids: HashMap<String, FuncId> = HashMap::new();
         for owner in &planned {
-            let sig = signature_with(module, &param_kinds(owner), owner.ret, self.limits.call_depth.is_some(), &self.layouts.borrow(), &self.ranges.parameters(&owner.name));
+            let kinds = param_kinds(owner);
+            let lends = lent_params(&owner.params, &kinds, &owner.body, &self.lending);
+            let sig = signature_with(module, &kinds, &lends, owner.ret, self.limits.call_depth.is_some(), &self.layouts.borrow(), &self.ranges.parameters(&owner.name));
             let id = module
-                .declare_function(&format!("{}$int", owner.name), Linkage::Export, &sig)
+                .declare_function(&symbol(&owner.name), Linkage::Export, &sig)
                 .map_err(|e| e.to_string())?;
             whole_ids.insert(owner.name.clone(), id);
         }
@@ -220,6 +237,7 @@ impl Decomposer {
                     None => (owner, None),
                 };
                 let plan = FnPlan {
+                    given: None,
                     name: &owner.name,
                     of: &owner.of,
                     var_kinds: &lowering.kinds,
@@ -231,6 +249,7 @@ impl Decomposer {
                     counts_depth: true,
                     owner: Some(lowering),
                     accumulates,
+                    resumed: &[],
                 };
                 if lower_function(module, &ctx, &plan, whole_ids[&owner.name], batch).is_ok() {
                     lowered.insert(owner.name.clone());
@@ -242,7 +261,7 @@ impl Decomposer {
         let mut entries = Vec::new();
         for owner in planned.iter().filter(|o| ok.contains(&o.name)) {
             let params = param_kinds(owner);
-            let entry = declare_entry(module, &format!("{}$int", owner.name), &params, &self.layouts.borrow(), &self.ranges.parameters(&owner.name))?;
+            let entry = declare_entry(module, &symbol(&owner.name))?;
             let depth = self.limits.call_depth.is_some();
             let lent = Lent { params: &self.lent[&owner.name], release: self.rt["acord_arr_release"] };
             define_entry(module, whole_ids[&owner.name], entry, &params, owner.ret, depth, Some(lent), &self.layouts.borrow(), &self.ranges.parameters(&owner.name),batch)?;
@@ -285,6 +304,15 @@ impl Decomposer {
         maps
     }
 
+    fn takes_integers(&self, variant: &str, params: &[String], body: &[Stmt], var_kinds: &HashMap<String, Kind>, ret: Kind, fn_ret: &HashMap<String, Kind>) -> bool {
+        let whole = |k: &Kind| matches!(k, Kind::Int | Kind::IntArray(_));
+        (whole(&ret) || var_kinds.values().any(whole))
+            && !self.learned.borrow().assumed.contains_key(variant)
+            && ret != Kind::Value
+            && globals_read(params, body, var_kinds, &self.globals).is_empty()
+            && !holds_values(body, var_kinds, fn_ret, &self.layouts)
+    }
+
     pub(super) fn plan_variant_whole(
         &self,
         module: &mut JITModule,
@@ -299,8 +327,7 @@ impl Decomposer {
         }
         let var_kinds = self.whole_kinds(name, &cand.params, &resolved.var_kinds);
         let ret = self.whole_result(name, resolved.ret_kind);
-        let whole = |k: &Kind| matches!(k, Kind::Int | Kind::IntArray(_));
-        if !whole(&ret) && !var_kinds.values().any(whole) {
+        if !self.takes_integers(&variant_name(name, kinds), &cand.params, &cand.body, &var_kinds, ret, &self.whole.borrow().fn_ret) {
             return None;
         }
         let body = mark_exact(&cand.body, &self.integral.exact_divisions(name));
@@ -311,6 +338,7 @@ impl Decomposer {
             body: Rc::new(body),
             kinds: var_kinds,
             ret,
+            unsigned: Unsigned::default(),
         });
         let depth = self.limits.call_depth.is_some();
         let symbol = {
@@ -319,9 +347,11 @@ impl Decomposer {
             format!("{name}$int{}", *c)
         };
         let params = param_kinds(&owner);
-        let sig = signature_with(module, &params, owner.ret, depth, &self.layouts.borrow(), &self.ranges.parameters(&owner.name));
+        let lends = lent_params(&owner.params, &params, &owner.body, &self.lending);
+        let sig = signature_with(module, &params, &lends, owner.ret, depth, &self.layouts.borrow(), &self.ranges.parameters(&owner.name));
         let id = module.declare_function(&symbol, Linkage::Export, &sig).ok()?;
         let plan = FnPlan {
+            given: None,
             name: &owner.name,
             of: &owner.of,
             var_kinds: &owner.kinds,
@@ -333,10 +363,10 @@ impl Decomposer {
             counts_depth: true,
             owner: Some(&owner),
             accumulates: None,
+            resumed: &[],
         };
-        lower_function(module, &self.ctx_with(&self.whole), &plan, id, batch).ok()?;
-        let entry = declare_entry(module, &symbol, &params, &self.layouts.borrow(), &self.ranges.parameters(&owner.name)).ok()?;
-        let lends = lent_params(&owner.params, &params, &owner.body, &self.lending);
+        lower_function(module, &self.ctx_with(&self.whole.borrow()), &plan, id, batch).ok()?;
+        let entry = declare_entry(module, &symbol).ok()?;
         let lent = Lent { params: &lends, release: self.rt["acord_arr_release"] };
         define_entry(module, id, entry, &params, owner.ret, depth, Some(lent), &self.layouts.borrow(), &self.ranges.parameters(&owner.name), batch).ok()?;
         Some((entry, owner))
@@ -403,10 +433,21 @@ impl Decomposer {
             spill_room: Some(self.spill.borrow().len()),
             notes: self.noted_floats,
             wide_ids: None,
+            pool: &self.pool,
+            globals: &self.globals,
         }
     }
 
     pub(super) fn call_typed(&self, interp: &mut Interpreter, depth: u32, name: &str, args: &[Value]) -> Option<Result<Value, String>> {
+        self.enter();
+        let ran = self.call_typed_entered(interp, depth, name, args);
+        if callrt::leave() {
+            self.learn();
+        }
+        ran
+    }
+
+    fn call_typed_entered(&self, interp: &mut Interpreter, depth: u32, name: &str, args: &[Value]) -> Option<Result<Value, String>> {
         let candidate = self.candidates.get(name)?;
         if !candidate.typed {
             return None;
@@ -453,6 +494,32 @@ impl Decomposer {
         }
     }
 
+    fn rebuild_whole(&self) {
+        let Some(inputs) = &self.whole_inputs else { return };
+        let generation = {
+            let mut c = self.name_counter.borrow_mut();
+            *c += 1;
+            *c
+        };
+        let mut module = self.module.borrow_mut();
+        let mut batch = Batch::default();
+        let built = Built {
+            module: &mut module,
+            disasm: None,
+            candidates: &inputs.candidates,
+            clean: &inputs.clean,
+            kinds: &inputs.kinds,
+            fn_ret: &inputs.fn_ret,
+            fn_ids: &inputs.fn_ids,
+            batch: &mut batch,
+            generation,
+        };
+        let planned = self.plan_whole(built).expect("the integer build planned once plans again");
+        batch.define(&mut module, &mut self.optimizer.borrow_mut(), None).expect("a rebuilt integer function defines");
+        module.finalize_definitions().expect("a rebuilt integer module finalizes");
+        *self.whole.borrow_mut() = finish(planned, &module);
+    }
+
     fn floats_answer_for(&self, interp: &Interpreter) -> bool {
         self.noted_floats || !interp.enabled("i64")
     }
@@ -460,9 +527,12 @@ impl Decomposer {
     fn whole_target(&self, name: &str, args: &[Value]) -> Option<WholeTarget> {
         let kinds: Vec<Kind> = args.iter().map(|v| self.value_kind(v)).collect::<Option<_>>()?;
         let key = variant_name(name, &kinds);
-        if let (Some(entry), Some(owner)) = (self.whole.entries.get(&key), self.whole.owners.get(&key)) {
-            let (entry, params, ret, owner) = (entry.entry, entry.params.clone(), entry.ret, owner.clone());
-            return Some(WholeTarget { key, entry, params, ret, owner });
+        {
+            let whole = self.whole.borrow();
+            if let (Some(entry), Some(owner)) = (whole.entries.get(&key), whole.owners.get(&key)) {
+                let (entry, params, ret, owner) = (entry.entry, entry.params.clone(), entry.ret, owner.clone());
+                return Some(WholeTarget { key, entry, params, ret, owner });
+            }
         }
         self.variant(name, &kinds)?;
         let made = self.made_whole.borrow();
@@ -472,9 +542,23 @@ impl Decomposer {
     }
 
     fn within_proved_parameters(&self, name: &str, args: &[Value]) -> bool {
-        self.ranges.parameters(name).iter().zip(args).all(|(given, v)| {
+        let numbers = self.ranges.parameters(name).iter().zip(args).all(|(given, v)| {
             given.is_unknown() || matches!(v, Value::Number(_)) && integer_of(v).is_some_and(|k| given.holds(k))
-        })
+        });
+        numbers && args.iter().enumerate().all(|(at, v)| self.elements_held(name, at, v) && self.lengths_held(self.ranges.parameter_class(name, at), v))
+    }
+
+    fn lengths_held(&self, class: Option<usize>, v: &Value) -> bool {
+        let (Some(class), Value::Array(items)) = (class, v) else { return true };
+        let length = self.ranges.class_length(class);
+        let element = self.ranges.element_class(class);
+        length.is_none_or(|k| items.len() as i64 == k) && items.iter().all(|item| self.lengths_held(element, item))
+    }
+
+    fn elements_held(&self, name: &str, at: usize, v: &Value) -> bool {
+        let Value::Array(items) = v else { return true };
+        let held = self.ranges.parameter_held(name, at);
+        held.is_unknown() || items.iter().all(|item| matches!(item, Value::Number(_)) && integer_of(item).is_some_and(|k| held.holds(k)))
     }
 
     fn keep_whole(&self, key: &str) {
@@ -627,6 +711,11 @@ impl Decomposer {
     }
 
     #[cfg(test)]
+    pub(super) fn continued(&self, target: Target) -> usize {
+        self.conts.borrow().iter().filter(|&(&(_, at), built)| at == target && built.is_some()).count()
+    }
+
+    #[cfg(test)]
     pub(super) fn keep_float(&self, name: &str) {
         self.trials.borrow_mut().entry(name.to_string()).or_default().whole = Some(false);
     }
@@ -653,22 +742,62 @@ impl Decomposer {
         if site.call.is_none() {
             callrt::drop_carried();
         }
-        if let Some(class) = site.learns
+        let mut grew = false;
+        if let Some(Learn::TwoSlots(class)) = site.learns
             && self.ranges.learn_two_slots(class)
         {
             self.conts.borrow_mut().retain(|&(_, target), _| target == Target::Big);
             self.wide.borrow_mut().take();
+            self.narrow.borrow_mut().take();
+            grew = true;
+        }
+        let widened = match site.learns {
+            Some(Learn::Field(class, residue)) => self.ranges.unbind_field(class, residue),
+            Some(Learn::Unguarded(guard)) => self.ranges.unguard(guard),
+            _ => false,
+        };
+        if widened && matches!(site.learns, Some(Learn::Unguarded(_))) {
+            self.rebuild_whole();
+        }
+        if site.width == Width::Narrow && (widened | self.fields_seen(&site, locals)) {
+            self.conts.borrow_mut().retain(|&(_, target), _| target != Target::Narrow);
+            self.narrow.borrow_mut().take();
+            grew = true;
+        }
+        if site.width == Width::Narrow && site.call.is_none() && site.learns.is_none() && self.learn_unsigned(&site) {
+            self.conts.borrow_mut().retain(|&(_, target), _| target != Target::Narrow);
+            self.narrow.borrow_mut().take();
+            grew = true;
         }
         let carried = site.call.as_ref().map(|_| take_carried(ctx));
+        let carried = match site.width {
+            Width::Narrow => self.unraw_locals(&site, locals, carried, &|class| self.ranges.needs_two_slots(class)),
+            _ => carried,
+        };
         let target = match carried {
             Some(Carried::Value(_)) => Target::Big,
             _ => site.target,
+        };
+        let unsigned = self.unsigned_of(&site.owner.of);
+        let one_slot = site.width == Width::Narrow && matches!(carried, None | Some(Carried::Array(_)));
+        if target == Target::Wide
+            && one_slot
+            && (grew || self.knew_less(&site, &unsigned))
+            && let Some(built) = self.continuation(id, &site, Target::Narrow)
+            && held_as(&built, &site, locals, carried.as_ref())
+            && never_below_zero(&unsigned, &site, locals)
+        {
+            return self.run_resumed(ctx, &site, &built, locals, carried, out);
+        }
+        let carried = match site.width {
+            Width::Narrow => self.unraw_locals(&site, locals, carried, &|_| true),
+            _ => carried,
         };
         if target == Target::Wide
             && let Some(built) = self.continuation(id, &site, Target::Wide)
             && held_as(&built, &site, locals, carried.as_ref())
         {
-            return self.run_wide(ctx, &site, &built, locals, carried, out);
+            return self.run_resumed(ctx, &site, &built, locals, carried, out);
         }
         match self.continuation(id, &site, Target::Big) {
             Some(built) => self.run_big(ctx, &site, built.entry, locals, carried, out),
@@ -676,12 +805,120 @@ impl Decomposer {
         }
     }
 
-    fn run_wide(&self, ctx: *mut CallState, site: &Site, built: &Continued, locals: *mut u8, carried: Option<Carried>, out: *mut u8) {
+    fn learn_unsigned(&self, site: &Site) -> bool {
+        let of = &site.owner.of;
+        let mut all = self.unsigned.borrow_mut();
+        match cut::statement_at(&site.owner.body, &site.path) {
+            Stmt::Let(name, _, _) | Stmt::Assign(name, _) if site.owner.kinds.get(name) == Some(&Kind::Int) => {
+                all.entry(of.clone()).or_default().names.insert(name.clone())
+            }
+            Stmt::PathAssign(Expr::Index(base, at), _) => match base_field(&self.ranges, of, base, at) {
+                Some(field) => all.entry(of.clone()).or_default().fields.insert(field),
+                None => false,
+            },
+            _ => false,
+        }
+    }
+
+    fn raw_residues(&self, class: usize) -> Vec<i64> {
+        let all = self.unsigned.borrow();
+        let mut found: Vec<i64> = all.values().flat_map(|u| u.fields.iter()).filter(|&&(held, _)| self.ranges.same_class(held, class)).map(|&(_, residue)| residue).collect();
+        found.sort_unstable();
+        found.dedup();
+        found
+    }
+
+    fn unrawed(&self, handle: i64, class: usize) -> Option<i64> {
+        if width_of(handle) != Stored::I64 || !self.ranges.class_trusted(class) {
+            return None;
+        }
+        let stride = self.ranges.stride(class);
+        let residues = self.raw_residues(class);
+        if stride < 2 || residues.is_empty() {
+            return None;
+        }
+        let values: Vec<i128> = wholes(handle)
+            .into_iter()
+            .enumerate()
+            .map(|(at, v)| match residues.contains(&((at as i64).rem_euclid(stride))) && v < 0 {
+                true => v + (1i128 << 64),
+                false => v,
+            })
+            .collect();
+        Some(from_wholes(&values, Stored::I128))
+    }
+
+    fn unraw_locals(&self, site: &Site, locals: *mut u8, carried: Option<Carried>, leaving: &dyn Fn(usize) -> bool) -> Option<Carried> {
+        for (at, (name, kind)) in site.locals.iter().enumerate() {
+            if !matches!(kind, Kind::IntArray(_)) {
+                continue;
+            }
+            let Some(class) = self.ranges.class(&site.owner.of, name).filter(|&class| leaving(class)) else { continue };
+            let handle = read::<i64>(locals, at);
+            if let Some(converted) = self.unrawed(handle, class) {
+                write(unsafe { locals.add(at * 16) }, converted);
+                release(handle);
+            }
+        }
+        match (carried, &site.call) {
+            (Some(Carried::Array(held)), Some(called)) => match self.ranges.result_class(&called.callee).filter(|&class| leaving(class)).and_then(|class| self.unrawed(held.handle(), class)) {
+                Some(converted) => {
+                    release(held.into_handle());
+                    Some(Carried::Array(CarriedArray::new(converted)))
+                }
+                None => Some(Carried::Array(held)),
+            },
+            (other, _) => other,
+        }
+    }
+
+    fn fields_seen(&self, site: &Site, locals: *const u8) -> bool {
+        let mut changed = false;
+        for (at, (name, kind)) in site.locals.iter().enumerate() {
+            if !matches!(kind, Kind::IntArray(_)) || !self.ranges.rung_trusted(&site.owner.of, name) {
+                continue;
+            }
+            let Some(class) = self.ranges.class(&site.owner.of, name) else { continue };
+            let stride = self.ranges.stride(class);
+            if stride < 2 {
+                continue;
+            }
+            let values = wholes(read::<i64>(locals, at));
+            for residue in 0..stride {
+                let held = values.iter().skip(residue as usize).step_by(stride as usize);
+                let seen = held.fold(None, |span: Option<(i128, i128)>, &v| Some(span.map_or((v, v), |(lo, hi)| (lo.min(v), hi.max(v)))));
+                let Some((least, most)) = seen else { continue };
+                let seen = match (i64::try_from(least), i64::try_from(most)) {
+                    (Ok(least), Ok(most)) => Interval::between(least, most),
+                    _ => Interval::default(),
+                };
+                changed |= self.ranges.observe_field(class, residue, seen);
+            }
+        }
+        changed
+    }
+
+    fn knew_less(&self, site: &Site, unsigned: &Unsigned) -> bool {
+        let of = &site.owner.of;
+        *unsigned != site.owner.unsigned || site.owner.kinds.iter().any(|(name, &kind)| self.ranges.learned_kind(of, name, kind) != kind)
+    }
+
+    fn unsigned_of(&self, of: &str) -> Unsigned {
+        let all = self.unsigned.borrow();
+        let mut found = all.get(of).cloned().unwrap_or_default();
+        for other in all.values() {
+            found.fields.extend(other.fields.iter().copied());
+        }
+        found
+    }
+
+    fn run_resumed(&self, ctx: *mut CallState, site: &Site, built: &Continued, locals: *mut u8, carried: Option<Carried>, out: *mut u8) {
         let n = site.locals.len() + usize::from(carried.is_some());
-        let mut buf: Vec<u128> = vec![0; n.max(1)];
-        for (i, (_, kind)) in site.locals.iter().enumerate() {
+        let mut buf: Vec<u128> = vec![0; n + 1];
+        for (i, (name, kind)) in site.locals.iter().enumerate() {
             buf[i] = match (kind, site.width) {
                 (Kind::IntArray(_), _) => held_in(read::<i64>(locals, i), built.params[i]) as u64 as u128,
+                (Kind::Int, Width::Narrow) if site.owner.unsigned.names.contains(name) => read::<u64>(locals, i) as u128,
                 (Kind::Int, Width::Narrow) => read::<i64>(locals, i) as i128 as u128,
                 _ => read::<u128>(locals, i),
             };
@@ -696,22 +933,32 @@ impl Decomposer {
         if unsafe { (*ctx).status } != 0 {
             return;
         }
+        let result = buf[n];
         match (site.expects, site.width) {
             (Kind::Int, Width::Narrow) => {
-                let v = buf[0] as i128;
+                let v = match built.width {
+                    Width::Narrow => result as u64 as i64 as i128,
+                    _ => result as i128,
+                };
                 match i64::try_from(v) {
                     Ok(small) => write(out, small),
                     Err(_) => carry(ctx, Carried::Wide(v)),
                 }
             }
             (Kind::IntArray(to), _) => {
-                let made = buf[0] as u64 as i64;
+                let made = result as u64 as i64;
+                let raw = built.width == Width::Narrow
+                    && self.ranges.result_class(&site.owner.of).is_some_and(|class| self.ranges.class_trusted(class) && !self.raw_residues(class).is_empty());
+                if raw {
+                    carry(ctx, Carried::Array(CarriedArray::new(made)));
+                    return;
+                }
                 match fits_width(made, to) {
                     true => write(out, held_in(made, Kind::IntArray(to))),
                     false => carry(ctx, Carried::Array(CarriedArray::new(made))),
                 }
             }
-            _ => write(out, buf[0]),
+            _ => write(out, result),
         }
     }
 
@@ -727,8 +974,12 @@ impl Decomposer {
     }
 
     fn run_big(&self, ctx: *mut CallState, site: &Site, f: *const u8, locals: *mut u8, carried: Option<Carried>, out: *mut u8) {
-        let mut handles: Vec<i64> =
-            site.locals.iter().enumerate().map(|(i, (_, kind))| boxed(self.local_value(locals, i, *kind, site.width))).collect();
+        let mut handles: Vec<i64> = site
+            .locals
+            .iter()
+            .enumerate()
+            .map(|(i, (name, kind))| boxed(self.local_value(locals, i, *kind, site.width, site.owner.unsigned.names.contains(name))))
+            .collect();
         if let Some(c) = carried {
             handles.push(boxed(self.carried_value(c)));
         }
@@ -740,11 +991,12 @@ impl Decomposer {
         self.deliver(ctx, site, unboxed(h), out);
     }
 
-    fn local_value(&self, locals: *const u8, i: usize, kind: Kind, width: Width) -> Value {
+    fn local_value(&self, locals: *const u8, i: usize, kind: Kind, width: Width, unsigned: bool) -> Value {
         match kind {
-            Kind::Int => whole_number(match width {
-                Width::Wide => read::<i128>(locals, i),
-                Width::Float | Width::Narrow => read::<i64>(locals, i) as i128,
+            Kind::Int => whole_number(match (width, unsigned) {
+                (Width::Wide, _) => read::<i128>(locals, i),
+                (Width::Narrow, true) => read::<u64>(locals, i) as i128,
+                (Width::Float | Width::Narrow, _) => read::<i64>(locals, i) as i128,
             }),
             Kind::Num => Value::Number(read::<f64>(locals, i)),
             other => self.rebuild_result(other, read::<i64>(locals, i)),
@@ -797,15 +1049,19 @@ impl Decomposer {
             return found.clone();
         }
         let built = match target {
-            Target::Wide => self.build_wide(id, site),
+            Target::Wide | Target::Narrow => self.build_resumed(id, site, target),
             Target::Big => self.build_big(id, site),
         };
         self.conts.borrow_mut().insert((id, target), built.clone());
         built
     }
 
-    fn build_wide(&self, id: usize, site: &Site) -> Option<Continued> {
-        let cut = cut::cut(site, Target::Wide);
+    fn build_resumed(&self, id: usize, site: &Site, target: Target) -> Option<Continued> {
+        let width = match target {
+            Target::Narrow => Width::Narrow,
+            _ => Width::Wide,
+        };
+        let cut = cut::cut(site, target);
         let of = &site.owner.of;
         let mut kinds: HashMap<String, Kind> = site
             .owner
@@ -828,49 +1084,65 @@ impl Decomposer {
             body: Rc::new(cut.body),
             kinds,
             ret: self.ranges.learned_result(of, site.owner.ret),
+            unsigned: match width {
+                Width::Narrow => self.unsigned_of(of),
+                _ => Unsigned::default(),
+            },
         });
-        let wide = self.wide_set();
+        let wide = self.callee_set(width);
         let mut module = self.module.borrow_mut();
-        let sig = buffered_signature(&module, &param_kinds(&owner), &self.layouts.borrow(), &self.ranges.parameters(&owner.name));
+        let sig = buffered_signature(&module);
         let symbol = {
             let mut built = self.name_counter.borrow_mut();
             *built += 1;
-            format!("{}$wide{id}${}", owner.name, *built)
+            let label = match width {
+                Width::Narrow => "narrow",
+                _ => "wide",
+            };
+            format!("{}${label}{id}${}", owner.name, *built)
         };
         let func = module.declare_function(&symbol, Linkage::Export, &sig).ok()?;
+        let resumed: Vec<Interval> = site.given.iter().copied().chain(site.call.iter().map(|_| Interval::default())).collect();
         let plan = FnPlan {
+            given: None,
             name: &owner.name,
             of: &owner.of,
             var_kinds: &owner.kinds,
             ret_kind: owner.ret,
             params: &owner.params,
             body: &owner.body,
-            width: Width::Wide,
+            width,
             buffered: true,
             counts_depth: site.enters,
             owner: Some(&owner),
             accumulates: None,
+            resumed: &resumed,
         };
         let mut batch = Batch::default();
-        let ctx = LowerCtx { wide_ids: Some(&wide), ..self.ctx_with(&self.whole) };
+        let whole = self.whole.borrow();
+        let ctx = LowerCtx { wide_ids: Some(&wide), ..self.ctx_with(&whole) };
         let lowered = lower_function(&mut module, &ctx, &plan, func, &mut batch).is_ok();
         batch.define(&mut module, &mut self.optimizer.borrow_mut(), None).ok()?;
         module.finalize_definitions().ok()?;
         let params = param_kinds(&owner).into();
-        lowered.then(|| Continued { entry: module.get_finalized_function(func), params })
+        lowered.then(|| Continued { entry: module.get_finalized_function(func), params, width })
     }
 
-    fn wide_set(&self) -> Rc<HashMap<String, FuncId>> {
-        if let Some(set) = self.wide.borrow().as_ref() {
+    fn callee_set(&self, width: Width) -> Rc<HashMap<String, FuncId>> {
+        let cache = match width {
+            Width::Narrow => &self.narrow,
+            _ => &self.wide,
+        };
+        if let Some(set) = cache.borrow().as_ref() {
             return set.clone();
         }
-        let set = Rc::new(self.build_wide_set());
-        *self.wide.borrow_mut() = Some(set.clone());
+        let set = Rc::new(self.build_callee_set(width));
+        *cache.borrow_mut() = Some(set.clone());
         set
     }
 
-    fn build_wide_set(&self) -> HashMap<String, FuncId> {
-        let owners: Vec<Rc<Owner>> = self.whole.owners.values().map(|o| Rc::new(self.learned_owner(o))).collect();
+    fn build_callee_set(&self, width: Width) -> HashMap<String, FuncId> {
+        let owners: Vec<Rc<Owner>> = self.whole.borrow().owners.values().map(|o| Rc::new(self.learned_owner(o, width))).collect();
         let depth = self.limits.call_depth.is_some();
         let mut module = self.module.borrow_mut();
         let generation = {
@@ -880,15 +1152,21 @@ impl Decomposer {
         };
         let mut wide: HashMap<String, FuncId> = HashMap::new();
         for owner in &owners {
-            let sig = signature_at(&module, &param_kinds(owner), owner.ret, depth, Width::Wide, &self.layouts.borrow(), &[]);
-            if let Ok(id) = module.declare_function(&format!("{}$wide${generation}", owner.name), Linkage::Export, &sig) {
+            let given = match width {
+                Width::Narrow => self.ranges.parameters(&owner.name),
+                _ => Vec::new(),
+            };
+            let kinds = param_kinds(owner);
+            let lends = lent_params(&owner.params, &kinds, &owner.body, &self.lending);
+            let sig = signature_at(&module, &kinds, &lends, owner.ret, depth, width, &self.layouts.borrow(), &given);
+            if let Ok(id) = module.declare_function(&format!("{}${width:?}${generation}", owner.name), Linkage::Export, &sig) {
                 wide.insert(owner.name.clone(), id);
             }
         }
         loop {
             let failed: Vec<String> = owners
                 .iter()
-                .filter(|o| wide.contains_key(&o.name) && self.lower_wide(&mut module, o, &wide, &mut Batch::default()).is_err())
+                .filter(|o| wide.contains_key(&o.name) && self.lower_in_set(&mut module, o, &wide, width, &mut Batch::default()).is_err())
                 .map(|o| o.name.clone())
                 .collect();
             if failed.is_empty() {
@@ -900,7 +1178,7 @@ impl Decomposer {
         }
         let mut batch = Batch::default();
         for owner in owners.iter().filter(|o| wide.contains_key(&o.name)) {
-            self.lower_wide(&mut module, owner, &wide, &mut batch).expect("a two-slot variant that lowered once lowers again");
+            self.lower_in_set(&mut module, owner, &wide, width, &mut batch).expect("a variant that lowered once lowers again");
         }
         let defined = batch.define(&mut module, &mut self.optimizer.borrow_mut(), None).and_then(|()| module.finalize_definitions().map_err(|e| e.to_string()));
         match defined {
@@ -909,25 +1187,28 @@ impl Decomposer {
         }
     }
 
-    fn lower_wide(&self, module: &mut JITModule, owner: &Rc<Owner>, wide: &HashMap<String, FuncId>, batch: &mut Batch) -> Result<(), String> {
+    fn lower_in_set(&self, module: &mut JITModule, owner: &Rc<Owner>, wide: &HashMap<String, FuncId>, width: Width, batch: &mut Batch) -> Result<(), String> {
         let plan = FnPlan {
+            given: None,
             name: &owner.name,
             of: &owner.of,
             var_kinds: &owner.kinds,
             ret_kind: owner.ret,
             params: &owner.params,
             body: &owner.body,
-            width: Width::Wide,
+            width,
             buffered: false,
             counts_depth: true,
             owner: Some(owner),
             accumulates: None,
+            resumed: &[],
         };
-        let ctx = LowerCtx { wide_ids: Some(wide), ..self.ctx_with(&self.whole) };
+        let whole = self.whole.borrow();
+        let ctx = LowerCtx { wide_ids: Some(wide), ..self.ctx_with(&whole) };
         lower_function(module, &ctx, &plan, wide[&owner.name], batch)
     }
 
-    fn learned_owner(&self, owner: &Owner) -> Owner {
+    fn learned_owner(&self, owner: &Owner, width: Width) -> Owner {
         Owner {
             name: owner.name.clone(),
             of: owner.of.clone(),
@@ -935,6 +1216,10 @@ impl Decomposer {
             body: owner.body.clone(),
             kinds: owner.kinds.iter().map(|(name, &kind)| (name.clone(), self.ranges.learned_kind(&owner.of, name, kind))).collect(),
             ret: self.ranges.learned_result(&owner.of, owner.ret),
+            unsigned: match width {
+                Width::Narrow => self.unsigned_of(&owner.of),
+                _ => Unsigned::default(),
+            },
         }
     }
 
@@ -952,7 +1237,7 @@ impl Decomposer {
         let (_, entry) = defined.ok()?;
         batch.define(&mut module, &mut self.optimizer.borrow_mut(), None).ok()?;
         module.finalize_definitions().ok()?;
-        Some(Continued { entry: module.get_finalized_function(entry), params: Rc::from([]) })
+        Some(Continued { entry: module.get_finalized_function(entry), params: Rc::from([]), width: Width::Float })
     }
 }
 
@@ -960,6 +1245,22 @@ impl Decomposer {
 pub(super) struct Continued {
     entry: *const u8,
     params: Rc<[Kind]>,
+    width: Width,
+}
+
+fn base_field(ranges: &Ranges, of: &str, base: &Expr, at: &Expr) -> Option<(usize, i64)> {
+    match base {
+        Expr::Ident(array) => ranges.field_of(of, array, at),
+        _ => None,
+    }
+}
+
+fn never_below_zero(unsigned: &Unsigned, site: &Site, locals: *const u8) -> bool {
+    site.locals
+        .iter()
+        .enumerate()
+        .filter(|(_, (name, kind))| *kind == Kind::Int && unsigned.names.contains(name) && !site.owner.unsigned.names.contains(name))
+        .all(|(i, _)| read::<i64>(locals, i) >= 0)
 }
 
 fn held_as(built: &Continued, site: &Site, locals: *const u8, carried: Option<&Carried>) -> bool {
@@ -1012,6 +1313,7 @@ fn accumulating(owner: &Owner) -> Option<(Op, Rc<Owner>)> {
         body: Rc::new(accumulate::accumulated(&owner.body, op)),
         kinds,
         ret: owner.ret,
+        unsigned: owner.unsigned.clone(),
     };
     Some((op, Rc::new(lowering)))
 }
@@ -1060,4 +1362,152 @@ pub(crate) fn resume_symbols() -> Vec<RtSym> {
         RtSym { name: "acord_resume", ptr: resume as *const u8, int_params: 4, float_params: 0, returns_int: true },
         RtSym { name: "acord_settle", ptr: settle as *const u8, int_params: 2, float_params: 0, returns_int: true },
     ]
+}
+
+const RAW_RECORDS: &str = "fn run(n) {\n    let state = map(range(0, 4), |k| 0)\n    let s = 0\n    while (s < n) {\n        state[(s % 2) * 2 + 1] = state[(s % 2) * 2 + 1] + 1\n        s = s + 1\n    }\n    return state[1]\n}";
+
+fn widened_from_raw(src: &str) -> Result<Option<Vec<i128>>, String> {
+    let program = acord_core::interp::parse_program(src).map_err(|d| d.message)?;
+    let built = Decomposer::build(program, acord_core::interp::limits::Limits::default())?;
+    let class = built.ranges.class("run", "state").ok_or("state has no class")?;
+    built.unsigned.borrow_mut().entry("run".to_string()).or_default().fields.insert((class, 1));
+    let raw = from_wholes(&[3, -5, 4, 7], Stored::I64);
+    let widened = built.unrawed(raw, class).map(wholes);
+    release(raw);
+    Ok(widened)
+}
+
+fn raw_bits_widen_to(src: &str, what: &str) -> Result<(), String> {
+    let got = widened_from_raw(src);
+    let wanted = vec![3, (1i128 << 64) - 5, 4, 7];
+    match got == Ok(Some(wanted)) {
+        true => Ok(()),
+        false => Err(format!("{what}: got {got:?}, wanted Ok(Some([3, 2^64 - 5, 4, 7]))")),
+    }
+}
+
+#[sapling::seed(unrawed)]
+fn an_unsigned_field_held_as_raw_bits_widens_to_its_true_value() -> Result<(), String> {
+    raw_bits_widen_to(RAW_RECORDS, "records of two fields, the second unsigned and holding 2^64 - 5 as raw bits")
+}
+
+#[sapling::breaks(an_unsigned_field_held_as_raw_bits_widens_to_its_true_value)]
+fn records_a_builtin_also_grows_are_never_held_raw() -> Result<(), String> {
+    raw_bits_widen_to(&RAW_RECORDS.replace("        s = s + 1\n", "        state = push(state, 0)\n        s = s + 1\n"), "the same records also pushed onto")
+}
+
+const SMALL_TAPS: &str = "enable i64\nfn scaled(taps, n) {\n    let s = 0\n    let i = 0\n    while (i < n) {\n        if (s < 0) { return s }\n        s = s + taps[i % 4] * 1000\n        i = i + 1\n    }\n    return s\n}\nfn run(n) {\n    let taps = [3, 7, 200, 255]\n    let other = [1, 2, 3, 4]\n    return scaled(taps, n) + scaled(other, n)\n}\nrun(1)";
+
+fn let_in_at_the_door(element: f64) -> Result<bool, String> {
+    let program = acord_core::interp::parse_program(SMALL_TAPS).map_err(|d| d.message)?;
+    let built = Decomposer::build(program, acord_core::interp::limits::Limits::default())?;
+    Ok(built.elements_held("scaled", 0, &Value::Array(vec![Value::Number(element), Value::Number(1.0)])))
+}
+
+fn turned_away(element: f64, what: &str) -> Result<(), String> {
+    let got = let_in_at_the_door(element);
+    match got == Ok(false) {
+        true => Ok(()),
+        false => Err(format!("{what}: got {got:?}, wanted Ok(false), the array turned away from the whole-number code")),
+    }
+}
+
+#[sapling::seed(elements_held)]
+fn an_array_from_outside_holding_a_value_past_its_class_is_turned_away() -> Result<(), String> {
+    turned_away(4611686018427387904.0, "taps[0] = 2^62, where every caller's taps hold 0 to 255")
+}
+
+#[sapling::breaks(an_array_from_outside_holding_a_value_past_its_class_is_turned_away)]
+fn an_array_from_outside_holding_values_its_class_holds_is_let_in() -> Result<(), String> {
+    turned_away(200.0, "taps[0] = 200, where every caller's taps hold 0 to 255")
+}
+
+const PICKED: &str = "enable i64\nfn none() {\n    for k in range(0, 1) {\n        return k\n    }\n    return 0\n}\nfn picked(w, i) {\n    if (i < 0) { return none() }\n    return w[i % 4]\n}\nfn caller(i) {\n    return picked(map(range(0, 4), |k| k + 1), i)\n}\ncaller(1)";
+
+fn length_let_in(given: usize) -> Result<bool, String> {
+    let program = acord_core::interp::parse_program(PICKED).map_err(|d| d.message)?;
+    let built = Decomposer::build(program, acord_core::interp::limits::Limits::default())?;
+    let w = Value::Array((1..=given).map(|k| Value::Number(k as f64)).collect());
+    Ok(built.lengths_held(built.ranges.parameter_class("picked", 0), &w))
+}
+
+fn length_turned_away(given: usize, what: &str) -> Result<(), String> {
+    let got = length_let_in(given);
+    match got == Ok(false) {
+        true => Ok(()),
+        false => Err(format!("{what}: got {got:?}, wanted Ok(false), the array turned away from the whole-number code")),
+    }
+}
+
+#[sapling::seed(lengths_held)]
+fn an_array_from_outside_of_another_length_than_its_class_is_turned_away() -> Result<(), String> {
+    length_turned_away(3, "w of 3 elements, where every caller's w holds 4")
+}
+
+#[sapling::breaks(an_array_from_outside_of_another_length_than_its_class_is_turned_away)]
+fn an_array_from_outside_of_its_class_length_is_let_in() -> Result<(), String> {
+    length_turned_away(4, "w of 4 elements, where every caller's w holds 4")
+}
+
+fn run_past_the_door(given: usize) -> Result<Result<String, String>, String> {
+    let program = acord_core::interp::parse_program(PICKED).map_err(|d| d.message)?;
+    let built = Decomposer::build(program, acord_core::interp::limits::Limits::default())?;
+    let mut interp = Interpreter::new();
+    interp.exec(PICKED).map_err(|e| format!("{e:?}"))?;
+    let args = [Value::Array((1..=given).map(|k| Value::Number(k as f64)).collect()), Value::Number(1.0)];
+    let target = built.whole_target("picked", &args).ok_or("picked has an integer build")?;
+    let whole = built.whole_args(&target, &args).ok_or("w and i fit the integer build")?;
+    Ok(built.run_whole(&mut interp, 0, &target, whole).map(|v| v.display()))
+}
+
+fn refused_past_the_door(given: usize, what: &str) -> Result<(), String> {
+    let wanted = "an array of length 3 reached code compiled for arrays of length 4".to_string();
+    let got = run_past_the_door(given);
+    match got == Ok(Err(wanted.clone())) {
+        true => Ok(()),
+        false => Err(format!("{what}: got {got:?}, wanted Ok(Err({wanted:?}))")),
+    }
+}
+
+#[sapling::seed(run_whole)]
+fn an_array_of_another_length_than_its_class_handed_straight_to_compiled_code_is_an_error() -> Result<(), String> {
+    refused_past_the_door(3, "picked's integer build run directly on a w of 3 elements")
+}
+
+#[sapling::breaks(an_array_of_another_length_than_its_class_handed_straight_to_compiled_code_is_an_error)]
+fn an_array_of_its_class_length_handed_straight_to_compiled_code_runs() -> Result<(), String> {
+    refused_past_the_door(4, "picked's integer build run directly on a w of 4 elements")
+}
+
+const SCALED_ELEMENTS: &str = "enable i64\nfn scaled(xs, n) {\n    let s = 0\n    let i = 0\n    while (i < n) {\n        s = s + xs[i] * 3\n        i = i + 1\n    }\n    return s\n}\nfn caller(v) {\n    let n = 3\n    return scaled([v, v + 1, v * 2], n)\n}\n";
+
+fn entry_replaced_by(v: &str) -> Result<bool, String> {
+    let program = acord_core::interp::parse_program(SCALED_ELEMENTS).map_err(|d| d.message)?;
+    let built = Rc::new(Decomposer::build(program, acord_core::interp::limits::Limits::default())?);
+    let entry_of_scaled = |jit: &Decomposer| jit.whole.borrow().entries.iter().find(|(name, _)| name.starts_with("scaled<")).map(|(_, e)| e.entry as usize);
+    let before = entry_of_scaled(&built).ok_or("scaled has an integer build")?;
+    let mut interp = Interpreter::new();
+    interp.exec(SCALED_ELEMENTS).map_err(|e| format!("{e:?}"))?;
+    interp.set_compiled_dispatch(built.clone());
+    interp.eval(&format!("caller({v})")).map_err(|e| format!("{e:?}"))?;
+    let after = entry_of_scaled(&built).ok_or("scaled keeps an integer build")?;
+    Ok(before != after)
+}
+
+fn rebuilt(v: &str, what: &str) -> Result<(), String> {
+    let got = entry_replaced_by(v);
+    match got == Ok(true) {
+        true => Ok(()),
+        false => Err(format!("{what}: got {got:?}, wanted Ok(true), scaled's integer build replaced")),
+    }
+}
+
+#[sapling::seed(rebuild_whole)]
+fn an_element_past_32_bits_rebuilds_the_integer_code_without_its_check() -> Result<(), String> {
+    rebuilt("1099511627776", "caller(2^40), so xs[0] passes 32 bits")
+}
+
+#[sapling::breaks(an_element_past_32_bits_rebuilds_the_integer_code_without_its_check)]
+fn elements_within_32_bits_keep_the_first_integer_code() -> Result<(), String> {
+    rebuilt("4", "caller(4), so every element fits 32 bits")
 }

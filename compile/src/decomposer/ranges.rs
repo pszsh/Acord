@@ -6,13 +6,13 @@ use acord_core::interp::{typed_higher, Expr, LambdaDef, Op, Stmt, TypedHigher};
 
 use super::arrt::Stored;
 use super::resolve::variant_source;
-use super::dynlower::mentioned_names;
+use super::dynlower::{mentioned_names, names_in_expr};
 use super::lower::bounds::{assigned_names, assignment_sites, growth, moved, multiplied, reads, Growth};
 use super::lower::idioms::halved;
 use super::integral::{address, exponent_literal, Integrality};
 use super::resolve::Kind;
 use super::interval::{
-    blended, bound, ceiling, combined, divided, flipped, least_of, literal, magnitude, most_of, negated, negative, power, quotient, range_ends,
+    blended, bound, ceiling, toward, combined, divided, flipped, least_of, literal, magnitude, most_of, negated, negative, power, quotient, range_ends,
     remainder, remainder_by_any, two_to, Interval,
 };
 
@@ -33,12 +33,171 @@ const ELEMENTS: usize = 64;
 const DECIDED_PASSES: usize = 4096;
 pub type FnBody<'a> = (&'a str, &'a [String], &'a Rc<Vec<Stmt>>);
 
-const UNKNOWN: Values = Some(Interval { least: None, most: None });
+const UNKNOWN: Values = Some(Interval::new(None, None));
+const ELEMENTS_IN_32_BITS: &str = "elements in 32 bits";
+
+#[derive(Clone, Default, PartialEq)]
+struct Fields {
+    stride: i64,
+    at: HashMap<i64, Values>,
+    loose: Values,
+    spans: Vec<Span>,
+    scattered: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Span {
+    from: i64,
+    to: i64,
+    values: Values,
+}
+
+const SPANS: usize = 16;
+
+fn values_over_spans(spans: &[Span], place: Values) -> Option<Values> {
+    let (from, to) = spanned_place(place)?;
+    let mut over = spans.iter().filter(|span| span.from <= to && from <= span.to).peekable();
+    over.peek()?;
+    Some(over.fold(None, |all, span| joined(all, span.values)))
+}
+
+fn spanned_place(place: Values) -> Option<(i64, i64)> {
+    place?.least.zip(place?.most)
+}
+
+impl Fields {
+    fn regrouped(&mut self, stride: i64) {
+        let at = std::mem::take(&mut self.at);
+        self.stride = stride;
+        for (k, v) in at {
+            match stride {
+                1 => self.loose = grown(self.loose, v),
+                _ => {
+                    let field = self.at.entry(k.rem_euclid(stride)).or_default();
+                    *field = grown(*field, v);
+                }
+            }
+        }
+    }
+
+    fn spread(&mut self, place: Values, v: Values) {
+        let Some((from, to)) = spanned_place(place) else {
+            self.scattered = true;
+            return;
+        };
+        match self.spans.iter().position(|span| span.from == from && span.to == to) {
+            Some(at) => self.spans[at].values = grown(self.spans[at].values, v),
+            None if self.spans.len() < SPANS => self.spans.push(Span { from, to, values: v }),
+            None => self.scattered = true,
+        }
+    }
+
+    fn spans_over(&self, place: Values) -> Option<Values> {
+        match self.scattered {
+            true => None,
+            false => values_over_spans(&self.spans, place),
+        }
+    }
+
+    fn put(&mut self, place: Values, v: Values) {
+        self.spread(place, v);
+        let key = match (place.and_then(|p| p.congruence()), strided(place)) {
+            (Some((0, k)), _) => i64::try_from(k).ok(),
+            (_, Some((modulus, residue))) => {
+                let stride = match self.stride {
+                    0 => modulus,
+                    stride => gcd(stride, modulus),
+                };
+                if stride != self.stride {
+                    self.regrouped(stride);
+                }
+                Some(residue)
+            }
+            _ => None,
+        };
+        let field = match (key, self.stride) {
+            (None, _) | (_, 1) => &mut self.loose,
+            (Some(k), 0) => self.at.entry(k).or_default(),
+            (Some(k), stride) => self.at.entry(k.rem_euclid(stride)).or_default(),
+        };
+        *field = grown(*field, v);
+    }
+
+    fn residue(&self, place: Values) -> Option<i64> {
+        let (modulus, residue) = match place.and_then(|p| p.congruence()) {
+            Some((0, k)) => (0, i64::try_from(k).ok()?),
+            _ => strided(place)?,
+        };
+        let stride = self.stride;
+        (stride >= 2 && modulus % stride == 0).then(|| residue.rem_euclid(stride))
+    }
+
+    fn read(&self, place: Values) -> Option<Values> {
+        let by_residue = self.residue(place).map(|residue| joined(self.at.get(&residue).copied().flatten(), self.loose));
+        match (by_residue, self.spans_over(place)) {
+            (Some(Some(a)), Some(Some(b))) => Some(Some(a.tightened(b))),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (Some(a), Some(_)) => Some(a),
+            (None, None) => None,
+        }
+    }
+
+    fn merge(&mut self, other: Fields) {
+        let stride = match (self.stride, other.stride) {
+            (0, k) | (k, 0) => k,
+            (a, b) => gcd(a, b),
+        };
+        if stride != self.stride {
+            self.regrouped(stride);
+        }
+        let mut other = other;
+        if stride != other.stride {
+            other.regrouped(stride);
+        }
+        self.loose = grown(self.loose, other.loose);
+        self.scattered |= other.scattered;
+        for span in other.spans {
+            self.spread(Some(Interval::between(span.from, span.to)), span.values);
+        }
+        for (k, v) in other.at {
+            let field = self.at.entry(k).or_default();
+            *field = grown(*field, v);
+        }
+    }
+}
+
+fn rung_for(seen: Interval) -> Option<Interval> {
+    let (least, most) = (seen.least?, seen.most?);
+    match Stored::fitting(least, most) {
+        Stored::I64 | Stored::I128 => None,
+        narrow => {
+            let (least, most) = narrow.range();
+            Some(Interval::between(least as i64, most as i64))
+        }
+    }
+}
+
+fn gcd(a: i64, b: i64) -> i64 {
+    let (mut a, mut b) = (a.unsigned_abs(), b.unsigned_abs());
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a as i64
+}
+
+fn strided(place: Values) -> Option<(i64, i64)> {
+    match place?.congruence()? {
+        (m, r) if m >= 2 => Some((i64::try_from(m).ok()?, i64::try_from(r).ok()?)),
+        _ => None,
+    }
+}
 
 #[derive(Default)]
 struct Classes {
     parent: Vec<usize>,
     values: Vec<Values>,
+    fields: Vec<Fields>,
     lengths: Vec<Values>,
     elements: Vec<Option<usize>>,
     names: Vec<HashMap<String, usize>>,
@@ -85,6 +244,7 @@ impl Classes {
         let made = self.parent.len();
         self.parent.push(made);
         self.values.push(None);
+        self.fields.push(Fields::default());
         self.lengths.push(None);
         self.elements.push(None);
         made
@@ -113,11 +273,28 @@ impl Classes {
     }
 
     fn store(&mut self, at: usize, v: Interval) {
+        self.store_at(at, UNKNOWN, v);
+    }
+
+    fn store_at(&mut self, at: usize, place: Values, v: Interval) {
         let root = self.root(at);
         let grown = grown(self.values[root], Some(v));
         if grown != self.values[root] {
             self.values[root] = grown;
             self.changed = true;
+        }
+        let before = self.fields[root].clone();
+        self.fields[root].put(place, Some(v));
+        if self.fields[root] != before {
+            self.changed = true;
+        }
+    }
+
+    fn read(&mut self, at: usize, place: Values) -> Values {
+        let root = self.root(at);
+        match self.fields[root].read(place) {
+            Some(field) => field,
+            None => self.values[root],
         }
     }
 
@@ -142,6 +319,8 @@ impl Classes {
         self.parent[rb] = ra;
         self.values[ra] = grown(self.values[ra], self.values[rb]);
         self.lengths[ra] = joined(self.lengths[ra], self.lengths[rb]);
+        let fields = std::mem::take(&mut self.fields[rb]);
+        self.fields[ra].merge(fields);
         match (self.elements[ra], self.elements[rb]) {
             (Some(ea), Some(eb)) => self.join(ea, eb),
             (None, eb) => self.elements[ra] = eb,
@@ -154,12 +333,15 @@ impl Classes {
             if self.parent[at] == at && self.values[at].is_none() {
                 self.values[at] = UNKNOWN;
             }
+            if self.parent[at] == at && self.fields[at].loose.is_none() {
+                self.fields[at].loose = UNKNOWN;
+            }
         }
     }
 
     fn width(&mut self, at: Option<usize>) -> Stored {
         match at.map(|at| self.values(at)) {
-            Some(Some(Interval { least: Some(lo), most: Some(hi) })) => Stored::fitting(lo, hi),
+            Some(Some(Interval { least: Some(lo), most: Some(hi), .. })) => Stored::fitting(lo, hi),
             _ => Stored::I64,
         }
     }
@@ -182,14 +364,15 @@ fn grown(held: Values, more: Values) -> Values {
 
 fn rounded(v: Values) -> Values {
     v.map(|i| {
-        let open = Interval { least: i.least.filter(|&lo| lo >= 0).map(|_| 0), most: None };
-        match (i.least, i.most) {
+        let open = Interval::new(i.least.filter(|&lo| lo >= 0).map(|_| 0), None);
+        let bounds = match (i.least, i.most) {
             (Some(lo), Some(hi)) => match Stored::fitting(lo, hi) {
                 Stored::I64 => open,
                 narrow => Interval::held_by(narrow),
             },
             _ => open,
-        }
+        };
+        bounds.congruent(i.congruence())
     })
 }
 
@@ -199,6 +382,61 @@ fn known(env: &Env, name: &str) -> Values {
 
 fn without_elements(env: &mut Env, array: &str) {
     env.retain(|slot, _| !matches!(slot, Slot::Element(a, _) if *a == array));
+}
+
+fn bound_names<'a>(body: &'a [Stmt], out: &mut HashSet<&'a str>) {
+    for s in body {
+        match s {
+            Stmt::Let(name, _, e) => {
+                out.insert(name);
+                bound_in(e, out);
+            }
+            Stmt::Assign(_, e) | Stmt::Return(e) | Stmt::ExprStmt(e) => bound_in(e, out),
+            Stmt::PathAssign(target, e) => {
+                bound_in(target, out);
+                bound_in(e, out);
+            }
+            Stmt::While(c, inner) => {
+                bound_in(c, out);
+                bound_names(inner, out);
+            }
+            Stmt::ForLoop(var, iter, inner) => {
+                out.insert(var);
+                bound_in(iter, out);
+                bound_names(inner, out);
+            }
+            Stmt::IfElse(c, then, els) => {
+                bound_in(c, out);
+                bound_names(then, out);
+                if let Some(els) = els {
+                    bound_names(els, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn bound_in<'a>(e: &'a Expr, out: &mut HashSet<&'a str>) {
+    match e {
+        Expr::Lambda(def) => {
+            out.extend(def.params.iter().map(String::as_str));
+            bound_names(&def.body, out);
+        }
+        Expr::ComplexPair(a, b) | Expr::BinOp(_, a, b) | Expr::Index(a, b) | Expr::Range(a, b) => {
+            bound_in(a, out);
+            bound_in(b, out);
+        }
+        Expr::UnaryOp(_, a) | Expr::Field(a, _) | Expr::IsCheck(a, _) => bound_in(a, out),
+        Expr::Call(_, items) | Expr::Array(items) | Expr::StaticCall(_, _, items) => items.iter().for_each(|x| bound_in(x, out)),
+        Expr::MethodCall(receiver, _, args) => {
+            bound_in(receiver, out);
+            args.iter().for_each(|x| bound_in(x, out));
+        }
+        Expr::Path { args, .. } => args.iter().flatten().for_each(|x| bound_in(x, out)),
+        Expr::Struct(fields) => fields.iter().for_each(|(_, v)| bound_in(v, out)),
+        _ => {}
+    }
 }
 
 fn singleton(v: Values) -> Option<i64> {
@@ -257,10 +495,10 @@ fn widened<'a>(before: &Env<'a>, after: Env<'a>) -> Env<'a> {
         .into_iter()
         .map(|(name, now)| {
             let kept = match (before.get(&name).copied().flatten(), now) {
-                (Some(was), Some(now)) => Some(Interval {
-                    least: now.least.filter(|&k| was.least.is_some_and(|w| k >= w)),
-                    most: now.most.filter(|&k| was.most.is_some_and(|w| k <= w)),
-                }),
+                (Some(was), Some(now)) => Some(
+                    Interval::new(now.least.filter(|&k| was.least.is_some_and(|w| k >= w)), now.most.filter(|&k| was.most.is_some_and(|w| k <= w)))
+                        .congruent(was.widened(now).congruence()),
+                ),
                 (_, now) => now,
             };
             (name, kept)
@@ -277,13 +515,13 @@ fn number(n: f64) -> Values {
 }
 
 fn spanned(from: Values, to: Values) -> Values {
-    from.zip(to).map(|(a, b)| Interval { least: a.least, most: b.most.and_then(|k| k.checked_sub(1)) })
+    from.zip(to).map(|(a, b)| Interval::new(a.least, b.most.and_then(|k| k.checked_sub(1))))
 }
 
 fn counted(from: Values, to: Values) -> Values {
     from.zip(to).map(|(a, b)| {
         let span = combined(Op::Sub, b, a);
-        Interval { least: span.least.map(|k| k.max(0)), most: span.most.map(|k| k.max(0)) }
+        Interval::new(span.least.map(|k| k.max(0)), span.most.map(|k| k.max(0)))
     })
 }
 
@@ -308,6 +546,111 @@ struct Defined {
     params: Vec<String>,
     body: Rc<Vec<Stmt>>,
     loops: bool,
+}
+
+fn small_literal(e: &Expr) -> bool {
+    literal(e).is_some_and(|k| (0..=127).contains(&k))
+}
+
+fn small_creation(e: &Expr) -> bool {
+    match e {
+        Expr::Array(items) => items.iter().all(small_literal),
+        Expr::Call(name, args) if name == "map" => match args.as_slice() {
+            [_, Expr::Lambda(def)] => matches!(def.body.as_slice(), [Stmt::Return(v)] | [Stmt::ExprStmt(v)] if small_literal(v)),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+struct Handled<'a> {
+    user: &'a HashSet<&'a str>,
+    loose: HashSet<String>,
+}
+
+impl Handled<'_> {
+    fn block(&mut self, body: &[Stmt]) {
+        for s in body {
+            self.stmt(s);
+        }
+    }
+
+    fn rebound(&mut self, name: &str, e: &Expr) {
+        match e {
+            Expr::Ident(_) => {}
+            Expr::Call(callee, args) if self.user.contains(callee.as_str()) => args.iter().for_each(|a| self.argument(a)),
+            other if small_creation(other) => {}
+            other => {
+                self.loose.insert(name.to_string());
+                self.expr(other);
+            }
+        }
+    }
+
+    fn stmt(&mut self, s: &Stmt) {
+        match s {
+            Stmt::Let(name, _, e) | Stmt::Assign(name, e) => self.rebound(name, e),
+            Stmt::PathAssign(Expr::Index(base, at), e) if matches!(&**base, Expr::Ident(_)) => {
+                self.expr(at);
+                self.expr(e);
+            }
+            Stmt::PathAssign(target, e) => {
+                self.expr(target);
+                self.expr(e);
+            }
+            Stmt::Return(Expr::Ident(_)) => {}
+            Stmt::Return(e) | Stmt::ExprStmt(e) | Stmt::Const(_, _, e) => self.expr(e),
+            Stmt::While(c, body) => {
+                self.expr(c);
+                self.block(body);
+            }
+            Stmt::ForLoop(name, iter, body) => {
+                self.loose.insert(name.clone());
+                self.expr(iter);
+                self.block(body);
+            }
+            Stmt::IfElse(c, then, otherwise) => {
+                self.expr(c);
+                self.block(then);
+                if let Some(otherwise) = otherwise {
+                    self.block(otherwise);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn argument(&mut self, e: &Expr) {
+        match e {
+            Expr::Ident(_) => {}
+            other => self.expr(other),
+        }
+    }
+
+    fn expr(&mut self, e: &Expr) {
+        match e {
+            Expr::Ident(name) => {
+                self.loose.insert(name.clone());
+            }
+            Expr::Index(base, at) if matches!(&**base, Expr::Ident(_)) => self.expr(at),
+            Expr::Call(name, args) if name == "len" && matches!(args.as_slice(), [Expr::Ident(_)]) => {}
+            Expr::Call(name, args) if self.user.contains(name.as_str()) => args.iter().for_each(|a| self.argument(a)),
+            other => match children(other).as_slice() {
+                [] => names_in_expr(other, &mut self.loose),
+                found => found.iter().for_each(|child| self.expr(child)),
+            },
+        }
+    }
+}
+
+fn children(e: &Expr) -> Vec<&Expr> {
+    match e {
+        Expr::BinOp(_, a, b) | Expr::Index(a, b) | Expr::Range(a, b) | Expr::ComplexPair(a, b) => vec![a, b],
+        Expr::UnaryOp(_, a) | Expr::Field(a, _) | Expr::IsCheck(a, _) => vec![a],
+        Expr::Call(_, args) | Expr::Array(args) => args.iter().collect(),
+        Expr::MethodCall(recv, _, args) => std::iter::once(&**recv).chain(args.iter()).collect(),
+        _ => Vec::new(),
+    }
 }
 
 pub fn escaping(program: &[Stmt]) -> HashSet<String> {
@@ -403,6 +746,17 @@ fn loops(body: &[Stmt]) -> bool {
     })
 }
 
+type Split = (Values, Values, bool);
+
+#[derive(Clone, Copy, Debug)]
+pub struct OffsetRun {
+    pub guard: usize,
+    pub least: i64,
+    pub most: i64,
+    pub values: Interval,
+    pub right: bool,
+}
+
 #[derive(Default)]
 pub struct Ranges {
     fns: Vec<Defined>,
@@ -412,11 +766,20 @@ pub struct Ranges {
     summaries: RefCell<Vec<Values>>,
     calling: RefCell<Vec<usize>>,
     two_slots: RefCell<Vec<usize>>,
+    rungs: RefCell<HashMap<(usize, i64), Option<Interval>>>,
+    loose_classes: HashSet<usize>,
     given: RefCell<Vec<Vec<Values>>>,
     escaped: Vec<bool>,
     callers: Vec<Vec<usize>>,
     called: RefCell<Vec<bool>>,
     passed_in: HashSet<usize>,
+    fed: RefCell<HashSet<(usize, usize)>>,
+    unfed: HashSet<usize>,
+    sites: RefCell<HashMap<(usize, String, String), Values>>,
+    offsets: RefCell<HashMap<(usize, String, String), Split>>,
+    guards: RefCell<Vec<(usize, String, String)>>,
+    unguarded: RefCell<HashSet<usize>>,
+    contained: Vec<bool>,
 }
 
 impl Ranges {
@@ -449,7 +812,75 @@ impl Ranges {
         ranges.classes.borrow_mut().open_empty();
         ranges.settle(integral);
         ranges.passed_in = ranges.reached_by_parameters();
+        ranges.unfed = ranges.reached_by_unfed_parameters();
+        ranges.contained = (0..ranges.fns.len()).map(|at| ranges.makes_its_arrays(at)).collect();
+        ranges.loose_classes = ranges.loosely_handled();
         ranges
+    }
+
+    fn loosely_handled(&self) -> HashSet<usize> {
+        let user: HashSet<&str> = self.fns.iter().map(|d| d.name.as_str()).collect();
+        let mut classes = self.classes.borrow_mut();
+        let mut loose = HashSet::new();
+        for (at, defined) in self.fns.iter().enumerate() {
+            let mut handled = Handled { user: &user, loose: HashSet::new() };
+            handled.block(&defined.body);
+            for name in handled.loose {
+                if let Some(node) = classes.names[at].get(&name).copied() {
+                    loose.insert(classes.root(node));
+                }
+            }
+        }
+        loose
+    }
+
+    pub fn rung_trusted(&self, of: &str, array: &str) -> bool {
+        self.class(of, array).is_some_and(|class| self.class_trusted(class))
+    }
+
+    pub fn class_trusted(&self, class: usize) -> bool {
+        let root = self.classes.borrow_mut().root(class);
+        !self.loose_classes.iter().any(|&loose| self.classes.borrow_mut().root(loose) == root)
+    }
+
+    pub fn same_class(&self, a: usize, b: usize) -> bool {
+        let mut classes = self.classes.borrow_mut();
+        classes.root(a) == classes.root(b)
+    }
+
+    fn makes_its_arrays(&self, at: usize) -> bool {
+        let defined = &self.fns[at];
+        let mentioned = mentioned_names(&defined.body);
+        if mentioned.iter().any(|name| self.index.contains_key(name)) {
+            return false;
+        }
+        let mut bound = HashSet::new();
+        bound_names(&defined.body, &mut bound);
+        let mut classes = self.classes.borrow_mut();
+        mentioned.iter().filter(|name| !bound.contains(name.as_str())).all(|name| match classes.names[at].get(name).copied() {
+            Some(node) => {
+                let root = classes.root(node);
+                classes.elements[root].is_none() && classes.lengths[root].is_none()
+            }
+            None => true,
+        })
+    }
+
+    pub fn field(&self, of: &str, array: &str, index: &Expr) -> Interval {
+        let (Some(at), Some(class)) = (self.at(of), self.class(of, array)) else { return Interval::default() };
+        if !self.contained[at] || self.passed_in.contains(&class) {
+            return Interval::default();
+        }
+        let place = self.sites.borrow().get(&(at, array.to_string(), format!("{index:?}"))).copied().flatten();
+        let classes = self.classes.borrow();
+        classes.fields[class].read(place).flatten().unwrap_or_default()
+    }
+
+    pub fn field_of(&self, of: &str, array: &str, index: &Expr) -> Option<(usize, i64)> {
+        let (at, class) = (self.at(of)?, self.class(of, array)?);
+        let place = self.sites.borrow().get(&(at, array.to_string(), format!("{index:?}"))).copied().flatten();
+        let residue = self.classes.borrow().fields[class].residue(place)?;
+        Some((class, residue))
     }
 
     fn reached_by_parameters(&self) -> HashSet<usize> {
@@ -457,6 +888,24 @@ impl Ranges {
         let mut next: Vec<usize> = Vec::new();
         for (at, defined) in self.fns.iter().enumerate() {
             next.extend(defined.params.iter().filter_map(|p| classes.names[at].get(p).copied()));
+        }
+        let mut reached = HashSet::new();
+        while let Some(node) = next.pop() {
+            let root = classes.root(node);
+            if reached.insert(root) {
+                next.extend(classes.elements[root]);
+            }
+        }
+        reached
+    }
+
+    fn reached_by_unfed_parameters(&self) -> HashSet<usize> {
+        let fed = self.fed.borrow();
+        let mut classes = self.classes.borrow_mut();
+        let mut next: Vec<usize> = Vec::new();
+        for (at, defined) in self.fns.iter().enumerate() {
+            let unfed = defined.params.iter().enumerate().filter(|(p, _)| !fed.contains(&(at, *p)));
+            next.extend(unfed.filter_map(|(_, p)| classes.names[at].get(p).copied()));
         }
         let mut reached = HashSet::new();
         while let Some(node) = next.pop() {
@@ -536,18 +985,41 @@ impl Ranges {
     }
 
     pub fn length(&self, of: &str, name: &str) -> Option<i64> {
-        let class = self.class(of, name).filter(|class| !self.passed_in.contains(class))?;
-        let held = self.classes.borrow().lengths[class]?;
+        self.class_length(self.class(of, name)?)
+    }
+
+    pub fn class_length(&self, class: usize) -> Option<i64> {
+        let root = self.classes.borrow_mut().root(class);
+        if self.unfed.contains(&root) {
+            return None;
+        }
+        let held = self.classes.borrow().lengths[root]?;
         held.least.filter(|&k| held.most == Some(k))
+    }
+
+    pub fn element_class(&self, class: usize) -> Option<usize> {
+        let mut classes = self.classes.borrow_mut();
+        let root = classes.root(class);
+        let element = classes.elements[root]?;
+        Some(classes.root(element))
     }
 
     pub fn held(&self, of: &str, name: &str) -> Interval {
         match self.class(of, name) {
-            Some(class) if !self.passed_in.contains(&class) && !self.in_two_slots(Some(class)) => {
+            Some(class) if !self.unfed.contains(&class) && !self.in_two_slots(Some(class)) => {
                 self.classes.borrow_mut().values(class).unwrap_or_default()
             }
             _ => Interval::default(),
         }
+    }
+
+    pub fn passed_in_class(&self, of: &str, name: &str) -> bool {
+        self.class(of, name).is_some_and(|class| self.passed_in.contains(&class))
+    }
+
+    pub fn parameter_held(&self, of: &str, at: usize) -> Interval {
+        let Some(param) = self.at(of).and_then(|f| self.fns[f].params.get(at)) else { return Interval::default() };
+        self.held(of, param)
     }
 
     pub fn parameter(&self, of: &str, at: usize) -> Stored {
@@ -583,6 +1055,111 @@ impl Ranges {
         }
         self.two_slots.borrow_mut().push(class);
         true
+    }
+
+    pub fn stride(&self, class: usize) -> i64 {
+        let mut classes = self.classes.borrow_mut();
+        let root = classes.root(class);
+        classes.fields[root].stride
+    }
+
+    fn rung_key(&self, class: usize, residue: i64) -> (usize, i64) {
+        (self.classes.borrow_mut().root(class), residue)
+    }
+
+    pub fn rung(&self, of: &str, array: &str, index: &Expr) -> Option<Interval> {
+        let (class, residue) = self.field_of(of, array, index)?;
+        let key = self.rung_key(class, residue);
+        self.rungs.borrow().get(&key).copied().flatten()
+    }
+
+    pub fn rung_at(&self, of: &str, array: &str, index: &Expr) -> Option<(usize, i64, Interval)> {
+        let (class, residue) = self.field_of(of, array, index)?;
+        let key = self.rung_key(class, residue);
+        let rung = self.rungs.borrow().get(&key).copied().flatten()?;
+        Some((class, residue, rung))
+    }
+
+    pub fn offset_run(&self, of: &str, array: &str, index: &Expr) -> Option<OffsetRun> {
+        let at = self.at(of)?;
+        let class = self.class(of, array)?;
+        let stride = self.stride(class);
+        if stride < 2 || !self.rung_trusted(of, array) {
+            return None;
+        }
+        let key = (at, array.to_string(), format!("{index:?}"));
+        let (base, offset, right) = self.offsets.borrow().get(&key).copied()?;
+        let (modulus, residue) = base?.congruence()?;
+        if modulus % i128::from(stride) != 0 {
+            return None;
+        }
+        let first = i64::try_from(residue.rem_euclid(i128::from(stride))).ok()?;
+        let guard = {
+            let mut guards = self.guards.borrow_mut();
+            match guards.iter().position(|g| *g == key) {
+                Some(found) => found,
+                None => {
+                    guards.push(key);
+                    guards.len() - 1
+                }
+            }
+        };
+        if self.unguarded.borrow().contains(&guard) {
+            return None;
+        }
+        let root = self.classes.borrow_mut().root(class);
+        let rungs = self.rungs.borrow();
+        let least = offset.and_then(|o| o.least).unwrap_or(0).max(0);
+        let mut joined: Option<Interval> = None;
+        let mut most = least - 1;
+        for k in least..stride - first {
+            let Some(rung) = rungs.get(&(root, first + k)).copied().flatten() else { break };
+            joined = Some(joined.map_or(rung, |j| Interval::new(j.least.zip(rung.least).map(|(a, b)| a.min(b)), j.most.zip(rung.most).map(|(a, b)| a.max(b)))));
+            most = k;
+        }
+        Some(OffsetRun { guard, least, most, values: joined?, right })
+    }
+
+    pub fn element_guard(&self, of: &str) -> Option<usize> {
+        let key = (self.at(of)?, String::new(), ELEMENTS_IN_32_BITS.to_string());
+        let guard = {
+            let mut guards = self.guards.borrow_mut();
+            match guards.iter().position(|g| *g == key) {
+                Some(found) => found,
+                None => {
+                    guards.push(key);
+                    guards.len() - 1
+                }
+            }
+        };
+        (!self.unguarded.borrow().contains(&guard)).then_some(guard)
+    }
+
+    pub fn unguard(&self, guard: usize) -> bool {
+        self.unguarded.borrow_mut().insert(guard)
+    }
+
+    pub fn unbind_field(&self, class: usize, residue: i64) -> bool {
+        let key = self.rung_key(class, residue);
+        self.rungs.borrow_mut().insert(key, None) != Some(None)
+    }
+
+    pub fn observe_field(&self, class: usize, residue: i64, seen: Interval) -> bool {
+        let key = self.rung_key(class, residue);
+        let mut rungs = self.rungs.borrow_mut();
+        let held = |rung: Interval| rung.least.zip(seen.least).is_some_and(|(r, s)| s >= r) && rung.most.zip(seen.most).is_some_and(|(r, s)| s <= r);
+        match rungs.get(&key).copied() {
+            Some(None) => false,
+            Some(Some(rung)) if held(rung) => false,
+            Some(Some(_)) => {
+                rungs.insert(key, None);
+                true
+            }
+            None => {
+                rungs.insert(key, rung_for(seen));
+                true
+            }
+        }
     }
 
     pub fn needs_two_slots(&self, class: usize) -> bool {
@@ -840,7 +1417,10 @@ impl<'r> Walk<'r> {
         match s {
             Stmt::Let(name, _, e) | Stmt::Assign(name, e) => {
                 self.mapped = None;
-                let seen = self.expr(e, &env);
+                let mut seen = self.expr(e, &env);
+                if self.whole(e) {
+                    seen.values = seen.values.map(Interval::whole);
+                }
                 let seeds = self.seeds(e, &env);
                 self.bind(name, seen, &mut env);
                 self.forget(name);
@@ -854,7 +1434,7 @@ impl<'r> Walk<'r> {
                 let seen = self.expr(e, &env);
                 let (array, place) = self.written(target, &env);
                 if let Some(array) = array {
-                    self.store(array, seen);
+                    self.store_at(array, place, seen);
                 }
                 self.placed(target, place, seen.values, &mut env);
                 self.remember(target, seen.values);
@@ -943,11 +1523,15 @@ impl<'r> Walk<'r> {
     }
 
     fn store(&mut self, array: usize, seen: Seen) {
+        self.store_at(array, UNKNOWN, seen);
+    }
+
+    fn store_at(&mut self, array: usize, place: Values, seen: Seen) {
         if !self.recording {
             return;
         }
         if let Some(v) = seen.values {
-            self.classes().store(array, v);
+            self.classes().store_at(array, place, v);
         }
         if let Some(from) = seen.node {
             let elements = self.classes().elements(array);
@@ -969,7 +1553,35 @@ impl<'r> Walk<'r> {
     fn written(&mut self, target: &'r Expr, env: &Env<'r>) -> (Option<usize>, Values) {
         let Expr::Index(base, at) = target else { return (None, UNKNOWN) };
         let place = self.expr(at, env).values;
+        self.site(base, at, place);
         (self.array_node(base, env), place)
+    }
+
+    fn offset_site(&mut self, base: &Expr, at: &'r Expr, env: &Env<'r>) {
+        let (true, Expr::Ident(array), Expr::BinOp(Op::Add, a, b)) = (self.recording, base, at) else { return };
+        let (first, second) = (self.expr(a, env).values, self.expr(b, env).values);
+        let anchored = |v: Values| v.and_then(|v| v.congruence()).is_some_and(|(m, _)| m >= 2);
+        let split = match (anchored(first), anchored(second)) {
+            (true, false) => (first, second, true),
+            (false, true) => (second, first, false),
+            _ => return,
+        };
+        let mut offsets = self.ranges.offsets.borrow_mut();
+        let key = (self.of, array.clone(), format!("{at:?}"));
+        let joined_split = match offsets.get(&key) {
+            Some(&(base, offset, right)) if right == split.2 => (joined(base, split.0), joined(offset, split.1), right),
+            Some(_) => return,
+            None => split,
+        };
+        offsets.insert(key, joined_split);
+    }
+
+    fn site(&self, base: &Expr, at: &Expr, place: Values) {
+        if let (true, Expr::Ident(array)) = (self.recording, base) {
+            let mut sites = self.ranges.sites.borrow_mut();
+            let site = sites.entry((self.of, array.clone(), format!("{at:?}"))).or_default();
+            *site = joined(*site, place);
+        }
     }
 
     fn array_node(&mut self, e: &'r Expr, env: &Env<'r>) -> Option<usize> {
@@ -1319,8 +1931,12 @@ impl<'r> Walk<'r> {
             Expr::UnaryOp(Op::Not, a) => Seen::number(self.expr(a, env).values.map(|_| Interval::between(0, 1))),
             Expr::BinOp(op @ (Op::Add | Op::Sub), a, b) => {
                 let summed = self.chained(a, env).zip(self.chained(b, env)).map(|(x, y)| combined(*op, x, y));
-                match blended(e, &mut |term| self.expr(term, env).values.unwrap_or_default()) {
-                    Some(blend) => Seen::number(summed.map(|v| v.tightened(blend))),
+                let summed = match blended(e, &mut |term| self.expr(term, env).values.unwrap_or_default()) {
+                    Some(blend) => summed.map(|v| v.tightened(blend)),
+                    None => summed,
+                };
+                match toward(e, &mut |term| self.expr(term, env).values.unwrap_or_default()) {
+                    Some(between) => Seen::number(summed.map(|v| v.tightened(between))),
                     None => Seen::number(summed),
                 }
             }
@@ -1328,7 +1944,12 @@ impl<'r> Walk<'r> {
             Expr::Index(base, at) => {
                 let array = self.expr(base, env);
                 let place = self.expr(at, env).values;
-                let read = self.element_of(array);
+                let mut read = self.element_of(array);
+                if let Some(node) = array.node {
+                    read.values = self.classes().read(node, place);
+                }
+                self.site(base, at, place);
+                self.offset_site(base, at, env);
                 let tracked = match (&**base, singleton(place)) {
                     (Expr::Ident(name), Some(k)) => env.get(&Slot::Element(name, k)).copied(),
                     _ => None,
@@ -1342,7 +1963,8 @@ impl<'r> Walk<'r> {
                 let made = self.made(e);
                 let seen: Vec<Seen> = items.iter().map(|item| self.expr(item, env)).collect();
                 let values = seen.iter().fold(None, |all, s| joined(all, s.values));
-                self.store(made, Seen { values, node: None });
+                let place = (!items.is_empty()).then(|| Interval::between(0, items.len() as i64 - 1));
+                self.store_at(made, place.or(UNKNOWN), Seen { values, node: None });
                 self.classes().measure(made, Some(Interval::exactly(items.len() as i64)));
                 for node in seen.into_iter().filter_map(|s| s.node) {
                     self.store(made, Seen { values: None, node: Some(node) });
@@ -1390,7 +2012,7 @@ impl<'r> Walk<'r> {
         Seen::number(match op {
             Op::Add | Op::Sub | Op::Mul => pair.map(|(x, y)| combined(op, x, y)),
             Op::Mod => pair.map(|(x, y)| match literal(b).and_then(i64::checked_abs).filter(|&by| by > 0) {
-                Some(by) if self.whole(a) => remainder(if x.is_unknown() { Interval::WHOLE } else { x }, by),
+                Some(by) if self.whole(a) => remainder(if x.is_unknown() { Interval::WHOLE } else { x }, by).whole(),
                 Some(by) => match x.least.is_some_and(|k| k >= 0) {
                     true => Interval::between(0, by),
                     false => Interval::between(-by, by),
@@ -1398,7 +2020,7 @@ impl<'r> Walk<'r> {
                 None => remainder_by_any(x, y, self.whole(a) && self.whole(b)),
             }),
             Op::Div => pair.map(|(x, y)| match literal(b).filter(|&by| by > 0) {
-                Some(by) => Interval { least: quotient(x, by).least, most: ceiling(x, by).most },
+                Some(by) => Interval::new(quotient(x, by).least, ceiling(x, by).most),
                 None => divided(x, y),
             }),
             Op::Pow => pair.map(|(x, y)| match exponent_literal(b).filter(|&times| times <= POWERS) {
@@ -1407,7 +2029,8 @@ impl<'r> Walk<'r> {
                 None => Interval::default(),
             }),
             Op::Eq | Op::Neq | Op::Lt | Op::Gt | Op::Lte | Op::Gte | Op::And | Op::Or => pair.map(|_| Interval::between(0, 1)),
-            Op::Not | Op::Neg | Op::Strip => UNKNOWN,
+            Op::BitAnd | Op::BitOr | Op::Xor | Op::Shl | Op::Shr => pair.map(|_| Interval::default()),
+            Op::Not | Op::Neg | Op::Strip | Op::BitNot => UNKNOWN,
         })
     }
 
@@ -1434,7 +2057,7 @@ impl<'r> Walk<'r> {
             return Seen::number(x.map(|x| match name {
                 "floor" => quotient(x, by),
                 _ => ceiling(x, by),
-            }));
+            }.whole()));
         }
         if let ("range", [from, to]) = (name, args) {
             return self.range(e, from, to, env);
@@ -1447,7 +2070,7 @@ impl<'r> Walk<'r> {
                 self.classes().measure(target, UNKNOWN);
                 Seen::array(target)
             }
-            ("floor" | "ceil" | "round", [x]) => Seen::number(x.values),
+            ("floor" | "ceil" | "round", [x]) => Seen::number(x.values.map(Interval::whole)),
             ("abs", [x]) => Seen::number(x.values.map(magnitude)),
             ("min", [x, y]) => Seen::number(x.values.zip(y.values).map(|(x, y)| least_of(x, y))),
             ("max", [x, y]) => Seen::number(x.values.zip(y.values).map(|(x, y)| most_of(x, y))),
@@ -1463,8 +2086,9 @@ impl<'r> Walk<'r> {
         if self.recording {
             ranges.record_arguments(callee, &seen);
         }
-        for (param, given) in ranges.fns[callee].params.iter().zip(&seen) {
+        for (at, (param, given)) in ranges.fns[callee].params.iter().zip(&seen).enumerate() {
             if let Some(from) = given.node {
+                ranges.fed.borrow_mut().insert((callee, at));
                 let param = self.classes().named(callee, param);
                 self.classes().join(param, from);
             }
@@ -1504,7 +2128,8 @@ impl<'r> Walk<'r> {
         match higher {
             TypedHigher::Map => {
                 let made = self.made(e);
-                self.store(made, Seen::number(result));
+                let place = length.and_then(|count| count.most).filter(|&most| most >= 1).map(|most| Interval::between(0, most - 1));
+                self.store_at(made, place.or(UNKNOWN), Seen::number(result));
                 self.classes().measure(made, length);
                 self.mapped = result;
                 Seen::array(made)
@@ -1536,6 +2161,77 @@ impl<'r> Walk<'r> {
     }
 }
 
+fn ranges_of(src: &str) -> Result<Ranges, String> {
+    let stmts = acord_core::interp::parse_program(src).map_err(|d| d.message)?;
+    let defs: Vec<(String, Vec<String>, Rc<Vec<Stmt>>)> = stmts
+        .iter()
+        .filter_map(|s| match s {
+            Stmt::FnDef { name, params, body, .. } => Some((name.clone(), params.iter().map(|(p, _)| p.clone()).collect(), Rc::new(body.clone()))),
+            _ => None,
+        })
+        .collect();
+    let whole: Vec<(&str, &[String], &[Stmt])> = defs.iter().map(|(n, p, b)| (n.as_str(), p.as_slice(), b.as_slice())).collect();
+    let integral = Integrality::analyze(&whole);
+    let view: Vec<FnBody> = defs.iter().map(|(n, p, b)| (n.as_str(), p.as_slice(), b)).collect();
+    Ok(Ranges::analyze(&view, &integral, &escaping(&stmts)))
+}
+
+const RECORDS: &str = "fn bump(state, at) {\n    state[at + 1] = state[at + 1] + 1\n    return state\n}\nfn run(n) {\n    let state = map(range(0, 8), |k| 0)\n    let c = 0\n    while (c < n) {\n        state = bump(state, (c % 4) * 2)\n        c = c + 1\n    }\n    return state[1]\n}";
+
+fn trusted_in_run(src: &str) -> Result<bool, String> {
+    Ok(ranges_of(src)?.rung_trusted("run", "state"))
+}
+
+#[sapling::seed(rung_trusted)]
+fn an_array_only_indexed_and_handed_to_its_own_functions_keeps_its_field_ranges() -> Result<(), String> {
+    match trusted_in_run(RECORDS) {
+        Ok(true) => Ok(()),
+        got => Err(format!("records read and written only by index: got {got:?}, wanted Ok(true)")),
+    }
+}
+
+#[sapling::breaks(an_array_only_indexed_and_handed_to_its_own_functions_keeps_its_field_ranges)]
+fn an_array_a_builtin_also_grows_keeps_no_field_ranges() -> Result<(), String> {
+    let pushed = RECORDS.replace("        c = c + 1\n", "        state = push(state, 99999)\n        c = c + 1\n");
+    match trusted_in_run(&pushed) {
+        Ok(true) => Ok(()),
+        got => Err(format!("the same records also pushed onto: got {got:?}, wanted Ok(true)")),
+    }
+}
+
+const OFFSET_RECORDS: &str = "fn run(n) {\n    let state = map(range(0, 16), |k| 0)\n    let s = 0\n    let t = 0\n    while (s < n) {\n        let at = (s % 4) * 4\n        let k = s % 3\n        t = t + state[at + k]\n        state[at + 3] = s % 5\n        s = s + 1\n    }\n    return t\n}";
+
+fn run_of_offsets(unbound: i64) -> Result<Option<(i64, i64)>, String> {
+    let ranges = ranges_of(OFFSET_RECORDS)?;
+    let class = ranges.class("run", "state").ok_or("state has no class")?;
+    for residue in 0..4 {
+        match residue == unbound {
+            true => ranges.unbind_field(class, residue),
+            false => ranges.observe_field(class, residue, Interval::between(0, 5)),
+        };
+    }
+    let index = Expr::BinOp(Op::Add, Box::new(Expr::Ident("at".to_string())), Box::new(Expr::Ident("k".to_string())));
+    Ok(ranges.offset_run("run", "state", &index).map(|run| (run.least, run.most)))
+}
+
+fn offsets_run_to_two(unbound: i64, what: &str) -> Result<(), String> {
+    let got = run_of_offsets(unbound);
+    match got == Ok(Some((0, 2))) {
+        true => Ok(()),
+        false => Err(format!("{what}: got {got:?}, wanted Ok(Some((0, 2)))")),
+    }
+}
+
+#[sapling::seed(offset_run)]
+fn a_varying_offset_into_records_runs_over_the_fields_with_learned_ranges() -> Result<(), String> {
+    offsets_run_to_two(3, "records of four fields, the last without a learned range")
+}
+
+#[sapling::breaks(a_varying_offset_into_records_runs_over_the_fields_with_learned_ranges)]
+fn a_field_without_a_learned_range_ends_the_run_early() -> Result<(), String> {
+    offsets_run_to_two(1, "the second field without a learned range")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1560,6 +2256,24 @@ mod tests {
         let integral = Integrality::analyze(&whole);
         let view: Vec<FnBody> = defs.iter().map(|(n, p, b)| (n.as_str(), p.as_slice(), b)).collect();
         Ranges::analyze(&view, &integral, &escaping(&stmts))
+    }
+
+    const FIELDS: &str = "fn f(n) {\n    let width = 4\n    let state = map(range(0, 64 * width), |k| 0)\n    let c = 0\n    while (c < n) {\n        let at = (c % 64) * width\n        state[at + 1] = c % 200\n        state[at + 2] = state[at + 2] + 1000\n        c = c + 1\n    }\n    return state[READ]\n}\nfn g(given, n) {\n    let state = map(range(0, 256), |k| 0)\n    state[(n % 64) * 4 + 1] = given[0]\n    return state[READ]\n}\nfn h(n) {\n    return g([3], n)\n}";
+
+    fn read_at(src: &str, of: &str) -> Interval {
+        let ranges = analyzed(src);
+        let body = &ranges.fns[ranges.index[of]].body;
+        let Some(Stmt::Return(Expr::Index(_, at))) = body.last() else { panic!("{of} returns a read") };
+        ranges.field(of, "state", at)
+    }
+
+    #[test]
+    fn a_strided_array_keeps_a_range_per_field_and_a_read_off_its_stride_or_of_an_array_handed_in_keeps_none() {
+        let read = |place: &str, of: &str| read_at(&FIELDS.replace("READ", place), of);
+        let fields = [read("(n % 64) * 4 + 1", "f"), read("(n % 64) * 4 + 2", "f"), read("(n % 64) * 4 + 1 + n % 2", "f")];
+        let thousands = Interval::new(Some(0), None).congruent(Some((1000, 0)));
+        assert_eq!(fields, [Interval::between(0, 199).whole(), thousands, Interval::new(Some(0), None).whole()]);
+        assert_eq!(read("(n % 64) * 4 + 1", "g"), Interval::default(), "a value read from an array handed in is whatever its caller put there");
     }
 
     const HANDED: &str = "fn fill(a) {\n    a[0] = 1\n    return a\n}\nfn f(n) {\n    let kept = map(range(0, n), |k| k)\n    let other = map(range(0, n), |k| k)\n    kept = fill(kept)\n    return len(kept) + len(other)\n}";
@@ -1665,7 +2379,7 @@ mod tests {
             (ranges.stored("f", "a"), ranges.stored("f", "b"))
         });
         let open = (Stored::I64, Stored::U8);
-        assert_eq!(widths, [(Stored::I8, Stored::U8), open, open, open, (Stored::I64, Stored::I64)]);
+        assert_eq!(widths, [(Stored::I8, Stored::U8), open, open, (Stored::I16, Stored::U8), (Stored::I64, Stored::I64)]);
     }
 
     const COUNTED_ON: &str = "fn f(at) {\n    return at % 300\n}\nfn g(n) {\n    let t = 0\n    let c = START\n    while (c < n) {\n        t = t + f(c)\n        c = c + 1\n    }\n    return t\n}";
@@ -1673,7 +2387,7 @@ mod tests {
     #[test]
     fn a_counter_that_only_rises_from_zero_is_passed_on_as_never_negative_and_one_from_below_zero_is_not() {
         let given = ["0", "0 - 1"].map(|start| analyzed(&COUNTED_ON.replace("START", start)).parameters("f")[0]);
-        assert_eq!(given, [Interval { least: Some(0), most: None }, Interval::default()]);
+        assert_eq!(given, [Interval::new(Some(0), None).whole(), Interval::default().whole()]);
     }
 
     const RELAYED: &str = "fn level(m) {\n    let v = 0\n    let i = 0\n    while (i < m) {\n        v = v + 1\n        i = i + 1\n    }\n    return v\n}\nfn fill(d, v) {\n    d[0] = v\n    return d\n}\nfn paint(d, m) {\n    return fill(d, level(m))\n}\nfn f(n) {\n    return paint(map(range(0, 4), |k| 0), PASSES)\n}";
@@ -1738,4 +2452,115 @@ mod tests {
         let past = ["map(range(0, 4), |k| k * 22)", "[0, 19, 25, 65]"].map(|masks| width(&BLENDED.replace("MASKS", masks), "f", "dst"));
         assert_eq!([within, past], [[Stored::U8, Stored::U8], [Stored::I64, Stored::I64]]);
     }
+}
+
+fn held_by_the_parameter(other: &str) -> Result<Interval, String> {
+    let source = format!(
+        "enable i64\nfn scaled(taps, n) {{\n    let s = 0\n    let i = 0\n    while (i < n) {{\n        if (s < 0) {{ return s }}\n        s = s + taps[i % 4] * 1000\n        i = i + 1\n    }}\n    return s\n}}\nfn run(n) {{\n    let taps = [3, 7, 200, 255]\n    let other = {other}\n    return scaled(taps, n) + scaled(other, n)\n}}\nrun(1)"
+    );
+    let program = acord_core::interp::parse_program(&source).map_err(|d| d.message)?;
+    let built = crate::decomposer::engine::Decomposer::build(program, acord_core::interp::limits::Limits::default())?;
+    Ok(built.ranges.parameter_held("scaled", 0))
+}
+
+fn held_as_every_caller_gives(other: &str, what: &str) -> Result<(), String> {
+    let got = held_by_the_parameter(other);
+    let wanted = Interval::between(0, 255).whole();
+    match got == Ok(wanted) {
+        true => Ok(()),
+        false => Err(format!("{what}: got {got:?}, wanted Ok({wanted:?}), the one-byte width both callers' arrays fit")),
+    }
+}
+
+#[sapling::seed(parameter_held)]
+fn a_parameter_holds_what_every_callers_array_holds() -> Result<(), String> {
+    held_as_every_caller_gives("[1, 2, 3, 4]", "taps given [3, 7, 200, 255] and [1, 2, 3, 4]")
+}
+
+#[sapling::breaks(a_parameter_holds_what_every_callers_array_holds)]
+fn a_parameter_one_caller_gives_a_wide_value_holds_more_than_a_byte() -> Result<(), String> {
+    held_as_every_caller_gives("[1, 2, 3, n * 1000]", "taps given [3, 7, 200, 255] and [1, 2, 3, n * 1000]")
+}
+
+fn brightened_parameter(exit: &str) -> Result<Interval, String> {
+    let source = format!(
+        "enable i64\nfn brighten(dst, n) {{\n    let i = 0\n    while (i < n) {{\n{exit}        let v = dst[i] + 40\n        if (v > 255) {{ v = 255 }}\n        dst[i] = v\n        i = i + 1\n    }}\n    return dst\n}}\nfn caller(n) {{\n    let dst = map(range(0, n), |k| k % 256)\n    return brighten(dst, n)\n}}\ncaller(3)"
+    );
+    let program = acord_core::interp::parse_program(&source).map_err(|d| d.message)?;
+    let built = crate::decomposer::engine::Decomposer::build(program, acord_core::interp::limits::Limits::default())?;
+    Ok(built.ranges.parameter_held("brighten", 0))
+}
+
+fn nothing_known_of(exit: &str, what: &str) -> Result<(), String> {
+    let got = brightened_parameter(exit);
+    match got == Ok(Interval::default()) {
+        true => Ok(()),
+        false => Err(format!("{what}: got {got:?}, wanted Ok(Interval::default()), nothing known of what dst holds")),
+    }
+}
+
+#[sapling::seed(reached_by_unfed_parameters)]
+fn a_parameter_no_call_in_the_program_feeds_holds_nothing_known() -> Result<(), String> {
+    nothing_known_of("", "brighten inlined into its one caller, so only calls from outside give it dst")
+}
+
+#[sapling::breaks(a_parameter_no_call_in_the_program_feeds_holds_nothing_known)]
+fn a_parameter_a_call_feeds_holds_what_that_call_gives() -> Result<(), String> {
+    nothing_known_of("        if (i < 0) { return dst }\n", "brighten kept a call by a return inside its loop, given dst by caller")
+}
+
+fn packed_checks(read: &str) -> Result<usize, String> {
+    let source = format!(
+        "enable i64\nfn packed(n) {{\n    let buf = map(range(0, 8), |k| 0)\n    let i = 0\n    while (i < 4) {{\n        buf[i] = (n + i) % 16\n        buf[4 + i] = n * 1000000 + i\n        i = i + 1\n    }}\n    return buf[{read}] * 1099511627776\n}}\npacked(5)"
+    );
+    Ok(crate::decomposer::lower::integer_clif_of("packed", &source)?.matches(" cold:").count())
+}
+
+fn product_unchecked_in_its_span(read: &str, what: &str) -> Result<(), String> {
+    let got = packed_checks(read);
+    match got == Ok(11) {
+        true => Ok(()),
+        false => Err(format!("{what}: got {got:?} cold exits, wanted Ok(11), with no check on the product")),
+    }
+}
+
+#[sapling::seed(values_over_spans)]
+fn a_read_within_one_span_of_an_array_takes_that_spans_values() -> Result<(), String> {
+    product_unchecked_in_its_span("n % 4", "buf[n % 4] * 2^40, places 0 to 3 holding 0 to 15 and 4 to 7 unbounded")
+}
+
+#[sapling::breaks(a_read_within_one_span_of_an_array_takes_that_spans_values)]
+fn a_read_that_can_reach_another_span_takes_both() -> Result<(), String> {
+    product_unchecked_in_its_span("n % 8", "buf[n % 8] * 2^40, which can read places 4 to 7")
+}
+
+const PICKED: &str = "fn none() {\n    for k in range(0, 1) {\n        return k\n    }\n    return 0\n}\nfn picked(w, i) {\n    if (i < 0) { return none() }\n    return w[i % 4]\n}\n";
+
+fn picked_length(caller: &str) -> Result<Option<i64>, String> {
+    let source = format!("enable i64\n{PICKED}{caller}picked([1, 2, 3, 4], 1)");
+    let program = acord_core::interp::parse_program(&source).map_err(|d| d.message)?;
+    let built = crate::decomposer::engine::Decomposer::build(program, acord_core::interp::limits::Limits::default())?;
+    let class = built.ranges.parameter_class("picked", 0).ok_or("picked's w has a class")?;
+    Ok(built.ranges.class_length(class))
+}
+
+fn length_trusted(caller: &str, what: &str) -> Result<(), String> {
+    let got = picked_length(caller);
+    match got == Ok(Some(4)) {
+        true => Ok(()),
+        false => Err(format!("{what}: got {got:?}, wanted Ok(Some(4)), the length every call in the program gives w")),
+    }
+}
+
+#[sapling::seed(class_length)]
+fn a_parameter_every_call_in_the_program_feeds_has_the_length_they_give() -> Result<(), String> {
+    length_trusted("fn caller(i) {\n    return picked(map(range(0, 4), |k| k + 1), i)\n}\n", "picked called by caller with a map of 4")
+}
+
+#[sapling::breaks(a_parameter_every_call_in_the_program_feeds_has_the_length_they_give)]
+fn a_parameter_only_calls_from_outside_feed_has_no_length() -> Result<(), String> {
+    length_trusted(
+        "fn caller(i) {\n    return picked(map(range(0, 4), |k| k + 1), i)\n}\nfn passing(v) {\n    return picked(v, 0)\n}\n",
+        "picked also given passing's v, which no call in the program feeds",
+    )
 }

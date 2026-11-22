@@ -39,6 +39,8 @@ impl super::EditorState {
             | Message::TableMoveRight => true,
             Message::SelectAllBlocks => true,
             Message::ShowContextMenu { .. } | Message::HideContextMenu => true,
+            Message::HoverPreview(_) | Message::OpenPreview { .. } | Message::ClosePreviews => true,
+            Message::TableMsg(_, TableMessage::OpenPreview(_)) => true,
             Message::OpenSectionMenu { .. } | Message::PickSectionLanguage { .. } => true,
             Message::ShowObjectContextMenu { .. }
             | Message::PinObject(_)
@@ -379,6 +381,10 @@ impl super::EditorState {
     /// dispatches a TableMessage at block index, intercepting promote, delete, and context-menu cases.
     pub(super) fn handle_table_msg(&mut self, idx: usize, tmsg: TableMessage) {
         match &tmsg {
+            TableMessage::OpenPreview(entry) => {
+                self.open_preview(*entry, None, 0);
+                return;
+            }
             TableMessage::PromoteCornerPress => {
                 self.begin_promote_table_corner(idx);
                 return;
@@ -965,9 +971,9 @@ impl super::EditorState {
             Message::PickSectionLanguage { at, choice } => {
                 self.pick_section_language(at, choice);
             }
-            Message::ToggleMenu(super::MenuCategory::Held) if self.held.len() == 1 => {
+            Message::ToggleMenu(super::MenuCategory::Held) if self.held.only().is_some() => {
                 self.menu_open = None;
-                self.pending_shell_action = Some(ShellAction::Reopen(0));
+                self.pending_shell_action = self.held.only();
             }
             Message::ToggleMenu(cat) => {
                 self.menu_open = if self.menu_open == Some(cat) { None } else { Some(cat) };
@@ -978,6 +984,9 @@ impl super::EditorState {
             Message::Resolve(choice) => {
                 let conflicted = self.apply_resolution(choice);
                 self.pending_shell_action = Some(ShellAction::Resolved { choice, conflicted });
+            }
+            Message::ShowSettingsTab(tab) => {
+                self.settings_tab = tab;
             }
             Message::Shell(action) => {
                 self.menu_open = None;
@@ -1128,6 +1137,10 @@ impl super::EditorState {
                 self.active_free = None;
                 self.open_heading(block_id);
             }
+            Message::OpenNote { line } => self.open_note(line),
+            Message::HoverPreview(over) => self.hover_preview(over),
+            Message::OpenPreview { entry, at, depth } => self.open_preview(entry, at, depth),
+            Message::ClosePreviews => self.previews.clear(),
             Message::ImagePromotePress { block_id, after_line, src } => {
                 self.begin_promote_image(block_id, after_line, src);
             }

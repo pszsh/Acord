@@ -1,5 +1,5 @@
 use std::alloc::{alloc_zeroed, dealloc, handle_alloc_error, realloc, Layout};
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, RefCell, UnsafeCell};
 use std::collections::HashMap;
 
 use super::strrt::RtSym;
@@ -63,6 +63,7 @@ impl Stored {
         lo <= v && v <= hi
     }
 
+    #[inline]
     pub fn bytes(self) -> usize {
         match self {
             Stored::U8 | Stored::I8 => 1,
@@ -77,18 +78,10 @@ impl Stored {
         (self as u64) << WIDTH
     }
 
+    #[inline]
     fn of(holds: u64) -> Stored {
-        match (holds & WIDTHS) >> WIDTH {
-            0 => Stored::I64,
-            1 => Stored::U8,
-            2 => Stored::I8,
-            3 => Stored::U16,
-            4 => Stored::I16,
-            5 => Stored::U32,
-            6 => Stored::I32,
-            7 => Stored::I128,
-            code => panic!("a header names no width {code}"),
-        }
+        const BY_CODE: [Stored; 8] = [Stored::I64, Stored::U8, Stored::I8, Stored::U16, Stored::I16, Stored::U32, Stored::I32, Stored::I128];
+        BY_CODE[((holds & WIDTHS) >> WIDTH) as usize]
     }
 
     fn read(self, at: *const u8) -> i128 {
@@ -153,6 +146,7 @@ fn count_live(change: i64) {
     let _ = change;
 }
 
+#[inline]
 pub(crate) fn unit(holds: u64) -> usize {
     match holds & TEXT {
         0 => Stored::of(holds).bytes(),
@@ -180,10 +174,18 @@ impl Drop for Pool {
 }
 
 thread_local! {
-    static POOL: RefCell<Pool> = const { RefCell::new(Pool { free: [const { Vec::new() }; POOLED_BYTES / POOL_STEP] }) };
+    static POOL: UnsafeCell<Pool> = const { UnsafeCell::new(Pool { free: [const { Vec::new() }; POOLED_BYTES / POOL_STEP] }) };
 }
 
+fn with_pool<T>(f: impl FnOnce(&mut Pool) -> T) -> Option<T> {
+    POOL.try_with(|pool| f(unsafe { &mut *pool.get() })).ok()
+}
+
+pub const LONGEST: usize = 1 << 53;
+
+#[inline]
 fn layout(cap: usize, holds: u64) -> Layout {
+    assert!(cap <= LONGEST, "an array holds at most 2^53 elements");
     let size = cap.checked_mul(unit(holds)).and_then(|bytes| bytes.checked_add(HEADER)).expect("a buffer's size fits in memory");
     let size = match size <= POOLED_BYTES {
         true => size.div_ceil(POOL_STEP) * POOL_STEP,
@@ -192,21 +194,21 @@ fn layout(cap: usize, holds: u64) -> Layout {
     Layout::from_size_align(size, ALIGN).expect("a buffer's size fits in memory")
 }
 
+#[inline]
 fn pool_class(shape: Layout) -> Option<usize> {
     (shape.size() <= POOLED_BYTES).then(|| shape.size() / POOL_STEP - 1)
 }
 
 fn reused(shape: Layout) -> Option<*mut u8> {
     let class = pool_class(shape)?;
-    let block = POOL.try_with(|pool| pool.borrow_mut().free[class].pop()).ok().flatten()?;
+    let block = with_pool(|pool| pool.free[class].pop()).flatten()?;
     unsafe { std::ptr::write_bytes(block as *mut u8, 0, shape.size()) };
     Some(block as *mut u8)
 }
 
 fn pooled(block: *mut u8, shape: Layout) -> bool {
     let Some(class) = pool_class(shape) else { return false };
-    POOL.try_with(|pool| {
-        let mut pool = pool.borrow_mut();
+    with_pool(|pool| {
         let room = pool.free[class].len() < POOLED_EACH;
         if room {
             pool.free[class].push(block as usize);
@@ -400,6 +402,9 @@ fn free(h: i64) {
 }
 
 extern "C" fn release_many(handles: *const i64, count: i64) -> i64 {
+    if count <= 0 {
+        return 0;
+    }
     let handles = unsafe { std::slice::from_raw_parts(handles, count as usize) };
     for &h in handles {
         release(h);
@@ -592,6 +597,38 @@ impl AbiCell {
     }
 }
 
+extern "C" fn sorted_floats(h: i64) -> i64 {
+    let mut xs: Vec<f64> = floats(h).collect();
+    xs.sort_by(|x, y| x.is_nan().cmp(&y.is_nan()).then(x.total_cmp(y)));
+    from_bits(&xs.iter().map(|x| x.to_bits()).collect::<Vec<u64>>())
+}
+
+extern "C" fn sorted_wholes(h: i64) -> i64 {
+    let mut xs = wholes(h);
+    xs.sort();
+    from_wholes(&xs, width_of(h))
+}
+
+extern "C" fn distinct_floats(h: i64) -> i64 {
+    let mut kept: Vec<f64> = Vec::new();
+    for x in floats(h) {
+        if !kept.contains(&x) {
+            kept.push(x);
+        }
+    }
+    from_bits(&kept.iter().map(|x| x.to_bits()).collect::<Vec<u64>>())
+}
+
+extern "C" fn distinct_wholes(h: i64) -> i64 {
+    let mut kept: Vec<i128> = Vec::new();
+    for x in wholes(h) {
+        if !kept.contains(&x) {
+            kept.push(x);
+        }
+    }
+    from_wholes(&kept, width_of(h))
+}
+
 extern "C" fn to_seq(h: i64) -> i64 {
     let cells: Vec<AbiCell> = floats(h).map(AbiCell::num).collect();
     SEQS.with(|s| {
@@ -641,6 +678,10 @@ pub fn symbols() -> Vec<RtSym> {
         RtSym { name: "acord_arr_min", ptr: min as *const u8, int_params: 1, float_params: 0, returns_int: false },
         RtSym { name: "acord_arr_max", ptr: max as *const u8, int_params: 1, float_params: 0, returns_int: false },
         RtSym { name: "acord_arr_to_seq", ptr: to_seq as *const u8, int_params: 1, float_params: 0, returns_int: true },
+        RtSym { name: "acord_arr_sorted_floats", ptr: sorted_floats as *const u8, int_params: 1, float_params: 0, returns_int: true },
+        RtSym { name: "acord_arr_sorted_wholes", ptr: sorted_wholes as *const u8, int_params: 1, float_params: 0, returns_int: true },
+        RtSym { name: "acord_arr_distinct_floats", ptr: distinct_floats as *const u8, int_params: 1, float_params: 0, returns_int: true },
+        RtSym { name: "acord_arr_distinct_wholes", ptr: distinct_wholes as *const u8, int_params: 1, float_params: 0, returns_int: true },
         RtSym { name: "acord_arr_from_seq", ptr: from_seq as *const u8, int_params: 2, float_params: 0, returns_int: true },
     ]
 }
@@ -649,7 +690,7 @@ pub fn symbols() -> Vec<RtSym> {
 mod tests {
     use super::{
         allocate, bits, constant_cell, empty, from_bits, from_handles, from_wholes, grow, header, into_floats, into_width, layout, live, payload, refs,
-        release, retain, unshare, wholes, width_of, Stored, NEVER_FREED, POOL,
+        release, retain, unshare, wholes, width_of, with_pool, Stored, NEVER_FREED,
     };
 
     #[test]
@@ -663,7 +704,7 @@ mod tests {
         assert_eq!(layout(1000, Stored::I64.holds()).size(), 8032);
         let refused = std::panic::catch_unwind(|| layout(1 << 61, Stored::I64.holds())).expect_err("a size past the address space is refused");
         let message = refused.downcast_ref::<&str>().map(|text| text.to_string()).or_else(|| refused.downcast_ref::<String>().cloned());
-        assert_eq!(message.as_deref(), Some("a buffer's size fits in memory"));
+        assert_eq!(message.as_deref(), Some("an array holds at most 2^53 elements"));
     }
 
     #[test]
@@ -794,7 +835,7 @@ mod tests {
 
     #[test]
     fn a_released_small_array_waits_to_be_handed_out_again_zeroed_and_a_large_one_goes_back() {
-        let waiting = |h: i64| POOL.with(|pool| pool.borrow().free.iter().any(|blocks| blocks.contains(&(h as usize))));
+        let waiting = |h: i64| with_pool(|pool| pool.free.iter().any(|blocks| blocks.contains(&(h as usize)))).expect("the pool lives as long as its thread");
         let small = allocate(4, 4, Stored::U8.holds());
         payload(small).copy_from_slice(&[1, 2, 3, 4]);
         release(small);

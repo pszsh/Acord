@@ -1,7 +1,7 @@
 cargo-features = ["profile-rustflags"]
 
 [workspace]
-members = ["core", "viewport", "shell", "xtask", "compile", "awoff2", "svgprose", "sapling", "sapling-cli", "sapling-view", "spore-cli", "clif-optimize", "clif-module", "benchmarks", "benchmarks/natives", "benchmarks/natives-scalar"]
+members = ["core", "viewport", "shell", "quicklook", "xtask", "setup", "compile", "awoff2", "foundry", "svgprose", "sapling", "sapling-cli", "sapling-view", "spore-cli", "clif-optimize", "count-ir", "clif-module", "benchmarks", "benchmarks/natives", "benchmarks/natives-scalar"]
 default-members = ["core", "viewport", "shell", "awoff2", "svgprose", "spore-cli"]
 resolver = "2"
 exclude = ["vendor"]
@@ -14,6 +14,9 @@ cranelift-codegen = { path = "vendor/cranelift-codegen" }
 cranelift-codegen-meta = { path = "vendor/cranelift-codegen-meta" }
 cranelift-reader = { path = "vendor/cranelift-reader" }
 cryoglyph = { path = "vendor/cryoglyph" }
+pathfinder_simd = { git = "https://github.com/servo/pathfinder", rev = "cf7c9987729ebeaa3f9fa5f84dd3c9d824befb24" }
+regalloc2 = { path = "vendor/regalloc2" }
+skrifa = { path = "vendor/skrifa" }
 swash = { path = "vendor/swash" }
 
 [profile.release]

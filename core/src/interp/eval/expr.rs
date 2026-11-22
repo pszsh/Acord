@@ -51,6 +51,13 @@ impl Interpreter {
     fn eval_expr_inner(&mut self, expr: &Expr, depth: u32) -> Result<Value, String> {
         match expr {
             Expr::Num(n) => Ok(Value::Number(*n)),
+            Expr::If(cond, then_body, else_body) => {
+                let taken = match self.eval_expr(cond, depth)?.truthy() {
+                    true => then_body,
+                    false => else_body,
+                };
+                self.exec_branch(taken, depth)
+            }
             Expr::Lambda(def) => Ok(Value::Fn(std::rc::Rc::new(
                 crate::interp::value::FnRef::Lambda { def: def.clone(), captured: self.vars.clone() },
             ))),
@@ -165,6 +172,9 @@ impl Interpreter {
                         None => Err(format!("no builtin 'cord::{}'", method)),
                     };
                 }
+                if let Some(r) = crate::interp::builtins::bits::try_call(self, type_name_str, method, args, depth) {
+                    return r;
+                }
                 let fndef = self.methods.get(&(type_name_str.clone(), method.clone())).cloned();
                 let Some(fndef) = fndef else {
                     if self.crate_aliases.contains_key(type_name_str) {
@@ -268,6 +278,10 @@ impl Interpreter {
     pub fn unop_value(&mut self, op: &Op, v: Value, depth: u32) -> Result<Value, String> {
         match op {
             Op::Not => Ok(Value::Bool(!v.truthy())),
+            Op::BitNot => match self.try_unop_overload(Op::BitNot, &v, depth) {
+                Some(res) => res,
+                None => crate::interp::value_tower::rust_not(&v),
+            },
             Op::Neg => {
                 if let Some(res) = self.try_unop_overload(Op::Neg, &v, depth) {
                     return res;
@@ -368,4 +382,24 @@ impl Interpreter {
             other => Err(format!("cannot read field '{}' on {}", name, type_name(&other))),
         }
     }
+}
+
+fn last_value(source: &str) -> Result<String, String> {
+    let mut interp = Interpreter::new();
+    let last = interp.exec(source).map_err(|d| d.message)?;
+    last.map(|v| v.display()).ok_or_else(|| format!("{source}: left no value"))
+}
+
+fn signed(reversed: bool) -> Result<String, String> {
+    last_value(&format!("let p = {{value: {reversed}}}\nlet su = if (p.value) {{\n    let k = 2\n    -1\n}} else {{ 1 }}\nsu * 10"))
+}
+
+#[sapling::seed(exec_branch)]
+fn an_if_used_as_a_value_is_the_last_expression_of_the_branch_taken() -> Result<(), String> {
+    crate::interp::is(signed(true), Ok("-10".to_string()), "su from the branch taken when p.value is true")
+}
+
+#[sapling::breaks(an_if_used_as_a_value_is_the_last_expression_of_the_branch_taken)]
+fn the_other_branch_gives_the_other_value() -> Result<(), String> {
+    crate::interp::is(signed(false), Ok("-10".to_string()), "su from the branch taken when p.value is false")
 }

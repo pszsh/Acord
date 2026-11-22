@@ -28,6 +28,15 @@ impl HeadingLevel {
         }
     }
 
+    pub fn color(&self, p: &palette::Palette) -> iced_wgpu::core::Color {
+        match self {
+            HeadingLevel::H1 => p.rosewater,
+            HeadingLevel::H2 => p.peach,
+            HeadingLevel::H3 => p.yellow,
+            HeadingLevel::H4 => p.green,
+        }
+    }
+
     pub fn weight(&self) -> Weight {
         match self {
             HeadingLevel::H1 => Weight::Black,
@@ -76,12 +85,7 @@ impl<Message: Clone> canvas::Program<Message, Theme, iced_wgpu::Renderer> for He
         let mut frame = canvas::Frame::new(renderer, bounds.size());
         let p = palette::current();
 
-        let color = match self.level {
-            HeadingLevel::H1 => p.rosewater,
-            HeadingLevel::H2 => p.peach,
-            HeadingLevel::H3 => p.yellow,
-            HeadingLevel::H4 => p.green,
-        };
+        let color = self.level.color(p);
 
         frame.fill_text(canvas::Text {
             content: self.text.clone(),
@@ -100,7 +104,7 @@ impl<Message: Clone> canvas::Program<Message, Theme, iced_wgpu::Renderer> for He
     }
 }
 
-fn build<Message: Clone + 'static>(
+pub fn build<Message: Clone + 'static>(
     level: HeadingLevel,
     text: &str,
     base_font_size: f32,

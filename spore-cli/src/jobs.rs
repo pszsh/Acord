@@ -27,7 +27,50 @@ struct Done {
     result: std::io::Result<std::process::Output>,
 }
 
-pub fn execute(plan: &Plan, quiet: bool) -> Result<Executed, String> {
+pub struct Report<'a> {
+    pub quiet: bool,
+    pub announced: Option<&'a str>,
+}
+
+struct Status<'a> {
+    call: &'a crate::call::Call,
+    width: Option<usize>,
+    shown: bool,
+}
+
+impl Status<'_> {
+    fn line(&mut self, text: &str) {
+        self.clear();
+        self.call.line(text);
+    }
+
+    fn say(&mut self, text: &str) {
+        self.clear();
+        self.call.say(text);
+    }
+
+    fn clear(&mut self) {
+        if self.shown {
+            self.call.say("\r\x1b[2K");
+            self.shown = false;
+        }
+    }
+
+    fn show(&mut self, finished: usize, count: usize, running: &[&str]) {
+        let Some(width) = self.width else { return };
+        let mut text = format!("{:>12} {finished}/{count}: {}", "Building", running.join(", "));
+        if text.chars().count() >= width {
+            text = text.chars().take(width.saturating_sub(2)).collect::<String>() + "…";
+        }
+        self.call.say(&format!("\r\x1b[2K{text}"));
+        self.shown = true;
+    }
+}
+
+pub fn execute(plan: &Plan, report: Report) -> Result<Executed, String> {
+    let quiet = report.quiet;
+    let mut status = Status { call: plan.call, width: if quiet { None } else { plan.call.shell().err_width().progress_max_width() }, shown: false };
+    let mut running_names: Vec<(usize, &str)> = Vec::new();
     let started = Instant::now();
     let units = &plan.units.units;
     let count = units.len();
@@ -70,10 +113,17 @@ pub fn execute(plan: &Plan, quiet: bool) -> Result<Executed, String> {
                 }
                 Start::Dirty(invocation, command) => {
                     let package = units[at].package;
-                    if !quiet && announced.insert(package) {
-                        let p = &plan.read.packages[package];
-                        plan.call.line(&format!("{:>12} {} v{}", "Compiling", p.name, p.version.text));
+                    let p = &plan.read.packages[package];
+                    if !quiet && announced.is_empty()
+                        && let Some(line) = report.announced
+                    {
+                        status.line(line);
                     }
+                    if !quiet && announced.insert(package) {
+                        status.line(&format!("{:>12} {} v{}", "Compiling", p.name, p.version.text));
+                    }
+                    running_names.push((at, p.name.as_str()));
+                    status.show(finished, count, &running_names.iter().map(|(_, name)| *name).collect::<Vec<_>>());
                     executed.compiles.push(invocation.line());
                     let sender = sender.clone();
                     let mut process = invocation.command();
@@ -90,7 +140,8 @@ pub fn execute(plan: &Plan, quiet: bool) -> Result<Executed, String> {
         }
         let done = receiver.recv().map_err(|e| format!("a job stopped without reporting: {e}"))?;
         running -= 1;
-        match settle_ran(plan, &done, &mut executed) {
+        running_names.retain(|(at, _)| *at != done.at);
+        match settle_ran(plan, &done, &mut executed, &mut status) {
             Ok(()) => {
                 finished += 1;
                 release(done.at, &dependents, &mut waiting, &mut ready);
@@ -99,14 +150,16 @@ pub fn execute(plan: &Plan, quiet: bool) -> Result<Executed, String> {
                 failure.get_or_insert(why);
             }
         }
+        status.show(finished, count, &running_names.iter().map(|(_, name)| *name).collect::<Vec<_>>());
     }
+    status.clear();
     if let Some(why) = failure {
         return Err(why);
     }
     if finished != count {
         return Err(format!("{} of the build's {count} steps never became ready", count - finished));
     }
-    if !quiet {
+    if !quiet && (report.announced.is_none() || !announced.is_empty()) {
         plan.call.line(&format!("{:>12} `{}` profile in {:.2}s", "Finished", plan.read.profile, started.elapsed().as_secs_f64()));
     }
     Ok(executed)
@@ -134,7 +187,7 @@ fn static_part(invocation: &Invocation, deps: &[usize], executed: &Executed) -> 
         .map(|(key, value)| format!("{key}={}", value.to_string_lossy()))
         .collect();
     env.sort();
-    let mut parts = vec![invocation.line(), invocation.cwd.display().to_string()];
+    let mut parts = vec![invocation.output_line(), invocation.cwd.display().to_string()];
     parts.extend(env);
     parts.extend(deps.iter().map(|&dep| executed.fingerprints[dep].clone()));
     let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
@@ -194,7 +247,7 @@ fn parsed(plan: &Plan, run: usize, stdout: &str) -> Result<script::Output, Strin
     script::parse(stdout, &package.name, &bins, &plan.script_out_dir(run))
 }
 
-fn settle_ran(plan: &Plan, done: &Done, executed: &mut Executed) -> Result<(), String> {
+fn settle_ran(plan: &Plan, done: &Done, executed: &mut Executed, status: &mut Status) -> Result<(), String> {
     let at = done.at;
     let unit = &plan.units.units[at];
     let package = &plan.read.packages[unit.package];
@@ -212,7 +265,7 @@ fn settle_ran(plan: &Plan, done: &Done, executed: &mut Executed) -> Result<(), S
         let output = parsed(plan, at, &stdout)?;
         if package.local {
             for warning in &output.warnings {
-                plan.call.line(&format!("warning: {}@{}: {warning}", package.name, package.version.text));
+                status.line(&format!("warning: {}@{}: {warning}", package.name, package.version.text));
             }
         }
         if let Some(first) = output.errors.first() {
@@ -229,7 +282,7 @@ fn settle_ran(plan: &Plan, done: &Done, executed: &mut Executed) -> Result<(), S
         executed.outputs.insert(at, output);
     } else {
         if !stderr.is_empty() {
-            plan.call.say(&stderr);
+            status.say(&stderr);
         }
         if !out.status.success() {
             return Err(format!("error: {label} did not compile"));
@@ -268,4 +321,36 @@ fn linked(from: &Path, to: &Path) -> Result<(), String> {
         std::fs::remove_file(to).map_err(|e| format!("{}: {e}", to.display()))?;
     }
     std::fs::hard_link(from, to).map_err(|e| format!("{}: {e}", to.display()))
+}
+
+fn first_line_of_an_announced_build(name: &str, built_before: bool) -> Result<String, String> {
+    let dir = std::env::temp_dir().join("spore-announced").join(name);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src")).map_err(|e| e.to_string())?;
+    std::fs::write(dir.join("Cargo.toml"), format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n")).map_err(|e| e.to_string())?;
+    std::fs::write(dir.join("src/main.rs"), "fn main() {}\n").map_err(|e| e.to_string())?;
+    let call = crate::call::Call::kept(&dir, &["CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR"])?;
+    let compiler = crate::plain_compiler(&call)?;
+    let settings = crate::workspace::Settings { announced: Some("the build is announced"), target_dir: Some(dir.join("target")), ..crate::workspace::Settings::spore(call.clone()) };
+    let scope = crate::workspace::Scope::Directory(dir.clone());
+    if built_before {
+        crate::workspace::build(crate::workspace::Task::Build, &scope, &compiler, &settings)?;
+        call.said();
+    }
+    crate::workspace::build(crate::workspace::Task::Build, &scope, &compiler, &settings)?;
+    let said = call.said();
+    let first = said.lines().find(|line| *line == "the build is announced" || line.trim_start().starts_with("Compiling"));
+    Ok(first.unwrap_or_default().to_string())
+}
+
+#[sapling::seed(execute)]
+fn an_announced_build_says_its_line_before_it_compiles() -> Result<(), String> {
+    let got = first_line_of_an_announced_build("announced_first", false);
+    if got == Ok("the build is announced".to_string()) { Ok(()) } else { Err(format!("the first line of a first build announced as \"the build is announced\": got {got:?}")) }
+}
+
+#[sapling::breaks(an_announced_build_says_its_line_before_it_compiles)]
+fn an_announced_build_with_nothing_to_compile_says_nothing() -> Result<(), String> {
+    let got = first_line_of_an_announced_build("announced_again", true);
+    if got == Ok("the build is announced".to_string()) { Ok(()) } else { Err(format!("the first line of the same build run a second time: got {got:?}")) }
 }

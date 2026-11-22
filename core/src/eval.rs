@@ -253,7 +253,7 @@ pub fn evaluate_document_with_interp(interp: &mut interp::Interpreter, text: &st
         match cl.kind {
             LineKind::Cordial | LineKind::Doc => lines.push((cl.index, &cl.content, false)),
             LineKind::Eval => lines.push((cl.index, &cl.content, true)),
-            LineKind::Comment | LineKind::Markdown => {}
+            LineKind::Comment | LineKind::Markdown | LineKind::Style => {}
         }
     }
 

@@ -73,13 +73,17 @@ impl Editor {
             gutter_rainbow: config.gutter_rainbow(),
             auto_save_dir: config.notes_dir().to_string_lossy().into_owned(),
             unsaved_on_quit: Some(config.unsaved_on_quit().to_string()),
+            side_pane: config.side_pane().to_string(),
+            associations_note: acord_setup::associations::path().display().to_string(),
         };
+        self.viewport.set_side(acord_viewport::dock::Side::from_name(config.side_pane()));
     }
 
     fn blank(&mut self) {
         self.viewport.update(Message::SetRenderMode(RenderMode::Editor));
         let state = self.viewport.edit();
         state.set_lang_from_ext("");
+        state.set_doc_dir(None);
         state.load_doc("# ");
         self.file = None;
         self.disk.forget();
@@ -109,6 +113,7 @@ impl Editor {
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
         let state = self.viewport.edit();
         state.set_lang_from_ext(ext);
+        state.set_doc_dir(path.parent().map(Path::to_path_buf));
         state.load_doc(&loaded.text);
         if let Some(archive) = &loaded.archive {
             state.apply_sidecar_bytes(archive);
@@ -158,6 +163,7 @@ impl Editor {
         if let Err(refused) = files::write(path, &text, archive.as_deref(), notes_dir) {
             return Saved::Refused(refused);
         }
+        self.viewport.edit().set_doc_dir(path.parent().map(Path::to_path_buf));
         self.file = Some(path.to_path_buf());
         self.disk.record(path, files::is_note(path, notes_dir));
         let _ = persist::record_save(&self.doc_id, &text);
@@ -266,6 +272,7 @@ impl Editor {
         let Some(current) = self.file.clone() else { return };
         let Some(followed) = acord_viewport::browser::model::followed(&current, from, to) else { return };
         let open = self.text();
+        self.viewport.edit().set_doc_dir(followed.parent().map(Path::to_path_buf));
         if let Ok(loaded) = files::read(&followed, notes_dir)
             && let Some(adopted) = persist::adopt_title(&open, &loaded.text)
         {

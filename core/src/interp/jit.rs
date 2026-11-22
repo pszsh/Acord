@@ -99,10 +99,17 @@ pub trait CompiledDispatch {
     fn compiled_types(&self, interp: &Interpreter, name: &str) -> Vec<CompiledTypes>;
 }
 
-const DISPATCH_BUILTINS: &[&str] = &[
+pub const DISPATCH_BUILTINS: &[&str] = &[
     "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "hypot", "pow", "copysign", "fmod",
     "sqrt", "cbrt", "abs", "ln", "log", "floor", "ceil", "round",
     "min", "max", "sum", "avg", "count", "len", "range", "push",
+];
+
+pub const VALUE_BUILTINS: &[&str] = &["sort", "distinct", "unique"];
+
+pub const PURE_BUILTINS: &[&str] = &[
+    "assert", "assert_eq", "big", "chunk", "complex", "delta", "drop", "flatten", "panic", "rational", "real", "skip",
+    "std_devp", "std_devs", "take", "window", "zip",
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -182,6 +189,9 @@ fn expr_is_pure(e: &Expr, me: &str, is_user_fn: &dyn Fn(&str) -> bool) -> bool {
         }
         Expr::UnaryOp(_, a) | Expr::Field(a, _) | Expr::IsCheck(a, _) => expr_is_pure(a, me, is_user_fn),
         Expr::Array(xs) => xs.iter().all(|x| expr_is_pure(x, me, is_user_fn)),
+        Expr::If(c, t, e) => {
+            expr_is_pure(c, me, is_user_fn) && t.iter().chain(e).all(|s| stmt_is_pure(s, me, is_user_fn))
+        }
         Expr::Struct(fs) => fs.iter().all(|(_, v)| expr_is_pure(v, me, is_user_fn)),
         Expr::Call(name, args) if typed_higher(name, args).is_some() => {
             let (closure, rest) = args.split_last().expect("a higher-order call has its closure last");
@@ -191,7 +201,9 @@ fn expr_is_pure(e: &Expr, me: &str, is_user_fn: &dyn Fn(&str) -> bool) -> bool {
         Expr::Call(name, args) => {
             (name == me
                 || is_user_fn(name)
-                || DISPATCH_BUILTINS.contains(&name.to_ascii_lowercase().as_str()))
+                || DISPATCH_BUILTINS.contains(&name.to_ascii_lowercase().as_str())
+                || VALUE_BUILTINS.contains(&name.as_str())
+                || PURE_BUILTINS.contains(&name.as_str()))
                 && args.iter().all(|a| expr_is_pure(a, me, is_user_fn))
         }
         Expr::Path { segments, args: Some(args), .. } => {
@@ -280,6 +292,18 @@ mod tests {
         let Stmt::FnDef { body, .. } = &recursive[0] else { panic!() };
         assert!(is_pure_numeric_body(body, "rec", &none));
         assert!(!is_pure_numeric_body(body, "notrec", &none));
+    }
+
+    #[test]
+    fn a_pure_builtin_is_a_candidate_and_an_impure_one_or_a_closure_kept_for_later_is_not() {
+        let none = |_: &str| false;
+        let body_of = |src: &str| match parse_program(src).unwrap().remove(0) {
+            Stmt::FnDef { body, .. } => body,
+            other => panic!("not a function: {other:?}"),
+        };
+        assert!(is_pure_numeric_body(&body_of("fn f(xs) {\n    return take(flatten(xs), 2)\n}"), "f", &none));
+        assert!(!is_pure_numeric_body(&body_of("fn f(xs) {\n    return take(flatten(xs), rand())\n}"), "f", &none));
+        assert!(!is_pure_numeric_body(&body_of("fn f(xs) {\n    return sort_by(flatten(xs), |x| 0 - x)\n}"), "f", &none));
     }
 
     #[test]

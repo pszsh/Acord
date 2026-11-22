@@ -20,6 +20,8 @@ pub mod heading_block;
 pub mod hr_block;
 #[cfg(feature = "winit")]
 pub mod input;
+pub mod keymap;
+pub mod looks;
 pub mod math;
 pub mod module;
 pub mod oklab;
@@ -30,6 +32,12 @@ pub mod print;
 pub mod selection;
 pub mod sidecar;
 pub mod disk;
+pub mod dock;
+pub mod file_tree;
+pub mod workspace;
+pub mod macros;
+#[cfg(not(target_os = "ios"))]
+pub mod terminal;
 pub mod syntax;
 pub mod table_block;
 pub mod text_block;

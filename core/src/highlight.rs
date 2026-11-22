@@ -79,6 +79,24 @@ const SEXP_VALUE_WORDS: &str = r#"
   (symbol) @function)
 "#;
 
+const OPENSCAD_BUILTINS: &str = r#"
+(function_call
+  name: (identifier) @function.builtin
+  (#any-of? @function.builtin
+    "abs" "acos" "asin" "atan" "atan2" "ceil" "chr" "concat" "cos" "cross" "exp" "floor"
+    "is_bool" "is_function" "is_list" "is_num" "is_string" "is_undef" "len" "ln" "log"
+    "lookup" "max" "min" "norm" "ord" "parent_module" "pow" "rands" "round" "search"
+    "sign" "sin" "sqrt" "str" "tan" "version" "version_num"))
+
+(module_call
+  name: (identifier) @function.builtin
+  (#any-of? @function.builtin "children" "fill" "import" "render" "roof"))
+
+(special_variable (identifier) @variable.builtin)
+(boolean) @constant.builtin
+(dot_index_expression index: (identifier) @property)
+"#;
+
 struct LangDef {
     language: Language,
     highlights: &'static [&'static str],
@@ -202,6 +220,16 @@ const GRAMMARS: &[Grammar] = &[
         def: || LangDef {
             language: tree_sitter_make::LANGUAGE.into(),
             highlights: &[tree_sitter_make::HIGHLIGHTS_QUERY],
+            injections: "",
+            locals: "",
+        },
+    },
+    Grammar {
+        name: "openscad",
+        aliases: &["scad"],
+        def: || LangDef {
+            language: tree_sitter_openscad::LANGUAGE.into(),
+            highlights: &[tree_sitter_openscad::HIGHLIGHTS_QUERY, OPENSCAD_BUILTINS],
             injections: "",
             locals: "",
         },
@@ -680,6 +708,8 @@ mod tests {
         ("sexp", "(footprint \"x\" (at 0 0))\n"),
         ("kicad", "(footprint \"x\" (at 0 0))\n"),
         ("scheme", "(define x \"hi\")\n"),
+        ("openscad", "cube(1);\n"),
+        ("scad", "cube(1);\n"),
     ];
 
     #[test]
@@ -981,6 +1011,41 @@ mod tests {
                 None,
                 "the sign belongs to the number, so nothing is coloured as a lone operator"
             );
+        }
+    }
+
+    #[test]
+    fn an_openscad_call_is_coloured_by_what_it_calls_and_a_plain_name_as_a_value() {
+        let src = "module profile(d) {\n    polygon(sin(d) * d_mid);\n}\nprofile(1);\n";
+        let spans = highlight_source(src, "scad");
+        is(
+            (
+                kinds_of(&spans, src, "profile"),
+                kinds_of(&spans, src, "polygon"),
+                kinds_of(&spans, src, "sin"),
+                kinds_of(&spans, src, "d_mid"),
+            ),
+            (vec![Some("function"), Some("function")], vec![Some("function.builtin")], vec![Some("function.builtin")], vec![Some("variable")]),
+            "a module's name where it is made and where it is called, a built-in module, a built-in function, and a name in a value",
+        )
+        .expect("a module of the file's own is a function, OpenSCAD's own modules and functions are built-ins, and any other name is a value");
+    }
+
+    mod from_an_openscad_call_is_coloured_by_what_it_calls_and_a_plain_name_as_a_value {
+        use super::*;
+
+        #[test]
+        fn a_star_before_a_call_is_a_modifier_and_a_star_between_two_values_multiplies() {
+            let src = "*cube(1);\nx = a * b;\n";
+            is(kinds_of(&highlight_source(src, "scad"), src, "*"), vec![Some("keyword"), Some("operator")], "the star that disables a call, then the star in a product")
+                .expect("a star ahead of a call is the modifier that disables it, and the same star between two values is multiplication");
+        }
+
+        #[test]
+        fn a_special_variable_is_a_builtin_and_the_same_name_without_its_dollar_is_a_value() {
+            let src = "cube(1, $fn = fn);\n";
+            is(kinds_of(&highlight_source(src, "scad"), src, "fn"), vec![Some("variable.builtin"), Some("variable")], "$fn, then fn")
+                .expect("a name with a dollar is one of OpenSCAD's special variables, and the bare name is an ordinary value");
         }
     }
 

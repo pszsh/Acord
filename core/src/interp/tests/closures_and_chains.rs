@@ -10,8 +10,8 @@ mod parse_lambda {
 
         session()
             .eval("1 | 2")
-            .fails("unexpected '|', did you mean '||'?")
-            .expect("a lone pipe is not a closure, and must not be swallowed silently");
+            .is("3")
+            .expect("a pipe between two values is bitwise or, not a closure");
     }
 
     mod from_a_closure_literal_is_a_value {

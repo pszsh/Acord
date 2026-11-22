@@ -57,7 +57,7 @@ impl Lower<'_, '_> {
 
     fn take_text(&mut self, a: &Expr, la: Value) -> Value {
         if let Expr::Ident(name) = a {
-            let len = self.fb.use_var(self.spans[name].len);
+            let len = self.get(self.spans[name].len);
             self.known.lengths.insert(la, len);
             match self.moving.remove(name) {
                 true => {

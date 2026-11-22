@@ -27,7 +27,8 @@ const WIDTH: usize = 3;
 const LINK: &str = "link";
 const LINK_LABEL: &str = "Link scrolling";
 const MODE: &str = "mode";
-const MODE_LABELS: [&str; 2] = ["Three at a time", "One at a time"];
+const MODE_LABEL: &str = "Display:";
+const MODE_LABELS: [&str; 2] = ["[|||]", "[|]"];
 const THREE_UP: usize = 0;
 const ONE_UP: usize = 1;
 const STACKED: &str = "stacked";
@@ -134,11 +135,13 @@ impl Bench {
             })
             .collect();
         let mode = Control::Choice {
+            label: Some(MODE_LABEL.to_string()),
             options: MODE_LABELS.iter().map(|l| l.to_string()).collect(),
             chosen: if self.single.is_some() { ONE_UP } else { THREE_UP },
             act: MODE.to_string(),
         };
         let scope = Control::Choice {
+            label: None,
             options: SCOPE_LABELS.iter().map(|l| l.to_string()).collect(),
             chosen: self.scope,
             act: SCOPE.to_string(),

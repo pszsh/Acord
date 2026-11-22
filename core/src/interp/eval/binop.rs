@@ -30,6 +30,7 @@ impl Interpreter {
     }
 
     pub fn binop_values(&mut self, op: &Op, l_raw: Value, r_raw: Value, depth: u32) -> Result<Value, String> {
+        self.within_number_limit(*op, &l_raw, &r_raw)?;
         if let (Value::Number(a), Value::Number(b)) = (&l_raw, &r_raw)
             && let Some(done) = self.numbers(*op, *a, *b)
         {
@@ -47,6 +48,12 @@ impl Interpreter {
         let (l, l_unit) = unwrap_spice(&l_raw);
         let (r, r_unit) = unwrap_spice(&r_raw);
         let had_unit = l_unit.is_some() || r_unit.is_some();
+        if op.is_bitwise() {
+            if had_unit {
+                return Err(crate::interp::errors::bitwise_on_units(crate::interp::unparse::op_glyph(*op)));
+            }
+            return crate::interp::value_tower::bitwise(*op, &l, &r);
+        }
         let la = l_unit.unwrap_or_default();
         let ra = r_unit.unwrap_or_default();
         if !la.is_empty() && !ra.is_empty() && la != ra {
@@ -140,6 +147,14 @@ impl Interpreter {
             _ => Err(format!("type error: cannot apply {:?} to {:?} and {:?}", op, type_name(&l), type_name(&r))),
         };
         Ok(retag_spice(result?, unit_after))
+    }
+
+    pub(crate) fn within_number_limit(&self, op: Op, l: &Value, r: &Value) -> Result<(), String> {
+        let Some(most) = self.limits.number_digits else { return Ok(()) };
+        match crate::interp::value_tower::digits_of_result(op, l, r) {
+            Some(digits) if digits > most => Err(crate::interp::errors::number_too_long(digits, most)),
+            _ => Ok(()),
+        }
     }
 
     fn equal(&mut self, a: &Value, b: &Value, depth: u32) -> Result<bool, String> {

@@ -17,6 +17,7 @@ path = "src/lib.rs"
 
 [dependencies]
 acord-core = { path = "../core" }
+sapling = { path = "../sapling" }
 tree-sitter = "0.26"
 tree-sitter-rust = "0.24"
 syn = { version = "2", features = ["full", "parsing"] }

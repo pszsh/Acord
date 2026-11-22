@@ -14,13 +14,12 @@ esac
 
 APP="$ROOT/build/bin/Acord.app"
 
-export MACOSX_DEPLOYMENT_TARGET=14.0
 export RUST_BACKTRACE=1
 
 echo "Building Rust workspace (debug)..."
-cargo build -p acord-shell
+cargo build -p acord-shell -p acord-quicklook
 
-bundle_app "$CARGO_TARGET_DIR/debug/acord" "$APP"
+bundle_app "$CARGO_TARGET_DIR/debug/acord" "$CARGO_TARGET_DIR/debug/acord-preview" "$APP"
 
 pkill -f "Acord.app/Contents/MacOS/Acord" 2>/dev/null || true
 sleep 0.3

@@ -138,7 +138,7 @@ impl super::EditorState {
                 match img {
                     Some(img) => {
                         // width from the image's real aspect ratio
-                        let aspect = match self.image_cache.get(&img.src) {
+                        let aspect = match self.picture(img) {
                             Some(ImageCacheEntry::Picture(picture)) => {
                                 picture.width as f32 / picture.height.max(1) as f32
                             }
@@ -346,6 +346,7 @@ impl super::EditorState {
                 editing_cell,
                 self.font_size,
                 &self.computed_cells,
+                self.table_cells(tab.id),
                 move |tmsg| Message::TableMsg(block_idx, tmsg),
             ));
         }
@@ -452,7 +453,7 @@ impl super::EditorState {
                         let inner: Element<'_, Message, Theme, iced_wgpu::Renderer> =
                             if let Some(page) = self.build_page_widget(img) {
                                 page
-                            } else if let Some(ImageCacheEntry::Picture(picture)) = self.image_cache.get(&img.src) {
+                            } else if let Some(ImageCacheEntry::Picture(picture)) = self.picture(img) {
                                 iced_widget::image(picture.handle.clone())
                                     .width(Length::Fill)
                                     .height(Length::Fill)

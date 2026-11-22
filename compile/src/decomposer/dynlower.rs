@@ -7,8 +7,9 @@ use acord_core::interp::{
 };
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::immediates::Ieee64;
+use cranelift_codegen::ir::pcc::Fact;
 use cranelift_codegen::ir::{
-    types, AbiParam, Block, InstBuilder, MemFlagsData, SigRef, Signature, StackSlotData,
+    types, AbiParam, Block, InstBuilder, MemFlagsData, MemoryTypeData, SigRef, Signature, StackSlotData,
     StackSlotKind, UserFuncName, Value,
 };
 use cranelift_codegen::isa::CallConv;
@@ -33,7 +34,6 @@ const I64: types::Type = types::I64;
 
 #[derive(Default)]
 pub struct Pool {
-    pub lits: Vec<Box<str>>,
     pub constants: Vec<Pin<Box<acord_core::interp::Value>>>,
     pub stmts: Vec<Pin<Box<Stmt>>>,
     pub exprs: Vec<Pin<Box<Expr>>>,
@@ -84,9 +84,9 @@ pub fn dyn_signature(module: &JITModule, nparams: usize) -> Signature {
     signature_of(config.default_call_conv, config.pointer_type(), nparams)
 }
 
-fn signature_of(call_conv: CallConv, ptr_type: types::Type, nparams: usize) -> Signature {
+pub(super) fn signature_of(call_conv: CallConv, ptr_type: types::Type, nparams: usize) -> Signature {
     let mut sig = Signature::new(call_conv);
-    sig.params.push(AbiParam::new(ptr_type));
+    sig.params.push(super::lower::facts::state_param(ptr_type));
     for _ in 0..nparams {
         sig.params.push(AbiParam::new(I64));
     }
@@ -140,6 +140,7 @@ fn lower_body(
     let frontend_config = module.target_config();
     let mut fbctx = FunctionBuilderContext::new();
     let mut fb = FunctionBuilder::new(&mut fctx.func, &mut fbctx);
+    super::lower::facts::standard_types(fb.func);
     let entry = fb.create_block();
     fb.append_block_params_for_function_params(entry);
     fb.switch_to_block(entry);
@@ -286,88 +287,100 @@ fn touches_variables(body: &[Stmt]) -> bool {
 }
 
 pub(crate) fn mentioned_names(body: &[Stmt]) -> HashSet<String> {
-    fn stmts(body: &[Stmt], out: &mut HashSet<String>) {
-        for s in body {
-            match s {
-                Stmt::Let(name, _, e) | Stmt::Const(name, _, e) | Stmt::Assign(name, e) => {
-                    out.insert(name.clone());
-                    expr(e, out);
-                }
-                Stmt::PathAssign(lhs, e) => {
-                    expr(lhs, out);
-                    expr(e, out);
-                }
-                Stmt::Return(e) | Stmt::ExprStmt(e) | Stmt::CellAssign { value: e, .. } => expr(e, out),
-                Stmt::While(c, body) => {
-                    expr(c, out);
-                    stmts(body, out);
-                }
-                Stmt::ForLoop(var, it, body) => {
-                    out.insert(var.clone());
-                    expr(it, out);
-                    stmts(body, out);
-                }
-                Stmt::IfElse(c, then, els) => {
-                    expr(c, out);
-                    stmts(then, out);
-                    if let Some(els) = els {
-                        stmts(els, out);
-                    }
-                }
-                Stmt::FnDef { params, body, .. } => {
-                    out.extend(params.iter().map(|(p, _)| p.clone()));
-                    stmts(body, out);
-                }
-                Stmt::ImplBlock { methods, .. } => stmts(methods, out),
-                Stmt::Use(..)
-                | Stmt::Enable(..)
-                | Stmt::SolveDef { .. }
-                | Stmt::TraitDef { .. }
-                | Stmt::StructDef { .. } => {}
-            }
-        }
-    }
-    fn expr(e: &Expr, out: &mut HashSet<String>) {
-        match e {
-            Expr::Ident(name) => {
-                out.insert(name.clone());
-            }
-            Expr::Call(name, args) => {
-                out.insert(name.clone());
-                args.iter().for_each(|a| expr(a, out));
-            }
-            Expr::Lambda(def) => {
-                out.extend(def.params.iter().cloned());
-                stmts(&def.body, out);
-            }
-            Expr::ComplexPair(a, b) | Expr::BinOp(_, a, b) | Expr::Index(a, b) | Expr::Range(a, b) => {
-                expr(a, out);
-                expr(b, out);
-            }
-            Expr::UnaryOp(_, a) | Expr::Field(a, _) | Expr::IsCheck(a, _) => expr(a, out),
-            Expr::Array(items) => items.iter().for_each(|i| expr(i, out)),
-            Expr::Struct(fields) => fields.iter().for_each(|(_, v)| expr(v, out)),
-            Expr::MethodCall(recv, _, args) => {
-                expr(recv, out);
-                args.iter().for_each(|a| expr(a, out));
-            }
-            Expr::StaticCall(_, _, args) => args.iter().for_each(|a| expr(a, out)),
-            Expr::Path { args: Some(args), .. } => args.iter().for_each(|a| expr(a, out)),
-            Expr::Num(_)
-            | Expr::BigInt(_)
-            | Expr::Rational(_)
-            | Expr::Spice(..)
-            | Expr::Str(_)
-            | Expr::Bool(_)
-            | Expr::CellRef { .. }
-            | Expr::SolveMacro { .. }
-            | Expr::Qualified(..)
-            | Expr::Path { args: None, .. } => {}
-        }
-    }
     let mut out = HashSet::new();
-    stmts(body, &mut out);
+    names_in_stmts(body, &mut out);
     out
+}
+
+pub(crate) fn mentioned_in(e: &Expr) -> HashSet<String> {
+    let mut out = HashSet::new();
+    names_in_expr(e, &mut out);
+    out
+}
+
+pub(super) fn names_in_stmts(body: &[Stmt], out: &mut HashSet<String>) {
+    for s in body {
+        match s {
+            Stmt::Let(name, _, e) | Stmt::Const(name, _, e) | Stmt::Assign(name, e) => {
+                out.insert(name.clone());
+                names_in_expr(e, out);
+            }
+            Stmt::PathAssign(lhs, e) => {
+                names_in_expr(lhs, out);
+                names_in_expr(e, out);
+            }
+            Stmt::Return(e) | Stmt::ExprStmt(e) | Stmt::CellAssign { value: e, .. } => names_in_expr(e, out),
+            Stmt::While(c, body) => {
+                names_in_expr(c, out);
+                names_in_stmts(body, out);
+            }
+            Stmt::ForLoop(var, it, body) => {
+                out.insert(var.clone());
+                names_in_expr(it, out);
+                names_in_stmts(body, out);
+            }
+            Stmt::IfElse(c, then, els) => {
+                names_in_expr(c, out);
+                names_in_stmts(then, out);
+                if let Some(els) = els {
+                    names_in_stmts(els, out);
+                }
+            }
+            Stmt::FnDef { params, body, .. } => {
+                out.extend(params.iter().map(|(p, _)| p.clone()));
+                names_in_stmts(body, out);
+            }
+            Stmt::ImplBlock { methods, .. } => names_in_stmts(methods, out),
+            Stmt::Use(..)
+            | Stmt::Enable(..)
+            | Stmt::SolveDef { .. }
+            | Stmt::TraitDef { .. }
+            | Stmt::StructDef { .. } => {}
+        }
+    }
+}
+pub(super) fn names_in_expr(e: &Expr, out: &mut HashSet<String>) {
+    match e {
+        Expr::Ident(name) => {
+            out.insert(name.clone());
+        }
+        Expr::Call(name, args) => {
+            out.insert(name.clone());
+            args.iter().for_each(|a| names_in_expr(a, out));
+        }
+        Expr::Lambda(def) => {
+            out.extend(def.params.iter().cloned());
+            names_in_stmts(&def.body, out);
+        }
+        Expr::If(c, then_body, else_body) => {
+            names_in_expr(c, out);
+            names_in_stmts(then_body, out);
+            names_in_stmts(else_body, out);
+        }
+        Expr::ComplexPair(a, b) | Expr::BinOp(_, a, b) | Expr::Index(a, b) | Expr::Range(a, b) => {
+            names_in_expr(a, out);
+            names_in_expr(b, out);
+        }
+        Expr::UnaryOp(_, a) | Expr::Field(a, _) | Expr::IsCheck(a, _) => names_in_expr(a, out),
+        Expr::Array(items) => items.iter().for_each(|i| names_in_expr(i, out)),
+        Expr::Struct(fields) => fields.iter().for_each(|(_, v)| names_in_expr(v, out)),
+        Expr::MethodCall(recv, _, args) => {
+            names_in_expr(recv, out);
+            args.iter().for_each(|a| names_in_expr(a, out));
+        }
+        Expr::StaticCall(_, _, args) => args.iter().for_each(|a| names_in_expr(a, out)),
+        Expr::Path { args: Some(args), .. } => args.iter().for_each(|a| names_in_expr(a, out)),
+        Expr::Num(_)
+        | Expr::BigInt(_)
+        | Expr::Rational(_)
+        | Expr::Spice(..)
+        | Expr::Str(_)
+        | Expr::Bool(_)
+        | Expr::CellRef { .. }
+        | Expr::SolveMacro { .. }
+        | Expr::Qualified(..)
+        | Expr::Path { args: None, .. } => {}
+    }
 }
 
 const SLOTS_PER_LOOP: usize = 3;
@@ -616,11 +629,13 @@ impl DynLower<'_, '_> {
     }
 
     fn text(&mut self, s: &str) -> (Value, Value) {
-        let b: Box<str> = s.into();
-        let ptr = b.as_ptr() as i64;
-        let len = b.len() as i64;
-        self.pool.lits.push(b);
-        (self.fb.ins().iconst(self.ptr_type, ptr), self.fb.ins().iconst(self.ptr_type, len))
+        let gv = self.imports.text(self.fb.func, s.as_bytes()).expect("a text constant is declared in the module");
+        if self.fb.func.global_value_facts[gv].is_none() {
+            let ty = self.fb.func.create_memory_type(MemoryTypeData::Memory { size: s.len() as u64 });
+            self.fb.func.global_value_facts[gv] = Some(Fact::Mem { ty, min_offset: 0, max_offset: 0, nullable: false });
+        }
+        let ptr = self.fb.ins().symbol_value(self.ptr_type, gv);
+        (ptr, self.fb.ins().iconst(self.ptr_type, s.len() as i64))
     }
 
     fn decl_of(&mut self, annotation: &str) -> Value {
@@ -1254,6 +1269,7 @@ impl DynLower<'_, '_> {
             | Expr::SolveMacro { .. }
             | Expr::Path { args: None, .. } => Ok(self.closed(e)),
             Expr::Ident(name) => Ok(self.ident(name)),
+            Expr::If(..) => Err("an `if` inside an expression is not lowered".to_string()),
             Expr::ComplexPair(re, im) => self.binary("acord_dyn_complex", None, re, im),
             Expr::UnaryOp(op, a) => {
                 let a = self.expr(a)?;

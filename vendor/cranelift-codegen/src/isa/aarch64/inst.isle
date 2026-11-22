@@ -3708,23 +3708,17 @@
 ;; are zero-extending the value.
 (rule 3 (imm (integral_ty ty) (ImmExtend.Zero) k)
       (if-let n (move_wide_const_from_u64 ty k))
-      (add_range_fact
-       (movz n (operand_size ty))
-       64 k k))
+      (movz n (operand_size ty)))
 (rule 2 (imm (integral_ty (ty_32_or_64 ty)) (ImmExtend.Zero) k)
       (if-let n (move_wide_const_from_inverted_u64 ty k))
-      (add_range_fact
-       (movn n (operand_size ty))
-       64 k k))
+      (movn n (operand_size ty)))
 
 ;; Weird logical-instruction immediate in ORI using zero register; to simplify,
 ;; we only match when we are zero-extending the value.
 (rule 1 (imm (integral_ty ty) (ImmExtend.Zero) k)
       (if-let n (imm_logic_from_u64 ty k))
       (if-let m (imm_size_from_type ty))
-      (add_range_fact
-       (orr_imm ty (zero_reg) n)
-       m k k))
+      (orr_imm ty (zero_reg) n))
 
 (decl load_constant_full (Type ImmExtend OperandSize u64) Reg)
 (extern constructor load_constant_full load_constant_full)
@@ -5014,6 +5008,12 @@
 (rule 8 (emit_icmp (IntCC.Equal) (u64_from_iconst 0) a) (cond_result_invert (is_nonzero a)))
 (rule 7 (emit_icmp (IntCC.NotEqual) a (u64_from_iconst 0)) (is_nonzero a))
 (rule 8 (emit_icmp (IntCC.NotEqual) (u64_from_iconst 0) a) (is_nonzero a))
+
+;; A value against its own low 32 bits sign-extended is one compare.
+(rule 9 (emit_icmp cc @ (IntCC.NotEqual) a @ (value_type $I64) (sextend $I64 (ireduce $I32 a)))
+  (CondResult.Cond (cmp_extend (OperandSize.Size64) a a (ExtendOp.SXTW)) (cond_code cc)))
+(rule 9 (emit_icmp cc @ (IntCC.Equal) a @ (value_type $I64) (sextend $I64 (ireduce $I32 a)))
+  (CondResult.Cond (cmp_extend (OperandSize.Size64) a a (ExtendOp.SXTW)) (cond_code cc)))
 
 ; Recursion: at most one to eliminate "greater than"
 (decl rec emit_icmp_i128 (IntCC Reg Reg Reg Reg) CondResult)

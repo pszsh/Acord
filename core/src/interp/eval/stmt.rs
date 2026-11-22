@@ -256,6 +256,14 @@ impl Interpreter {
         Ok(Value::Void)
     }
 
+    pub(crate) fn exec_branch(&mut self, body: &[Stmt], depth: u32) -> Result<Value, String> {
+        let mut last = Value::Void;
+        for s in body {
+            last = self.exec_stmt(s, depth)?;
+        }
+        Ok(last)
+    }
+
     pub fn exec_stmt(&mut self, stmt: &Stmt, depth: u32) -> Result<Value, String> {
         match stmt {
             Stmt::Let(name, _type_ann, Expr::SolveMacro { var, source_fn }) => {
@@ -336,11 +344,7 @@ impl Interpreter {
                 let body = if cv.truthy() { then_body } else {
                     match else_body { Some(b) => b, None => return Ok(Value::Void) }
                 };
-                let mut last = Value::Void;
-                for s in body {
-                    last = self.exec_stmt(s, depth)?;
-                }
-                Ok(last)
+                self.exec_branch(body, depth)
             }
             Stmt::ForLoop(var, iter_expr, body) => {
                 let iterable = self.eval_expr(iter_expr, depth)?;

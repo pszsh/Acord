@@ -43,8 +43,9 @@ impl Planted {
 }
 
 pub fn within(item: &Item) -> Result<String, String> {
-    let root = paths::crate_root(Path::new(&item.module))?;
-    let module = crate::sandbox::module_of(&root, &item.module).unwrap_or_default();
+    let file = item.owner_module.as_deref().unwrap_or(&item.module);
+    let root = paths::crate_root(Path::new(file))?;
+    let module = crate::sandbox::module_of(&root, file).unwrap_or_default();
     let mut parts: Vec<&str> = Vec::new();
     if !module.is_empty() {
         parts.push(&module);
@@ -166,4 +167,42 @@ pub fn qualified(item: &Item) -> String {
         Some(owner) => format!("{stem}::{owner}::{}", item.name),
         None => format!("{stem}::{}", item.name),
     }
+}
+
+fn method_path(owner_declared_in: Option<&str>) -> Result<String, String> {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let file = |name: &str| src.join(name).display().to_string();
+    let method = Item {
+        name: "sealed".to_string(),
+        owner: Some("Sandbox".to_string()),
+        module: file("cli.rs"),
+        owner_module: owner_declared_in.map(file),
+        visibility: crate::surface::Visibility::File,
+        params: 1,
+        type_params: 0,
+        takes_mut: false,
+        is_unsafe: false,
+        fallible: false,
+        signature: crate::surface::Signature::default(),
+        room_after: 0,
+    };
+    within(&method)
+}
+
+fn reached_through_sandbox(owner_declared_in: Option<&str>) -> Result<(), String> {
+    let got = method_path(owner_declared_in);
+    match got == Ok("sandbox::Sandbox::sealed".to_string()) {
+        true => Ok(()),
+        false => Err(format!("a method on Sandbox impl'd in cli.rs: got {got:?}, wanted sandbox::Sandbox::sealed")),
+    }
+}
+
+#[sapling::seed(stage::within)]
+fn a_method_is_reached_through_the_module_that_declares_its_type() -> Result<(), String> {
+    reached_through_sandbox(Some("sandbox.rs"))
+}
+
+#[sapling::breaks(a_method_is_reached_through_the_module_that_declares_its_type)]
+fn a_method_whose_type_is_declared_nowhere_known_stays_in_its_impls_module() -> Result<(), String> {
+    reached_through_sandbox(None)
 }

@@ -238,7 +238,7 @@ fn a_ring_holding_itself_shows_the_repeat_as_dots_and_one_holding_a_number_shows
 fn a_ring_is_refused_past_the_iteration_limit_or_past_what_memory_can_hold() {
     let made = |volume: &str, iterations: Option<usize>| {
         let mut i = crate::interp::Interpreter::new();
-        i.set_limits(crate::interp::limits::Limits { call_depth: None, iterations });
+        i.set_limits(crate::interp::limits::Limits { call_depth: None, iterations, number_digits: None });
         i.exec("enable ring").expect("rings are enabled");
         i.eval(&format!("ring({volume})")).map(|v| v.display()).map_err(|e| e.to_string())
     };

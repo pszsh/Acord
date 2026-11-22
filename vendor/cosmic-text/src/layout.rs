@@ -11,6 +11,28 @@ use core_maths::CoreFloat;
 
 const UNHINTED_SCALE: f32 = 2.0;
 
+static PIXEL_SCALE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0x3F80_0000);
+
+pub fn set_pixel_scale(scale: f32) {
+    PIXEL_SCALE.store(scale.to_bits(), core::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn pixel_scale() -> f32 {
+    f32::from_bits(PIXEL_SCALE.load(core::sync::atomic::Ordering::Relaxed))
+}
+
+fn hinted(scale: f32) -> bool {
+    scale < UNHINTED_SCALE
+}
+
+pub(crate) fn on_pixel_grid(width: f32) -> f32 {
+    let scale = pixel_scale();
+    match hinted(scale) {
+        true => math::roundf(width * scale) / scale,
+        false => width,
+    }
+}
+
 /// A laid out glyph
 #[derive(Clone, Debug)]
 pub struct LayoutGlyph {
@@ -76,17 +98,18 @@ impl LayoutGlyph {
     pub fn physical(&self, offset: (f32, f32), scale: f32) -> PhysicalGlyph {
         let x_offset = self.font_size * self.x_offset;
         let y_offset = self.font_size * self.y_offset;
-        let flags = match scale < UNHINTED_SCALE {
+        let flags = match hinted(scale) {
             true => self.cache_key_flags,
             false => self.cache_key_flags | CacheKeyFlags::DISABLE_HINTING,
         };
+        let x = (self.x + x_offset).mul_add(scale, offset.0);
 
         let (cache_key, x, y) = CacheKey::new(
             self.font_id,
             self.glyph_id,
             self.font_size * scale,
             (
-                (self.x + x_offset).mul_add(scale, offset.0),
+                if hinted(scale) { math::roundf(x) } else { x },
                 math::truncf((self.y - y_offset).mul_add(scale, offset.1)), // Hinting in Y axis
             ),
             self.font_weight,

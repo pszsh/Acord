@@ -18,6 +18,26 @@ pub fn modulo_by_zero() -> String {
     "modulo by zero".to_string()
 }
 
+pub fn bitwise_needs_whole(glyph: &str, shown: &str) -> String {
+    format!("`{glyph}` needs whole numbers, not {shown}")
+}
+
+pub fn bitwise_on_units(glyph: &str) -> String {
+    format!("`{glyph}` needs plain numbers, not units")
+}
+
+pub fn rust_not_needs(shown: &str) -> String {
+    format!("`!` on a line ending in `;` needs a bool or a whole number, not {shown}")
+}
+
+pub fn number_too_long(digits: u64, most: u64) -> String {
+    format!("the answer would be about {digits} digits long, and this editor stops at {most}")
+}
+
+pub fn shift_out_of_range(shown: &str) -> String {
+    format!("cannot shift by {shown}: a shift is a whole number from 0 up")
+}
+
 pub fn index_out_of_bounds(index: i64, len: usize) -> String {
     format!("index {index} out of bounds (len {len})")
 }

@@ -24,6 +24,7 @@ pub fn provide(backend: &Path, fork: &Compiler, home: &Path, call: &Call) -> Res
         locked: false,
         offline: false,
         quiet: true,
+        announced: None,
         target_dir: Some(root.join("build")),
         call: call.clone(),
     };
@@ -40,7 +41,7 @@ pub fn provide(backend: &Path, fork: &Compiler, home: &Path, call: &Call) -> Res
     let units = units::units(&read, Task::Build)?;
     let jobs = std::thread::available_parallelism().map_or(1, |n| n.get());
     let plan = Plan::new(&read, &units, fork, call, jobs);
-    jobs::execute(&plan, true).map_err(|why| format!("spore could not build the standard library: {why}"))?;
+    jobs::execute(&plan, jobs::Report { quiet: false, announced: None }).map_err(|why| format!("spore could not build the standard library: {why}"))?;
     let rustlib = root.join("lib").join("rustlib").join(&read.host);
     let lib = rustlib.join("lib");
     std::fs::create_dir_all(&lib).map_err(|e| format!("{}: {e}", lib.display()))?;

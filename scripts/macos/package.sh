@@ -91,14 +91,13 @@ build_macos() {
 
     echo "==> macOS $arch  ($rust_target)"
 
-    export MACOSX_DEPLOYMENT_TARGET=14.0
-    cargo build --release -p acord-shell --target "$rust_target"
+    cargo build --release -p acord-shell -p acord-quicklook --target "$rust_target"
 
     local stage="$PKG/macos-${arch}"
     local app="$stage/Acord.app"
     rm -rf "$stage"
     mkdir -p "$stage"
-    bundle_app "$CARGO_TARGET_DIR/$rust_target/release/acord" "$app"
+    bundle_app "$CARGO_TARGET_DIR/$rust_target/release/acord" "$CARGO_TARGET_DIR/$rust_target/release/acord-preview" "$app"
     zip_target "macos-${arch}" "$app"
 }
 

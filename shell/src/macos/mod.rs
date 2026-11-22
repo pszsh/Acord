@@ -1,4 +1,5 @@
 pub mod alert;
+pub mod associations;
 pub mod fonts;
 pub mod keys;
 pub mod menu;
@@ -6,7 +7,7 @@ pub mod title;
 pub mod wheel;
 pub mod window;
 
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use std::ffi::CStr;
 use std::path::PathBuf;
 
@@ -21,6 +22,7 @@ use crate::{Action, Wake};
 
 thread_local! {
     static PROXY: OnceCell<EventLoopProxy<Wake>> = const { OnceCell::new() };
+    static LAUNCHING_WITH: RefCell<Option<Vec<PathBuf>>> = const { RefCell::new(Some(Vec::new())) };
 }
 
 pub fn send(wake: Wake) {
@@ -29,6 +31,10 @@ pub fn send(wake: Wake) {
             let _ = proxy.send_event(wake);
         }
     });
+}
+
+pub fn proxy() -> EventLoopProxy<Wake> {
+    PROXY.with(|proxy| proxy.get().cloned()).expect("the event loop's proxy is installed before anything is sent")
 }
 
 pub fn main_thread() -> MainThreadMarker {
@@ -50,7 +56,6 @@ pub fn install(proxy: EventLoopProxy<Wake>) {
 }
 
 pub fn launched(config: &Config) {
-    fonts::register();
     menu::install(config.auto_pair_flags());
     window::appearance(config.theme_mode());
 }
@@ -67,7 +72,20 @@ pub(crate) fn add_method(class: &AnyClass, selector: Sel, imp: Imp, types: &CStr
 
 extern "C-unwind" fn open_urls(_this: &AnyObject, _cmd: Sel, _app: &NSApplication, urls: &NSArray<NSURL>) {
     let paths: Vec<PathBuf> = urls.iter().filter_map(|url| url.path()).map(|path| PathBuf::from(path.to_string())).collect();
-    send(Wake::Opened(paths));
+    let paths = LAUNCHING_WITH.with(|launching| match launching.borrow_mut().as_mut() {
+        Some(held) => {
+            held.extend(paths);
+            None
+        }
+        None => Some(paths),
+    });
+    if let Some(paths) = paths {
+        send(Wake::Opened(paths));
+    }
+}
+
+pub fn launch_files() -> Vec<PathBuf> {
+    LAUNCHING_WITH.with(|launching| launching.borrow_mut().take()).expect("the files Acord launched with are taken once, as it starts")
 }
 
 extern "C-unwind" fn should_terminate(_this: &AnyObject, _cmd: Sel, _app: &NSApplication) -> NSApplicationTerminateReply {

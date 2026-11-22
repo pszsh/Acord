@@ -84,10 +84,10 @@ fn a_cord_reads_a_file_beside_it_as_text_or_bytes_and_a_missing_one_names_the_pa
 
 #[test]
 fn a_name_that_is_not_on_disk_is_a_package_unless_it_is_spelled_like_a_file() {
-    is(input(Some("geometry"), Path::new(".")), Input::Scope(Scope::Package("geometry".to_string())), "what `geometry` names")
+    is(input(Some("geometry"), Path::new(".")), Input::Scope(Scope::Package { at: PathBuf::from("."), names: vec!["geometry".to_string()] }), "what `geometry` names")
         .expect("a bare name with nothing on disk by that name is a package");
 
-    is(input(Some("geometry.cord"), Path::new(".")), Input::Scope(Scope::Package("geometry.cord".to_string())), "what `geometry.cord` names")
+    is(input(Some("geometry.cord"), Path::new(".")), Input::Scope(Scope::Package { at: PathBuf::from("."), names: vec!["geometry.cord".to_string()] }), "what `geometry.cord` names")
         .expect_err("a name with an extension is a Cord, so a missing one is reported as a missing file");
 }
 

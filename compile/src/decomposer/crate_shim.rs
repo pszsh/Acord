@@ -351,7 +351,7 @@ pub fn flat_arity(c: &CrateCall) -> Option<usize> {
     c.arg_tags.iter().all(|&t| t == 1).then_some(c.arity)
 }
 
-pub unsafe fn classify_arg_kinds(calls: &mut [CrateCall], lib: &libloading::Library) {
+pub(crate) unsafe fn classify_arg_kinds(calls: &mut [CrateCall], lib: &libloading::Library) {
     for c in calls.iter_mut() {
         let kind_sym = format!("{}__kind", c.mangled);
         if let Ok(k) = unsafe { lib.get::<unsafe extern "C" fn() -> u16>(kind_sym.as_bytes()) } {
@@ -378,7 +378,7 @@ pub unsafe fn classify_arg_kinds(calls: &mut [CrateCall], lib: &libloading::Libr
     }
 }
 
-pub unsafe fn classify_arg_kinds_from_path(path: &std::path::Path, calls: &mut [CrateCall]) {
+pub fn classify_arg_kinds_from_path(path: &std::path::Path, calls: &mut [CrateCall]) {
     if let Ok(lib) = unsafe { libloading::Library::new(path) } {
         unsafe { classify_arg_kinds(calls, &lib) };
     }
@@ -491,6 +491,10 @@ fn rewrite_expr(e: &mut Expr, aliases: &Aliases) {
                 .body
                 .iter_mut()
                 .for_each(|s| rewrite_stmt(s, aliases));
+        }
+        Expr::If(c, then_body, else_body) => {
+            rewrite_expr(c, aliases);
+            then_body.iter_mut().chain(else_body.iter_mut()).for_each(|s| rewrite_stmt(s, aliases));
         }
         Expr::StaticCall(base, member, args) => {
             args.iter_mut().for_each(|a| rewrite_expr(a, aliases));
@@ -745,7 +749,7 @@ fn emit_rettypename_probe(c: &CrateCall) -> String {
     )
 }
 
-pub unsafe fn query_rettypenames(calls: &[CrateCall], lib: &libloading::Library) -> HashMap<String, String> {
+pub(crate) unsafe fn query_rettypenames(calls: &[CrateCall], lib: &libloading::Library) -> HashMap<String, String> {
     let mut out = HashMap::new();
     for c in calls {
         let sym = format!("{}__rettypename", c.mangled);
@@ -761,7 +765,7 @@ pub unsafe fn query_rettypenames(calls: &[CrateCall], lib: &libloading::Library)
     out
 }
 
-pub unsafe fn query_rettypenames_from_path(path: &std::path::Path, calls: &[CrateCall]) -> HashMap<String, String> {
+pub fn query_rettypenames_from_path(path: &std::path::Path, calls: &[CrateCall]) -> HashMap<String, String> {
     match unsafe { libloading::Library::new(path) } {
         Ok(lib) => unsafe { query_rettypenames(calls, &lib) },
         Err(_) => HashMap::new(),

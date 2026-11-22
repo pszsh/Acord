@@ -269,7 +269,7 @@ fn a_module_runs_under_the_limits_of_the_interpreter_that_uses_it() {
         let dir = tmp_dir(&format!("limited-{passes}"));
         fs::write(dir.join("looping.cord"), format!("let k = 0\nwhile (k < {passes}) {{\n    k = k + 1\n}}")).expect("the module is written");
         let mut i = Interpreter::new();
-        i.set_limits(crate::interp::limits::Limits { call_depth: None, iterations: Some(10) });
+        i.set_limits(crate::interp::limits::Limits { call_depth: None, iterations: Some(10), number_digits: None });
         i.add_module_path("looping", dir.join("looping.cord"));
         let ran = i.exec("use looping").map(|_| ()).map_err(|e| e.to_string());
         fs::remove_dir_all(&dir).ok();

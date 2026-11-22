@@ -39,6 +39,32 @@ fn declare_cell(module: &mut JITModule, handle: i64) -> Result<DataId, String> {
     }
 }
 
+fn declare_text(module: &mut JITModule, bytes: &[u8]) -> Result<DataId, String> {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    let name = format!("acord_text_{:x}_{}", hasher.finish(), bytes.len());
+    let id = module.declare_data(&name, Linkage::Local, false, false).map_err(|e| e.to_string())?;
+    let mut text = DataDescription::new();
+    text.define(bytes.to_vec().into_boxed_slice());
+    match module.define_data(id, &text) {
+        Ok(()) | Err(ModuleError::DuplicateDefinition(_)) => Ok(id),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+impl Imports<'_> {
+    pub fn text(&mut self, func: &mut Function, bytes: &[u8]) -> Result<GlobalValue, String> {
+        let id = declare_text(self.module, bytes)?;
+        if let Some(&gv) = self.cells.get(&id) {
+            return Ok(gv);
+        }
+        let gv = self.module.declare_data_in_func(id, func);
+        self.cells.insert(id, gv);
+        Ok(gv)
+    }
+}
+
 pub fn constant_cell(module: &mut JITModule, func: &mut Function, handle: i64) -> Result<GlobalValue, String> {
     let id = declare_cell(module, handle)?;
     Ok(module.declare_data_in_func(id, func))

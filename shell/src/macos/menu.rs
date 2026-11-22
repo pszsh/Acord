@@ -1,6 +1,7 @@
 use std::cell::{Cell, OnceCell};
 
 use acord_viewport::editor::LayoutMode;
+use acord_viewport::keymap::{self, Chord};
 use acord_viewport::{EditorState, RenderMode};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObjectProtocol, Sel};
@@ -165,7 +166,23 @@ impl Builder {
         item
     }
 
-    fn with_mask(item: Retained<NSMenuItem>, mask: NSEventModifierFlags) -> Retained<NSMenuItem> {
+    fn bound(&self, title: &str, action: Action, binding: &str) -> Retained<NSMenuItem> {
+        Builder::with_chord(self.ours(title, action, ""), keymap::chord(binding))
+    }
+
+    fn system(&self, title: &str, action: Sel, binding: &str) -> Retained<NSMenuItem> {
+        Builder::with_chord(self.item(title, action, ""), keymap::chord(binding))
+    }
+
+    fn with_chord(item: Retained<NSMenuItem>, chord: Chord) -> Retained<NSMenuItem> {
+        let marks = [
+            (chord.command, NSEventModifierFlags::Command),
+            (chord.control, NSEventModifierFlags::Control),
+            (chord.alt, NSEventModifierFlags::Option),
+            (chord.shift, NSEventModifierFlags::Shift),
+        ];
+        let mask = marks.iter().filter(|(on, _)| *on).fold(NSEventModifierFlags::empty(), |mask, (_, flag)| mask | *flag);
+        item.setKeyEquivalent(&NSString::from_str(&chord.key.to_lowercase()));
         item.setKeyEquivalentModifierMask(mask);
         item
     }
@@ -189,25 +206,24 @@ pub fn install(pairs: u8) {
     let mtm = main_thread();
     let target = TARGET.with(|cell| cell.get_or_init(|| Target::new(mtm)).clone());
     let b = Builder { mtm, target };
-    let command_shift = NSEventModifierFlags::Command | NSEventModifierFlags::Shift;
 
     let (app, _) = b.menu("Acord", vec![
         b.item("About Acord", sel!(orderFrontStandardAboutPanel:), ""),
         b.separator(),
-        b.ours("Settings...", Action::Settings, ","),
+        b.bound("Settings...", Action::Settings, "Settings"),
         b.separator(),
-        b.ours("Quit Acord", Action::Quit, "q"),
+        b.bound("Quit Acord", Action::Quit, "Quit"),
     ]);
 
     let (file, _) = b.menu("File", vec![
-        b.ours("New Window", Action::NewWindow, "n"),
-        Builder::with_mask(b.ours("New Note", Action::NewNote, "N"), command_shift),
-        b.ours("Open...", Action::Open, "o"),
+        b.bound("New Window", Action::NewWindow, "New Window"),
+        b.bound("New Note", Action::NewNote, "New Note"),
+        b.bound("Open...", Action::Open, "Open"),
         b.separator(),
-        b.ours("Save", Action::Save, "s"),
-        b.ours("Save As...", Action::SaveAs, "S"),
+        b.bound("Save", Action::Save, "Save"),
+        b.bound("Save As...", Action::SaveAs, "Save As"),
         b.separator(),
-        b.ours("Print...", Action::Print, "p"),
+        b.bound("Print...", Action::Print, "Print"),
         b.separator(),
         b.ours("Open Storage Directory", Action::OpenStorage, ""),
     ]);
@@ -222,22 +238,22 @@ pub fn install(pairs: u8) {
         .collect();
     let (auto_pair, _) = b.menu("Auto Pair", auto_pair);
     auto_pair.setTitle(&NSString::from_str("Auto Pair"));
-    let find = b.item("Find...", sel!(performFindPanelAction:), "f");
+    let find = b.system("Find...", sel!(performFindPanelAction:), "Find");
     find.setTag(1);
     let (edit, _) = b.menu("Edit", vec![
-        b.item("Undo", sel!(undo:), "z"),
-        b.item("Redo", sel!(redo:), "Z"),
+        b.system("Undo", sel!(undo:), "Undo"),
+        b.system("Redo", sel!(redo:), "Redo"),
         b.separator(),
-        b.item("Cut", sel!(cut:), "x"),
-        b.item("Copy", sel!(copy:), "c"),
-        b.item("Paste", sel!(paste:), "v"),
-        b.item("Select All", sel!(selectAll:), "a"),
+        b.system("Cut", sel!(cut:), "Cut"),
+        b.system("Copy", sel!(copy:), "Copy"),
+        b.system("Paste", sel!(paste:), "Paste"),
+        b.system("Select All", sel!(selectAll:), "Select All"),
         b.separator(),
-        b.ours("Bold", Action::Bold, "b"),
-        b.ours("Italic", Action::Italic, "i"),
-        b.ours("Clear Style", Action::ClearStyle, "e"),
+        b.bound("Bold", Action::Bold, "Bold"),
+        b.bound("Italic", Action::Italic, "Italic"),
+        b.bound("Clear Style", Action::ClearStyle, "Clear Style"),
         b.separator(),
-        b.ours("Insert Table", Action::InsertTable, "t"),
+        b.bound("Insert Table", Action::InsertTable, "Insert Table"),
         b.ours("Smart Eval", Action::SmartEval, ""),
         b.separator(),
         find,
@@ -261,11 +277,11 @@ pub fn install(pairs: u8) {
     ]);
 
     let (view, _) = b.menu("View", vec![
-        Builder::with_mask(b.ours("Document Browser", Action::ToggleBrowser, "b"), NSEventModifierFlags::Control),
+        b.bound("Document Browser", Action::ToggleBrowser, "Document Browser"),
         b.separator(),
-        b.ours("Zoom In", Action::ZoomIn, "="),
-        b.ours("Zoom Out", Action::ZoomOut, "-"),
-        b.ours("Actual Size", Action::ZoomReset, "0"),
+        b.bound("Zoom In", Action::ZoomIn, "Zoom In"),
+        b.bound("Zoom Out", Action::ZoomOut, "Zoom Out"),
+        b.bound("Actual Size", Action::ZoomReset, "Actual Size"),
     ]);
 
     let (window, window_menu) = b.menu("Window", vec![

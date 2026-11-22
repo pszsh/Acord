@@ -20,6 +20,7 @@ pub struct Call {
     pub words: Words,
     pub spore: PathBuf,
     pub unset: Vec<String>,
+    pub added: Vec<(String, OsString)>,
 }
 
 pub fn own_executable() -> Result<PathBuf, String> {
@@ -29,13 +30,13 @@ pub fn own_executable() -> Result<PathBuf, String> {
 impl Call {
     pub fn terminal() -> Result<Call, String> {
         let here = std::env::current_dir().map_err(|e| format!("spore could not read its working directory: {e}"))?;
-        Ok(Call { here, words: Words::Terminal, spore: own_executable()?, unset: Vec::new() })
+        Ok(Call { here, words: Words::Terminal, spore: own_executable()?, unset: Vec::new(), added: Vec::new() })
     }
 
     pub fn kept(here: &Path, unset: &[&str]) -> Result<Call, String> {
         let words = Words::Kept(Arc::new(Mutex::new(Vec::new())));
         let unset = unset.iter().map(|name| name.to_string()).collect();
-        Ok(Call { here: here.to_path_buf(), words, spore: own_executable()?, unset })
+        Ok(Call { here: here.to_path_buf(), words, spore: own_executable()?, unset, added: Vec::new() })
     }
 
     pub fn said(&self) -> String {
@@ -93,6 +94,7 @@ impl Call {
         for name in &self.unset {
             command.env_remove(name);
         }
+        command.envs(self.added.iter().map(|(name, value)| (name, value)));
         command
     }
 
