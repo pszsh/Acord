@@ -70,6 +70,53 @@ where
         .into()
 }
 
+pub fn swatch_row<'a, Message>(
+    label: &str,
+    tints: &[crate::palette::Tint],
+    current: crate::palette::Tint,
+    spacing: Spacing,
+    on_select: impl Fn(crate::palette::Tint) -> Message,
+) -> Element<'a, Message, Theme, Renderer>
+where
+    Message: Clone + 'static,
+{
+    let p = palette::current();
+    let label_w = text(label.to_string())
+        .size(spacing.label())
+        .font(crate::fonts::TEXT_FONT)
+        .color(p.text)
+        .width(Length::Fill);
+    let side = spacing.label();
+    let radius = spacing.control_radius();
+
+    let swatches: Vec<Element<'a, Message, Theme, Renderer>> = tints
+        .iter()
+        .map(|&tint| {
+            let chosen = tint == current;
+            let swatch = container(iced_widget::Space::new().width(side).height(side)).style(move |_t: &Theme| container::Style {
+                background: Some(Background::Color(tint.color())),
+                border: Border { radius: radius.into(), ..Border::default() },
+                ..container::Style::default()
+            });
+            button(swatch)
+                .padding(spacing.button_padding())
+                .style(move |_t: &Theme, _s| button::Style {
+                    background: Some(Background::Color(if chosen { p.surface2 } else { p.surface1 })),
+                    text_color: p.text,
+                    border: Border { color: if chosen { p.text } else { p.surface2 }, width: 1.0, radius: radius.into() },
+                    shadow: Shadow::default(),
+                    snap: false,
+                })
+                .on_press(on_select(tint))
+                .into()
+        })
+        .collect();
+
+    row![label_w, row(swatches).spacing(spacing.button_gap())]
+        .spacing(spacing.gap())
+        .into()
+}
+
 pub fn segments<'a, Message, Value>(
     options: &[(&str, Value)],
     active: impl Fn(Value) -> bool,

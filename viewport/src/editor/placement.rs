@@ -291,6 +291,11 @@ impl super::EditorState {
         Some(CursorPlace { caret, anchor: cursor.selection.map(global), y: self.viewing.map.screen_y(caret.line) })
     }
 
+    pub(super) fn cursor_ends(&self) -> Option<(Position, Position)> {
+        let place = self.cursor_place()?;
+        Some((place.anchor.unwrap_or(place.caret), place.caret))
+    }
+
     pub(super) fn restore_place(&mut self, place: CursorPlace) {
         self.select_global(place.anchor.unwrap_or(place.caret), place.caret, self.render_mode == RenderMode::Live);
         if let Some(y) = place.y {

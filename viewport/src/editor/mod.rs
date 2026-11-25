@@ -10,6 +10,8 @@ mod find;
 mod free_layer;
 mod mode;
 mod notes_view;
+pub mod pattern;
+mod vim;
 mod placement;
 mod review;
 mod styles;
@@ -184,16 +186,16 @@ impl EditorState {
         line: Option<String>,
         trailing: Vec<Element<'a, M, Theme, iced_wgpu::Renderer>>,
     ) -> Element<'a, M, Theme, iced_wgpu::Renderer> {
-        let mode_label = match self.render_mode {
-            RenderMode::Live => "Live",
-            RenderMode::Editor => "Editor",
-            RenderMode::View => "View",
+        let mode_label = match (self.render_mode, self.inserting) {
+            (RenderMode::Live, _) => "Live",
+            (RenderMode::Editor, true) => "Editor",
+            (RenderMode::Editor, false) | (RenderMode::View, _) => "View",
         };
         let cursor = self.content().cursor();
         let line_no = cursor.position.line + 1;
         let col = cursor.position.column + 1;
 
-        let render_mode = self.render_mode;
+        let (render_mode, inserting) = (self.render_mode, self.inserting);
         let status_text = match (line, &self.refused_act, self.eval_results.iter().any(|r| r.is_error())) {
             (Some(line), _, _) => line,
             (None, Some(refused), _) => format!("{mode_label}  Ln {line_no}, Col {col}   {refused}"),
@@ -214,10 +216,11 @@ impl EditorState {
         .width(Length::Fill)
         .padding(Padding { top: 3.0, right: 10.0, bottom: 3.0, left: 10.0 })
         .style(move |_theme: &Theme| {
-            let bg = match render_mode {
-                RenderMode::Live => Color::from_rgb(0.643, 0.184, 0.996),
-                RenderMode::Editor => Color::from_rgb(0.278, 0.745, 0.988),
-                RenderMode::View => Color::from_rgb(0.996, 0.306, 0.910),
+            let bg = match (render_mode, inserting) {
+                (RenderMode::Live, _) => Color::from_rgb(0.643, 0.184, 0.996),
+                (RenderMode::Editor, true) => Color::from_rgb(0.278, 0.745, 0.988),
+                (RenderMode::Editor, false) => Color::from_rgb(0.988, 0.808, 0.153),
+                (RenderMode::View, _) => Color::from_rgb(0.996, 0.306, 0.910),
             };
             container::Style {
                 background: Some(Background::Color(bg)),
@@ -306,6 +309,8 @@ impl EditorState {
                         .gutter_rainbow(self.gutter_rainbow)
                         .line_decors(decors)
                         .diagnostics(self.block_diagnostics(tb.id))
+            .found(self.found.get(&tb.id).cloned().unwrap_or_default())
+                        .found(self.found.get(&tb.id).cloned().unwrap_or_default())
                         .style(|_theme, _status| {
                             let p = palette::current();
                             text_widget::Style {
@@ -1306,7 +1311,7 @@ impl EditorState {
 
     fn macro_settings(&self) -> Vec<Element<'_, Message, Theme, iced_wgpu::Renderer>> {
         let mut rows = vec![self.settings_note("Tap Option twice, then a key.".to_string())];
-        rows.extend(crate::macros::MACROS.iter().map(|(key, ran)| self.settings_line(ran.name().to_string(), key.to_string())));
+        rows.extend(crate::macros::MACROS.iter().map(|entry| self.settings_line(entry.name.to_string(), entry.shown.to_string())));
         rows
     }
 
@@ -1351,6 +1356,55 @@ impl EditorState {
             &self.settings_view.line_indicator,
             spacing,
             |v| Message::Shell(ShellAction::SetLineIndicator(v.to_string())),
+        );
+
+        let view_row = dialog::segmented_row(
+            "View mode shows",
+            &[
+                ("Live preview", "live"),
+                ("Editor without typing", "editor"),
+            ],
+            &self.settings_view.view_shows,
+            spacing,
+            |v| Message::Shell(ShellAction::SetViewShows(v.to_string())),
+        );
+
+        let escape_row = dialog::segmented_row(
+            "Escape cycles through Live",
+            &[
+                ("On", "true"),
+                ("Off", "false"),
+            ],
+            if self.settings_view.escape_reaches_live { "true" } else { "false" },
+            spacing,
+            |v| Message::Shell(ShellAction::SetEscapeReachesLive(v == "true")),
+        );
+
+        let macro_row = dialog::segmented_row(
+            "Macros run",
+            &[
+                ("As typed", "false"),
+                ("On Enter", "true"),
+            ],
+            if self.settings_view.macros_wait_for_enter { "true" } else { "false" },
+            spacing,
+            |v| Message::Shell(ShellAction::SetMacrosWaitForEnter(v == "true")),
+        );
+
+        let find_tint_row = dialog::swatch_row(
+            "Find highlight",
+            &crate::palette::TINTS,
+            self.settings_view.find_highlight,
+            spacing,
+            |tint| Message::Shell(ShellAction::SetFindHighlight(tint)),
+        );
+
+        let search_tint_row = dialog::swatch_row(
+            "Macro search highlight",
+            &crate::palette::TINTS,
+            self.settings_view.search_highlight,
+            spacing,
+            |tint| Message::Shell(ShellAction::SetSearchHighlight(tint)),
         );
 
         let rainbow_row = dialog::segmented_row(
@@ -1408,7 +1462,7 @@ impl EditorState {
         .into();
 
         let mut rows: Vec<Element<'_, Message, Theme, iced_wgpu::Renderer>> =
-            vec![theme_row, line_row, rainbow_row, side_row];
+            vec![theme_row, line_row, view_row, escape_row, macro_row, find_tint_row, search_tint_row, rainbow_row, side_row];
         rows.extend(quit_row);
         rows.push(dir_row);
         rows
@@ -1469,9 +1523,26 @@ impl EditorState {
 
         let regex_label = if self.find.regex_mode { ".*" } else { "Aa" };
 
+        let flag = |letter: char| -> Element<'_, Message, Theme, iced_wgpu::Renderer> {
+            let shade = match self.find.flags.has(letter) {
+                true => p.text,
+                false => p.overlay0,
+            };
+            iced_widget::button(iced_widget::text(letter.to_string()).font(crate::fonts::CODE_FONT).size(spacing.hint()).color(shade))
+                .on_press(Message::ToggleFlag(letter))
+                .padding(spacing.compact_padding())
+                .style(style::outlined_button(spacing))
+                .into()
+        };
+        let flags = match self.find.regex_mode {
+            true => iced_widget::Row::with_children(pattern::FLAG_LETTERS.map(flag)),
+            false => iced_widget::Row::new(),
+        };
+
         let mut row = iced_widget::row![
             btn(regex_label.into(), Message::ToggleRegex),
             search_input,
+            iced_widget::container(flags.spacing(spacing.button_gap())),
             label,
             btn("Prev".into(), Message::FindPrev),
             btn("Next".into(), Message::FindNext),

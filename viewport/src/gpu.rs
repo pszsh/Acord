@@ -81,7 +81,6 @@ impl Gpu {
         let engine = Engine::new(&adapter, device.clone(), queue.clone(), format, None, Shell::headless());
 
         crate::fonts::install();
-        cosmic_text::set_pixel_scale(scale);
         crate::ios_dlog!("renderer init font={:?}", crate::fonts::TEXT_FONT);
         let renderer = iced_wgpu::Renderer::new(engine, crate::fonts::TEXT_FONT, text_size);
 
@@ -109,7 +108,6 @@ impl Gpu {
         self.width = phys_w;
         self.height = phys_h;
         self.scale = scale;
-        cosmic_text::set_pixel_scale(scale);
 
         self.viewport = Viewport::with_physical_size(Size::new(phys_w, phys_h), scale);
 

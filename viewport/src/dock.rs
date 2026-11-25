@@ -339,14 +339,17 @@ pub fn panel_header<'a, M: 'a + Clone>(title: String, top: f32, on_close: M) -> 
         .into()
 }
 
-pub fn terminal_toggle<'a, M: 'a + Clone>(open: bool, on_press: M) -> Element<'a, M, Theme, iced_wgpu::Renderer> {
+pub const TERMINAL_GLYPH: &str = ">_";
+pub const FILES_GLYPH: &str = "\u{1F4C1}";
+
+pub fn status_toggle<'a, M: 'a + Clone>(glyph: &'static str, open: bool, on_press: M) -> Element<'a, M, Theme, iced_wgpu::Renderer> {
     let size = crate::editor::STATUS_TEXT;
     let white = crate::oklab::lighten_for_size(iced_wgpu::core::Color::WHITE, size);
     let shown = match open {
         true => white,
         false => iced_wgpu::core::Color { a: 0.55, ..white },
     };
-    button(text(">_").font(crate::fonts::CODE_FONT).size(size).color(shown))
+    button(text(glyph).font(crate::fonts::CODE_FONT).size(size).color(shown))
         .padding(Padding { top: 0.0, right: 5.0, bottom: 0.0, left: 5.0 })
         .style(move |_theme: &Theme, status: button::Status| button::Style {
             background: match status {

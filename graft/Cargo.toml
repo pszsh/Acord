@@ -1,0 +1,13 @@
+[package]
+name = "graft"
+version = "0.1.0"
+edition = "2024"
+description = "Compiles Cordial for microcontroller boards and runs it live on them"
+repository = "https://git.else-if.org/jess/Acord"
+license-file = "../LICENCE"
+
+[dependencies]
+cranelift-codegen = { version = "0.135.0", default-features = false, features = ["std", "riscv64"] }
+cranelift-reader = "0.135.0"
+target-lexicon = "0.13"
+sapling = { path = "../sapling" }

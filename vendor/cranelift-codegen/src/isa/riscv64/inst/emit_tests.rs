@@ -1,3 +1,4 @@
+use crate::isa::riscv64::Rv64;
 use crate::isa::riscv64::inst::*;
 use crate::isa::riscv64::lower::isle::generated_code::FpuOPWidth;
 use alloc::borrow::Cow;
@@ -2226,14 +2227,14 @@ fn test_riscv64_binemit() {
     ));
 
     let (flags, isa_flags) = make_test_flags();
-    let emit_info = EmitInfo::new(flags, isa_flags);
+    let emit_info = EmitInfo::new(flags, isa_flags, 64);
 
     for unit in insns.iter() {
         println!("Riscv64: {:?}, {}", unit.inst, unit.assembly);
         // Check the printed text is as expected.
         let actual_printing = unit.inst.print_with_state(&mut EmitState::default());
         assert_eq!(unit.assembly, actual_printing);
-        let mut buffer = MachBuffer::new();
+        let mut buffer = MachBuffer::<InstAndKind<Rv64>>::new();
         unit.inst
             .emit(&mut buffer, &emit_info, &mut Default::default());
         let buffer = buffer.finish(&Default::default(), &mut Default::default());
@@ -2254,9 +2255,8 @@ fn make_test_flags() -> (settings::Flags, super::super::riscv_settings::Flags) {
 #[test]
 fn riscv64_worst_case_instruction_size() {
     let (flags, isa_flags) = make_test_flags();
-    let emit_info = EmitInfo::new(flags, isa_flags);
+    let emit_info = EmitInfo::new(flags, isa_flags, 64);
 
-    // These are all candidate instructions with potential to generate a lot of bytes.
     let mut candidates: Vec<MInst> = vec![];
 
     candidates.push(Inst::Popcnt {
@@ -2324,7 +2324,7 @@ fn riscv64_worst_case_instruction_size() {
 
     let mut max: (u32, MInst) = (0, Inst::Nop0);
     for i in candidates {
-        let mut buffer = MachBuffer::new();
+        let mut buffer = MachBuffer::<InstAndKind<Rv64>>::new();
         let mut emit_state = Default::default();
         i.emit(&mut buffer, &emit_info, &mut emit_state);
         let buffer = buffer.finish(&Default::default(), &mut Default::default());

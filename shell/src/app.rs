@@ -681,6 +681,26 @@ impl App {
                 self.config.set("sidePane", &side);
                 self.apply_settings();
             }
+            ShellAction::SetViewShows(shows) => {
+                self.config.set("viewShows", &shows);
+                self.apply_settings();
+            }
+            ShellAction::SetFindHighlight(tint) => {
+                self.config.set("findHighlight", tint.name());
+                self.apply_settings();
+            }
+            ShellAction::SetSearchHighlight(tint) => {
+                self.config.set("searchHighlight", tint.name());
+                self.apply_settings();
+            }
+            ShellAction::SetEscapeReachesLive(on) => {
+                self.config.set("escapeReachesLive", if on { "true" } else { "false" });
+                self.apply_settings();
+            }
+            ShellAction::SetMacrosWaitForEnter(on) => {
+                self.config.set("macrosWaitForEnter", if on { "true" } else { "false" });
+                self.apply_settings();
+            }
             ShellAction::PickAutoSaveDir => self.ask_auto_save_dir(id),
             ShellAction::EditAssociations => match acord_setup::associations::ensure() {
                 Ok(note) => self.open_path(event_loop, &note, false),

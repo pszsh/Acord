@@ -1,6 +1,8 @@
 //! Riscv64 ISA: binary code emission.
 
 use crate::ir::{self, LibCall, TrapCode};
+use crate::isa::riscv64::RiscvXlen;
+use crate::isa::riscv64::abi::RiscvMachineDeps;
 use crate::isa::riscv64::inst::*;
 use crate::isa::riscv64::lower::isle::generated_code::{
     CaOp, CbOp, CiOp, CiwOp, ClOp, CrOp, CsOp, CssOp, CsznOp, FpuOPWidth, ZcbMemOp,
@@ -8,20 +10,30 @@ use crate::isa::riscv64::lower::isle::generated_code::{
 use cranelift_control::ControlPlane;
 
 pub struct EmitInfo {
-    #[expect(dead_code, reason = "may want to be used in the future")]
     shared_flag: settings::Flags,
     isa_flags: super::super::riscv_settings::Flags,
+    xlen: u8,
 }
 
 impl EmitInfo {
     pub(crate) fn new(
         shared_flag: settings::Flags,
         isa_flags: super::super::riscv_settings::Flags,
+        xlen: u8,
     ) -> Self {
         Self {
             shared_flag,
             isa_flags,
+            xlen,
         }
+    }
+
+    pub(crate) fn is_rv64(&self) -> bool {
+        self.xlen == 64
+    }
+
+    pub(crate) fn word_load(&self) -> LoadOP {
+        if self.is_rv64() { LoadOP::Ld } else { LoadOP::Lw }
     }
 }
 
@@ -69,13 +81,14 @@ impl EmitState {
     fn clobber_vstate(&mut self) {
         self.vstate = EmitVState::Unknown;
     }
+
+    pub(crate) fn frame_layout(&self) -> &FrameLayout {
+        &self.frame_layout
+    }
 }
 
-impl MachInstEmitState<Inst> for EmitState {
-    fn new(
-        abi: &Callee<crate::isa::riscv64::abi::Riscv64MachineDeps>,
-        ctrl_plane: ControlPlane,
-    ) -> Self {
+impl<X: RiscvXlen> MachInstEmitState<InstAndKind<X>> for EmitState {
+    fn new(abi: &Callee<RiscvMachineDeps<X>>, ctrl_plane: ControlPlane) -> Self {
         EmitState {
             user_stack_map: None,
             ctrl_plane,
@@ -224,12 +237,108 @@ impl Inst {
     }
 }
 
-impl MachInstEmit for Inst {
+impl<X: RiscvXlen> MachInstEmit for InstAndKind<X> {
     type State = EmitState;
     type Info = EmitInfo;
 
-    fn emit(&self, sink: &mut MachBuffer<Inst>, emit_info: &Self::Info, state: &mut EmitState) {
-        // Check if we need to update the vector state before emitting this instruction
+    fn emit(&self, sink: &mut MachBuffer<Self>, emit_info: &EmitInfo, state: &mut EmitState) {
+        Inst::emit(self, sink, emit_info, state)
+    }
+
+    fn pretty_print_inst(&self, state: &mut EmitState) -> String {
+        self.print_with_state(state)
+    }
+}
+
+impl Inst {
+    fn as_rv32_base(&self) -> Option<Inst> {
+        match *self {
+            Inst::AluRRR {
+                alu_op,
+                rd,
+                rs1,
+                rs2,
+            } => {
+                let base = match alu_op {
+                    AluOPRRR::Addw => AluOPRRR::Add,
+                    AluOPRRR::Subw => AluOPRRR::Sub,
+                    AluOPRRR::Sllw => AluOPRRR::Sll,
+                    AluOPRRR::Srlw => AluOPRRR::Srl,
+                    AluOPRRR::Sraw => AluOPRRR::Sra,
+                    AluOPRRR::Mulw => AluOPRRR::Mul,
+                    AluOPRRR::Divw => AluOPRRR::Div,
+                    AluOPRRR::Divuw => AluOPRRR::DivU,
+                    AluOPRRR::Remw => AluOPRRR::Rem,
+                    AluOPRRR::Remuw => AluOPRRR::RemU,
+                    AluOPRRR::Adduw
+                    | AluOPRRR::Sh1adduw
+                    | AluOPRRR::Sh2adduw
+                    | AluOPRRR::Sh3adduw
+                    | AluOPRRR::Rolw
+                    | AluOPRRR::Rorw
+                    | AluOPRRR::Packw => panic!("{alu_op:?} exists only on RV64"),
+                    _ => return None,
+                };
+                Some(Inst::AluRRR {
+                    alu_op: base,
+                    rd,
+                    rs1,
+                    rs2,
+                })
+            }
+            Inst::AluRRImm12 {
+                alu_op,
+                rd,
+                rs,
+                imm12,
+            } => {
+                let base = match alu_op {
+                    AluOPRRI::Addiw => AluOPRRI::Addi,
+                    AluOPRRI::Slliw => AluOPRRI::Slli,
+                    AluOPRRI::SrliW => AluOPRRI::Srli,
+                    AluOPRRI::Sraiw => AluOPRRI::Srai,
+                    AluOPRRI::SlliUw
+                    | AluOPRRI::Clzw
+                    | AluOPRRI::Ctzw
+                    | AluOPRRI::Cpopw
+                    | AluOPRRI::Roriw => panic!("{alu_op:?} exists only on RV64"),
+                    AluOPRRI::Slli | AluOPRRI::Srli | AluOPRRI::Srai | AluOPRRI::Rori
+                        if imm12.as_i16() > 31 =>
+                    {
+                        panic!("{alu_op:?} by {} exceeds RV32's 5-bit shift amount", imm12.as_i16())
+                    }
+                    _ => return None,
+                };
+                Some(Inst::AluRRImm12 {
+                    alu_op: base,
+                    rd,
+                    rs,
+                    imm12,
+                })
+            }
+            Inst::Load {
+                op: op @ (LoadOP::Ld | LoadOP::Lwu),
+                ..
+            } => panic!("{op:?} exists only on RV64"),
+            Inst::Store {
+                op: StoreOP::Sd, ..
+            } => panic!("Sd exists only on RV64"),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn emit<X: RiscvXlen>(
+        &self,
+        sink: &mut MachBuffer<InstAndKind<X>>,
+        emit_info: &EmitInfo,
+        state: &mut EmitState,
+    ) {
+        if !emit_info.is_rv64() {
+            if let Some(base) = self.as_rv32_base() {
+                return base.emit(sink, emit_info, state);
+            }
+        }
+
         if let Some(expected) = self.expected_vstate() {
             if state.vstate != EmitVState::Known(*expected) {
                 // Update the vector state.
@@ -278,17 +387,12 @@ impl MachInstEmit for Inst {
             );
         }
     }
-
-    fn pretty_print_inst(&self, state: &mut Self::State) -> String {
-        self.print_with_state(state)
-    }
 }
 
 impl Inst {
-    /// Tries to emit an instruction as compressed, if we can't return false.
-    fn try_emit_compressed(
+    fn try_emit_compressed<X: RiscvXlen>(
         &self,
-        sink: &mut MachBuffer<Inst>,
+        sink: &mut MachBuffer<InstAndKind<X>>,
         emit_info: &EmitInfo,
         state: &mut EmitState,
         start_off: &mut u32,
@@ -853,13 +957,18 @@ impl Inst {
         return Some(());
     }
 
-    fn emit_uncompressed(
+    fn emit_uncompressed<X: RiscvXlen>(
         &self,
-        sink: &mut MachBuffer<Inst>,
+        sink: &mut MachBuffer<InstAndKind<X>>,
         emit_info: &EmitInfo,
         state: &mut EmitState,
         start_off: &mut u32,
     ) {
+        if !emit_info.is_rv64() {
+            if let Some(base) = self.as_rv32_base() {
+                return base.emit_uncompressed(sink, emit_info, state, start_off);
+            }
+        }
         match self {
             &Inst::Nop0 => {
                 // do nothing
@@ -1160,9 +1269,11 @@ impl Inst {
                 to_bits: _to_bits,
             } => {
                 let mut insts = SmallInstVec::new();
-                let shift_bits = (64 - from_bits) as i16;
+                let shift_bits = i16::from(emit_info.xlen) - i16::from(from_bits);
                 let is_u8 = || from_bits == 8 && signed == false;
-                if is_u8() {
+                if shift_bits == 0 {
+                    insts.push(Inst::gen_move(rd, rn, I64));
+                } else if is_u8() {
                     // special for u8.
                     insts.push(Inst::AluRRImm12 {
                         alu_op: AluOPRRI::Andi,
@@ -1217,7 +1328,7 @@ impl Inst {
 
                 let callee_pop_size = i32::try_from(info.callee_pop_size).unwrap();
                 if callee_pop_size > 0 {
-                    for inst in Riscv64MachineDeps::gen_sp_reg_adjust(-callee_pop_size) {
+                    for inst in RiscvMachineDeps::<X>::gen_sp_reg_adjust(-callee_pop_size) {
                         inst.emit(sink, emit_info, state);
                     }
                 }
@@ -1226,10 +1337,10 @@ impl Inst {
                     sink.add_patchable_call_site(sink.cur_offset() - start);
                 } else {
                     // Load any stack-carried return values.
-                    info.emit_retval_loads::<Riscv64MachineDeps, _, _>(
+                    info.emit_retval_loads::<RiscvMachineDeps<X>, _, _>(
                         state.frame_layout().stackslots_size,
                         |inst| inst.emit(sink, emit_info, state),
-                        |needed_space| Some(Inst::EmitIsland { needed_space }),
+                        |needed_space| Some(Inst::EmitIsland { needed_space }.into()),
                     );
                 }
 
@@ -1268,16 +1379,16 @@ impl Inst {
 
                 let callee_pop_size = i32::try_from(info.callee_pop_size).unwrap();
                 if callee_pop_size > 0 {
-                    for inst in Riscv64MachineDeps::gen_sp_reg_adjust(-callee_pop_size) {
+                    for inst in RiscvMachineDeps::<X>::gen_sp_reg_adjust(-callee_pop_size) {
                         inst.emit(sink, emit_info, state);
                     }
                 }
 
                 // Load any stack-carried return values.
-                info.emit_retval_loads::<Riscv64MachineDeps, _, _>(
+                info.emit_retval_loads::<RiscvMachineDeps<X>, _, _>(
                     state.frame_layout().stackslots_size,
                     |inst| inst.emit(sink, emit_info, state),
-                    |needed_space| Some(Inst::EmitIsland { needed_space }),
+                    |needed_space| Some(Inst::EmitIsland { needed_space }.into()),
                 );
 
                 // If this is a try-call, jump to the continuation
@@ -2015,7 +2126,7 @@ impl Inst {
                 sink.add_reloc(Reloc::RiscvPCRelLo12I, &auipc_label, 0);
                 Inst::Load {
                     rd,
-                    op: LoadOP::Ld,
+                    op: emit_info.word_load(),
                     flags: MemFlagsData::trusted(),
                     from: AMode::RegOffset(rd.to_reg(), 0),
                 }
@@ -2044,18 +2155,22 @@ impl Inst {
                 // Load the value from a label
                 Inst::Load {
                     rd,
-                    op: LoadOP::Ld,
+                    op: emit_info.word_load(),
                     flags: MemFlagsData::trusted(),
                     from: AMode::Label(label_data),
                 }
                 .emit(sink, emit_info, state);
 
-                // Jump over the data
                 Inst::gen_jump(label_end).emit(sink, emit_info, state);
 
                 sink.bind_label(label_data, &mut state.ctrl_plane);
-                sink.add_reloc(Reloc::Abs8, name.as_ref(), offset);
-                sink.put8(0);
+                if emit_info.is_rv64() {
+                    sink.add_reloc(Reloc::Abs8, name.as_ref(), offset);
+                    sink.put8(0);
+                } else {
+                    sink.add_reloc(Reloc::Abs4, name.as_ref(), offset);
+                    sink.put4(0);
+                }
 
                 sink.bind_label(label_end, &mut state.ctrl_plane);
             }
@@ -2755,8 +2870,8 @@ impl Inst {
     }
 }
 
-fn emit_return_call_common_sequence<T>(
-    sink: &mut MachBuffer<Inst>,
+fn emit_return_call_common_sequence<T, X: RiscvXlen>(
+    sink: &mut MachBuffer<InstAndKind<X>>,
     emit_info: &EmitInfo,
     state: &mut EmitState,
     info: &ReturnCallInfo<T>,
@@ -2767,7 +2882,7 @@ fn emit_return_call_common_sequence<T>(
     // It is difficult to calculate exactly how many instructions are going to be emitted, so
     // we calculate it by emitting it into a disposable buffer, and then checking how many instructions
     // were actually emitted.
-    let mut buffer = MachBuffer::new();
+    let mut buffer = MachBuffer::<InstAndKind<X>>::new();
     let mut fake_emit_state = state.clone();
 
     return_call_emit_impl(&mut buffer, emit_info, &mut fake_emit_state, info);
@@ -2789,8 +2904,8 @@ fn emit_return_call_common_sequence<T>(
 }
 
 /// This should not be called directly, Instead prefer to call [emit_return_call_common_sequence].
-fn return_call_emit_impl<T>(
-    sink: &mut MachBuffer<Inst>,
+fn return_call_emit_impl<T, X: RiscvXlen>(
+    sink: &mut MachBuffer<InstAndKind<X>>,
     emit_info: &EmitInfo,
     state: &mut EmitState,
     info: &ReturnCallInfo<T>,
@@ -2852,7 +2967,7 @@ fn return_call_emit_impl<T>(
     // Increment SP all at once
     let sp_increment = sp_to_fp_offset + setup_area_size + incoming_args_diff;
     if sp_increment > 0 {
-        for inst in Riscv64MachineDeps::gen_sp_reg_adjust(i32::try_from(sp_increment).unwrap()) {
+        for inst in RiscvMachineDeps::<X>::gen_sp_reg_adjust(i32::try_from(sp_increment).unwrap()) {
             inst.emit(sink, emit_info, state);
         }
     }

@@ -183,7 +183,7 @@ impl super::EditorState {
         &mut self.fallback_text
     }
 
-    fn text_parts(&self) -> Vec<(crate::selection::BlockId, String)> {
+    pub(super) fn text_parts(&self) -> Vec<(crate::selection::BlockId, String)> {
         let mut parts = Vec::new();
         for &id in &self.layout {
             if let Some(block) = self.registry.get(&id) {

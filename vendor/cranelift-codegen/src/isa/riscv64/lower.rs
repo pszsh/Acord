@@ -1,23 +1,20 @@
-//! Lowering rules for Riscv64.
 use crate::ir::Inst as IRInst;
-use crate::isa::riscv64::Riscv64Backend;
 use crate::isa::riscv64::inst::*;
+use crate::isa::riscv64::{RiscvBackend, RiscvXlen};
 use crate::machinst::*;
 pub mod isle;
 
-//=============================================================================
-// Lowering-backend trait implementation.
 
-impl LowerBackend for Riscv64Backend {
-    type MInst = Inst;
+impl<X: RiscvXlen> LowerBackend for RiscvBackend<X> {
+    type MInst = InstAndKind<X>;
 
-    fn lower(&self, ctx: &mut Lower<Inst>, ir_inst: IRInst) -> Option<InstOutput> {
+    fn lower(&self, ctx: &mut Lower<InstAndKind<X>>, ir_inst: IRInst) -> Option<InstOutput> {
         isle::lower(ctx, self, ir_inst)
     }
 
     fn lower_branch(
         &self,
-        ctx: &mut Lower<Inst>,
+        ctx: &mut Lower<InstAndKind<X>>,
         ir_inst: IRInst,
         targets: &[MachLabel],
     ) -> Option<()> {
@@ -25,8 +22,6 @@ impl LowerBackend for Riscv64Backend {
     }
 
     fn maybe_pinned_reg(&self) -> Option<Reg> {
-        // pinned register is a register that you want put anything in it.
-        // right now riscv64 not support this feature.
         None
     }
 }

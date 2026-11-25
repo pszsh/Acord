@@ -33,7 +33,9 @@ pub mod encode;
 pub use self::encode::*;
 pub mod unwind;
 
-use crate::isa::riscv64::abi::Riscv64MachineDeps;
+use crate::isa::riscv64::RiscvXlen;
+use crate::isa::riscv64::abi::RiscvMachineDeps;
+use core::marker::PhantomData;
 
 #[cfg(test)]
 mod emit_tests;
@@ -113,7 +115,11 @@ pub(crate) fn gen_moves(rd: &[Writable<Reg>], src: &[Reg]) -> SmallInstVec<Inst>
     assert!(rd.len() > 0);
     let mut insts = SmallInstVec::new();
     for (dst, src) in rd.iter().zip(src.iter()) {
-        let ty = Inst::canonical_type_for_rc(dst.to_reg().class());
+        let ty = match dst.to_reg().class() {
+            RegClass::Int => I64,
+            RegClass::Float => F64,
+            RegClass::Vector => I8X16,
+        };
         insts.push(Inst::gen_move(*dst, *src, ty));
     }
     insts
@@ -398,8 +404,7 @@ fn riscv64_get_operands(inst: &mut Inst, collector: &mut impl OperandVisitor) {
         Inst::ElfTlsGetAddr { rd, .. } => {
             // x10 is a0 which is both the first argument and the first return value.
             collector.reg_fixed_def(rd, a0());
-            let mut clobbers =
-                Riscv64MachineDeps::get_regs_clobbered_by_call(CallConv::SystemV, false);
+            let mut clobbers = crate::isa::riscv64::abi::DEFAULT_CLOBBERS;
             clobbers.remove(px_reg(10));
             collector.reg_clobbers(clobbers);
         }
@@ -703,129 +708,77 @@ fn riscv64_get_operands(inst: &mut Inst, collector: &mut impl OperandVisitor) {
     }
 }
 
-impl MachInst for Inst {
-    type LabelUse = LabelUse;
-    type ABIMachineSpec = Riscv64MachineDeps;
+#[derive(Clone, Debug)]
+pub struct InstAndKind<X: RiscvXlen> {
+    inst: Inst,
+    xlen: PhantomData<X>,
+}
 
-    // https://github.com/riscv/riscv-isa-manual/issues/850
-    // all zero will cause invalid opcode.
-    const TRAP_OPCODE: &'static [u8] = &[0; 4];
-
-    fn gen_dummy_use(reg: Reg) -> Self {
-        Inst::DummyUse { reg }
-    }
-
-    fn canonical_type_for_rc(rc: RegClass) -> Type {
-        match rc {
-            regalloc2::RegClass::Int => I64,
-            regalloc2::RegClass::Float => F64,
-            regalloc2::RegClass::Vector => I8X16,
+impl<X: RiscvXlen> From<Inst> for InstAndKind<X> {
+    fn from(inst: Inst) -> Self {
+        Self {
+            inst,
+            xlen: PhantomData,
         }
     }
+}
 
-    fn is_safepoint(&self) -> bool {
-        match self {
-            Inst::Call { .. } | Inst::CallInd { .. } => true,
-            _ => false,
-        }
+impl<X: RiscvXlen> From<InstAndKind<X>> for Inst {
+    fn from(inst: InstAndKind<X>) -> Self {
+        inst.inst
     }
+}
 
-    fn get_operands(&mut self, collector: &mut impl OperandVisitor) {
-        riscv64_get_operands(self, collector);
+impl<X: RiscvXlen> core::ops::Deref for InstAndKind<X> {
+    type Target = Inst;
+
+    fn deref(&self) -> &Inst {
+        &self.inst
     }
+}
 
-    fn is_move(&self) -> Option<(Writable<Reg>, Reg)> {
-        match self {
-            Inst::Mov { rd, rm, .. } => Some((*rd, *rm)),
-            _ => None,
-        }
+impl<X: RiscvXlen> core::ops::DerefMut for InstAndKind<X> {
+    fn deref_mut(&mut self) -> &mut Inst {
+        &mut self.inst
     }
+}
 
-    fn is_included_in_clobbers(&self) -> bool {
-        match self {
-            &Inst::Args { .. } => false,
-            _ => true,
-        }
-    }
+impl Inst {
+    pub(crate) const TRAP_OPCODE: &'static [u8] = &[0; 4];
 
-    fn is_trap(&self) -> bool {
-        match self {
-            Self::Udf { .. } => true,
-            _ => false,
-        }
-    }
-
-    fn is_args(&self) -> bool {
-        match self {
-            Self::Args { .. } => true,
-            _ => false,
-        }
-    }
-
-    fn call_type(&self) -> CallType {
-        match self {
-            Inst::Call { .. } | Inst::CallInd { .. } | Inst::ElfTlsGetAddr { .. } => {
-                CallType::Regular
-            }
-
-            Inst::ReturnCall { .. } | Inst::ReturnCallInd { .. } => CallType::TailCall,
-
-            _ => CallType::None,
-        }
-    }
-
-    fn is_term(&self) -> MachTerminator {
-        match self {
-            &Inst::Jal { .. } => MachTerminator::Branch,
-            &Inst::CondBr { .. } => MachTerminator::Branch,
-            &Inst::Jalr { .. } => MachTerminator::Branch,
-            &Inst::Rets { .. } => MachTerminator::Ret,
-            &Inst::BrTable { .. } => MachTerminator::Branch,
-            &Inst::ReturnCall { .. } | &Inst::ReturnCallInd { .. } => MachTerminator::RetCall,
-            &Inst::Call { ref info } if info.try_call_info.is_some() => MachTerminator::Branch,
-            &Inst::CallInd { ref info } if info.try_call_info.is_some() => MachTerminator::Branch,
-            _ => MachTerminator::None,
-        }
-    }
-
-    fn is_mem_access(&self) -> bool {
-        panic!("TODO FILL ME OUT")
-    }
-
-    fn gen_move(to_reg: Writable<Reg>, from_reg: Reg, ty: Type) -> Inst {
-        let x = Inst::Mov {
+    pub(crate) fn gen_move(to_reg: Writable<Reg>, from_reg: Reg, ty: Type) -> Inst {
+        Inst::Mov {
             rd: to_reg,
             rm: from_reg,
             ty,
-        };
-        x
-    }
-
-    fn gen_nop(preferred_size: usize) -> Inst {
-        if preferred_size == 0 {
-            return Inst::Nop0;
         }
-        // We can't give a NOP (or any insn) < 4 bytes.
-        assert!(preferred_size >= 4);
-        Inst::Nop4
     }
 
-    fn gen_nop_units() -> Vec<Vec<u8>> {
-        vec![vec![0x13, 0x00, 0x00, 0x00]]
+    pub(crate) fn gen_jump(target: MachLabel) -> Inst {
+        Inst::Jal { label: target }
     }
 
-    fn rc_for_type(ty: Type) -> CodegenResult<(&'static [RegClass], &'static [Type])> {
-        match ty {
-            I8 => Ok((&[RegClass::Int], &[I8])),
-            I16 => Ok((&[RegClass::Int], &[I16])),
-            I32 => Ok((&[RegClass::Int], &[I32])),
-            I64 => Ok((&[RegClass::Int], &[I64])),
-            F16 => Ok((&[RegClass::Float], &[F16])),
-            F32 => Ok((&[RegClass::Float], &[F32])),
-            F64 => Ok((&[RegClass::Float], &[F64])),
-            // FIXME(#8312): Add support for Q extension
-            F128 | I128 => Ok((&[RegClass::Int, RegClass::Int], &[I64, I64])),
-            _ if ty.is_vector() => {
+    pub(crate) fn worst_case_size() -> CodeOffset {
+        84
+    }
+
+    pub(crate) fn rc_for_type(
+        ty: Type,
+        xlen: u8,
+    ) -> CodegenResult<(&'static [RegClass], &'static [Type])> {
+        match (ty, xlen) {
+            (I8, _) => Ok((&[RegClass::Int], &[I8])),
+            (I16, _) => Ok((&[RegClass::Int], &[I16])),
+            (I32, _) => Ok((&[RegClass::Int], &[I32])),
+            (I64, 64) => Ok((&[RegClass::Int], &[I64])),
+            (I64, _) => Ok((&[RegClass::Int, RegClass::Int], &[I32, I32])),
+            (F32, 32) => Ok((&[RegClass::Int], &[I32])),
+            (F64, 32) => Ok((&[RegClass::Int, RegClass::Int], &[I32, I32])),
+            (F16, 64) => Ok((&[RegClass::Float], &[F16])),
+            (F32, 64) => Ok((&[RegClass::Float], &[F32])),
+            (F64, 64) => Ok((&[RegClass::Float], &[F64])),
+            (F128 | I128, 64) => Ok((&[RegClass::Int, RegClass::Int], &[I64, I64])),
+            _ if ty.is_vector() && xlen == 64 => {
                 debug_assert!(ty.bits() <= 512);
 
                 // Here we only need to return a SIMD type with the same size as `ty`.
@@ -845,18 +798,111 @@ impl MachInst for Inst {
                 Ok((&[RegClass::Vector], ty))
             }
             _ => Err(CodegenError::Unsupported(format!(
-                "Unexpected SSA-value type: {ty}"
+                "Unexpected SSA-value type on riscv{xlen}: {ty}"
             ))),
         }
     }
+}
 
-    fn gen_jump(target: MachLabel) -> Inst {
-        Inst::Jal { label: target }
+impl<X: RiscvXlen> MachInst for InstAndKind<X> {
+    type LabelUse = LabelUse;
+    type ABIMachineSpec = RiscvMachineDeps<X>;
+
+    const TRAP_OPCODE: &'static [u8] = Inst::TRAP_OPCODE;
+
+    fn gen_dummy_use(reg: Reg) -> Self {
+        Inst::DummyUse { reg }.into()
+    }
+
+    fn canonical_type_for_rc(rc: RegClass) -> Type {
+        match rc {
+            regalloc2::RegClass::Int => X::word_type(),
+            regalloc2::RegClass::Float => F64,
+            regalloc2::RegClass::Vector => I8X16,
+        }
+    }
+
+    fn is_safepoint(&self) -> bool {
+        matches!(self.inst, Inst::Call { .. } | Inst::CallInd { .. })
+    }
+
+    fn get_operands(&mut self, collector: &mut impl OperandVisitor) {
+        riscv64_get_operands(&mut self.inst, collector);
+    }
+
+    fn is_move(&self) -> Option<(Writable<Reg>, Reg)> {
+        match &self.inst {
+            Inst::Mov { rd, rm, .. } => Some((*rd, *rm)),
+            _ => None,
+        }
+    }
+
+    fn is_included_in_clobbers(&self) -> bool {
+        !matches!(self.inst, Inst::Args { .. })
+    }
+
+    fn is_trap(&self) -> bool {
+        matches!(self.inst, Inst::Udf { .. })
+    }
+
+    fn is_args(&self) -> bool {
+        matches!(self.inst, Inst::Args { .. })
+    }
+
+    fn call_type(&self) -> CallType {
+        match &self.inst {
+            Inst::Call { .. } | Inst::CallInd { .. } | Inst::ElfTlsGetAddr { .. } => {
+                CallType::Regular
+            }
+            Inst::ReturnCall { .. } | Inst::ReturnCallInd { .. } => CallType::TailCall,
+            _ => CallType::None,
+        }
+    }
+
+    fn is_term(&self) -> MachTerminator {
+        match &self.inst {
+            Inst::Jal { .. } => MachTerminator::Branch,
+            Inst::CondBr { .. } => MachTerminator::Branch,
+            Inst::Jalr { .. } => MachTerminator::Branch,
+            Inst::Rets { .. } => MachTerminator::Ret,
+            Inst::BrTable { .. } => MachTerminator::Branch,
+            Inst::ReturnCall { .. } | Inst::ReturnCallInd { .. } => MachTerminator::RetCall,
+            Inst::Call { info } if info.try_call_info.is_some() => MachTerminator::Branch,
+            Inst::CallInd { info } if info.try_call_info.is_some() => MachTerminator::Branch,
+            _ => MachTerminator::None,
+        }
+    }
+
+    fn is_mem_access(&self) -> bool {
+        panic!("TODO FILL ME OUT")
+    }
+
+    fn gen_move(to_reg: Writable<Reg>, from_reg: Reg, ty: Type) -> Self {
+        Inst::gen_move(to_reg, from_reg, ty).into()
+    }
+
+    fn gen_nop(preferred_size: usize) -> Self {
+        if preferred_size == 0 {
+            return Inst::Nop0.into();
+        }
+        assert!(preferred_size >= 4);
+        Inst::Nop4.into()
+    }
+
+    fn gen_nop_units() -> Vec<Vec<u8>> {
+        vec![vec![0x13, 0x00, 0x00, 0x00]]
+    }
+
+    fn rc_for_type(ty: Type) -> CodegenResult<(&'static [RegClass], &'static [Type])> {
+        Inst::rc_for_type(ty, X::BITS)
+    }
+
+    fn gen_jump(target: MachLabel) -> Self {
+        Inst::gen_jump(target).into()
     }
 
     fn worst_case_size() -> CodeOffset {
-        // Our worst case size is determined by the riscv64_worst_case_instruction_size test
-        84
+        Inst::worst_case_size()
     }
 
     fn worst_case_island_growth() -> CodeOffset {

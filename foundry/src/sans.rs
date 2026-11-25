@@ -1,6 +1,7 @@
 use crate::draw::{Draw, Proportions, Weight, CUT_ACROSS, CUT_DOWN};
 use crate::font::{Glyph, Metrics, Style};
 use crate::geometry::{pt, Point};
+use crate::outline::{Contour, Segment};
 use crate::pen::{Ease, End, Nib, Profile, Spine};
 use crate::{coverage, marks, pll};
 
@@ -18,9 +19,11 @@ const fn style(family: &'static str, style: &'static str, file: &'static str, we
 }
 
 const ITALIC: f64 = 0.17;
-const TERMINAL: End = End::Square;
+const TERMINAL: End = CUT_ACROSS;
 const JOIN: f64 = 0.86;
-const SLOPE: f64 = 210.0 / 520.0;
+const DOT_OVER_STEM: f64 = 1.07;
+const DOT_CLEARANCE: f64 = 115.0;
+const LEAST_SIDE: f64 = 30.0;
 
 const fn grid(l: f64, over: f64, full: f64, regular: f64) -> Proportions {
     let eleventh = l / 11.0;
@@ -31,20 +34,20 @@ const fn metrics(p: Proportions, stroke: i16) -> Metrics {
     Metrics { units_per_em: 1000, ascender: 960, descender: -240, line_gap: 0, x_height: (p.x + 0.5) as i16, cap_height: (p.cap + 0.5) as i16, stroke }
 }
 
-const UNSIGNED_GRID: Proportions = grid(715.0, 11.0, 0.6, 84.0);
+const UNSIGNED_GRID: Proportions = grid(750.0, 11.0, 0.6, 84.0);
 const SIGNED_GRID: Proportions = grid(750.0, 12.0, 0.56, 92.0);
 
 pub const UNSIGNED: Design = Design {
     family: "Unsigned",
     p: UNSIGNED_GRID,
     metrics: metrics(UNSIGNED_GRID, 74),
-    wide: 1.0,
+    wide: 1.08,
     geometric: false,
     styles: &[
         (style("Unsigned", "Regular", "Unsigned", 400, 0.0), Weight { stem: 84.0, bar: 74.0 }),
-        (style("Unsigned", "Bold", "Unsigned-Bold", 700, 0.0), Weight { stem: 146.0, bar: 124.0 }),
+        (style("Unsigned", "Bold", "Unsigned-Bold", 700, 0.0), Weight { stem: 160.0, bar: 136.0 }),
         (style("Unsigned", "Italic", "Unsigned-Italic", 400, ITALIC), Weight { stem: 84.0, bar: 74.0 }),
-        (style("Unsigned", "Bold Italic", "Unsigned-BoldItalic", 700, ITALIC), Weight { stem: 146.0, bar: 124.0 }),
+        (style("Unsigned", "Bold Italic", "Unsigned-BoldItalic", 700, ITALIC), Weight { stem: 160.0, bar: 136.0 }),
     ],
 };
 
@@ -72,10 +75,18 @@ enum Side {
 
 fn side(s: Side) -> f64 {
     match s {
-        Side::Straight => 72.0,
-        Side::Round => 48.0,
-        Side::Slant => 16.0,
+        Side::Straight => 88.0,
+        Side::Round => 58.0,
+        Side::Slant => 20.0,
     }
+}
+
+#[derive(Clone, Copy)]
+struct SShape {
+    waist: f64,
+    top: f64,
+    bottom: f64,
+    reach: f64,
 }
 
 struct Sans<'a> {
@@ -86,17 +97,19 @@ struct Sans<'a> {
 impl Sans<'_> {
     fn frame(&mut self, body: f64, a: Side, b: Side) -> (f64, f64) {
         let half = self.d.weight.stem / 2.0;
-        let body = body * self.s.wide + if body > 0.0 { (self.d.weight.stem - self.s.p.regular) * 0.9 } else { 0.0 };
-        let l = side(a) + half;
+        let heavier = self.d.weight.stem - self.s.p.regular;
+        let body = body * self.s.wide + if body > 0.0 { heavier * 0.4 } else { 0.0 };
+        let tighter = heavier * 0.2;
+        let l = side(a) + half - tighter;
         let r = l + body;
-        self.d.width = r + half + side(b);
+        self.d.width = r + half + side(b) - tighter;
         (l, r)
     }
 
     fn fixed(&mut self, advance: f64) -> (f64, f64) {
         let advance = advance * self.s.wide + (self.d.weight.stem - self.s.p.regular) * 0.8;
         self.d.width = advance;
-        let inset = advance * 0.16 + self.d.weight.stem / 2.0;
+        let inset = advance * 0.1 + self.d.weight.stem / 2.0;
         (inset, advance - inset)
     }
 
@@ -153,12 +166,12 @@ impl Sans<'_> {
             .round(pt(l, over), pt(l, height / 2.0), full)
             .round(pt(l, bo), pt(m, bo), full)
             .curve(pt(r - w * 0.3, bo), pt(r - w * 0.17, bo + (height * lower - bo) * 0.3), pt(r, height * lower));
-        let t = TERMINAL;
         let nib = d.nib.clone();
+        let t = TERMINAL;
         d.with(nib, spine, (t, t));
     }
 
-    fn s_curve(&mut self, l: f64, r: f64, height: f64, over: f64) {
+    fn s_curve(&mut self, l: f64, r: f64, height: f64, over: f64, shape: SShape) {
         let d = &mut self.d;
         let full = d.p.full;
         let bo = d.base_over();
@@ -166,13 +179,14 @@ impl Sans<'_> {
         let (ul, ur) = (l + w * 0.05, r - w * 0.03);
         let um = (ul + ur) / 2.0;
         let y = |t: f64| height * t;
-        let spine = Spine::from(pt(ur, y(0.8)))
-            .curve(pt(ur - w * 0.14, y(0.9)), pt(um + w * 0.2, over), pt(um, over))
+        let SShape { waist, top, bottom, reach } = shape;
+        let spine = Spine::from(pt(ur, y(top)))
+            .curve(pt(ur - w * reach, y(top + 0.1)), pt(um + w * 0.2, over), pt(um, over))
             .round(pt(ul, over), pt(ul, y(0.745)), full)
-            .curve(pt(ul, y(0.62)), pt(m - w * 0.2, y(0.565)), pt(m, y(0.5)))
-            .curve(pt(m + w * 0.22, y(0.435)), pt(r, y(0.38)), pt(r, y(0.255)))
+            .curve(pt(ul, y(0.62)), pt(m - w * (0.2 + waist), y(0.565)), pt(m, y(0.5)))
+            .curve(pt(m + w * (0.22 + waist), y(0.435)), pt(r, y(0.38)), pt(r, y(0.255)))
             .round(pt(r, bo), pt(m, bo), full)
-            .curve(pt(m - w * 0.22, bo), pt(l + w * 0.15, bo + (y(0.19) - bo) * 0.3), pt(l, y(0.19)));
+            .curve(pt(m - w * 0.22, bo), pt(l + w * (reach + 0.01), bo + (y(bottom) - bo) * 0.3), pt(l, y(bottom)));
         let t = TERMINAL;
         let nib = d.nib.clone();
         d.with(nib, spine, (t, t));
@@ -200,8 +214,8 @@ fn letter(c: char, g: &mut Sans) -> bool {
     let (b, bo, xt, xo, ct, co) = (g.d.base(), g.d.base_over(), g.d.x_top(), g.d.x_over(), g.d.cap_top(), g.d.cap_over());
     let terminal = TERMINAL;
     let dot = |g: &mut Sans, at: f64| {
-        let y = (x + ascent) / 2.0 + 45.0;
-        g.d.dot(at, y, 128.0);
+        let side = g.d.weight.stem * DOT_OVER_STEM;
+        g.d.dot(at, x + DOT_CLEARANCE + side / 2.0, side / g.d.heft());
     };
     match c {
         'a' if g.s.geometric => {
@@ -210,12 +224,10 @@ fn letter(c: char, g: &mut Sans) -> bool {
             g.d.stem(r, 0.0, x);
         }
         'a' => {
-            let (l, r) = g.frame(330.0, Side::Round, Side::Straight);
+            let (l, r) = g.frame(350.0, Side::Round, Side::Straight);
             let (w, m) = (r - l, (l + r) / 2.0);
-            let centre = g.centre();
-            g.d.add(Spine::from(pt(r, 0.0)).line(pt(r, x * 0.64)).curve(pt(r, x * 0.9), pt(r - w * 0.25, xo), pt(m, xo)).curve(pt(m - w * 0.24, xo), pt(l + w * 0.16, x * 0.9), pt(l, x * 0.78)), (CUT_DOWN, terminal));
-            let nib = g.d.pressed(Profile::constant(1.0).to(0.75, 1.0, Ease::Linear).to(1.0, JOIN, Ease::Smooth));
-            g.d.with(nib, Spine::from(pt(r, centre)).line(pt(m + 15.0, centre)).round(pt(l, centre), pt(l, centre * 0.5), full).round(pt(l, bo), pt(m - 5.0, bo), full).curve(pt(m + w * 0.25, bo), pt(r - 8.0, x * 0.1), pt(r, x * 0.22)), (End::Round, End::Round));
+            g.d.add(Spine::from(pt(r, 0.0)).line(pt(r, x * 0.64)).curve(pt(r, x * 0.9), pt(r - w * 0.25, xo), pt(m, xo)).curve(pt(m - w * 0.26, xo), pt(l + w * 0.12, x * 0.92), pt(l + w * 0.04, x * 0.82)), (CUT_DOWN, terminal));
+            g.d.add(Spine::from(pt(r, x * 0.54)).curve(pt(r - w * 0.35, x * 0.55), pt(l, x * 0.52), pt(l, x * 0.27)).round(pt(l, bo), pt(m - w * 0.08, bo), full).curve(pt(m + w * 0.2, bo), pt(r - w * 0.06, x * 0.06), pt(r, x * 0.15)), (End::Round, End::Round));
         }
         'b' | 'p' => {
             let (l, r) = g.frame(370.0, Side::Straight, Side::Round);
@@ -251,8 +263,8 @@ fn letter(c: char, g: &mut Sans) -> bool {
             let (l, r) = g.frame(190.0, Side::Straight, Side::Slant);
             let top = ascent + p.over - g.d.h;
             let s = l + 25.0;
-            g.d.add(Spine::from(pt(s, 0.0)).line(pt(s, ascent - 160.0)).curve(pt(s, ascent - 50.0), pt(s + 60.0, top), pt(s + 120.0, top)).curve(pt(r - 30.0, top), pt(r - 6.0, top - 10.0), pt(r + 20.0, top - 24.0)), (CUT_DOWN, terminal));
-            g.d.bar(l - 60.0, r, xt);
+            g.d.add(Spine::from(pt(s, 0.0)).line(pt(s, ascent - 160.0)).curve(pt(s, ascent - 50.0), pt(s + 60.0, top), pt(s + 120.0, top)).curve(pt(r - 40.0, top), pt(r - 20.0, top - 3.0), pt(r - 8.0, top - 12.0)), (CUT_DOWN, terminal));
+            g.d.bar(l - 60.0, r - 10.0, xt);
         }
         'g' => {
             let (l, r) = g.frame(370.0, Side::Round, Side::Straight);
@@ -313,21 +325,21 @@ fn letter(c: char, g: &mut Sans) -> bool {
             g.oval(l, r, bo, xo);
         }
         'r' => {
-            let (l, r) = g.frame(205.0, Side::Straight, Side::Slant);
+            let (l, r) = g.frame(240.0, Side::Straight, Side::Slant);
             g.d.stem(l, 0.0, x);
             let nib = g.springing();
-            let centre = g.centre();
-            g.d.with(nib, Spine::from(pt(l, centre)).curve(pt(l + 22.0, x * 0.8), pt(l + 72.0, xo), pt(l + 135.0, xo)).curve(pt(r - 30.0, xo), pt(r - 6.0, xo - 10.0), pt(r + 20.0, xo - 24.0)), (End::Round, terminal));
+            let w = r - l;
+            g.d.with(nib, Spine::from(pt(l, x * 0.6)).curve(pt(l + w * 0.1, x * 0.84), pt(l + w * 0.3, xo), pt(l + w * 0.56, xo)).curve(pt(l + w * 0.76, xo), pt(r - 16.0, xo - 3.0), pt(r, xo - 18.0)), (End::Round, terminal));
         }
         's' => {
-            let (l, r) = g.frame(305.0, Side::Round, Side::Round);
-            g.s_curve(l, r, x, xo);
+            let (l, r) = g.frame(335.0, Side::Round, Side::Round);
+            g.s_curve(l, r, x, xo, SShape { waist: 0.08, top: 0.83, bottom: 0.17, reach: 0.2 });
         }
         't' => {
             let (l, r) = g.frame(215.0, Side::Slant, Side::Slant);
             let s = l + 55.0;
-            g.d.add(Spine::from(pt(s, ascent)).line(pt(s, 130.0)).curve(pt(s, 40.0), pt(s + 40.0, bo), pt(s + 95.0, bo)).curve(pt(r - 30.0, bo), pt(r - 6.0, bo + 10.0), pt(r + 20.0, bo + 24.0)), (CUT_DOWN, terminal));
-            g.d.bar(l - 35.0, r + 5.0, xt);
+            g.d.add(Spine::from(pt(s, ascent)).line(pt(s, 130.0)).curve(pt(s, 40.0), pt(s + 40.0, bo), pt(s + 95.0, bo)).curve(pt(r - 30.0, bo), pt(r - 16.0, bo + 3.0), pt(r, bo + 14.0)), (CUT_DOWN, terminal));
+            g.d.bar(l - 15.0, r - 30.0, xt);
         }
         'v' => {
             let (l, r) = g.frame(420.0, Side::Slant, Side::Slant);
@@ -336,9 +348,9 @@ fn letter(c: char, g: &mut Sans) -> bool {
             g.d.diagonal(pt(r, x), pt(m, 0.0));
         }
         'w' => {
-            let (l, r) = g.frame(640.0, Side::Slant, Side::Slant);
+            let (l, r) = g.frame(620.0, Side::Slant, Side::Slant);
             let (w, m) = (r - l, (l + r) / 2.0);
-            let (q1, q3) = (l + w * 0.23, r - w * 0.23);
+            let (q1, q3) = (l + w * 0.24, r - w * 0.24);
             for (top, bottom) in [(l, q1), (m, q1), (m, q3), (r, q3)] {
                 g.d.thin_diagonal(0.9, pt(top, x), pt(bottom, 0.0));
             }
@@ -349,16 +361,12 @@ fn letter(c: char, g: &mut Sans) -> bool {
             g.d.diagonal(pt(r, x), pt(l, 0.0));
         }
         'y' => {
-            let fork = (x + descent) / 2.0;
-            let (l, r) = g.frame(2.0 * SLOPE * (x - fork), Side::Slant, Side::Slant);
-            let m = (l + r) / 2.0;
-            let fork = x - (m - l) / SLOPE;
-            let tail = g.d.tail();
-            let low = descent * 0.5;
-            let xq = m - (r - m) * (fork - low) / (x - fork);
-            g.d.thin_diagonal(0.9, pt(l, x), pt(m, fork));
-            let nib = g.d.thin(0.9);
-            g.d.with(nib, Spine::from(pt(r, x)).line(pt(xq, low)).curve(pt(xq - 16.0, low - 45.0), pt(xq - 50.0, tail), pt(xq - 105.0, tail)), (CUT_DOWN, terminal));
+            let (l, r) = g.frame(420.0, Side::Slant, Side::Slant);
+            let (w, m) = (r - l, (l + r) / 2.0);
+            let fork = pt(m + w * 0.04, 0.0);
+            let run = (r - fork.x) / x;
+            g.d.diagonal(pt(l, x), fork);
+            g.d.diagonal(pt(r, x), pt(fork.x + run * descent, descent));
         }
         'z' => {
             let (l, r) = g.frame(330.0, Side::Slant, Side::Slant);
@@ -426,8 +434,7 @@ fn letter(c: char, g: &mut Sans) -> bool {
         'J' => {
             let (l, r) = g.frame(300.0, Side::Slant, Side::Straight);
             let (w, m) = (r - l, (l + r) / 2.0);
-            let tail = g.d.tail();
-            g.d.add(Spine::from(pt(r, cap)).line(pt(r, 0.0)).curve(pt(r, descent * 0.65), pt(r - w * 0.3, tail), pt(m, tail)).curve(pt(l + w * 0.24, tail), pt(l + w * 0.12, tail + (descent * 0.56 - tail) * 0.3), pt(l - 4.0, descent * 0.56)), (CUT_DOWN, terminal));
+            g.d.add(Spine::from(pt(r, cap)).line(pt(r, cap * 0.32)).round(pt(r, bo), pt(m, bo), full).curve(pt(l + w * 0.24, bo), pt(l + w * 0.08, bo + (cap * 0.16 - bo) * 0.3), pt(l, cap * 0.16)), (CUT_DOWN, terminal));
         }
         'K' => {
             let (l, r) = g.frame(450.0, Side::Straight, Side::Slant);
@@ -480,7 +487,7 @@ fn letter(c: char, g: &mut Sans) -> bool {
         }
         'S' => {
             let (l, r) = g.frame(440.0, Side::Round, Side::Round);
-            g.s_curve(l, r, cap, co);
+            g.s_curve(l, r, cap, co, SShape { waist: 0.0, top: 0.8, bottom: 0.19, reach: 0.14 });
         }
         'T' => {
             let (l, r) = g.frame(500.0, Side::Slant, Side::Slant);
@@ -570,7 +577,7 @@ fn letter(c: char, g: &mut Sans) -> bool {
 fn space(c: char, s: &Design) -> Option<f64> {
     let em = s.metrics.units_per_em as f64;
     Some(match c {
-        ' ' | '\u{A0}' => 260.0 * s.wide,
+        ' ' | '\u{A0}' => 320.0 * s.wide,
         '\u{2000}' | '\u{2002}' => em / 2.0,
         '\u{2001}' | '\u{2003}' => em,
         '\u{2004}' => em / 3.0,
@@ -587,7 +594,8 @@ fn space(c: char, s: &Design) -> Option<f64> {
 
 fn borrowing(c: char) -> (f64, f64) {
     match c {
-        '!' | '¡' | '\'' | ',' | '.' | ':' | ';' | '·' | '‘' | '’' | '‚' | '‛' | '․' | '‧' | '′' | '‵' => (250.0, 0.0),
+        ':' | ';' => (400.0, 0.0),
+        '!' | '¡' | '\'' | ',' | '.' | '·' | '‘' | '’' | '‚' | '‛' | '․' | '‧' | '′' | '‵' => (320.0, 0.0),
         '|' | '¦' => (260.0, 0.0),
         '"' => (520.0, 1.4),
         '“' | '”' | '„' | '‟' | '″' | '‶' => (420.0, 0.0),
@@ -603,7 +611,7 @@ fn borrowing(c: char) -> (f64, f64) {
         '‖' => (480.0, 1.4),
         '‼' => (480.0, 0.0),
         '∫' => (500.0, 0.0),
-        '-' | '‐' | '‑' | '\u{AD}' => (390.0, 0.85),
+        '-' | '‐' | '‑' | '\u{AD}' => (420.0, 0.85),
         '/' | '\\' => (390.0, 0.75),
         '⁄' => (200.0, 0.4),
         '_' | '‾' => (500.0, 0.9),
@@ -628,6 +636,7 @@ fn borrowing(c: char) -> (f64, f64) {
         '※' => (700.0, 1.1),
         '⁇' | '⁈' | '⁉' => (640.0, 1.05),
         'Δ' | '∆' | 'Σ' | 'Φ' | '\u{3A9}' | '\u{2126}' => (650.0, 1.08),
+        '2'..='9' => (580.0, 1.12),
         _ => (580.0, 0.97),
     }
 }
@@ -639,8 +648,11 @@ fn borrowed(c: char, g: &mut Sans) {
     let mut t = Draw::new(pll::PROPORTIONS, g.d.weight, 600.0);
     pll::draw(c, &mut t);
     let (to, from) = (g.s.p, pll::PROPORTIONS);
+    let fence = matches!(c, '(' | ')' | '[' | ']' | '{' | '}');
     let y = move |y: f64| {
-        if y < 0.0 {
+        if fence {
+            to.descent + (y - from.descent) * (to.ascent - to.descent) / (from.ascent - from.descent)
+        } else if y < 0.0 {
             y * to.descent / from.descent
         } else if y <= from.x {
             y * to.x / from.x
@@ -702,8 +714,50 @@ fn glyph(s: &Design, style: &Style, weight: Weight, chars: Vec<char>, drawing: i
     g.d.finish(chars, advance, style.slant)
 }
 
+fn points(contour: &Contour) -> impl Iterator<Item = Point> + '_ {
+    std::iter::once(contour.start).chain(contour.segments.iter().flat_map(|segment| match *segment {
+        Segment::Line(end) => [end, end],
+        Segment::Quad(control, end) => [control, end],
+    }))
+}
+
+fn ink_above_baseline(contours: &[Contour]) -> Option<(f64, f64)> {
+    contours.iter().flat_map(points).filter(|p| p.y >= 0.0).fold(None, |reach, p| match reach {
+        None => Some((p.x, p.x)),
+        Some((left, right)) => Some((left.min(p.x), right.max(p.x))),
+    })
+}
+
+fn with_least_sides(mut glyph: Glyph) -> Glyph {
+    let Some((left, right)) = ink_above_baseline(&glyph.contours) else {
+        return glyph;
+    };
+    let shift = (LEAST_SIDE - left).max(0.0);
+    let gap = f64::from(glyph.advance) - right;
+    let grow = (LEAST_SIDE - gap).max(0.0);
+    for contour in &mut glyph.contours {
+        contour.start.x += shift;
+        for segment in &mut contour.segments {
+            match segment {
+                Segment::Line(end) => end.x += shift,
+                Segment::Quad(control, end) => {
+                    control.x += shift;
+                    end.x += shift;
+                }
+            }
+        }
+    }
+    glyph.advance = (f64::from(glyph.advance) + shift + grow).round() as u16;
+    glyph
+}
+
 pub fn glyphs(s: &Design, style: &Style, weight: Weight) -> Vec<Glyph> {
-    std::iter::once(glyph(s, style, weight, Vec::new(), notdef)).chain(coverage::text().map(|c| glyph(s, style, weight, vec![c], |g| draw(c, g)))).collect()
+    std::iter::once(glyph(s, style, weight, Vec::new(), notdef))
+        .chain(coverage::text().map(|c| {
+            let drawn = glyph(s, style, weight, vec![c], |g| draw(c, g));
+            if c.is_alphabetic() { with_least_sides(drawn) } else { drawn }
+        }))
+        .collect()
 }
 
 fn advances(chars: impl Iterator<Item = char>) -> Result<std::collections::BTreeMap<&'static str, Vec<Option<u16>>>, String> {
@@ -739,4 +793,164 @@ fn unsigned_and_signed_draw_all_their_text_with_tabular_figures_and_proportional
 #[sapling::breaks(unsigned_and_signed_draw_all_their_text_with_tabular_figures_and_proportional_letters)]
 fn arrows_are_left_to_pll() -> Result<(), String> {
     draws_all("→".chars())
+}
+
+struct Contours {
+    ranges: Vec<(f32, f32)>,
+}
+
+impl ttf_parser::OutlineBuilder for Contours {
+    fn move_to(&mut self, _x: f32, y: f32) {
+        self.ranges.push((y, y));
+    }
+    fn line_to(&mut self, _x: f32, y: f32) {
+        self.widen(y);
+    }
+    fn quad_to(&mut self, _x1: f32, y1: f32, _x: f32, y: f32) {
+        self.widen(y1);
+        self.widen(y);
+    }
+    fn curve_to(&mut self, _x1: f32, y1: f32, _x2: f32, y2: f32, _x: f32, y: f32) {
+        self.widen(y1);
+        self.widen(y2);
+        self.widen(y);
+    }
+    fn close(&mut self) {}
+}
+
+impl Contours {
+    fn widen(&mut self, y: f32) {
+        let last = self.ranges.last_mut().expect("a contour starts with a move");
+        *last = (last.0.min(y), last.1.max(y));
+    }
+}
+
+fn dot_clearances() -> Result<Vec<(&'static str, char, f32)>, String> {
+    let mut found = Vec::new();
+    for (file, font) in crate::drawn("").into_iter().filter(|(file, _)| !file.starts_with("pll")) {
+        let sfnt = awoff2::sfnt::write(&font);
+        let face = ttf_parser::Face::parse(&sfnt, 0).map_err(|why| format!("{file} does not parse as a font: {why}"))?;
+        let x_height = f32::from(face.x_height().ok_or(format!("{file} has no x-height"))?);
+        for c in ['i', 'j'] {
+            let glyph = face.glyph_index(c).ok_or(format!("{file} has no {c}"))?;
+            let mut contours = Contours { ranges: Vec::new() };
+            face.outline_glyph(glyph, &mut contours).ok_or(format!("{file}'s {c} has no outline"))?;
+            let dot = contours.ranges.iter().filter(|r| r.0 > x_height * 0.9).map(|r| r.0).fold(f32::MAX, f32::min);
+            let stem = contours.ranges.iter().filter(|r| r.0 <= x_height * 0.9).map(|r| r.1).fold(f32::MIN, f32::max);
+            found.push((file, c, dot - stem));
+        }
+    }
+    Ok(found)
+}
+
+fn dots_clear_their_stems_at(pixels_per_em: f32) -> Result<(), String> {
+    let pixel = 1000.0 / pixels_per_em;
+    let touching: Vec<(&str, char, f32)> = dot_clearances()?.into_iter().filter(|&(_, _, gap)| gap < pixel).collect();
+    crate::is(touching, Vec::new(), &format!("the i and j dots nearer their stems than a pixel at {pixels_per_em} px"))
+}
+
+#[sapling::seed(drawn)]
+fn every_i_and_j_dot_clears_its_stem_by_a_pixel_at_the_smallest_size_acord_sets() -> Result<(), String> {
+    dots_clear_their_stems_at(9.0)
+}
+
+#[sapling::breaks(every_i_and_j_dot_clears_its_stem_by_a_pixel_at_the_smallest_size_acord_sets)]
+fn below_that_size_the_dots_come_within_a_pixel() -> Result<(), String> {
+    dots_clear_their_stems_at(8.0)
+}
+
+fn reach(face: &ttf_parser::Face, file: &str, c: char) -> Result<(i32, i32), String> {
+    let glyph = face.glyph_index(c).ok_or(format!("{file} has no {c}"))?;
+    let mut contours = Contours { ranges: Vec::new() };
+    face.outline_glyph(glyph, &mut contours).ok_or(format!("{file}'s {c} has no outline"))?;
+    let low = contours.ranges.iter().map(|r| r.0).fold(f32::MAX, f32::min);
+    let high = contours.ranges.iter().map(|r| r.1).fold(f32::MIN, f32::max);
+    Ok((low.round() as i32, high.round() as i32))
+}
+
+fn fences_span_p_to_l(fences: &str) -> Result<(), String> {
+    let mut off = Vec::new();
+    for (file, font) in crate::drawn("") {
+        let sfnt = awoff2::sfnt::write(&font);
+        let face = ttf_parser::Face::parse(&sfnt, 0).map_err(|why| format!("{file} does not parse as a font: {why}"))?;
+        let span = (reach(&face, file, 'p')?.0, reach(&face, file, 'l')?.1);
+        for c in fences.chars() {
+            let got = reach(&face, file, c)?;
+            if got != span {
+                off.push((file, c, got, span));
+            }
+        }
+    }
+    crate::is(off, Vec::new(), "each face's fences whose reach is not from the bottom of its p to the top of its l, with that reach")
+}
+
+#[sapling::seed(drawn)]
+fn square_brackets_reach_from_the_descender_to_the_ascender_so_their_content_sits_centred() -> Result<(), String> {
+    fences_span_p_to_l("[]")
+}
+
+#[sapling::breaks(square_brackets_reach_from_the_descender_to_the_ascender_so_their_content_sits_centred)]
+fn a_slash_is_not_held_to_the_fences() -> Result<(), String> {
+    fences_span_p_to_l("/")
+}
+
+struct InkAboveBaseline {
+    xs: Vec<f32>,
+}
+
+impl ttf_parser::OutlineBuilder for InkAboveBaseline {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.at(x, y);
+    }
+    fn line_to(&mut self, x: f32, y: f32) {
+        self.at(x, y);
+    }
+    fn quad_to(&mut self, x1: f32, y1: f32, x: f32, y: f32) {
+        self.at(x1, y1);
+        self.at(x, y);
+    }
+    fn curve_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
+        self.at(x1, y1);
+        self.at(x2, y2);
+        self.at(x, y);
+    }
+    fn close(&mut self) {}
+}
+
+impl InkAboveBaseline {
+    fn at(&mut self, x: f32, y: f32) {
+        if y >= 0.0 {
+            self.xs.push(x);
+        }
+    }
+}
+
+fn letters_crowding_their_edges(least: f32) -> Result<(), String> {
+    let mut crowding = Vec::new();
+    for (file, font) in crate::drawn("").into_iter().filter(|(file, _)| !file.starts_with("pll")) {
+        let sfnt = awoff2::sfnt::write(&font);
+        let face = ttf_parser::Face::parse(&sfnt, 0).map_err(|why| format!("{file} does not parse as a font: {why}"))?;
+        for c in coverage::text().filter(|c| c.is_alphabetic()) {
+            let glyph = face.glyph_index(c).ok_or(format!("{file} has no {c}"))?;
+            let advance = f32::from(face.glyph_hor_advance(glyph).ok_or(format!("{file}'s {c} has no advance"))?);
+            let mut ink = InkAboveBaseline { xs: Vec::new() };
+            face.outline_glyph(glyph, &mut ink);
+            let Some(left) = ink.xs.iter().copied().reduce(f32::min) else { continue };
+            let right = ink.xs.iter().copied().fold(f32::MIN, f32::max);
+            if left < least || advance - right < least {
+                crowding.push((file, c, left, advance - right));
+            }
+        }
+    }
+    crate::is(crowding, Vec::new(), &format!("letters whose ink above the baseline comes nearer than {least} units to an edge of their advance, with their left and right gaps"))
+}
+
+#[sapling::seed(drawn)]
+fn no_letter_crowds_its_neighbour_above_the_baseline() -> Result<(), String> {
+    letters_crowding_their_edges(LEAST_SIDE as f32)
+}
+
+#[sapling::breaks(no_letter_crowds_its_neighbour_above_the_baseline)]
+fn a_wider_margin_than_the_letters_keep_is_refused() -> Result<(), String> {
+    letters_crowding_their_edges(LEAST_SIDE as f32 + 1.0)
 }

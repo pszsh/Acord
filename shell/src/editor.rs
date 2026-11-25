@@ -75,7 +75,13 @@ impl Editor {
             unsaved_on_quit: Some(config.unsaved_on_quit().to_string()),
             side_pane: config.side_pane().to_string(),
             associations_note: acord_setup::associations::path().display().to_string(),
+            view_shows: config.view_shows().to_string(),
+            escape_reaches_live: config.escape_reaches_live(),
+            macros_wait_for_enter: config.macros_wait_for_enter(),
+            find_highlight: config.find_highlight(),
+            search_highlight: config.search_highlight(),
         };
+        state.follow_the_searches();
         self.viewport.set_side(acord_viewport::dock::Side::from_name(config.side_pane()));
     }
 
@@ -174,10 +180,8 @@ impl Editor {
     }
 
     pub fn has_unsaved(&mut self, notes_dir: &Path) -> bool {
-        match self.file.clone() {
-            Some(path) if !files::is_note(&path, notes_dir) => Some(self.text()) != self.clean,
-            _ => false,
-        }
+        let text = self.text();
+        counts_as_unsaved(self.file.as_deref(), &text, self.clean.as_deref(), notes_dir)
     }
 
     pub fn save_on_close(&mut self, notes_dir: &Path) -> Saved {
@@ -353,6 +357,31 @@ fn is_effectively_blank(text: &str) -> bool {
         let default_header = cells.iter().enumerate().all(|(i, c)| *c == format!("Header {}", i + 1));
         separator || default_header || cells.iter().all(|c| c.is_empty())
     })
+}
+
+fn counts_as_unsaved(file: Option<&Path>, text: &str, clean: Option<&str>, notes_dir: &Path) -> bool {
+    match file {
+        None => !is_effectively_blank(text),
+        Some(path) if !files::is_note(path, notes_dir) => Some(text) != clean,
+        Some(_) => false,
+    }
+}
+
+fn a_new_document_holding(text: &str) -> Result<(), String> {
+    match counts_as_unsaved(None, text, None, Path::new("/notes")) {
+        true => Ok(()),
+        false => Err(format!("a new document holding {text:?} does not count as unsaved, so quitting would not ask to save it")),
+    }
+}
+
+#[sapling::seed(counts_as_unsaved)]
+fn quitting_asks_to_save_a_new_document_with_writing_in_it() -> Result<(), String> {
+    a_new_document_holding("# whatevah\nlet tau = pi")
+}
+
+#[sapling::breaks(quitting_asks_to_save_a_new_document_with_writing_in_it)]
+fn a_new_document_holding_only_its_empty_heading_is_not_asked_about() -> Result<(), String> {
+    a_new_document_holding("# ")
 }
 
 #[cfg(test)]

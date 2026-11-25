@@ -97,13 +97,12 @@ pub fn wrapped_height(content: &str, font: Font, size: f32, line_height: f32, wr
 struct CellOf {
     font: Font,
     size: u32,
-    pixel_scale: u32,
 }
 
 pub fn monospace_cell(font: Font, size: f32) -> f32 {
     static CELLS: OnceLock<Mutex<HashMap<CellOf, f32>>> = OnceLock::new();
     let mut cells = CELLS.get_or_init(Mutex::default).lock().expect("the monospace cell cache lock");
-    let key = CellOf { font, size: size.to_bits(), pixel_scale: cosmic_text::pixel_scale().to_bits() };
+    let key = CellOf { font, size: size.to_bits() };
     *cells.entry(key).or_insert_with(|| width(CELL_SAMPLE, font, size) / CELL_SAMPLE.chars().count() as f32)
 }
 
@@ -189,38 +188,6 @@ fn an_installed_face_of_a_family_acord_does_not_bundle_is_kept() -> Result<(), S
     if got == Ok("bundled".to_string()) { Ok(()) } else { Err(format!("pll Mono, installed and not bundled: got {got:?}, wanted the bundled face")) }
 }
 
-fn soft(coverage: &[u8]) -> usize {
-    coverage.iter().filter(|c| (48..=207).contains(*c)).count()
-}
-
-fn soft_pixels_across_the_stems_of_n(hinted: bool) -> Result<usize, String> {
-    let mut system = with_bundled(String::from("en-US"), fontdb::Database::new());
-    let attrs = cosmic_text::Attrs::new().family(cosmic_text::Family::Name(TEXT)).weight(cosmic_text::Weight::NORMAL);
-    let mut buffer = cosmic_text::Buffer::new(&mut system, cosmic_text::Metrics::new(15.0, 19.5));
-    buffer.set_text(&mut system, "n", &attrs, cosmic_text::Shaping::Advanced, None);
-    buffer.shape_until_scroll(&mut system, false);
-    let mut glyph = buffer.layout_runs().flat_map(|run| run.glyphs.iter().cloned()).next().ok_or("n lays out no glyph")?;
-    if !hinted {
-        glyph.cache_key_flags |= cosmic_text::CacheKeyFlags::DISABLE_HINTING;
-    }
-    let image = cosmic_text::SwashCache::new().get_image_uncached(&mut system, glyph.physical((0.4, 0.0), 1.0).cache_key).ok_or("n does not rasterize")?;
-    let (w, h) = (image.placement.width as usize, image.placement.height as usize);
-    let row = h * 3 / 4;
-    Ok(soft(&image.data[row * w..(row + 1) * w]))
-}
-
-#[sapling::seed(with_bundled)]
-fn a_hinted_stem_fills_whole_pixel_columns_wherever_the_glyph_is_placed() -> Result<(), String> {
-    let got = soft_pixels_across_the_stems_of_n(true)?;
-    if got == 0 { Ok(()) } else { Err(format!("soft pixels across the stems of a hinted n at 15 px placed 0.4 px into a pixel: got {got}, wanted 0")) }
-}
-
-#[sapling::breaks(a_hinted_stem_fills_whole_pixel_columns_wherever_the_glyph_is_placed)]
-fn an_unhinted_stem_lands_part_way_across_a_pixel() -> Result<(), String> {
-    let got = soft_pixels_across_the_stems_of_n(false)?;
-    if got == 0 { Ok(()) } else { Err(format!("soft pixels across the stems of an unhinted n at 15 px placed 0.4 px into a pixel: got {got}, wanted 0")) }
-}
-
 impl Fallback for Bundled {
     fn common_fallback(&self) -> &[&'static str] {
         static COMMON: OnceLock<Vec<&'static str>> = OnceLock::new();
@@ -240,6 +207,10 @@ impl Fallback for Bundled {
 mod tests {
     use super::*;
     use cosmic_text::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping, Weight};
+
+    fn soft(coverage: &[u8]) -> usize {
+        coverage.iter().filter(|c| (48..=207).contains(*c)).count()
+    }
 
     fn is<T: PartialEq + std::fmt::Debug>(got: T, wanted: T, what: &str) -> Result<(), String> {
         if got == wanted {
@@ -291,38 +262,42 @@ mod tests {
         (0..h).map(|y| image.data[y * w + w / 2]).collect()
     }
 
-    fn stroke_softness(system: &mut FontSystem, family: &str, size: f32, text: &str, hinted: bool) -> usize {
-        let attrs = Attrs::new().family(Family::Name(family)).weight(Weight::NORMAL);
-        let mut buffer = Buffer::new(system, Metrics::new(size, size * 1.3));
-        buffer.set_text(system, text, &attrs, Shaping::Advanced, None);
-        buffer.shape_until_scroll(system, false);
-        let mut glyph = buffer.layout_runs().flat_map(|run| run.glyphs.iter().cloned()).next().expect("the text lays out a glyph");
+    fn mask(system: &mut FontSystem, text: &str, hinted: bool) -> cosmic_text::SwashImage {
+        let mut glyph = laid_out(system, text, TEXT).into_iter().next().expect("the text lays out a glyph");
         if !hinted {
             glyph.cache_key_flags |= cosmic_text::CacheKeyFlags::DISABLE_HINTING;
         }
-        let image = cosmic_text::SwashCache::new()
-            .get_image_uncached(system, glyph.physical((0.4, 0.0), 1.0).cache_key)
-            .expect("the glyph rasterizes");
-        soft(&middle_column(&image))
+        cosmic_text::SwashCache::new().get_image_uncached(system, glyph.physical((0.4, 0.0), 1.0).cache_key).expect("the glyph rasterizes")
+    }
+
+    fn row_below_the_middle(image: &cosmic_text::SwashImage) -> Vec<u8> {
+        let (w, h) = (image.placement.width as usize, image.placement.height as usize);
+        let y = h * 3 / 4;
+        image.data[y * w..(y + 1) * w].to_vec()
     }
 
     #[test]
-    fn every_horizontal_stroke_is_a_whole_number_of_pixels_tall_at_every_size_and_unhinted_ones_are_not() {
+    fn light_hinting_settles_horizontal_edges_on_whole_pixels_and_leaves_vertical_ones_where_the_outline_puts_them() {
         let mut system = bundled_only();
-        let sizes = [15.0, 16.8, 19.6, 21.0];
-        let softness = |system: &mut FontSystem, hinted: bool| -> Vec<usize> {
-            let mut found = Vec::new();
-            for family in [CODE, TEXT] {
-                for size in sizes {
-                    found.push(["=", "_", "-"].iter().map(|stroke| stroke_softness(system, family, size, stroke, hinted)).sum());
-                }
-            }
-            found
-        };
-        let hinted = softness(&mut system, true);
-        let unhinted = softness(&mut system, false);
-        is((hinted, unhinted), (vec![0; 8], vec![3, 5, 4, 5, 4, 5, 5, 5]), "soft pixels down the middle of =, _ and -, in the code font then the text font at 15, 16.8, 19.6 and 21 px, hinted then unhinted")
-            .expect("hinting rounds every horizontal stroke to whole rows at every size, where the outline alone leaves part of a row lit");
+        let bars = [true, false].map(|hinted| soft(&middle_column(&mask(&mut system, "=", hinted))));
+        let stems = [true, false].map(|hinted| row_below_the_middle(&mask(&mut system, "H", hinted)));
+        is((bars, stems[0] == stems[1]), ([0, 2], true), "soft pixels across the bars of =, hinted and not, and whether the stems of H are drawn alike")
+            .expect("hinting moves horizontal edges onto whole pixels and never moves a vertical edge");
+    }
+
+    #[test]
+    fn glyphs_along_a_line_keep_their_fractional_places_instead_of_whole_pixels() {
+        let mut system = bundled_only();
+        let places: Vec<(i32, cosmic_text::SubpixelBin)> = laid_out(&mut system, "0000", CODE)
+            .iter()
+            .map(|glyph| {
+                let physical = glyph.physical((0.0, 0.0), 1.0);
+                (physical.x, physical.cache_key.x_bin)
+            })
+            .collect();
+        use cosmic_text::SubpixelBin::{One, Three, Two, Zero};
+        is(places, vec![(0, Zero), (8, Two), (16, Three), (25, One)], "where four code-font zeros at 14 px start, and in which quarter of a pixel")
+            .expect("a glyph is drawn a quarter pixel at a time where the layout puts it, so the gaps between glyphs stay even");
     }
 
     #[test]

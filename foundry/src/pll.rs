@@ -20,6 +20,9 @@ const FULL: f64 = 0.6;
 const LEFT: f64 = 131.0;
 const RIGHT: f64 = ADVANCE - LEFT;
 const SLANT: f64 = 0.176;
+const FENCE_CENTRE: f64 = (ASCENT + DESCENT) / 2.0;
+const ASTERISK_ARM: f64 = 175.0;
+const POINT: f64 = 140.0;
 
 pub const METRICS: Metrics = Metrics { units_per_em: 1000, ascender: 900, descender: -240, line_gap: 0, x_height: X as i16, cap_height: CAP as i16, stroke: 70 };
 
@@ -60,6 +63,12 @@ fn bowl_right(d: &mut Draw, stem: f64) {
         .curve(pt(stem + 99.0, bottom), pt(stem + 39.0, 50.0), pt(stem, 120.0));
     let nib = d.pressed(Profile::constant(0.65).to(0.25, 1.0, Ease::Smooth).to(0.75, 1.0, Ease::Linear).to(1.0, 0.65, Ease::Smooth));
     d.with(nib, spine, (End::Round, End::Round));
+}
+
+fn point(d: &mut Draw, edge: f64) {
+    let side = POINT * d.heft().sqrt();
+    let y = if edge > 0.0 { edge - side / 2.0 } else { side / 2.0 };
+    d.dot(MIDDLE, y, side / d.heft());
 }
 
 fn comma(d: &mut Draw, x: f64, y: f64) {
@@ -455,17 +464,23 @@ pub fn draw(c: char, d: &mut Draw) {
         '\'' => d.stem(MIDDLE, 470.0, CAP),
         '(' | ')' => {
             let from = d.mark();
-            d.add(Spine::from(pt(420.0, 780.0)).curve(pt(270.0, 650.0), pt(205.0, 470.0), pt(205.0, 300.0)).curve(pt(205.0, 130.0), pt(270.0, -50.0), pt(420.0, -180.0)), (End::Square, End::Square));
+            let reach = (ASCENT - DESCENT) / 2.0;
+            d.add(
+                Spine::from(pt(420.0, ASCENT))
+                    .curve(pt(270.0, ASCENT - 0.27 * reach), pt(205.0, FENCE_CENTRE + 0.36 * reach), pt(205.0, FENCE_CENTRE))
+                    .curve(pt(205.0, FENCE_CENTRE - 0.36 * reach), pt(270.0, DESCENT + 0.27 * reach), pt(420.0, DESCENT)),
+                (End::Square, End::Square),
+            );
             if c == ')' {
                 d.mirrored(from);
             }
         }
         '*' => {
-            let centre = pt(MIDDLE, 480.0);
-            let nib = d.thin(0.85);
-            for angle in [FRAC_PI_2, PI / 6.0, 5.0 * PI / 6.0] {
-                let arm = Point::at_angle(angle) * 150.0;
-                d.with(nib.clone(), Spine::from(centre - arm).line(centre + arm), (End::Square, End::Square));
+            let centre = pt(MIDDLE, CAP - ASTERISK_ARM);
+            let nib = d.thin(0.78);
+            for spoke in 0..5 {
+                let arm = Point::at_angle(FRAC_PI_2 + spoke as f64 * 2.0 * PI / 5.0) * ASTERISK_ARM;
+                d.with(nib.clone(), Spine::from(centre).line(centre + arm), (End::Round, End::Round));
             }
         }
         '+' => {
@@ -473,16 +488,16 @@ pub fn draw(c: char, d: &mut Draw) {
             d.stem(MIDDLE, 140.0, 520.0);
         }
         ',' => comma(d, MIDDLE, 65.0),
-        '-' => d.bar(150.0, 450.0, 300.0),
-        '.' => d.dot(MIDDLE, 55.0, 120.0),
+        '-' => d.bar(115.0, 485.0, 300.0),
+        '.' => point(d, 0.0),
         '/' => d.diagonal(pt(470.0, 780.0), pt(130.0, -120.0)),
         ':' => {
-            d.dot(MIDDLE, 55.0, 120.0);
-            d.dot(MIDDLE, X - 55.0, 120.0);
+            point(d, 0.0);
+            point(d, X);
         }
         ';' => {
             comma(d, MIDDLE, 65.0);
-            d.dot(MIDDLE, X - 55.0, 120.0);
+            point(d, X);
         }
         '<' | '>' => {
             let from = d.mark();
@@ -525,9 +540,9 @@ pub fn draw(c: char, d: &mut Draw) {
         }
         '[' | ']' => {
             let from = d.mark();
-            d.stem(250.0, -160.0, 770.0);
-            d.bar(250.0, 450.0, 770.0 - d.h);
-            d.bar(250.0, 450.0, -160.0 + d.h);
+            d.stem(250.0, DESCENT, ASCENT);
+            d.bar(250.0, 450.0, ASCENT - d.h);
+            d.bar(250.0, 450.0, DESCENT + d.h);
             if c == ']' {
                 d.mirrored(from);
             }
@@ -541,8 +556,9 @@ pub fn draw(c: char, d: &mut Draw) {
         }
         '{' | '}' => {
             let from = d.mark();
-            d.add(Spine::from(pt(450.0, 770.0)).curve(pt(330.0, 770.0), pt(300.0, 735.0), pt(300.0, 650.0)).line(pt(300.0, 440.0)).curve(pt(300.0, 350.0), pt(255.0, 305.0), pt(160.0, 305.0)), (CUT_ACROSS, CUT_ACROSS));
-            d.add(Spine::from(pt(160.0, 305.0)).curve(pt(255.0, 305.0), pt(300.0, 260.0), pt(300.0, 170.0)).line(pt(300.0, -40.0)).curve(pt(300.0, -125.0), pt(330.0, -160.0), pt(450.0, -160.0)), (CUT_ACROSS, CUT_ACROSS));
+            let (a, m, b) = (ASCENT, FENCE_CENTRE, DESCENT);
+            d.add(Spine::from(pt(450.0, a)).curve(pt(330.0, a), pt(300.0, a - 35.0), pt(300.0, a - 120.0)).line(pt(300.0, m + 135.0)).curve(pt(300.0, m + 45.0), pt(255.0, m), pt(160.0, m)), (CUT_ACROSS, CUT_ACROSS));
+            d.add(Spine::from(pt(160.0, m)).curve(pt(255.0, m), pt(300.0, m - 45.0), pt(300.0, m - 135.0)).line(pt(300.0, b + 120.0)).curve(pt(300.0, b + 35.0), pt(330.0, b), pt(450.0, b)), (CUT_ACROSS, CUT_ACROSS));
             if c == '}' {
                 d.mirrored(from);
             }

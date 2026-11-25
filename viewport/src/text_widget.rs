@@ -126,11 +126,25 @@ pub struct TaskBox {
     pub checked: bool,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct Found {
+    pub line: usize,
+    pub range: ops::Range<usize>,
+    pub tint: crate::palette::Tint,
+}
+
 #[derive(Clone, Debug)]
 pub struct DiagUnderline {
     pub line: usize,
     pub col_start: usize,
     pub col_end: usize,
+}
+
+const FOUND_ALPHA: f32 = 0.38;
+
+fn found_background(color: Color) -> acord_core::markup::Rgba {
+    let [r, g, b, _] = color.into_rgba8();
+    acord_core::markup::Rgba { r, g, b, a: FOUND_ALPHA }
 }
 
 const SCROLLBAR_WIDTH: f32 = 6.0;
@@ -701,6 +715,7 @@ pub struct TextEditor<
     tasks: Vec<TaskBox>,
     wrap_cutouts: Vec<iced_wgpu::core::Rectangle>,
     diagnostics: Vec<DiagUnderline>,
+    found: Vec<Found>,
     conceal: bool,
     markup: &'a [LineMarkup],
     on_note: Option<Box<dyn Fn(NoteEvent) -> Message + 'a>>,
@@ -756,6 +771,7 @@ where
             tasks: Vec::new(),
             wrap_cutouts: Vec::new(),
             diagnostics: Vec::new(),
+            found: Vec::new(),
             conceal: true,
             markup: &[],
             on_note: None,
@@ -897,6 +913,7 @@ where
             tasks: self.tasks,
             wrap_cutouts: self.wrap_cutouts,
             diagnostics: self.diagnostics,
+            found: self.found,
             conceal: self.conceal,
             markup: self.markup,
             on_note: self.on_note,
@@ -954,6 +971,11 @@ where
 
     pub fn wrap_cutouts(mut self, walls: Vec<iced_wgpu::core::Rectangle>) -> Self {
         self.wrap_cutouts = walls;
+        self
+    }
+
+    pub fn found(mut self, found: Vec<Found>) -> Self {
+        self.found = found;
         self
     }
 
@@ -1044,6 +1066,14 @@ where
 
     fn lifts_line(&self, line_i: usize) -> bool {
         self.conceals_line(line_i) && self.markup.get(line_i).is_some_and(|m| m.lead.is_some())
+    }
+
+    fn marks_with_found(&self, line_i: usize, line_len: usize) -> Vec<Mark> {
+        let found = self.found.iter().filter(|found| found.line == line_i && found.range.end <= line_len).map(|found| Mark::Paint {
+            range: found.range.clone(),
+            look: Look { background: Some(found_background(found.tint.color())), ..Look::default() },
+        });
+        self.line_marks(line_i).iter().cloned().chain(found).collect()
     }
 
     fn line_marks(&self, line_i: usize) -> &'a [Mark] {
@@ -2391,7 +2421,7 @@ where
                             .unwrap_or_default();
                     let concealed = self.conceals_line(line_i);
                     let marker_ranges = self.hidden_ranges(line_i, line_text, syntax_highlighter);
-                    let line_marks = self.line_marks(line_i);
+                    let line_marks = self.marks_with_found(line_i, line_text.len());
                     if self.is_focused_block
                         && self.cursor_line == Some(line_i)
                         && self.line_indicator != crate::editor::LineIndicator::Off

@@ -594,7 +594,7 @@ impl ShapeGlyph {
     /// Get the width of the [`ShapeGlyph`] in pixels, either using the provided font size
     /// or the [`ShapeGlyph::metrics_opt`] override.
     pub fn width(&self, font_size: f32) -> f32 {
-        crate::layout::on_pixel_grid(self.metrics_opt.map_or(font_size, |x| x.font_size) * self.x_advance)
+        self.metrics_opt.map_or(font_size, |x| x.font_size) * self.x_advance
     }
 }
 
@@ -1628,12 +1628,14 @@ impl ShapeLine {
                                 _ => font_size,
                             };
 
-                            let x_advance = crate::layout::on_pixel_grid(glyph_font_size * glyph.x_advance)
-                                + if word.blank {
+                            let x_advance = glyph_font_size.mul_add(
+                                glyph.x_advance,
+                                if word.blank {
                                     justification_expansion
                                 } else {
                                     0.0
-                                };
+                                },
+                            );
                             if self.rtl {
                                 x -= x_advance;
                             }

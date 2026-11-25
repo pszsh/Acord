@@ -170,10 +170,14 @@ fn binaries(plot: &Path, at: Option<&Point>) -> Result<Vec<Binary>, String> {
             .collect();
         return Err(format!("the ordinary tests did not build:\n{}{}", errors.join(""), String::from_utf8_lossy(&built.stderr)));
     }
-    Ok(String::from_utf8_lossy(&built.stdout)
-        .lines()
+    Ok(test_binaries(&String::from_utf8_lossy(&built.stdout)))
+}
+
+fn test_binaries(said: &str) -> Vec<Binary> {
+    said.lines()
         .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
         .filter(|m| m.get("reason").and_then(|r| r.as_str()) == Some("compiler-artifact"))
+        .filter(|m| m.get("profile").and_then(|p| p.get("test")).and_then(|t| t.as_bool()) == Some(true))
         .filter_map(|m| {
             let executable = m.get("executable")?.as_str()?;
             let manifest = m.get("manifest_path")?.as_str()?;
@@ -182,7 +186,7 @@ fn binaries(plot: &Path, at: Option<&Point>) -> Result<Vec<Binary>, String> {
             let source = Path::new(source).strip_prefix(&root).ok()?.display().to_string();
             Some(Binary { executable: PathBuf::from(executable), root, source })
         })
-        .collect())
+        .collect()
 }
 
 pub fn run(plot: &Path, at: Option<&Point>) -> Result<Vec<Ran>, String> {
@@ -361,4 +365,29 @@ fn a_package_reaches_a_seed_in_its_own_sources_however_the_seed_path_is_spelled(
 #[sapling::breaks(a_package_reaches_a_seed_in_its_own_sources_however_the_seed_path_is_spelled)]
 fn a_package_does_not_reach_a_seed_in_another_package() -> Result<(), String> {
     reaches_the_seed_in("/plot/foundry/src/fonts.rs")
+}
+
+fn artifact(name: &str, test: bool) -> String {
+    format!(
+        r#"{{"reason":"compiler-artifact","manifest_path":"/plot/Cargo.toml","target":{{"name":"{name}","src_path":"/plot/src/main.rs"}},"profile":{{"test":{test}}},"executable":"/plot/target/debug/{name}"}}"#
+    )
+}
+
+fn runs_only(said: &str) -> Result<(), String> {
+    let got: Vec<PathBuf> = test_binaries(said).into_iter().map(|b| b.executable).collect();
+    let wanted = vec![PathBuf::from("/plot/target/debug/agent-1f2e")];
+    if got == wanted {
+        return Ok(());
+    }
+    Err(format!("the binaries run as tests: got {got:?}, wanted {wanted:?}"))
+}
+
+#[sapling::seed(test_binaries)]
+fn only_artifacts_built_as_tests_are_run_and_the_program_itself_is_not() -> Result<(), String> {
+    runs_only(&format!("{}\n{}\n", artifact("agent", false), artifact("agent-1f2e", true)))
+}
+
+#[sapling::breaks(only_artifacts_built_as_tests_are_run_and_the_program_itself_is_not)]
+fn a_program_built_as_a_test_is_run() -> Result<(), String> {
+    runs_only(&format!("{}\n{}\n", artifact("agent", true), artifact("agent-1f2e", true)))
 }

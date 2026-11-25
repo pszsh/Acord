@@ -28,6 +28,7 @@ pub enum WindowMessage {
     Press(Pane),
     Close(Place),
     ToggleTerminal,
+    ToggleFiles,
 }
 
 enum Panel {
@@ -119,6 +120,7 @@ impl Panels {
         match ran {
             Macro::Terminal(place) => self.open_terminal(place, folder),
             Macro::Files => self.open_files(folder),
+            _ => unreachable!("the document runs every macro but the panels'"),
         }
     }
 
@@ -235,18 +237,59 @@ impl Panels {
         let document = state.document_view().map(WindowMessage::Document);
         let side = self.panel_view(Place::Side, state);
         let bottom = self.panel_view(Place::Bottom, state);
-        let middle = Dock::new(document, self.side, side, bottom, WindowMessage::Share, WindowMessage::Press).into();
+        let docked: Element<'a, WindowMessage, Theme, iced_wgpu::Renderer> = Dock::new(document, self.side, side, bottom, WindowMessage::Share, WindowMessage::Press).into();
+        let middle = iced_widget::column![iced_widget::container(docked).height(iced_wgpu::core::Length::Fill), self.macro_list()].into();
         state.framed(middle, self.macros.status(), self.status_controls(), WindowMessage::Document)
+    }
+
+    fn macro_list<'a>(&self) -> Element<'a, WindowMessage, Theme, iced_wgpu::Renderer> {
+        let p = palette::current();
+        let size = crate::editor::STATUS_TEXT;
+        let entries = self.macros.listing().into_iter().map(|entry| {
+            iced_widget::row![
+                iced_widget::text(entry.shown).font(crate::fonts::CODE_FONT).size(size).color(p.text),
+                iced_widget::text(entry.name).font(crate::fonts::TEXT_FONT).size(size).color(p.subtext0),
+            ]
+            .spacing(6.0)
+            .into()
+        });
+        let list: Element<'a, WindowMessage, Theme, iced_wgpu::Renderer> = iced_widget::row(entries).spacing(18.0).wrap().into();
+        let shown = self.macros.on();
+        iced_widget::container(list)
+            .width(iced_wgpu::core::Length::Fill)
+            .padding(match shown {
+                true => iced_wgpu::core::Padding { top: 6.0, right: 10.0, bottom: 6.0, left: 10.0 },
+                false => iced_wgpu::core::Padding::ZERO,
+            })
+            .style(move |_theme: &Theme| iced_widget::container::Style {
+                background: shown.then_some(iced_wgpu::core::Background::Color(p.mantle)),
+                ..iced_widget::container::Style::default()
+            })
+            .into()
     }
 
     #[cfg(not(target_os = "ios"))]
     fn status_controls<'a>(&self) -> Vec<Element<'a, WindowMessage, Theme, iced_wgpu::Renderer>> {
-        vec![crate::dock::terminal_toggle(self.terminal().is_some(), WindowMessage::ToggleTerminal)]
+        vec![
+            crate::dock::status_toggle(crate::dock::FILES_GLYPH, self.showing_files(), WindowMessage::ToggleFiles),
+            crate::dock::status_toggle(crate::dock::TERMINAL_GLYPH, self.terminal().is_some(), WindowMessage::ToggleTerminal),
+        ]
     }
 
     #[cfg(target_os = "ios")]
     fn status_controls<'a>(&self) -> Vec<Element<'a, WindowMessage, Theme, iced_wgpu::Renderer>> {
-        Vec::new()
+        vec![crate::dock::status_toggle(crate::dock::FILES_GLYPH, self.showing_files(), WindowMessage::ToggleFiles)]
+    }
+
+    fn showing_files(&self) -> bool {
+        matches!(self.side_panel, Some(Panel::Files(_)))
+    }
+
+    fn toggle_files(&mut self, folder: Option<&std::path::Path>) {
+        match self.showing_files() {
+            true => self.close(Place::Side),
+            false => self.open_files(folder),
+        }
     }
 
     #[cfg(not(target_os = "ios"))]
@@ -341,6 +384,7 @@ pub struct ViewportHandle {
     cursor: mouse::Cursor,
     needs_redraw: bool,
     panels: Panels,
+    after_g: bool,
 }
 
 impl ViewportHandle {
@@ -358,6 +402,7 @@ impl ViewportHandle {
             cursor: mouse::Cursor::Available(focus_point),
             needs_redraw: true,
             panels: Panels::new(),
+            after_g: false,
         })
     }
 
@@ -402,6 +447,7 @@ impl ViewportHandle {
             WindowMessage::Press(pane) => self.panels.keyboard = pane,
             WindowMessage::Close(place) => self.panels.close(place),
             WindowMessage::ToggleTerminal => self.panels.toggle_terminal(self.state.doc_dir()),
+            WindowMessage::ToggleFiles => self.panels.toggle_files(self.state.doc_dir()),
         }
     }
 
@@ -427,10 +473,64 @@ impl ViewportHandle {
             self.cursor = mouse::Cursor::Available(position);
         }
         self.needs_redraw = true;
+        self.panels.macros.wait_for_enter(self.state.settings_view.macros_wait_for_enter);
         match self.panels.macros.feed(&event, std::time::Instant::now()) {
+            Fed::Passed if self.state.reads_only() => self.view_key(event),
             Fed::Passed => self.events.push(event),
             Fed::Taken => {}
-            Fed::Ran(ran) => self.panels.run(ran, self.state.doc_dir()),
+            Fed::Ran(ran) => self.ran(ran),
+        }
+    }
+
+    fn ran(&mut self, ran: Macro) {
+        match ran {
+            Macro::Terminal(_) | Macro::Files => self.panels.run(ran, self.state.doc_dir()),
+            other => {
+                if let Err(why) = self.state.run_macro(other) {
+                    self.panels.macros.say(why);
+                }
+            }
+        }
+    }
+
+    fn view_key(&mut self, event: Event) {
+        let typed = match &event {
+            Event::Keyboard(keyboard::Event::KeyPressed { key: keyboard::Key::Character(typed), modifiers, .. })
+                if !modifiers.logo() && !modifiers.control() && !modifiers.alt() =>
+            {
+                typed.to_string()
+            }
+            _ => return self.events.push(event),
+        };
+        let after_g = std::mem::take(&mut self.after_g);
+        let moved = |named: keyboard::key::Named, modifiers: keyboard::Modifiers| Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(named),
+            modified_key: keyboard::Key::Named(named),
+            physical_key: keyboard::key::Physical::Unidentified(keyboard::key::NativeCode::Unidentified),
+            location: keyboard::Location::Standard,
+            modifiers,
+            text: None,
+            repeat: false,
+        });
+        use keyboard::key::Named;
+        let none = keyboard::Modifiers::empty();
+        match typed.as_str() {
+            "h" => self.events.push(moved(Named::ArrowLeft, none)),
+            "j" => self.events.push(moved(Named::ArrowDown, none)),
+            "k" => self.events.push(moved(Named::ArrowUp, none)),
+            "l" => self.events.push(moved(Named::ArrowRight, none)),
+            "w" => self.events.push(moved(Named::ArrowRight, keyboard::Modifiers::ALT)),
+            "b" => self.events.push(moved(Named::ArrowLeft, keyboard::Modifiers::ALT)),
+            "0" => self.events.push(moved(Named::Home, none)),
+            "$" => self.events.push(moved(Named::End, none)),
+            "g" if after_g => self.ran(Macro::Top),
+            "g" => self.after_g = true,
+            "G" => self.ran(Macro::Bottom),
+            "n" => self.ran(Macro::Match { back: false }),
+            "N" => self.ran(Macro::Match { back: true }),
+            "i" => self.update(Message::SetRenderMode(RenderMode::Editor)),
+            "/" | "?" => self.panels.macros.begin_with(&typed),
+            _ => self.events.push(event),
         }
     }
 
@@ -596,15 +696,12 @@ pub(crate) fn route_keys(state: &EditorState, events: &[Event]) -> Routed {
             continue;
         }
 
-        if state.render_mode == RenderMode::View {
-            let is_typing_char = match event {
-                Event::Keyboard(keyboard::Event::KeyPressed {
-                    key: keyboard::Key::Character(c), modifiers, ..
-                }) if !modifiers.logo() && !modifiers.control() && !modifiers.alt() => {
-                    c.as_str() != "i" && c.as_str() != "/"
-                }
-                _ => false,
-            };
+        if state.reads_only() {
+            let is_typing_char = matches!(
+                event,
+                Event::Keyboard(keyboard::Event::KeyPressed { key: keyboard::Key::Character(_), modifiers, .. })
+                    if !modifiers.logo() && !modifiers.control() && !modifiers.alt()
+            );
             let is_destructive_named = matches!(
                 event,
                 Event::Keyboard(keyboard::Event::KeyPressed {
@@ -768,24 +865,6 @@ pub(crate) fn route_keys(state: &EditorState, events: &[Event]) -> Routed {
                 consumed.push(ev_idx);
             }
             Event::Keyboard(keyboard::Event::KeyPressed {
-                key: keyboard::Key::Character(c),
-                modifiers,
-                ..
-            }) if state.render_mode == RenderMode::View
-                && !modifiers.logo() && !modifiers.control() && !modifiers.alt() => {
-                match c.as_str() {
-                    "i" => {
-                        messages.push(Message::SetRenderMode(RenderMode::Editor));
-                        consumed.push(ev_idx);
-                    }
-                    "/" => {
-                        messages.push(Message::SetRenderMode(RenderMode::Live));
-                        consumed.push(ev_idx);
-                    }
-                    _ => {}
-                }
-            }
-            Event::Keyboard(keyboard::Event::KeyPressed {
                 key: keyboard::Key::Named(named),
                 modifiers,
                 ..
@@ -926,20 +1005,8 @@ pub(crate) fn route_keys(state: &EditorState, events: &[Event]) -> Routed {
                     messages.push(Message::ExitCellEdit);
                     consumed.push(ev_idx);
                 } else {
-                    match state.render_mode {
-                        RenderMode::Live => {
-                            messages.push(Message::SetRenderMode(RenderMode::Editor));
-                            consumed.push(ev_idx);
-                        }
-                        RenderMode::Editor => {
-                            messages.push(Message::SetRenderMode(RenderMode::View));
-                            consumed.push(ev_idx);
-                        }
-                        RenderMode::View => {
-                            messages.push(Message::SetRenderMode(RenderMode::Live));
-                            consumed.push(ev_idx);
-                        }
-                    }
+                    messages.push(state.after_escape());
+                    consumed.push(ev_idx);
                 }
             }
             Event::Keyboard(keyboard::Event::KeyPressed {

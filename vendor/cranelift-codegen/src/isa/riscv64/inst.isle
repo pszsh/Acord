@@ -879,7 +879,37 @@
 
 ;; Allocates a new `WritableXReg`.
 (decl temp_writable_xreg () WritableXReg)
-(rule (temp_writable_xreg) (temp_writable_reg $I64))
+(rule (temp_writable_xreg) (temp_writable_reg (xlen_type)))
+
+(decl pure xlen_type () Type)
+(extern constructor xlen_type xlen_type)
+
+(decl pure is_rv64 () bool)
+(extern constructor is_rv64 is_rv64)
+
+(decl pure xlen_bits () u64)
+(extern constructor xlen_bits xlen_bits)
+
+(decl pure xlen_top_bit () Imm12)
+(extern constructor xlen_top_bit xlen_top_bit)
+
+(decl pure xlen_bytes () i32)
+(extern constructor xlen_bytes xlen_bytes)
+
+(decl pure pair_shift_mask () Imm12)
+(extern constructor pair_shift_mask pair_shift_mask)
+
+(decl pure word_load_op () LoadOP)
+(extern constructor word_load_op word_load_op)
+
+(decl pure word_store_op () StoreOP)
+(extern constructor word_store_op word_store_op)
+
+(decl pure u64_low_word (u64) u64)
+(extern constructor u64_low_word u64_low_word)
+
+(decl pure u64_high_word (u64) u64)
+(extern constructor u64_high_word u64_high_word)
 
 
 ;; Construct a new `FReg` from a `Reg`.
@@ -1075,6 +1105,18 @@
 ;; Helper that matches types which are stored in a pair of integer registers (I128 and F128)
 (decl ty_reg_pair (Type) Type)
 (extern extractor ty_reg_pair ty_reg_pair)
+
+(decl ty_pair (Type) Type)
+(extern extractor ty_pair ty_pair)
+
+(decl ty_word (Type) Type)
+(extern extractor ty_word ty_word)
+
+(decl fits_in_xlen (Type) Type)
+(extern extractor fits_in_xlen fits_in_xlen)
+
+(decl ty_int_ref_scalar_xlen_extract (Type) Type)
+(extern extractor ty_int_ref_scalar_xlen_extract ty_int_ref_scalar_xlen_extract)
 
 
 ;;;; Instruction Helpers ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
@@ -2226,7 +2268,7 @@
 
 (decl select_addi (Type) AluOPRRI)
 (rule 1 (select_addi (fits_in_32 ty)) (AluOPRRI.Addiw))
-(rule (select_addi (fits_in_64 ty)) (AluOPRRI.Addi))
+(rule (select_addi (fits_in_xlen ty)) (AluOPRRI.Addi))
 
 
 (decl gen_andi (XReg u64) XReg)
@@ -2234,16 +2276,16 @@
   (rv_andi x y))
 
 (rule 0 (gen_andi x y)
-  (rv_and x (imm $I64 y)))
+  (rv_and x (imm (xlen_type) y)))
 
 
 (decl gen_or (Type ValueRegs ValueRegs) ValueRegs)
-(rule 1 (gen_or $I128 x y)
+(rule 1 (gen_or (ty_pair _) x y)
   (value_regs
     (rv_or (value_regs_get x 0) (value_regs_get y 0))
     (rv_or (value_regs_get x 1) (value_regs_get y 1))))
 
-(rule 0 (gen_or (fits_in_64 _) x y)
+(rule 0 (gen_or (fits_in_xlen _) x y)
   (rv_or (value_regs_get x 0) (value_regs_get y 0)))
 
 
@@ -2280,8 +2322,12 @@
 
 ;; In the most generic case, we shift left and then shift right.
 (rule 0 (zext val @ (value_type (fits_in_32 ty)))
-  (let ((shift Imm12 (imm_from_bits (u64_wrapping_sub 64 (ty_bits ty)))))
+  (let ((shift Imm12 (imm_from_bits (u64_wrapping_sub (xlen_bits) (ty_bits ty)))))
     (rv_srli (rv_slli val shift) shift)))
+
+(rule 4 (zext val @ (value_type $I32))
+  (if-let false (is_rv64))
+  val)
 
 ;; If we are zero extending a U8 we can use a `andi` instruction.
 (rule 1 (zext val @ (value_type $I8))
@@ -2321,8 +2367,12 @@
 
 ;; Same base case as `zext`, shift left-then-right.
 (rule 0 (sext val @ (value_type (fits_in_32 ty)))
-  (let ((shift Imm12 (imm_from_bits (u64_wrapping_sub 64 (ty_bits ty)))))
+  (let ((shift Imm12 (imm_from_bits (u64_wrapping_sub (xlen_bits) (ty_bits ty)))))
     (rv_srai (rv_slli val shift) shift)))
+
+(rule 3 (sext val @ (value_type $I32))
+  (if-let false (is_rv64))
+  val)
 
 ;; If we have the `zbb` extension we can use the dedicated `sext.b` instruction.
 (rule 1 (sext val @ (value_type $I8))
@@ -2350,7 +2400,7 @@
 ;; and `sext` above to skip the extension instruction entirely in some
 ;; circumstances.
 (decl pure partial val_already_extended (ExtendOp Value) bool)
-(rule 0 (val_already_extended _ v @ (value_type $I64)) true)
+(rule 0 (val_already_extended _ v @ (value_type (ty_word _))) true)
 
 ;; When extending our backend always extends to the full register width, so
 ;; there's no need to extend-an-extend.
@@ -2393,6 +2443,11 @@
   (lower_smlhi $I64 rs1 rs2)
   (rv_mulh rs1 rs2))
 
+(rule 2
+  (lower_smlhi $I32 rs1 rs2)
+  (if-let false (is_rv64))
+  (rv_mulh rs1 rs2))
+
 (rule
   (lower_smlhi ty rs1 rs2)
   (let
@@ -2410,7 +2465,7 @@
 (rule (gen_bseti val bit)
   (if-let false (has_zbs))
   (if-let false (u64_lt_eq bit 12))
-  (let ((const XReg (imm $I64 (u64_wrapping_shl 1 (u64_unwrap_into_u32 bit)))))
+  (let ((const XReg (imm (xlen_type) (u64_wrapping_shl 1 (u64_unwrap_into_u32 bit)))))
     (rv_or val const)))
 
 (rule (gen_bseti val bit)
@@ -2429,7 +2484,7 @@
     ((tmp WritableXReg (temp_writable_xreg))
       (step WritableXReg (temp_writable_xreg))
       (sum WritableXReg (temp_writable_xreg))
-      (_ Unit (emit (MInst.Popcnt sum step tmp rs $I64))))
+      (_ Unit (emit (MInst.Popcnt sum step tmp rs (xlen_type)))))
     (writable_reg_to_reg sum)))
 
 ;; Generates a AMode that points to a register plus an offset.
@@ -2515,7 +2570,7 @@
 (rule 1 (load_op_reg_type (LoadOP.Fld)) $F64)
 (rule 1 (load_op_reg_type (LoadOP.Flw)) $F64)
 (rule 1 (load_op_reg_type (LoadOP.Flh)) $F64)
-(rule 0 (load_op_reg_type _) $I64)
+(rule 0 (load_op_reg_type _) (xlen_type))
 
 ;; Helper constructor to build a load instruction.
 ;;
@@ -2821,7 +2876,7 @@
 (decl load_ext_name (ExternalName i64 RelocDistance) Reg)
 (rule (load_ext_name name offset _dist)
   (if-let true (is_pic))
-  (rv_add (load_ext_name_got name) (imm $I64 (i64_cast_unsigned offset))))
+  (rv_add (load_ext_name_got name) (imm (xlen_type) (i64_cast_unsigned offset))))
 (rule 1 (load_ext_name name 0 _dist)
   (if-let true (is_pic))
   (load_ext_name_got name))
@@ -2838,27 +2893,27 @@
 ;; Helper for emitting `MInst.LoadExtNameGot` instructions.
 (decl load_ext_name_got (BoxExternalName) Reg)
 (rule (load_ext_name_got extname)
-      (let ((dst WritableReg (temp_writable_reg $I64))
+      (let ((dst WritableReg (temp_writable_reg (xlen_type)))
             (_ Unit (emit (MInst.LoadExtNameGot dst extname))))
         dst))
 
 ;; Helper for emitting `MInst.LoadExtNameNear` instructions.
 (decl load_ext_name_near (BoxExternalName i64) Reg)
 (rule (load_ext_name_near extname offset)
-      (let ((dst WritableReg (temp_writable_reg $I64))
+      (let ((dst WritableReg (temp_writable_reg (xlen_type)))
             (_ Unit (emit (MInst.LoadExtNameNear dst extname offset))))
         dst))
 
 ;; Helper for emitting `MInst.LoadExtNameFar` instructions.
 (decl load_ext_name_far (BoxExternalName i64) Reg)
 (rule (load_ext_name_far extname offset)
-      (let ((dst WritableReg (temp_writable_reg $I64))
+      (let ((dst WritableReg (temp_writable_reg (xlen_type)))
             (_ Unit (emit (MInst.LoadExtNameFar dst extname offset))))
         dst))
 
 (decl elf_tls_get_addr (ExternalName) Reg)
 (rule (elf_tls_get_addr name)
-      (let ((dst WritableReg (temp_writable_reg $I64))
+      (let ((dst WritableReg (temp_writable_reg (xlen_type)))
             (_ Unit (emit (MInst.ElfTlsGetAddr dst name))))
         dst))
 
@@ -2972,17 +3027,17 @@
 ;; Additionally the base 64-bit ISA has a single instruction for sign-extending
 ;; from 32 to 64-bits which makes that a bit cheaper if used.
 ;; of registers sign-extend the results.
-(rule 0 (is_nonzero_cmp val @ (value_type (fits_in_64 _)))
+(rule 0 (is_nonzero_cmp val @ (value_type (fits_in_xlen _)))
   (cmp_nez (sext val)))
 (rule 1 (is_nonzero_cmp val @ (value_type $I8))
   (cmp_nez (zext val)))
-(rule 1 (is_nonzero_cmp val @ (value_type $I128))
+(rule 3 (is_nonzero_cmp val @ (value_type (ty_pair _)))
   (cmp_nez (rv_or (value_regs_get val 0) (value_regs_get val 1))))
 
 ;; If the input value is itself an `icmp` or `fcmp` we can avoid generating the
 ;; result of the comparison and instead move the comparison directly into the
 ;; `IntegerCompare` that's returned.
-(rule 2 (is_nonzero_cmp (maybe_uextend (icmp _ cc a b @ (value_type (fits_in_64 _)))))
+(rule 2 (is_nonzero_cmp (maybe_uextend (icmp _ cc a b @ (value_type (fits_in_xlen _)))))
   (icmp_to_int_compare cc a b))
 (rule 2 (is_nonzero_cmp (maybe_uextend (fcmp _ cc a @ (value_type ty) b)))
   (fcmp_to_float_compare cc ty a b))
@@ -2996,9 +3051,9 @@
 ;; is fed into a branch. If `IntegerCompare` is materialized this will miss out
 ;; on optimizations to compare against constants using some native instructions.
 (decl icmp_to_int_compare (IntCC Value Value) IntegerCompare)
-(rule 0 (icmp_to_int_compare cc a b @ (value_type (fits_in_64 in_ty)))
+(rule 0 (icmp_to_int_compare cc a b @ (value_type (fits_in_xlen in_ty)))
   (int_compare cc (put_value_in_reg_for_icmp cc a) (put_value_in_reg_for_icmp cc b)))
-(rule 1 (icmp_to_int_compare cc a b @ (value_type $I128))
+(rule 1 (icmp_to_int_compare cc a b @ (value_type (ty_pair _)))
   (cmp_nez (lower_icmp_i128 cc a b)))
 
 ;; Places a `Value` into a full register width to prepare for a comparison
@@ -3018,9 +3073,9 @@
 ;; For equality and inequality favor sign extension since it's generally
 ;; easier to perform sign extension on RV64 via native instructions. For 8-bit
 ;; types though use zero-extension since that's a single instruction `and`.
-(rule 2 (put_value_in_reg_for_icmp (IntCC.Equal) val @ (value_type (fits_in_64 _)))
+(rule 2 (put_value_in_reg_for_icmp (IntCC.Equal) val @ (value_type (fits_in_xlen _)))
   (sext val))
-(rule 2 (put_value_in_reg_for_icmp (IntCC.NotEqual) val @ (value_type (fits_in_64 _)))
+(rule 2 (put_value_in_reg_for_icmp (IntCC.NotEqual) val @ (value_type (fits_in_xlen _)))
   (sext val))
 (rule 3 (put_value_in_reg_for_icmp (IntCC.Equal) val @ (value_type $I8))
   (zext val))
@@ -3061,8 +3116,8 @@
 (rule 7 (gen_bitcast r (ty_supported_float_min src_ty) (ty_supported_vec _)) (rv_vfmv_sf r src_ty))
 (rule 6 (gen_bitcast r (ty_supported_vec _) (ty_supported_float_min dst_ty)) (rv_vfmv_fs r dst_ty))
 
-(rule 5 (gen_bitcast r (ty_int_ref_scalar_64_extract src_ty) (ty_supported_vec _)) (rv_vmv_sx r src_ty))
-(rule 4 (gen_bitcast r (ty_supported_vec _) (ty_int_ref_scalar_64_extract dst_ty)) (rv_vmv_xs r dst_ty))
+(rule 5 (gen_bitcast r (ty_int_ref_scalar_xlen_extract src_ty) (ty_supported_vec _)) (rv_vmv_sx r src_ty))
+(rule 4 (gen_bitcast r (ty_supported_vec _) (ty_int_ref_scalar_xlen_extract dst_ty)) (rv_vmv_xs r dst_ty))
 (rule 3 (gen_bitcast r (ty_supported_float_min $F16) $I16) (rv_fmvxh r))
 (rule 2 (gen_bitcast r (ty_supported_float_size $F16) $I16) (rv_fmvxw r))
 (rule 2 (gen_bitcast r (ty_supported_float_size $F32) $I32) (rv_fmvxw r))
@@ -3076,7 +3131,7 @@
 (rule 0 (gen_bitcast r $I32 (ty_supported_float_size $F32)) (rv_fmvwx r))
 (rule 0 (gen_bitcast r $I64 (ty_supported_float_size $F64)) (rv_fmvdx r))
 (rule -1 (gen_bitcast r (ty_supported_float_size _) (ty_supported_float_size _)) r)
-(rule -2 (gen_bitcast r (ty_int_ref_scalar_64_extract _) (ty_int_ref_scalar_64_extract _)) r)
+(rule -2 (gen_bitcast r (ty_int_ref_scalar_xlen_extract _) (ty_int_ref_scalar_xlen_extract _)) r)
 (rule -3 (gen_bitcast r (ty_supported_vec _) (ty_supported_vec _)) r)
 
 (decl move_f_to_x (FReg Type) XReg)
@@ -3110,11 +3165,11 @@
 ;; Negates x
 ;; Equivalent to 0 - x
 (decl neg (Type ValueRegs) ValueRegs)
-(rule 1 (neg (fits_in_64 (ty_int ty)) val)
+(rule 1 (neg (fits_in_xlen (ty_int ty)) val)
   (value_reg
     (rv_neg (value_regs_get val 0))))
 
-(rule 2 (neg $I128 val)
+(rule 2 (neg (ty_pair _) val)
   (sub_i128 (value_regs_zero) val))
 
 
@@ -3173,10 +3228,10 @@
 
 ;; Base cases: use `snez` after a sign extension to ensure that the entire
 ;; register is defined. For i128 we test both the upper and lower half.
-(rule 0 (gen_bmask val @ (value_type (fits_in_64 _)))
+(rule 0 (gen_bmask val @ (value_type (fits_in_xlen _)))
   (let ((non_zero XReg (rv_snez (sext val))))
     (rv_neg non_zero)))
-(rule 1 (gen_bmask val @ (value_type $I128))
+(rule 1 (gen_bmask val @ (value_type (ty_pair _)))
   (let ((non_zero XReg (rv_snez (rv_or (value_regs_get val 0) (value_regs_get val 1)))))
     (rv_neg non_zero)))
 
@@ -3188,9 +3243,9 @@
 (rule 2 (gen_bmask val @ (maybe_uextend (fcmp _ _ _ _))) (rv_neg val))
 
 (decl lower_bmask (Value Type) ValueRegs)
-(rule 0 (lower_bmask val (fits_in_64 _))
+(rule 0 (lower_bmask val (fits_in_xlen _))
   (value_reg (gen_bmask val)))
-(rule 1 (lower_bmask val $I128)
+(rule 1 (lower_bmask val (ty_pair _))
   (let ((bits XReg (gen_bmask val)))
     (value_regs bits bits)))
 
@@ -3221,7 +3276,7 @@
 
 (decl value_regs_zero () ValueRegs)
 (rule (value_regs_zero)
-  (value_regs (imm $I64 0) (imm $I64 0)))
+  (value_regs (imm (xlen_type) 0) (imm (xlen_type) 0)))
 
 (decl writable_zero_reg () WritableReg)
 (extern constructor writable_zero_reg writable_zero_reg)
@@ -3297,7 +3352,7 @@
 ;; Helper for creating an `LabelAddress` instruction.
 (decl rv64_label_address (MachLabel) Reg)
 (rule (rv64_label_address label)
-      (let ((dst WritableReg (temp_writable_reg $I64))
+      (let ((dst WritableReg (temp_writable_reg (xlen_type)))
             (_ Unit (emit (MInst.LabelAddress dst label))))
         dst))
 

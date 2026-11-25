@@ -18,6 +18,7 @@ use crate::{CodegenError, ir};
 use alloc::string::String;
 use alloc::{boxed::Box, vec::Vec};
 use core::fmt;
+use core::marker::PhantomData;
 use cranelift_control::ControlPlane;
 use target_lexicon::{Architecture, Triple};
 mod abi;
@@ -27,26 +28,52 @@ mod settings;
 #[cfg(feature = "unwind")]
 use crate::isa::unwind::systemv;
 
-use self::inst::EmitInfo;
+use self::inst::{EmitInfo, InstAndKind};
 
-/// An riscv64 backend.
-pub struct Riscv64Backend {
+pub(crate) trait RiscvXlen: 'static + Clone + fmt::Debug + Default + Send + Sync {
+    const BITS: u8;
+
+    fn word_type() -> ir::Type {
+        ir::Type::int(u16::from(Self::BITS)).unwrap()
+    }
+
+    fn is_rv64() -> bool {
+        Self::BITS == 64
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Rv64;
+
+impl RiscvXlen for Rv64 {
+    const BITS: u8 = 64;
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Rv32;
+
+impl RiscvXlen for Rv32 {
+    const BITS: u8 = 32;
+}
+
+pub(crate) struct RiscvBackend<X: RiscvXlen> {
     triple: Triple,
     flags: shared_settings::Flags,
     isa_flags: riscv_settings::Flags,
+    xlen: PhantomData<X>,
 }
 
-impl Riscv64Backend {
-    /// Create a new riscv64 backend with the given (shared) flags.
-    pub fn new_with_flags(
+impl<X: RiscvXlen> RiscvBackend<X> {
+    pub(crate) fn new_with_flags(
         triple: Triple,
         flags: shared_settings::Flags,
         isa_flags: riscv_settings::Flags,
-    ) -> Riscv64Backend {
-        Riscv64Backend {
+    ) -> Self {
+        RiscvBackend {
             triple,
             flags,
             isa_flags,
+            xlen: PhantomData,
         }
     }
 
@@ -58,11 +85,11 @@ impl Riscv64Backend {
         domtree: &DominatorTree,
         regalloc_ctx: &mut regalloc2::Ctx,
         ctrl_plane: &mut ControlPlane,
-    ) -> CodegenResult<VCode<inst::Inst>> {
-        let emit_info = EmitInfo::new(self.flags.clone(), self.isa_flags.clone());
-        let sigs = SigSet::new::<abi::Riscv64MachineDeps>(func, &self.flags)?;
-        let abi = abi::Riscv64Callee::new(func, self, &self.isa_flags, &sigs)?;
-        compile::compile::<Riscv64Backend>(
+    ) -> CodegenResult<VCode<InstAndKind<X>>> {
+        let emit_info = EmitInfo::new(self.flags.clone(), self.isa_flags.clone(), X::BITS);
+        let sigs = SigSet::new::<abi::RiscvMachineDeps<X>>(func, &self.flags)?;
+        let abi = abi::RiscvCallee::<X>::new(func, self, &self.isa_flags, &sigs)?;
+        compile::compile::<RiscvBackend<X>>(
             func,
             domtree,
             regalloc_ctx,
@@ -75,7 +102,7 @@ impl Riscv64Backend {
     }
 }
 
-impl TargetIsa for Riscv64Backend {
+impl<X: RiscvXlen> TargetIsa for RiscvBackend<X> {
     fn compile_function(
         &self,
         func: &Function,
@@ -105,7 +132,7 @@ impl TargetIsa for Riscv64Backend {
     }
 
     fn name(&self) -> &'static str {
-        "riscv64"
+        if X::is_rv64() { "riscv64" } else { "riscv32" }
     }
     fn dynamic_vector_bytes(&self, _dynamic_ty: ir::Type) -> u32 {
         16
@@ -157,7 +184,7 @@ impl TargetIsa for Riscv64Backend {
     }
 
     fn text_section_builder(&self, num_funcs: usize) -> Box<dyn TextSectionBuilder> {
-        Box::new(MachTextSectionBuilder::<inst::Inst>::new(num_funcs))
+        Box::new(MachTextSectionBuilder::<InstAndKind<X>>::new(num_funcs))
     }
 
     #[cfg(feature = "unwind")]
@@ -166,7 +193,7 @@ impl TargetIsa for Riscv64Backend {
     }
 
     fn function_alignment(&self) -> FunctionAlignment {
-        inst::Inst::function_alignment()
+        <InstAndKind<X> as MachInst>::function_alignment()
     }
 
     fn page_size_align_log2(&self) -> u8 {
@@ -177,7 +204,12 @@ impl TargetIsa for Riscv64Backend {
     #[cfg(feature = "disas")]
     fn to_capstone(&self) -> Result<capstone::Capstone, capstone::Error> {
         use capstone::prelude::*;
-        let mut cs_builder = Capstone::new().riscv().mode(arch::riscv::ArchMode::RiscV64);
+        let mode = if X::is_rv64() {
+            arch::riscv::ArchMode::RiscV64
+        } else {
+            arch::riscv::ArchMode::RiscV32
+        };
+        let mut cs_builder = Capstone::new().riscv().mode(mode);
 
         // Enable C instruction decoding if we have compressed instructions enabled.
         //
@@ -248,7 +280,7 @@ impl TargetIsa for Riscv64Backend {
     }
 }
 
-impl fmt::Display for Riscv64Backend {
+impl<X: RiscvXlen> fmt::Display for RiscvBackend<X> {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.debug_struct("MachBackend")
             .field("name", &self.name())
@@ -260,18 +292,45 @@ impl fmt::Display for Riscv64Backend {
 
 /// Create a new `isa::Builder`.
 pub fn isa_builder(triple: Triple) -> IsaBuilder {
-    match triple.architecture {
-        Architecture::Riscv64(..) => {}
+    let constructor = match triple.architecture {
+        Architecture::Riscv64(..) => rv64_constructor,
+        Architecture::Riscv32(..) => rv32_constructor,
         _ => unreachable!(),
-    }
+    };
     IsaBuilder {
         triple,
         setup: riscv_settings::builder(),
-        constructor: isa_constructor,
+        constructor,
     }
 }
 
-fn isa_constructor(
+fn rv32_constructor(
+    triple: Triple,
+    shared_flags: Flags,
+    builder: &shared_settings::Builder,
+) -> CodegenResult<OwnedTargetIsa> {
+    let isa_flags = riscv_settings::Flags::new(&shared_flags, builder);
+    if !isa_flags.has_m() {
+        return Err(CodegenError::Unsupported(
+            "The RISC-V 32-bit backend requires the M extension".into(),
+        ));
+    }
+    if isa_flags.has_a()
+        || isa_flags.has_f()
+        || isa_flags.has_d()
+        || isa_flags.has_v()
+        || isa_flags.has_zcd()
+    {
+        return Err(CodegenError::Unsupported(
+            "The RISC-V 32-bit backend supports only the I, M and C extensions; turn off A, F, D, V and Zcd"
+                .into(),
+        ));
+    }
+    let backend = RiscvBackend::<Rv32>::new_with_flags(triple, shared_flags, isa_flags);
+    Ok(backend.wrapped())
+}
+
+fn rv64_constructor(
     triple: Triple,
     shared_flags: Flags,
     builder: &shared_settings::Builder,
@@ -302,6 +361,6 @@ fn isa_constructor(
         ));
     }
 
-    let backend = Riscv64Backend::new_with_flags(triple, shared_flags, isa_flags);
+    let backend = RiscvBackend::<Rv64>::new_with_flags(triple, shared_flags, isa_flags);
     Ok(backend.wrapped())
 }

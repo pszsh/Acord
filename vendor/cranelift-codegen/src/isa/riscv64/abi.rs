@@ -22,12 +22,46 @@ use regalloc2::{MachineEnv, PRegSet};
 use alloc::borrow::ToOwned;
 use smallvec::{SmallVec, smallvec};
 
-/// Support for the Riscv64 ABI from the callee side (within a function body).
-pub(crate) type Riscv64Callee = Callee<Riscv64MachineDeps>;
+use crate::isa::riscv64::RiscvXlen;
+use core::marker::PhantomData;
 
-/// Riscv64-specific ABI behavior. This struct just serves as an implementation
-/// point for the trait; it is never actually instantiated.
-pub struct Riscv64MachineDeps;
+pub(crate) type RiscvCallee<X> = Callee<RiscvMachineDeps<X>>;
+
+pub struct RiscvMachineDeps<X: RiscvXlen>(PhantomData<X>);
+
+fn wrap<X, A, B>(insts: SmallVec<A>) -> SmallVec<B>
+where
+    X: RiscvXlen,
+    A: smallvec::Array<Item = Inst>,
+    B: smallvec::Array<Item = InstAndKind<X>>,
+{
+    insts.into_iter().map(Into::into).collect()
+}
+
+pub(crate) fn sp_reg_adjust(amount: i32) -> SmallInstVec<Inst> {
+    let mut insts = SmallVec::new();
+    if amount == 0 {
+        return insts;
+    }
+    if let Some(imm) = Imm12::maybe_from_i64(amount as i64) {
+        insts.push(Inst::AluRRImm12 {
+            alu_op: AluOPRRI::Addi,
+            rd: writable_stack_reg(),
+            rs: stack_reg(),
+            imm12: imm,
+        })
+    } else {
+        let tmp = writable_spilltmp_reg();
+        insts.extend(Inst::load_constant_u64(tmp, amount as i64 as u64));
+        insts.push(Inst::AluRRR {
+            alu_op: AluOPRRR::Add,
+            rd: writable_stack_reg(),
+            rs1: stack_reg(),
+            rs2: tmp.to_reg(),
+        });
+    }
+    insts
+}
 
 impl IsaFlags for RiscvFlags {}
 
@@ -65,8 +99,8 @@ impl RiscvFlags {
     }
 }
 
-impl ABIMachineSpec for Riscv64MachineDeps {
-    type I = Inst;
+impl<X: RiscvXlen> ABIMachineSpec for RiscvMachineDeps<X> {
+    type I = InstAndKind<X>;
     type F = RiscvFlags;
 
     /// This is the limit for the size of argument and return-value areas on the
@@ -75,7 +109,7 @@ impl ABIMachineSpec for Riscv64MachineDeps {
     const STACK_ARG_RET_SIZE_LIMIT: u32 = 128 * 1024 * 1024;
 
     fn word_bits() -> u32 {
-        64
+        u32::from(X::BITS)
     }
 
     /// Return required stack alignment in bytes.
@@ -115,7 +149,7 @@ impl ABIMachineSpec for Riscv64MachineDeps {
             next_x_reg += 1;
             Some(ABIArg::reg(
                 x_reg(x_start).to_real_reg().unwrap(),
-                I64,
+                X::word_type(),
                 ir::ArgumentExtension::None,
                 ir::ArgumentPurpose::Normal,
             ))
@@ -132,7 +166,7 @@ impl ABIMachineSpec for Riscv64MachineDeps {
             }
 
             // Find regclass(es) of the register(s) used to store a value of this type.
-            let (rcs, reg_tys) = Inst::rc_for_type(param.value_type)?;
+            let (rcs, reg_tys) = Inst::rc_for_type(param.value_type, X::BITS)?;
             let mut slots = ABIArgSlotVec::new();
             for (rc, reg_ty) in rcs.iter().zip(reg_tys.iter()) {
                 let next_reg = if (next_x_reg <= x_end) && *rc == RegClass::Int {
@@ -164,7 +198,7 @@ impl ABIMachineSpec for Riscv64MachineDeps {
                     // Compute size and 16-byte stack alignment happens
                     // separately after all args.
                     let size = reg_ty.bits() / 8;
-                    let size = core::cmp::max(size, 8);
+                    let size = core::cmp::max(size, Self::word_bytes());
                     // Align.
                     debug_assert!(size.is_power_of_two());
                     next_stack = align_to(next_stack, size);
@@ -193,16 +227,16 @@ impl ABIMachineSpec for Riscv64MachineDeps {
         Ok((next_stack, pos))
     }
 
-    fn gen_load_stack(mem: StackAMode, into_reg: Writable<Reg>, ty: Type) -> Inst {
-        Inst::gen_load(into_reg, mem.into(), ty, MemFlagsData::trusted())
+    fn gen_load_stack(mem: StackAMode, into_reg: Writable<Reg>, ty: Type) -> Self::I {
+        Inst::gen_load(into_reg, mem.into(), ty, MemFlagsData::trusted()).into()
     }
 
-    fn gen_store_stack(mem: StackAMode, from_reg: Reg, ty: Type) -> Inst {
-        Inst::gen_store(mem.into(), from_reg, ty, MemFlagsData::trusted())
+    fn gen_store_stack(mem: StackAMode, from_reg: Reg, ty: Type) -> Self::I {
+        Inst::gen_store(mem.into(), from_reg, ty, MemFlagsData::trusted()).into()
     }
 
-    fn gen_move(to_reg: Writable<Reg>, from_reg: Reg, ty: Type) -> Inst {
-        Inst::gen_move(to_reg, from_reg, ty)
+    fn gen_move(to_reg: Writable<Reg>, from_reg: Reg, ty: Type) -> Self::I {
+        Inst::gen_move(to_reg, from_reg, ty).into()
     }
 
     fn gen_extend(
@@ -211,7 +245,7 @@ impl ABIMachineSpec for Riscv64MachineDeps {
         signed: bool,
         from_bits: u8,
         to_bits: u8,
-    ) -> Inst {
+    ) -> Self::I {
         assert!(from_bits < to_bits);
         Inst::Extend {
             rd: to_reg,
@@ -220,6 +254,7 @@ impl ABIMachineSpec for Riscv64MachineDeps {
             from_bits,
             to_bits,
         }
+        .into()
     }
 
     fn get_ext_mode(
@@ -230,12 +265,12 @@ impl ABIMachineSpec for Riscv64MachineDeps {
         specified
     }
 
-    fn gen_args(args: Vec<ArgPair>) -> Inst {
-        Inst::Args { args }
+    fn gen_args(args: Vec<ArgPair>) -> Self::I {
+        Inst::Args { args }.into()
     }
 
-    fn gen_rets(rets: Vec<RetPair>) -> Inst {
-        Inst::Rets { rets }
+    fn gen_rets(rets: Vec<RetPair>) -> Self::I {
+        Inst::Rets { rets }.into()
     }
 
     fn get_stacklimit_reg(_call_conv: isa::CallConv) -> Reg {
@@ -247,8 +282,8 @@ impl ABIMachineSpec for Riscv64MachineDeps {
         into_reg: Writable<Reg>,
         from_reg: Reg,
         imm: u32,
-    ) -> SmallInstVec<Inst> {
-        let mut insts = SmallInstVec::new();
+    ) -> SmallInstVec<Self::I> {
+        let mut insts = SmallInstVec::<Inst>::new();
         if let Some(imm12) = Imm12::maybe_from_u64(imm as u64) {
             insts.push(Inst::AluRRImm12 {
                 alu_op: AluOPRRI::Addi,
@@ -268,65 +303,48 @@ impl ABIMachineSpec for Riscv64MachineDeps {
                 rs2: from_reg,
             });
         }
-        insts
+        wrap(insts)
     }
 
-    fn gen_stack_lower_bound_trap(limit_reg: Reg) -> SmallInstVec<Inst> {
-        let mut insts = SmallVec::new();
-        insts.push(Inst::TrapIf {
-            cmp: IntegerCompare {
-                kind: IntCC::UnsignedLessThan,
-                rs1: stack_reg(),
-                rs2: limit_reg,
-            },
-            trap_code: ir::TrapCode::STACK_OVERFLOW,
-        });
-        insts
+    fn gen_stack_lower_bound_trap(limit_reg: Reg) -> SmallInstVec<Self::I> {
+        smallvec![
+            Inst::TrapIf {
+                cmp: IntegerCompare {
+                    kind: IntCC::UnsignedLessThan,
+                    rs1: stack_reg(),
+                    rs2: limit_reg,
+                },
+                trap_code: ir::TrapCode::STACK_OVERFLOW,
+            }
+            .into()
+        ]
     }
 
-    fn gen_get_stack_addr(mem: StackAMode, into_reg: Writable<Reg>) -> Inst {
+    fn gen_get_stack_addr(mem: StackAMode, into_reg: Writable<Reg>) -> Self::I {
         Inst::LoadAddr {
             rd: into_reg,
             mem: mem.into(),
         }
+        .into()
     }
 
-    fn gen_load_base_offset(into_reg: Writable<Reg>, base: Reg, offset: i32, ty: Type) -> Inst {
+    fn gen_load_base_offset(
+        into_reg: Writable<Reg>,
+        base: Reg,
+        offset: i32,
+        ty: Type,
+    ) -> Self::I {
         let mem = AMode::RegOffset(base, offset as i64);
-        Inst::gen_load(into_reg, mem, ty, MemFlagsData::trusted())
+        Inst::gen_load(into_reg, mem, ty, MemFlagsData::trusted()).into()
     }
 
-    fn gen_store_base_offset(base: Reg, offset: i32, from_reg: Reg, ty: Type) -> Inst {
+    fn gen_store_base_offset(base: Reg, offset: i32, from_reg: Reg, ty: Type) -> Self::I {
         let mem = AMode::RegOffset(base, offset as i64);
-        Inst::gen_store(mem, from_reg, ty, MemFlagsData::trusted())
+        Inst::gen_store(mem, from_reg, ty, MemFlagsData::trusted()).into()
     }
 
-    fn gen_sp_reg_adjust(amount: i32) -> SmallInstVec<Inst> {
-        let mut insts = SmallVec::new();
-
-        if amount == 0 {
-            return insts;
-        }
-
-        if let Some(imm) = Imm12::maybe_from_i64(amount as i64) {
-            insts.push(Inst::AluRRImm12 {
-                alu_op: AluOPRRI::Addi,
-                rd: writable_stack_reg(),
-                rs: stack_reg(),
-                imm12: imm,
-            })
-        } else {
-            let tmp = writable_spilltmp_reg();
-            insts.extend(Inst::load_constant_u64(tmp, amount as i64 as u64));
-            insts.push(Inst::AluRRR {
-                alu_op: AluOPRRR::Add,
-                rd: writable_stack_reg(),
-                rs1: stack_reg(),
-                rs2: tmp.to_reg(),
-            });
-        }
-
-        insts
+    fn gen_sp_reg_adjust(amount: i32) -> SmallInstVec<Self::I> {
+        wrap(sp_reg_adjust(amount))
     }
 
     fn gen_prologue_frame_setup(
@@ -334,25 +352,21 @@ impl ABIMachineSpec for Riscv64MachineDeps {
         flags: &settings::Flags,
         _isa_flags: &RiscvFlags,
         frame_layout: &FrameLayout,
-    ) -> SmallInstVec<Inst> {
-        let mut insts = SmallVec::new();
+    ) -> SmallInstVec<Self::I> {
+        let mut insts = SmallInstVec::<Inst>::new();
 
         if frame_layout.setup_area_size > 0 {
-            // add  sp,sp,-16    ;; alloc stack space for fp.
-            // sd   ra,8(sp)     ;; save ra.
-            // sd   fp,0(sp)     ;; store old fp.
-            // mv   fp,sp        ;; set fp to sp.
-            insts.extend(Self::gen_sp_reg_adjust(-16));
+            insts.extend(sp_reg_adjust(-16));
             insts.push(Inst::gen_store(
-                AMode::SPOffset(8),
+                AMode::SPOffset(i64::from(Self::word_bytes())),
                 link_reg(),
-                I64,
+                X::word_type(),
                 MemFlagsData::trusted(),
             ));
             insts.push(Inst::gen_store(
                 AMode::SPOffset(0),
                 fp_reg(),
-                I64,
+                X::word_type(),
                 MemFlagsData::trusted(),
             ));
 
@@ -366,56 +380,58 @@ impl ABIMachineSpec for Riscv64MachineDeps {
             insts.push(Inst::Mov {
                 rd: writable_fp_reg(),
                 rm: stack_reg(),
-                ty: I64,
+                ty: X::word_type(),
             });
         }
 
-        insts
+        wrap(insts)
     }
-    /// reverse of gen_prologue_frame_setup.
+
     fn gen_epilogue_frame_restore(
         call_conv: isa::CallConv,
         _flags: &settings::Flags,
         _isa_flags: &RiscvFlags,
         frame_layout: &FrameLayout,
-    ) -> SmallInstVec<Inst> {
-        let mut insts = SmallVec::new();
+    ) -> SmallInstVec<Self::I> {
+        let mut insts = SmallInstVec::<Inst>::new();
 
         if frame_layout.setup_area_size > 0 {
             insts.push(Inst::gen_load(
                 writable_link_reg(),
-                AMode::SPOffset(8),
-                I64,
+                AMode::SPOffset(i64::from(Self::word_bytes())),
+                X::word_type(),
                 MemFlagsData::trusted(),
             ));
             insts.push(Inst::gen_load(
                 writable_fp_reg(),
                 AMode::SPOffset(0),
-                I64,
+                X::word_type(),
                 MemFlagsData::trusted(),
             ));
-            insts.extend(Self::gen_sp_reg_adjust(16));
+            insts.extend(sp_reg_adjust(16));
         }
 
         if call_conv == isa::CallConv::Tail && frame_layout.tail_args_size > 0 {
-            insts.extend(Self::gen_sp_reg_adjust(
-                frame_layout.tail_args_size.try_into().unwrap(),
-            ));
+            insts.extend(sp_reg_adjust(frame_layout.tail_args_size.try_into().unwrap()));
         }
 
-        insts
+        wrap(insts)
     }
 
     fn gen_return(
         _call_conv: isa::CallConv,
         _isa_flags: &RiscvFlags,
         _frame_layout: &FrameLayout,
-    ) -> SmallInstVec<Inst> {
-        smallvec![Inst::Ret {}]
+    ) -> SmallInstVec<Self::I> {
+        smallvec![Inst::Ret {}.into()]
     }
 
     fn gen_probestack(insts: &mut SmallInstVec<Self::I>, frame_size: u32) {
-        insts.extend(Inst::load_constant_u32(writable_a0(), frame_size as u64));
+        insts.extend(
+            Inst::load_constant_u32(writable_a0(), frame_size as u64)
+                .into_iter()
+                .map(Into::into),
+        );
         let mut info = CallInfo::empty(
             ExternalName::LibCall(LibCall::Probestack),
             CallConv::SystemV,
@@ -424,48 +440,47 @@ impl ABIMachineSpec for Riscv64MachineDeps {
             vreg: a0(),
             preg: a0(),
         });
-        insts.push(Inst::Call {
-            info: Box::new(info),
-        });
+        insts.push(
+            Inst::Call {
+                info: Box::new(info),
+            }
+            .into(),
+        );
     }
 
     fn gen_clobber_save(
         _call_conv: isa::CallConv,
         flags: &settings::Flags,
         frame_layout: &FrameLayout,
-    ) -> SmallVec<[Inst; 16]> {
-        let mut insts = SmallVec::new();
+    ) -> SmallVec<[Self::I; 16]> {
+        let mut insts = SmallVec::<[Inst; 16]>::new();
         let setup_frame = frame_layout.setup_area_size > 0;
+        let word = X::word_type();
 
         let incoming_args_diff = frame_layout.tail_args_size - frame_layout.incoming_args_size;
         if incoming_args_diff > 0 {
-            // Decrement SP by the amount of additional incoming argument space we need
-            insts.extend(Self::gen_sp_reg_adjust(-(incoming_args_diff as i32)));
+            insts.extend(sp_reg_adjust(-(incoming_args_diff as i32)));
 
             if setup_frame {
-                // Write the lr position on the stack again, as it hasn't changed since it was
-                // pushed in `gen_prologue_frame_setup`
                 insts.push(Inst::gen_store(
-                    AMode::SPOffset(8),
+                    AMode::SPOffset(i64::from(Self::word_bytes())),
                     link_reg(),
-                    I64,
+                    word,
                     MemFlagsData::trusted(),
                 ));
                 insts.push(Inst::gen_load(
                     writable_fp_reg(),
                     AMode::SPOffset(i64::from(incoming_args_diff)),
-                    I64,
+                    word,
                     MemFlagsData::trusted(),
                 ));
                 insts.push(Inst::gen_store(
                     AMode::SPOffset(0),
                     fp_reg(),
-                    I64,
+                    word,
                     MemFlagsData::trusted(),
                 ));
-
-                // Finally, sync the frame pointer with SP
-                insts.push(Inst::gen_move(writable_fp_reg(), stack_reg(), I64));
+                insts.push(Inst::gen_move(writable_fp_reg(), stack_reg(), word));
             }
         }
 
@@ -489,13 +504,13 @@ impl ABIMachineSpec for Riscv64MachineDeps {
         // Store each clobbered register in order at offsets from SP,
         // placing them above the fixed frame slots.
         if stack_size > 0 {
-            insts.extend(Self::gen_sp_reg_adjust(-(stack_size as i32)));
+            insts.extend(sp_reg_adjust(-(stack_size as i32)));
 
             let mut cur_offset = 0;
             for reg in &frame_layout.clobbered_callee_saves {
                 let r_reg = reg.to_reg();
                 let ty = match r_reg.class() {
-                    RegClass::Int => I64,
+                    RegClass::Int => word,
                     RegClass::Float => F64,
                     RegClass::Vector => I8X16,
                 };
@@ -520,15 +535,15 @@ impl ABIMachineSpec for Riscv64MachineDeps {
                 assert!(cur_offset <= stack_size);
             }
         }
-        insts
+        wrap(insts)
     }
 
     fn gen_clobber_restore(
         _call_conv: isa::CallConv,
         _flags: &settings::Flags,
         frame_layout: &FrameLayout,
-    ) -> SmallVec<[Inst; 16]> {
-        let mut insts = SmallVec::new();
+    ) -> SmallVec<[Self::I; 16]> {
+        let mut insts = SmallVec::<[Inst; 16]>::new();
 
         let stack_size = frame_layout.clobber_size
             + frame_layout.fixed_frame_storage_size
@@ -538,7 +553,7 @@ impl ABIMachineSpec for Riscv64MachineDeps {
         for reg in &frame_layout.clobbered_callee_saves {
             let rreg = reg.to_reg();
             let ty = match rreg.class() {
-                RegClass::Int => I64,
+                RegClass::Int => X::word_type(),
                 RegClass::Float => F64,
                 RegClass::Vector => I8X16,
             };
@@ -553,10 +568,10 @@ impl ABIMachineSpec for Riscv64MachineDeps {
         }
 
         if stack_size > 0 {
-            insts.extend(Self::gen_sp_reg_adjust(stack_size as i32));
+            insts.extend(sp_reg_adjust(stack_size as i32));
         }
 
-        insts
+        wrap(insts)
     }
 
     fn gen_memcpy<F: FnMut(Type) -> Writable<Reg>>(
@@ -566,7 +581,7 @@ impl ABIMachineSpec for Riscv64MachineDeps {
         size: usize,
         mut alloc_tmp: F,
     ) -> SmallVec<[Self::I; 8]> {
-        let mut insts = SmallVec::new();
+        let mut insts = SmallVec::<[Inst; 8]>::new();
         let arg0 = Writable::from_reg(x_reg(10));
         let arg1 = Writable::from_reg(x_reg(11));
         let arg2 = Writable::from_reg(x_reg(12));
@@ -598,7 +613,7 @@ impl ABIMachineSpec for Riscv64MachineDeps {
                 patchable: false,
             }),
         });
-        insts
+        wrap(insts)
     }
 
     fn get_number_of_spillslots_for_value(
@@ -658,7 +673,7 @@ impl ABIMachineSpec for Riscv64MachineDeps {
         regs.sort_unstable();
 
         // Compute clobber size.
-        let clobber_size = compute_clobber_size(&regs);
+        let clobber_size = compute_clobber_size(&regs, Self::word_bytes());
 
         // Compute linkage frame size.
         let setup_area_size = if flags.preserve_frame_pointers()
@@ -676,7 +691,7 @@ impl ABIMachineSpec for Riscv64MachineDeps {
 
         // Return FrameLayout structure.
         FrameLayout {
-            word_bytes: 8,
+            word_bytes: Self::word_bytes(),
             incoming_args_size,
             tail_args_size,
             setup_area_size,
@@ -712,11 +727,14 @@ impl ABIMachineSpec for Riscv64MachineDeps {
         if probe_count <= PROBE_MAX_UNROLL {
             Self::gen_probestack_unroll(insts, tmp, guard_size, probe_count)
         } else {
-            insts.push(Inst::StackProbeLoop {
-                guard_size,
-                probe_count,
-                tmp,
-            });
+            insts.push(
+                Inst::StackProbeLoop {
+                    guard_size,
+                    probe_count,
+                    tmp,
+                }
+                .into(),
+            );
         }
     }
 
@@ -766,12 +784,12 @@ const DEFAULT_CALLEE_SAVES: PRegSet = PRegSet::empty()
     .with(pf_reg(26))
     .with(pf_reg(27));
 
-fn compute_clobber_size(clobbers: &[Writable<RealReg>]) -> u32 {
+fn compute_clobber_size(clobbers: &[Writable<RealReg>], word_bytes: u32) -> u32 {
     let mut clobbered_size = 0;
     for reg in clobbers {
         match reg.to_reg().class() {
             RegClass::Int => {
-                clobbered_size += 8;
+                clobbered_size += word_bytes;
             }
             RegClass::Float => {
                 clobbered_size += 8;
@@ -785,7 +803,7 @@ fn compute_clobber_size(clobbers: &[Writable<RealReg>]) -> u32 {
     align_to(clobbered_size, 16)
 }
 
-const DEFAULT_CLOBBERS: PRegSet = PRegSet::empty()
+pub(crate) const DEFAULT_CLOBBERS: PRegSet = PRegSet::empty()
     .with(px_reg(1))
     .with(px_reg(5))
     .with(px_reg(6))
@@ -1086,9 +1104,9 @@ const fn create_reg_environment() -> MachineEnv {
     }
 }
 
-impl Riscv64MachineDeps {
+impl<X: RiscvXlen> RiscvMachineDeps<X> {
     fn gen_probestack_unroll(
-        insts: &mut SmallInstVec<Inst>,
+        insts: &mut SmallInstVec<InstAndKind<X>>,
         tmp: Writable<Reg>,
         guard_size: u32,
         probe_count: u32,
@@ -1104,17 +1122,18 @@ impl Riscv64MachineDeps {
         // reload it for each probe. It's worth loading this as a negative and
         // using an `add` instruction since we have compressed versions of `add`
         // but not the `sub` instruction.
-        insts.extend(Inst::load_constant_u64(tmp, (-(guard_size as i64)) as u64));
+        let mut probes = SmallInstVec::<Inst>::new();
+        probes.extend(Inst::load_constant_u64(tmp, (-(guard_size as i64)) as u64));
 
         for _ in 0..probe_count {
-            insts.push(Inst::AluRRR {
+            probes.push(Inst::AluRRR {
                 alu_op: AluOPRRR::Add,
                 rd: writable_stack_reg(),
                 rs1: stack_reg(),
                 rs2: tmp.to_reg(),
             });
 
-            insts.push(Inst::gen_store(
+            probes.push(Inst::gen_store(
                 AMode::SPOffset(0),
                 zero_reg(),
                 I32,
@@ -1122,7 +1141,7 @@ impl Riscv64MachineDeps {
             ));
         }
 
-        // Restore the stack pointer to its original value
-        insts.extend(Self::gen_sp_reg_adjust((guard_size * probe_count) as i32));
+        probes.extend(sp_reg_adjust((guard_size * probe_count) as i32));
+        insts.extend(probes.into_iter().map(Into::into));
     }
 }

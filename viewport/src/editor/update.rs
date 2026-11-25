@@ -21,7 +21,7 @@ impl super::EditorState {
     /// returns true for messages safe to dispatch in view mode
     pub(super) fn message_is_view_safe(message: &Message) -> bool {
         match message {
-            Message::SetRenderMode(_) => true,
+            Message::SetRenderMode(_) | Message::SetSourceView => true,
             Message::FocusBlock(_) => true,
             Message::TogglePreview => true,
             Message::MarkdownLink(_) => true,
@@ -31,7 +31,8 @@ impl super::EditorState {
             Message::FindQueryChanged(_)
             | Message::FindNext
             | Message::FindPrev
-            | Message::ToggleRegex => true,
+            | Message::ToggleRegex
+            | Message::ToggleFlag(_) => true,
             Message::ReplaceQueryChanged(_) => true,
             Message::TableMoveUp
             | Message::TableMoveDown
@@ -316,11 +317,7 @@ impl super::EditorState {
             return;
         }
 
-        let replacement = if self.find.regex_mode {
-            expand_regex_replacement(&self.find.query, &clean[m.byte_start..m.byte_end], &self.find.replacement)
-        } else {
-            self.find.replacement.clone()
-        };
+        let replacement = self.find_replacement(&clean, m.byte_start);
 
         let new_text = format!("{}{}{}", &clean[..m.byte_start], replacement, &clean[m.byte_end..]);
         self.set_text(&new_text);
@@ -343,22 +340,13 @@ impl super::EditorState {
         let clean = self.get_clean_text();
         let place = self.cursor_place();
 
-        if self.find.regex_mode && let Ok(re) = regex::Regex::new(&self.find.query) {
-            let result = re.replace_all(&clean, self.find.replacement.as_str()).into_owned();
-            self.set_text(&result);
-            self.run_eval();
-            self.update_find_matches();
-            self.keep_place(place);
-            return;
-        }
-
         let mut result = String::with_capacity(clean.len());
         let mut pos = 0;
-        for m in &self.find.matches {
-            if m.byte_start >= pos && m.byte_end <= clean.len() {
-                result.push_str(&clean[pos..m.byte_start]);
-                result.push_str(&self.find.replacement);
-                pos = m.byte_end;
+        for (start, end) in self.find.matches.iter().map(|m| (m.byte_start, m.byte_end)).collect::<Vec<_>>() {
+            if start >= pos && end <= clean.len() {
+                result.push_str(&clean[pos..start]);
+                result.push_str(&self.find_replacement(&clean, start));
+                pos = end;
             }
         }
         result.push_str(&clean[pos..]);
@@ -526,9 +514,14 @@ impl super::EditorState {
     }
 
     pub fn update(&mut self, message: Message) {
+        self.dispatch(message);
+        self.follow_the_searches();
+    }
+
+    fn dispatch(&mut self, message: Message) {
         #[cfg(debug_assertions)]
         println!("Received message: {:?}", message);
-        if (self.render_mode == RenderMode::View || self.conflict.is_some())
+        if (self.reads_only() || self.conflict.is_some())
             && !Self::message_is_view_safe(&message)
         {
             return;
@@ -690,11 +683,11 @@ impl super::EditorState {
             Message::ReplaceAll => self.handle_replace_all(),
             Message::ToggleRegex => {
                 self.find.regex_mode = !self.find.regex_mode;
-                self.update_find_matches();
-                if !self.find.matches.is_empty() {
-                    self.find.current = 0;
-                    self.navigate_to_match();
-                }
+                self.refind();
+            }
+            Message::ToggleFlag(letter) => {
+                self.find.flags = self.find.flags.toggled(letter);
+                self.refind();
             }
             Message::TableMsg(idx, tmsg) => self.handle_table_msg(idx, tmsg),
             Message::DeleteCurrentTable => {
@@ -883,8 +876,15 @@ impl super::EditorState {
                 self.content_mut().perform(text_widget::Action::Move(Motion::DocumentStart));
                 self.content_mut().perform(text_widget::Action::Select(Motion::DocumentEnd));
             }
+            Message::SetSourceView => {
+                let place = self.cursor_place();
+                self.enter_editor_mode();
+                self.inserting = false;
+                self.keep_place(place);
+            }
             Message::SetRenderMode(mode) => {
                 let place = self.cursor_place();
+                self.inserting = true;
                 match mode {
                     RenderMode::Live => {
                         if self.render_mode == RenderMode::Editor {
@@ -1218,29 +1218,3 @@ impl super::EditorState {
     }
 }
 
-fn expand_regex_replacement(pattern: &str, matched_text: &str, replacement: &str) -> String {
-    let Ok(re) = regex::Regex::new(pattern) else { return replacement.to_string() };
-    let Some(caps) = re.captures(matched_text) else { return replacement.to_string() };
-    let mut result = String::new();
-    let bytes = replacement.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'$' && i + 1 < bytes.len() {
-            if bytes[i + 1] == b'0' {
-                result.push_str(caps.get(0).map(|m| m.as_str()).unwrap_or(""));
-                i += 2;
-            } else if bytes[i + 1].is_ascii_digit() {
-                let idx = (bytes[i + 1] - b'0') as usize;
-                result.push_str(caps.get(idx).map(|m| m.as_str()).unwrap_or(""));
-                i += 2;
-            } else {
-                result.push('$');
-                i += 1;
-            }
-        } else {
-            result.push(bytes[i] as char);
-            i += 1;
-        }
-    }
-    result
-}

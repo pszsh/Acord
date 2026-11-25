@@ -1,0 +1,263 @@
+function %d_add(i64, i64) -> i64 {
+block0(v0: i64, v1: i64):
+    v2 = iadd v0, v1
+    return v2
+}
+
+function %d_sub(i64, i64) -> i64 {
+block0(v0: i64, v1: i64):
+    v2 = isub v0, v1
+    return v2
+}
+
+function %d_mul(i64, i64) -> i64 {
+block0(v0: i64, v1: i64):
+    v2 = imul v0, v1
+    return v2
+}
+
+function %d_logic(i64, i64) -> i64 {
+block0(v0: i64, v1: i64):
+    v2 = band v0, v1
+    v3 = bor v0, v1
+    v4 = bxor v2, v3
+    v5 = bnot v1
+    v6 = band v4, v5
+    v7 = bnot v0
+    v8 = bor v6, v7
+    return v8
+}
+
+function %d_shl(i64, i64) -> i64 {
+block0(v0: i64, v1: i64):
+    v2 = ishl v0, v1
+    return v2
+}
+
+function %d_ushr(i64, i64) -> i64 {
+block0(v0: i64, v1: i64):
+    v2 = ushr v0, v1
+    return v2
+}
+
+function %d_sshr(i64, i64) -> i64 {
+block0(v0: i64, v1: i64):
+    v2 = sshr v0, v1
+    return v2
+}
+
+function %d_rotl(i64, i64) -> i64 {
+block0(v0: i64, v1: i64):
+    v2 = rotl v0, v1
+    return v2
+}
+
+function %d_rotr(i64, i64) -> i64 {
+block0(v0: i64, v1: i64):
+    v2 = rotr v0, v1
+    return v2
+}
+
+function %d_shifts_const(i64, i64) -> i64 {
+block0(v0: i64, v1: i64):
+    v2 = iconst.i64 13
+    v3 = ishl v0, v2
+    v4 = iconst.i64 40
+    v5 = ushr v1, v4
+    v6 = iconst.i64 33
+    v7 = sshr v0, v6
+    v8 = bxor v3, v5
+    v9 = iadd v8, v7
+    return v9
+}
+
+function %d_cmp(i64, i64) -> i64 {
+block0(v0: i64, v1: i64):
+    v2 = icmp slt v0, v1
+    v3 = icmp ult v0, v1
+    v4 = icmp eq v0, v1
+    v5 = icmp sge v0, v1
+    v6 = icmp ugt v0, v1
+    v7 = uextend.i64 v2
+    v8 = uextend.i64 v3
+    v9 = uextend.i64 v4
+    v10 = uextend.i64 v5
+    v11 = uextend.i64 v6
+    v12 = iconst.i64 1
+    v13 = ishl v8, v12
+    v14 = iconst.i64 2
+    v15 = ishl v9, v14
+    v16 = iconst.i64 3
+    v17 = ishl v10, v16
+    v18 = iconst.i64 36
+    v19 = ishl v11, v18
+    v20 = bor v7, v13
+    v21 = bor v15, v17
+    v22 = bor v20, v21
+    v23 = bor v22, v19
+    return v23
+}
+
+function %d_select(i64, i64) -> i64 {
+block0(v0: i64, v1: i64):
+    v2 = icmp sgt v0, v1
+    v3 = select v2, v0, v1
+    v4 = iconst.i64 0x123456789abcdef0
+    v5 = iadd v3, v4
+    return v5
+}
+
+function %d_branch(i64, i64) -> i64 {
+block0(v0: i64, v1: i64):
+    v2 = icmp ule v0, v1
+    brif v2, block1, block2
+
+block1:
+    v3 = isub v1, v0
+    return v3
+
+block2:
+    brif v1, block3, block4
+
+block3:
+    v4 = isub v0, v1
+    return v4
+
+block4:
+    v5 = iconst.i64 -7
+    return v5
+}
+
+function %d_extend(i64, i64) -> i64 {
+block0(v0: i64, v1: i64):
+    v2 = ireduce.i32 v0
+    v3 = ireduce.i32 v1
+    v4 = sextend.i64 v2
+    v5 = uextend.i64 v3
+    v6 = ireduce.i8 v1
+    v7 = sextend.i64 v6
+    v8 = iadd v4, v5
+    v9 = bxor v8, v7
+    return v9
+}
+
+function %d_minmax(i64, i64) -> i64 {
+block0(v0: i64, v1: i64):
+    v2 = smax v0, v1
+    v3 = umin v0, v1
+    v4 = smin v0, v1
+    v5 = umax v0, v1
+    v6 = bxor v2, v3
+    v7 = iadd v4, v5
+    v8 = iadd v6, v7
+    return v8
+}
+
+function %d_bits(i64, i64) -> i64 {
+block0(v0: i64, v1: i64):
+    v2 = clz v0
+    v3 = ctz v1
+    v4 = popcnt v0
+    v5 = iconst.i64 8
+    v6 = ishl v3, v5
+    v7 = iconst.i64 16
+    v8 = ishl v4, v7
+    v9 = bor v2, v6
+    v10 = bor v9, v8
+    return v10
+}
+
+function %d_loop(i64, i64) -> i64 {
+block0(v0: i64, v1: i64):
+    v2 = iconst.i64 0
+    v3 = iconst.i64 63
+    v4 = band v1, v3
+    jump block1(v2, v2)
+
+block1(v5: i64, v6: i64):
+    v7 = icmp uge v5, v4
+    brif v7, block3(v6), block2
+
+block2:
+    v8 = imul v5, v0
+    v9 = bxor v6, v8
+    v10 = iconst.i64 7
+    v11 = rotl v9, v10
+    v12 = iconst.i64 1
+    v13 = iadd v5, v12
+    jump block1(v13, v11)
+
+block3(v14: i64):
+    return v14
+}
+
+function %d_slots(i64, i64) -> i64 {
+    ss0 = explicit_slot 32
+block0(v0: i64, v1: i64):
+    v2 = stack_addr.i32 ss0
+    store v0, v2
+    store v1, v2+8
+    v3 = iadd v0, v1
+    store v3, v2+16
+    v4 = load.i64 v2
+    v5 = load.i64 v2+8
+    v6 = load.i64 v2+16
+    istore32 v1, v2+24
+    istore8 v0, v2+28
+    v7 = uload32.i64 v2+24
+    v8 = sload8.i64 v2+28
+    v9 = bxor v4, v5
+    v10 = iadd v9, v6
+    v11 = iadd v10, v7
+    v12 = iadd v11, v8
+    return v12
+}
+
+function %d_five(i64, i64, i64, i64, i64) -> i64 {
+block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64):
+    v5 = iconst.i64 3
+    v6 = imul v0, v5
+    v7 = iadd v6, v1
+    v8 = iconst.i64 5
+    v9 = imul v7, v8
+    v10 = bxor v9, v2
+    v11 = iadd v10, v3
+    v12 = iconst.i64 7
+    v13 = imul v11, v12
+    v14 = bxor v13, v4
+    return v14
+}
+
+function %d_calls(i64, i64) -> i64 {
+    fn0 = %d_five(i64, i64, i64, i64, i64) -> i64
+    fn1 = %d_loop(i64, i64) -> i64
+block0(v0: i64, v1: i64):
+    v2 = call fn1(v0, v1)
+    v3 = isub v0, v1
+    v4 = call fn0(v0, v1, v2, v3, v0)
+    v5 = bxor v4, v2
+    return v5
+}
+
+function %d_split(i32, i64, i64, i64, i64) -> i64 {
+block0(v0: i32, v1: i64, v2: i64, v3: i64, v4: i64):
+    v5 = sextend.i64 v0
+    v6 = iconst.i64 3
+    v7 = imul v1, v6
+    v8 = iadd v7, v5
+    v9 = bxor v8, v2
+    v10 = iadd v9, v3
+    v11 = iconst.i64 11
+    v12 = imul v10, v11
+    v13 = bxor v12, v4
+    return v13
+}
+
+function %d_split_caller(i64, i64) -> i64 {
+    fn0 = %r_split(i32, i64, i64, i64, i64) -> i64
+block0(v0: i64, v1: i64):
+    v2 = ireduce.i32 v1
+    v3 = bxor v0, v1
+    v4 = call fn0(v2, v0, v1, v3, v1)
+    return v4
+}

@@ -98,6 +98,8 @@ pub enum Message {
     ReplaceOne,
     ReplaceAll,
     ToggleRegex,
+    ToggleFlag(char),
+    SetSourceView,
     TableMsg(usize, TableMessage),
     DeleteCurrentTable,
     FocusedTableOp(TableMessage),
@@ -217,6 +219,11 @@ pub enum ShellAction {
     SetGutterRainbow(bool),
     SetUnsavedOnQuit(String),
     SetSidePane(String),
+    SetViewShows(String),
+    SetFindHighlight(crate::palette::Tint),
+    SetSearchHighlight(crate::palette::Tint),
+    SetEscapeReachesLive(bool),
+    SetMacrosWaitForEnter(bool),
     PickAutoSaveDir,
     EditAssociations,
     #[cfg(target_os = "macos")]
@@ -533,7 +540,9 @@ pub struct FindState {
     pub matches: Vec<FindMatch>,
     pub current: usize,
     pub regex_mode: bool,
+    pub flags: super::pattern::Flags,
     pub regex_error: Option<String>,
+    pub searched: Option<u64>,
 }
 
 /// byte-range match with the line/col of the start position.
@@ -554,7 +563,9 @@ impl FindState {
             matches: Vec::new(),
             current: 0,
             regex_mode: false,
+            flags: super::pattern::Flags::default(),
             regex_error: None,
+            searched: None,
         }
     }
 }
@@ -568,6 +579,11 @@ pub struct SettingsView {
     pub unsaved_on_quit: Option<String>,
     pub side_pane: String,
     pub associations_note: String,
+    pub view_shows: String,
+    pub escape_reaches_live: bool,
+    pub macros_wait_for_enter: bool,
+    pub find_highlight: crate::palette::Tint,
+    pub search_highlight: crate::palette::Tint,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -589,6 +605,11 @@ impl Default for SettingsView {
             unsaved_on_quit: None,
             side_pane: "right".to_string(),
             associations_note: String::new(),
+            view_shows: "live".to_string(),
+            escape_reaches_live: true,
+            macros_wait_for_enter: false,
+            find_highlight: crate::palette::Tint::Peach,
+            search_highlight: crate::palette::Tint::Yellow,
         }
     }
 }

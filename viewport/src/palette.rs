@@ -197,3 +197,50 @@ pub fn eval_value_color() -> Color {
 pub fn eval_arrow_color() -> Color {
     current().red
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tint {
+    Yellow,
+    Peach,
+    Red,
+    Pink,
+    Mauve,
+    Blue,
+    Teal,
+    Green,
+}
+
+pub const TINTS: [Tint; 8] = [Tint::Yellow, Tint::Peach, Tint::Red, Tint::Pink, Tint::Mauve, Tint::Blue, Tint::Teal, Tint::Green];
+
+impl Tint {
+    pub fn name(self) -> &'static str {
+        match self {
+            Tint::Yellow => "yellow",
+            Tint::Peach => "peach",
+            Tint::Red => "red",
+            Tint::Pink => "pink",
+            Tint::Mauve => "mauve",
+            Tint::Blue => "blue",
+            Tint::Teal => "teal",
+            Tint::Green => "green",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Tint> {
+        TINTS.into_iter().find(|tint| tint.name() == name)
+    }
+
+    pub fn color(self) -> Color {
+        let p = current();
+        match self {
+            Tint::Yellow => p.yellow,
+            Tint::Peach => p.peach,
+            Tint::Red => p.red,
+            Tint::Pink => p.pink,
+            Tint::Mauve => p.mauve,
+            Tint::Blue => p.blue,
+            Tint::Teal => p.teal,
+            Tint::Green => p.green,
+        }
+    }
+}

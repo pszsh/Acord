@@ -157,7 +157,10 @@ impl AMode {
     }
 
     /// Retrieve a MachLabel that corresponds to this addressing mode, if it exists.
-    pub(crate) fn get_label_with_sink(&self, sink: &mut MachBuffer<Inst>) -> Option<MachLabel> {
+    pub(crate) fn get_label_with_sink<X: crate::isa::riscv64::RiscvXlen>(
+        &self,
+        sink: &mut MachBuffer<InstAndKind<X>>,
+    ) -> Option<MachLabel> {
         match self {
             &AMode::Const(addr) => Some(sink.get_label_for_constant(addr)),
             &AMode::Label(label) => Some(label),

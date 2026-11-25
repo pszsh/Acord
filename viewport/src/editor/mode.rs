@@ -73,7 +73,25 @@ impl super::EditorState {
         self.restore_object_layout(parked);
     }
 
-    /// switches to view mode
+    pub fn reads_only(&self) -> bool {
+        match self.render_mode {
+            RenderMode::View => true,
+            RenderMode::Editor => !self.inserting,
+            RenderMode::Live => false,
+        }
+    }
+
+    pub fn view_mode(&self) -> super::Message {
+        match self.settings_view.view_shows.as_str() {
+            "editor" => super::Message::SetSourceView,
+            _ => super::Message::SetRenderMode(RenderMode::View),
+        }
+    }
+
+    pub fn after_escape(&self) -> super::Message {
+        escaped_to(self.render_mode, self.inserting, self.view_mode(), self.settings_view.escape_reaches_live)
+    }
+
     pub fn enter_view_mode(&mut self) {
         if self.render_mode == RenderMode::View { return; }
         if self.render_mode == RenderMode::Editor {
@@ -90,4 +108,41 @@ impl super::EditorState {
         }
         self.render_mode = RenderMode::View;
     }
+}
+
+fn escaped_to(mode: RenderMode, inserting: bool, view: super::Message, escape_reaches_live: bool) -> super::Message {
+    let around = match escape_reaches_live {
+        true => RenderMode::Live,
+        false => RenderMode::Editor,
+    };
+    match mode {
+        RenderMode::Live => super::Message::SetRenderMode(RenderMode::Editor),
+        RenderMode::Editor if inserting => view,
+        RenderMode::Editor | RenderMode::View => super::Message::SetRenderMode(around),
+    }
+}
+
+fn escapes(view_shows: &str, escape_reaches_live: bool, from: (RenderMode, bool), wanted: &str) -> Result<(), String> {
+    let view = match view_shows {
+        "editor" => super::Message::SetSourceView,
+        _ => super::Message::SetRenderMode(RenderMode::View),
+    };
+    let got = format!("{:?}", escaped_to(from.0, from.1, view, escape_reaches_live));
+    match got == wanted {
+        true => Ok(()),
+        false => Err(format!("Escape from {from:?}, View showing {view_shows} and Live in the cycle {escape_reaches_live}, gave {got}, wanted {wanted}")),
+    }
+}
+
+#[sapling::seed(editor::mode::escaped_to)]
+fn escape_cycles_through_the_view_the_setting_names_and_leaves_live_out_when_asked() -> Result<(), String> {
+    escapes("editor", true, (RenderMode::Editor, true), "SetSourceView")?;
+    escapes("live", true, (RenderMode::Editor, true), "SetRenderMode(View)")?;
+    escapes("editor", false, (RenderMode::Editor, false), "SetRenderMode(Editor)")?;
+    escapes("live", false, (RenderMode::View, true), "SetRenderMode(Editor)")
+}
+
+#[sapling::breaks(escape_cycles_through_the_view_the_setting_names_and_leaves_live_out_when_asked)]
+fn with_live_in_the_cycle_view_goes_on_to_live() -> Result<(), String> {
+    escapes("live", true, (RenderMode::View, true), "SetRenderMode(Editor)")
 }

@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use acord_viewport::palette::Tint;
+
 pub struct Config {
     path: PathBuf,
     data: BTreeMap<String, String>,
@@ -43,6 +45,26 @@ impl Config {
 
     pub fn side_pane(&self) -> &str {
         self.get("sidePane", "right")
+    }
+
+    pub fn view_shows(&self) -> &str {
+        self.get("viewShows", "live")
+    }
+
+    pub fn escape_reaches_live(&self) -> bool {
+        self.get("escapeReachesLive", "true") != "false"
+    }
+
+    pub fn macros_wait_for_enter(&self) -> bool {
+        self.get("macrosWaitForEnter", "false") == "true"
+    }
+
+    pub fn find_highlight(&self) -> Tint {
+        Tint::from_name(self.get("findHighlight", "peach")).unwrap_or(Tint::Peach)
+    }
+
+    pub fn search_highlight(&self) -> Tint {
+        Tint::from_name(self.get("searchHighlight", "yellow")).unwrap_or(Tint::Yellow)
     }
 
     pub fn gutter_rainbow(&self) -> bool {

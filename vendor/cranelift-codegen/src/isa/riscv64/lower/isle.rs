@@ -6,7 +6,7 @@ use generated_code::MInst;
 
 // Types that the generated ISLE code uses via `use super::*`.
 use self::generated_code::{FpuOPWidth, VecAluOpRR, VecLmul};
-use crate::isa::riscv64::Riscv64Backend;
+use crate::isa::riscv64::{RiscvBackend, RiscvXlen};
 use crate::isa::riscv64::lower::args::{
     FReg, VReg, WritableFReg, WritableVReg, WritableXReg, XReg,
 };
@@ -46,8 +46,8 @@ where
     min_vec_reg_size: u64,
 }
 
-impl<'a, 'b> RV64IsleContext<'a, 'b, MInst, Riscv64Backend> {
-    fn new(lower_ctx: &'a mut Lower<'b, MInst>, backend: &'a Riscv64Backend) -> Self {
+impl<'a, 'b, X: RiscvXlen> RV64IsleContext<'a, 'b, InstAndKind<X>, RiscvBackend<X>> {
+    fn new(lower_ctx: &'a mut Lower<'b, InstAndKind<X>>, backend: &'a RiscvBackend<X>) -> Self {
         Self {
             lower_ctx,
             backend,
@@ -60,8 +60,10 @@ impl<'a, 'b> RV64IsleContext<'a, 'b, MInst, Riscv64Backend> {
     }
 }
 
-impl generated_code::Context for RV64IsleContext<'_, '_, MInst, Riscv64Backend> {
-    isle_lower_prelude_methods!();
+impl<X: RiscvXlen> generated_code::Context
+    for RV64IsleContext<'_, '_, InstAndKind<X>, RiscvBackend<X>>
+{
+    isle_lower_prelude_methods!(InstAndKind<X>);
 
     fn gen_call_info(
         &mut self,
@@ -274,15 +276,35 @@ impl generated_code::Context for RV64IsleContext<'_, '_, MInst, Riscv64Backend> 
     }
 
     fn ty_reg_pair(&mut self, ty: Type) -> Option<Type> {
-        match ty {
-            I128 | F128 => Some(ty),
+        match (ty, X::BITS) {
+            (I128 | F128, 64) | (I64 | F64, 32) => Some(ty),
+            _ => None,
+        }
+    }
+
+    fn ty_word(&mut self, ty: Type) -> Option<Type> {
+        (ty == X::word_type()).then_some(ty)
+    }
+
+    fn fits_in_xlen(&mut self, ty: Type) -> Option<Type> {
+        (ty.bits() <= u32::from(X::BITS) && !ty.is_dynamic_vector()).then_some(ty)
+    }
+
+    fn ty_int_ref_scalar_xlen_extract(&mut self, ty: Type) -> Option<Type> {
+        let scalar = !ty.is_float() && !ty.is_vector() && !ty.is_dynamic_vector();
+        (ty.bits() <= u32::from(X::BITS) && scalar).then_some(ty)
+    }
+
+    fn ty_pair(&mut self, ty: Type) -> Option<Type> {
+        match (ty, X::BITS) {
+            (I128, 64) | (I64, 32) => Some(ty),
             _ => None,
         }
     }
 
     fn load_ra(&mut self) -> Reg {
         if self.backend.flags.preserve_frame_pointers() {
-            let tmp = self.temp_writable_reg(I64);
+            let tmp = self.temp_writable_reg(X::word_type());
             self.emit(&MInst::Load {
                 rd: tmp,
                 op: LoadOP::Ld,
@@ -347,7 +369,7 @@ impl generated_code::Context for RV64IsleContext<'_, '_, MInst, Riscv64Backend> 
 
     #[inline]
     fn emit(&mut self, arg0: &MInst) -> Unit {
-        self.lower_ctx.emit(arg0.clone());
+        self.lower_ctx.emit(arg0.clone().into());
     }
     #[inline]
     fn imm12_from_u64(&mut self, arg0: u64) -> Option<Imm12> {
@@ -450,10 +472,10 @@ impl generated_code::Context for RV64IsleContext<'_, '_, MInst, Riscv64Backend> 
 
     //
     fn gen_shamt(&mut self, ty: Type, shamt: XReg) -> ValueRegs {
-        let ty_bits = if ty.bits() > 64 { 64 } else { ty.bits() };
+        let ty_bits = ty.bits().min(u32::from(X::BITS));
         let ty_bits = i16::try_from(ty_bits).unwrap();
         let shamt = {
-            let tmp = self.temp_writable_reg(I64);
+            let tmp = self.temp_writable_reg(X::word_type());
             self.emit(&MInst::AluRRImm12 {
                 alu_op: AluOPRRI::Andi,
                 rd: tmp,
@@ -463,9 +485,9 @@ impl generated_code::Context for RV64IsleContext<'_, '_, MInst, Riscv64Backend> 
             tmp.to_reg()
         };
         let len_sub_shamt = {
-            let tmp = self.temp_writable_reg(I64);
+            let tmp = self.temp_writable_reg(X::word_type());
             self.emit(&MInst::load_imm12(tmp, Imm12::from_i16(ty_bits)));
-            let len_sub_shamt = self.temp_writable_reg(I64);
+            let len_sub_shamt = self.temp_writable_reg(X::word_type());
             self.emit(&MInst::AluRRR {
                 alu_op: AluOPRRR::Sub,
                 rd: len_sub_shamt,
@@ -582,7 +604,7 @@ impl generated_code::Context for RV64IsleContext<'_, '_, MInst, Riscv64Backend> 
     }
 
     fn gen_stack_addr(&mut self, slot: StackSlot, offset: Offset32) -> Reg {
-        let result = self.temp_writable_reg(I64);
+        let result = self.temp_writable_reg(X::word_type());
         let i = self
             .lower_ctx
             .abi()
@@ -595,8 +617,8 @@ impl generated_code::Context for RV64IsleContext<'_, '_, MInst, Riscv64Backend> 
     }
 
     fn lower_br_table(&mut self, index: Reg, targets: &[MachLabel]) -> Unit {
-        let tmp1 = self.temp_writable_reg(I64);
-        let tmp2 = self.temp_writable_reg(I64);
+        let tmp1 = self.temp_writable_reg(X::word_type());
+        let tmp2 = self.temp_writable_reg(X::word_type());
         self.emit(&MInst::BrTable {
             index,
             tmp1,
@@ -648,7 +670,7 @@ impl generated_code::Context for RV64IsleContext<'_, '_, MInst, Riscv64Backend> 
     }
 
     fn vec_alu_rr_dst_type(&mut self, op: &VecAluOpRR) -> Type {
-        MInst::canonical_type_for_rc(op.dst_regclass())
+        InstAndKind::<X>::canonical_type_for_rc(op.dst_regclass())
     }
 
     fn bclr_imm(&mut self, ty: Type, i: u64) -> Option<Imm12> {
@@ -731,12 +753,52 @@ impl generated_code::Context for RV64IsleContext<'_, '_, MInst, Riscv64Backend> 
     fn is_pic(&mut self) -> bool {
         self.backend.flags.is_pic()
     }
+
+    fn xlen_type(&mut self) -> Type {
+        X::word_type()
+    }
+
+    fn is_rv64(&mut self) -> bool {
+        X::is_rv64()
+    }
+
+    fn xlen_bits(&mut self) -> u64 {
+        u64::from(X::BITS)
+    }
+
+    fn xlen_top_bit(&mut self) -> Imm12 {
+        Imm12::from_i16(i16::from(X::BITS) - 1)
+    }
+
+    fn xlen_bytes(&mut self) -> i32 {
+        i32::from(X::BITS / 8)
+    }
+
+    fn pair_shift_mask(&mut self) -> Imm12 {
+        Imm12::from_i16(2 * i16::from(X::BITS) - 1)
+    }
+
+    fn word_load_op(&mut self) -> LoadOP {
+        if X::is_rv64() { LoadOP::Ld } else { LoadOP::Lw }
+    }
+
+    fn word_store_op(&mut self) -> StoreOP {
+        if X::is_rv64() { StoreOP::Sd } else { StoreOP::Sw }
+    }
+
+    fn u64_low_word(&mut self, n: u64) -> u64 {
+        n & 0xffff_ffff
+    }
+
+    fn u64_high_word(&mut self, n: u64) -> u64 {
+        n >> 32
+    }
 }
 
 /// The main entry point for lowering with ISLE.
-pub(crate) fn lower(
-    lower_ctx: &mut Lower<MInst>,
-    backend: &Riscv64Backend,
+pub(crate) fn lower<X: RiscvXlen>(
+    lower_ctx: &mut Lower<InstAndKind<X>>,
+    backend: &RiscvBackend<X>,
     inst: Inst,
 ) -> Option<InstOutput> {
     // TODO: reuse the ISLE context across lowerings so we can reuse its
@@ -746,9 +808,9 @@ pub(crate) fn lower(
 }
 
 /// The main entry point for branch lowering with ISLE.
-pub(crate) fn lower_branch(
-    lower_ctx: &mut Lower<MInst>,
-    backend: &Riscv64Backend,
+pub(crate) fn lower_branch<X: RiscvXlen>(
+    lower_ctx: &mut Lower<InstAndKind<X>>,
+    backend: &RiscvBackend<X>,
     branch: Inst,
     targets: &[MachLabel],
 ) -> Option<()> {

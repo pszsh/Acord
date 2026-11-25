@@ -1,0 +1,302 @@
+function %c_add(i32, i32) -> i32 {
+block0(v0: i32, v1: i32):
+    v2 = iadd v0, v1
+    return v2
+}
+
+function %c_sub(i32, i32) -> i32 {
+block0(v0: i32, v1: i32):
+    v2 = isub v0, v1
+    return v2
+}
+
+function %c_mul(i32, i32) -> i32 {
+block0(v0: i32, v1: i32):
+    v2 = imul v0, v1
+    return v2
+}
+
+function %c_umulhi(i32, i32) -> i32 {
+block0(v0: i32, v1: i32):
+    v2 = umulhi v0, v1
+    return v2
+}
+
+function %c_smulhi(i32, i32) -> i32 {
+block0(v0: i32, v1: i32):
+    v2 = smulhi v0, v1
+    return v2
+}
+
+function %c_udiv(i32, i32) -> i32 {
+block0(v0: i32, v1: i32):
+    v2 = udiv v0, v1
+    return v2
+}
+
+function %c_sdiv(i32, i32) -> i32 {
+block0(v0: i32, v1: i32):
+    v2 = sdiv v0, v1
+    return v2
+}
+
+function %c_urem(i32, i32) -> i32 {
+block0(v0: i32, v1: i32):
+    v2 = urem v0, v1
+    return v2
+}
+
+function %c_srem(i32, i32) -> i32 {
+block0(v0: i32, v1: i32):
+    v2 = srem v0, v1
+    return v2
+}
+
+function %c_shl(i32, i32) -> i32 {
+block0(v0: i32, v1: i32):
+    v2 = ishl v0, v1
+    return v2
+}
+
+function %c_ushr(i32, i32) -> i32 {
+block0(v0: i32, v1: i32):
+    v2 = ushr v0, v1
+    return v2
+}
+
+function %c_sshr(i32, i32) -> i32 {
+block0(v0: i32, v1: i32):
+    v2 = sshr v0, v1
+    return v2
+}
+
+function %c_rotl(i32, i32) -> i32 {
+block0(v0: i32, v1: i32):
+    v2 = rotl v0, v1
+    return v2
+}
+
+function %c_rotr(i32, i32) -> i32 {
+block0(v0: i32, v1: i32):
+    v2 = rotr v0, v1
+    return v2
+}
+
+function %c_shl7(i32, i32) -> i32 {
+block0(v0: i32, v1: i32):
+    v1000 = iconst.i32 7
+    v2 = ishl v0, v1000
+    v1001 = iconst.i32 31
+    v3 = sshr v1, v1001
+    v1002 = iconst.i32 29
+    v4 = ushr v1, v1002
+    v5 = bxor v2, v3
+    v6 = iadd v5, v4
+    return v6
+}
+
+function %c_logic(i32, i32) -> i32 {
+block0(v0: i32, v1: i32):
+    v2 = band v0, v1
+    v3 = bor v0, v1
+    v4 = bxor v2, v3
+    v5 = bnot v1
+    v1100 = bnot v5
+    v6 = band v4, v1100
+    v1101 = bnot v0
+    v7 = bor v6, v1101
+    return v7
+}
+
+function %c_cmp(i32, i32) -> i32 {
+block0(v0: i32, v1: i32):
+    v2 = icmp slt v0, v1
+    v3 = icmp ult v0, v1
+    v4 = icmp eq v0, v1
+    v5 = icmp sge v0, v1
+    v6 = uextend.i32 v2
+    v7 = uextend.i32 v3
+    v8 = uextend.i32 v4
+    v9 = uextend.i32 v5
+    v1003 = iconst.i32 1
+    v10 = ishl v7, v1003
+    v1004 = iconst.i32 2
+    v11 = ishl v8, v1004
+    v1005 = iconst.i32 3
+    v12 = ishl v9, v1005
+    v13 = bor v6, v10
+    v14 = bor v11, v12
+    v15 = bor v13, v14
+    return v15
+}
+
+function %c_select(i32, i32) -> i32 {
+block0(v0: i32, v1: i32):
+    v2 = icmp sgt v0, v1
+    v3 = select v2, v0, v1
+    v4 = iconst.i32 0x12345678
+    v5 = iadd v3, v4
+    return v5
+}
+
+function %c_narrow(i32, i32) -> i32 {
+block0(v0: i32, v1: i32):
+    v2 = ireduce.i8 v0
+    v3 = ireduce.i16 v1
+    v4 = sextend.i32 v2
+    v5 = uextend.i32 v3
+    v6 = iadd v4, v5
+    v7 = ireduce.i8 v6
+    v1006 = iconst.i8 100
+    v8 = iadd v7, v1006
+    v9 = sextend.i32 v8
+    return v9
+}
+
+function %c_bits(i32, i32) -> i32 {
+block0(v0: i32, v1: i32):
+    v2 = clz v0
+    v3 = ctz v1
+    v4 = popcnt v0
+    v1007 = iconst.i32 8
+    v5 = ishl v3, v1007
+    v1008 = iconst.i32 16
+    v6 = ishl v4, v1008
+    v7 = bor v2, v5
+    v8 = bor v7, v6
+    return v8
+}
+
+function %c_loop(i32, i32) -> i32 {
+block0(v0: i32, v1: i32):
+    v2 = iconst.i32 0
+    v1009 = iconst.i32 255
+    v3 = band v1, v1009
+    jump block1(v2, v2)
+
+block1(v4: i32, v5: i32):
+    v6 = icmp uge v4, v3
+    brif v6, block3(v5), block2
+
+block2:
+    v7 = imul v4, v0
+    v8 = bxor v5, v7
+    v1010 = iconst.i32 5
+    v9 = rotl v8, v1010
+    v1011 = iconst.i32 1
+    v10 = iadd v4, v1011
+    jump block1(v10, v9)
+
+block3(v11: i32):
+    return v11
+}
+
+function %c_spill(i32, i32) -> i32 {
+block0(v0: i32, v1: i32):
+    v2 = iadd v0, v1
+    v3 = imul v0, v2
+    v4 = bxor v3, v1
+    v5 = iadd v4, v2
+    v6 = imul v5, v3
+    v7 = isub v6, v0
+    v8 = bxor v7, v5
+    v9 = iadd v8, v4
+    v10 = imul v9, v6
+    v11 = rotl v10, v1
+    v12 = iadd v11, v7
+    v13 = bxor v12, v8
+    v14 = imul v13, v9
+    v15 = isub v14, v10
+    v16 = iadd v15, v11
+    v17 = bxor v16, v12
+    v18 = imul v17, v13
+    v19 = iadd v18, v14
+    v20 = bxor v19, v15
+    v21 = iadd v20, v16
+    v22 = imul v21, v17
+    v23 = iadd v22, v18
+    v24 = bxor v23, v19
+    v25 = iadd v24, v20
+    v26 = iadd v2, v3
+    v27 = iadd v4, v5
+    v28 = iadd v6, v7
+    v29 = iadd v8, v9
+    v30 = iadd v10, v11
+    v31 = iadd v12, v13
+    v32 = iadd v14, v15
+    v33 = iadd v16, v17
+    v34 = iadd v18, v19
+    v35 = iadd v20, v21
+    v36 = iadd v22, v23
+    v37 = iadd v24, v25
+    v38 = bxor v26, v27
+    v39 = bxor v28, v29
+    v40 = bxor v30, v31
+    v41 = bxor v32, v33
+    v42 = bxor v34, v35
+    v43 = bxor v36, v37
+    v44 = iadd v38, v39
+    v45 = iadd v40, v41
+    v46 = iadd v42, v43
+    v47 = bxor v44, v45
+    v48 = iadd v47, v46
+    return v48
+}
+
+function %c_many(i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32) -> i32 {
+block0(v0: i32, v1: i32, v2: i32, v3: i32, v4: i32, v5: i32, v6: i32, v7: i32, v8: i32, v9: i32, v10: i32):
+    v1012 = iconst.i32 3
+    v11 = imul v0, v1012
+    v12 = iadd v11, v1
+    v1013 = iconst.i32 5
+    v13 = imul v12, v1013
+    v14 = iadd v13, v2
+    v1014 = iconst.i32 7
+    v15 = imul v14, v1014
+    v16 = iadd v15, v3
+    v17 = bxor v16, v4
+    v18 = iadd v17, v5
+    v1015 = iconst.i32 11
+    v19 = imul v18, v1015
+    v20 = iadd v19, v6
+    v21 = bxor v20, v7
+    v22 = iadd v21, v8
+    v1016 = iconst.i32 13
+    v23 = imul v22, v1016
+    v24 = iadd v23, v9
+    v25 = bxor v24, v10
+    return v25
+}
+
+function %c_calls(i32, i32) -> i32 {
+    fn0 = %c_many(i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32) -> i32
+    fn1 = %c_loop(i32, i32) -> i32
+block0(v0: i32, v1: i32):
+    v2 = call fn1(v0, v1)
+    v3 = iadd v0, v1
+    v4 = call fn0(v0, v1, v2, v3, v0, v1, v2, v3, v0, v1, v2)
+    v5 = bxor v4, v2
+    return v5
+}
+
+function %c_slots(i32, i32) -> i32 {
+    ss0 = explicit_slot 16
+block0(v0: i32, v1: i32):
+    v2 = stack_addr.i32 ss0
+    store v0, v2
+    store v1, v2+4
+    v3 = iadd v0, v1
+    store v3, v2+8
+    v4 = load.i32 v2
+    v5 = load.i32 v2+4
+    v6 = load.i32 v2+8
+    istore8 v1, v2+12
+    istore16 v0, v2+14
+    v7 = uload8.i32 v2+12
+    v8 = sload16.i32 v2+14
+    v9 = bxor v4, v5
+    v10 = iadd v9, v6
+    v11 = iadd v10, v7
+    v12 = iadd v11, v8
+    return v12
+}
