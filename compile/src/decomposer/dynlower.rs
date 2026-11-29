@@ -335,7 +335,8 @@ pub(super) fn names_in_stmts(body: &[Stmt], out: &mut HashSet<String>) {
             | Stmt::Enable(..)
             | Stmt::SolveDef { .. }
             | Stmt::TraitDef { .. }
-            | Stmt::StructDef { .. } => {}
+            | Stmt::StructDef { .. }
+            | Stmt::EnumDef { .. } => {}
         }
     }
 }
@@ -732,7 +733,12 @@ impl DynLower<'_, '_> {
                 self.unbind(name);
                 Ok(())
             }
-            Stmt::Use(..) | Stmt::Enable(..) | Stmt::TraitDef { .. } | Stmt::ImplBlock { .. } | Stmt::StructDef { .. } => {
+            Stmt::Use(..)
+            | Stmt::Enable(..)
+            | Stmt::TraitDef { .. }
+            | Stmt::ImplBlock { .. }
+            | Stmt::StructDef { .. }
+            | Stmt::EnumDef { .. } => {
                 self.through_interpreter(s);
                 Ok(())
             }

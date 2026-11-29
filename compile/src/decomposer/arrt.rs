@@ -473,7 +473,7 @@ pub enum Count {
     Grown(u8),
 }
 
-pub fn array_returns() -> [(&'static str, u32, Option<Count>); 18] {
+pub fn array_returns() -> [(&'static str, u32, Option<Count>); 19] {
     [
         ("acord_arr_alloc1", 1, Some(Count::Argument(0))),
         ("acord_arr_alloc2", 2, Some(Count::Argument(0))),
@@ -493,6 +493,7 @@ pub fn array_returns() -> [(&'static str, u32, Option<Count>); 18] {
         ("acord_arr_empty", 8, None),
         ("acord_arr_floats", 8, Some(Count::ArrayAt(0))),
         ("acord_arr_from_seq", 8, None),
+        ("acord_arr_from_floats", 8, None),
     ]
 }
 
@@ -638,6 +639,16 @@ extern "C" fn to_seq(h: i64) -> i64 {
     })
 }
 
+extern "C" fn from_floats(ptr: i64, len: i64) -> i64 {
+    let n = len.max(0) as usize;
+    if ptr == 0 || n == 0 {
+        return allocate(0, 0, 0);
+    }
+    let floats = unsafe { std::slice::from_raw_parts(ptr as *const f64, n) };
+    let bits: Vec<u64> = floats.iter().map(|x| x.to_bits()).collect();
+    from_bits(&bits)
+}
+
 extern "C" fn from_seq(ptr: i64, len: i64) -> i64 {
     let n = len.max(0) as usize;
     if ptr == 0 || n == 0 {
@@ -683,6 +694,7 @@ pub fn symbols() -> Vec<RtSym> {
         RtSym { name: "acord_arr_distinct_floats", ptr: distinct_floats as *const u8, int_params: 1, float_params: 0, returns_int: true },
         RtSym { name: "acord_arr_distinct_wholes", ptr: distinct_wholes as *const u8, int_params: 1, float_params: 0, returns_int: true },
         RtSym { name: "acord_arr_from_seq", ptr: from_seq as *const u8, int_params: 2, float_params: 0, returns_int: true },
+        RtSym { name: "acord_arr_from_floats", ptr: from_floats as *const u8, int_params: 2, float_params: 0, returns_int: true },
     ]
 }
 

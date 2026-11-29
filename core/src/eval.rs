@@ -8,6 +8,8 @@ pub struct EvalResult {
     pub result: String,
     pub format: String,
     pub source: Option<String>,
+    #[serde(skip)]
+    pub page: Option<Vec<crate::docgen::PageSpan>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -277,6 +279,7 @@ pub fn evaluate_document_with_interp(interp: &mut interp::Interpreter, text: &st
                         result: s,
                         format: fmt.to_string(),
                         source: interp::value_source(&v),
+                        page: ir.page,
                     });
                 }
             }

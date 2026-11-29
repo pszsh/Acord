@@ -81,10 +81,10 @@ fn a_note_s_crate_is_added_built_and_removed_through_spore_with_no_cargo() {
     editor.load_doc(USES_LIBM);
     is(
         (settled(&mut editor, USES_LIBM, "4"), asked(&log), manifest_names(&cache, "libm")),
-        (Some("4".to_string()), ["add libm", "build --llvm acord_compilercache", "build --llvm acord_compilercache"].map(str::to_string).to_vec(), true),
+        (Some("4".to_string()), ["add libm", "build", "build"].map(str::to_string).to_vec(), true),
         "a note calling libm's sqrt, and what the editor asked spore for",
     )
-    .expect("the editor has spore add libm, build the probe shim and the real one with the glue on LLVM, and the note computes through the crate");
+    .expect("the editor has spore add libm, build the probe shim and the real one, and the note computes through the crate");
 
     editor.load_doc(USES_ITOA);
     is(

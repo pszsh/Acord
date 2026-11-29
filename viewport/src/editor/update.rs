@@ -965,6 +965,13 @@ impl super::EditorState {
             Message::HideContextMenu => {
                 self.context_menu = None;
             }
+            Message::OpenTest(path, line) => {
+                self.pending_shell_action = Some(ShellAction::OpenTest { path, line });
+            }
+            Message::AddSeed(line) => {
+                self.context_menu = None;
+                self.pending_shell_action = Some(ShellAction::AddSeed { line });
+            }
             Message::OpenSectionMenu { block_id, start, below } => {
                 self.open_section_menu(block_id, start, below);
             }

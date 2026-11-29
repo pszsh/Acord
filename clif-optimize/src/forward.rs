@@ -84,6 +84,19 @@ fn address_of(func: &Function, inst: Inst) -> Option<Value> {
     }
 }
 
+fn immediate_offset(func: &Function, inst: Inst) -> i64 {
+    match func.dfg.insts[inst] {
+        InstructionData::Store { offset, .. } | InstructionData::Load { offset, .. } => i64::from(i32::from(offset)),
+        _ => 0,
+    }
+}
+
+fn accessed(slots: &Slots, func: &Function, inst: Inst) -> Option<Place> {
+    let address = address_of(func, inst)?;
+    let place = slots.place.get(&address)?;
+    Some(Place { slot: place.slot, offset: place.offset.map(|at| at + immediate_offset(func, inst)) })
+}
+
 fn constant_of(func: &Function, value: Value) -> Option<i64> {
     let def = func.dfg.value_def(func.dfg.resolve_aliases(value)).inst()?;
     match func.dfg.insts[def] {
@@ -134,15 +147,14 @@ fn surveyed(func: &Function, order: &[Block]) -> Slots {
             }
         }
     }
-    let mut boundaries: HashMap<StackSlot, BTreeSet<i64>> = HashMap::new();
+    let mut slots = Slots { place, escaped, boundaries: HashMap::new() };
     for &block in order {
         for inst in func.layout.block_insts(block) {
-            let Some(address) = address_of(func, inst) else { continue };
-            let (Some(&Place { slot, offset: Some(offset) }), Some(bytes)) = (place.get(&address), access_bytes(func, inst)) else { continue };
-            boundaries.entry(slot).or_default().extend([offset, offset + bytes]);
+            let (Some(Place { slot, offset: Some(offset) }), Some(bytes)) = (accessed(&slots, func, inst), access_bytes(func, inst)) else { continue };
+            slots.boundaries.entry(slot).or_default().extend([offset, offset + bytes]);
         }
     }
-    Slots { place, escaped, boundaries }
+    slots
 }
 
 fn pieces(func: &mut Function, before: Inst, cuts: &[i64], constant: i64, ty: Type) -> Vec<Known> {
@@ -210,8 +222,7 @@ fn forwarded(func: &Function, inst: Inst, entry: &Known) -> Option<(Value, Optio
 type Forward = (Inst, Value, Option<(Type, Opcode)>);
 
 fn step(func: &mut Function, inst: Inst, slots: &Slots, state: &mut State, forwards: &mut Vec<Forward>) {
-    let Some(address) = address_of(func, inst) else { return };
-    let Some(&Place { slot, offset }) = slots.place.get(&address) else { return };
+    let Some(Place { slot, offset }) = accessed(slots, func, inst) else { return };
     if slots.escaped.contains(&slot) {
         return;
     }
@@ -283,36 +294,6 @@ fn forward(func: &mut Function, forwards: Vec<Forward>) {
         func.dfg.change_to_alias(result, value);
         func.layout.remove_inst(inst);
     }
-}
-
-fn stored_twice_then_read(between: &str) -> String {
-    format!(
-        "function u0:0(i64, i64, i64) -> i64 {{\n    ss0 = explicit_slot 16\nblock0(v0: i64, v1: i64, v2: i64):\n    v3 = stack_addr.i64 ss0\n    store notrap aligned v0, v3\n    v4 = iconst.i64 8\n    v5 = iadd v3, v4\n    store notrap aligned v1, v5\n{between}    v6 = load.i64 notrap aligned v3\n    return v6\n}}\n"
-    )
-}
-
-fn read_back_as_the_first_store(between: &str, what: &str) -> Result<(), String> {
-    let text = stored_twice_then_read(between);
-    let mut func = cranelift_reader::parse_functions(&text).map_err(|e| format!("{text}: {e}"))?.remove(0);
-    forward_slot_values(&mut func);
-    let entry = func.layout.entry_block().ok_or("the function has an entry block")?;
-    let ret = func.layout.last_inst(entry).ok_or("the entry block returns")?;
-    let returned = func.dfg.resolve_aliases(func.dfg.inst_args(ret)[0]);
-    let first = func.dfg.block_params(entry)[0];
-    match returned == first {
-        true => Ok(()),
-        false => Err(format!("{what}: the read gives {returned}, wanted the first stored value {first}")),
-    }
-}
-
-#[sapling::seed(forward_slot_values)]
-fn a_slot_read_back_past_a_store_to_another_offset_gives_what_was_stored_there() -> Result<(), String> {
-    read_back_as_the_first_store("", "stored at 0, then at 8, then read at 0")
-}
-
-#[sapling::breaks(a_slot_read_back_past_a_store_to_another_offset_gives_what_was_stored_there)]
-fn a_store_at_an_index_not_known_may_have_overwritten_it() -> Result<(), String> {
-    read_back_as_the_first_store("    v7 = iadd v3, v2\n    store notrap aligned v1, v7\n", "stored at 0, then at 8, then at an index not known, then read at 0")
 }
 
 pub(crate) fn forward_slot_values(func: &mut Function) -> usize {

@@ -42,6 +42,10 @@ impl<T: Module> UnwindModule<T> {
         self.kept = Some(Kept::default());
     }
 
+    pub(crate) fn keeps(&self) -> bool {
+        self.kept.is_some()
+    }
+
     pub(crate) fn inline_limit(&mut self, func: FuncId, limit: usize) {
         if let Some(kept) = &mut self.kept {
             kept.limits.insert(func, limit);

@@ -1,192 +1,127 @@
-use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use crate::codes::{refused, Code};
-use crate::extract::Found;
-use crate::sandbox::Paired;
-use crate::seeding::planted_on;
-use crate::stage::Planted;
-use crate::surface::Surface;
+use crate::growing::Planted;
+use crate::reach::Program;
+use crate::surface::{Item, Surface};
+use crate::test_file::{Block, Entry, Kind};
 
-const DEEPEST: usize = 32;
-const SHOWN: usize = 6;
-
-pub struct Graph<'a> {
-    surface: &'a Surface,
-    found: &'a [Found],
-    planted: &'a [Planted],
-    program: HashMap<String, Vec<String>>,
-    from_tests: HashMap<String, BTreeSet<String>>,
-    functions: Vec<String>,
-    reached: RefCell<HashMap<String, HashSet<String>>>,
+struct Graph<'s> {
+    items: &'s [Item],
+    calls: BTreeMap<String, BTreeSet<String>>,
 }
 
-fn test_key(f: &Found) -> String {
-    format!("{}#{}", f.source, f.name)
-}
-
-pub fn shown(key: &str) -> String {
-    match key.split_once('#') {
-        Some((module, name)) => {
-            let stem = Path::new(module).file_stem().and_then(|s| s.to_str()).unwrap_or(module);
-            format!("{stem}::{name}")
+impl<'s> Graph<'s> {
+    fn of(surface: &'s Surface) -> Graph<'s> {
+        let mut calls: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for (from, to) in surface.calls() {
+            calls.entry(from).or_default().insert(to);
         }
-        None => key.to_string(),
-    }
-}
-
-impl<'a> Graph<'a> {
-    pub fn new(surface: &'a Surface, found: &'a [Found], planted: &'a [Planted]) -> Self {
-        let tests: HashSet<String> = found.iter().map(test_key).collect();
-        let mut program: HashMap<String, Vec<String>> = HashMap::new();
-        let mut from_tests: HashMap<String, BTreeSet<String>> = HashMap::new();
-        for (caller, callee) in surface.calls() {
-            match tests.contains(&caller) {
-                true => {
-                    from_tests.entry(caller).or_default().insert(callee);
-                }
-                false => program.entry(caller).or_default().push(callee),
-            }
-        }
-        let functions: Vec<String> =
-            surface.items.iter().map(|i| i.key()).filter(|k| !tests.contains(k)).collect();
-        Graph { surface, found, planted, program, from_tests, functions, reached: RefCell::new(HashMap::new()) }
+        Graph { items: surface.items(), calls }
     }
 
-    fn reach(&self, from: &str) -> HashSet<String> {
-        if let Some(known) = self.reached.borrow().get(from) {
-            return known.clone();
-        }
-        let mut seen: HashSet<String> = HashSet::from([from.to_string()]);
-        let mut next: VecDeque<String> = VecDeque::from([from.to_string()]);
-        while let Some(at) = next.pop_front() {
-            for callee in self.program.get(&at).map(Vec::as_slice).unwrap_or(&[]) {
-                if seen.insert(callee.clone()) {
-                    next.push_back(callee.clone());
+    fn key(&self, program: &Program) -> Option<String> {
+        let compact = |text: &str| text.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+        let file = program.file.canonicalize().ok();
+        self.items
+            .iter()
+            .find(|item| {
+                item.name == program.name
+                    && match (&item.owner, &program.owner) {
+                        (Some(owner), Some(wanted)) => compact(owner) == compact(wanted),
+                        (None, None) => file.is_some() && Path::new(&item.module).canonicalize().ok() == file,
+                        _ => false,
+                    }
+            })
+            .map(Item::key)
+    }
+
+    fn reached_from(&self, from: &str) -> BTreeSet<String> {
+        let mut seen = BTreeSet::from([from.to_string()]);
+        let mut stack = vec![from.to_string()];
+        while let Some(at) = stack.pop() {
+            for next in self.calls.get(&at).into_iter().flatten() {
+                if seen.insert(next.clone()) {
+                    stack.push(next.clone());
                 }
             }
         }
-        self.reached.borrow_mut().insert(from.to_string(), seen.clone());
         seen
     }
 
-    fn called_by(&self, test: &Found) -> BTreeSet<String> {
-        self.from_tests.get(&test_key(test)).cloned().unwrap_or_default()
-    }
-
-    fn seed_function(&self, seed: &Planted) -> Option<String> {
-        let last = seed.within.rsplit("::").next().unwrap_or(&seed.within);
-        self.surface
-            .items
+    fn shown(&self, key: &str) -> String {
+        self.items
             .iter()
-            .filter(|i| i.name == last)
-            .find(|i| planted_on(i, std::slice::from_ref(seed)).is_some())
-            .map(|i| i.key())
-    }
-
-    pub fn meeting(&self, roots: &[BTreeSet<String>]) -> BTreeSet<String> {
-        self.functions
-            .iter()
-            .filter(|f| {
-                let reached = self.reach(f);
-                roots.iter().all(|r| r.iter().any(|root| reached.contains(root)))
+            .find(|item| item.key() == key)
+            .map(|item| match &item.owner {
+                Some(owner) => format!("{owner}::{}", item.name),
+                None => item.name.clone(),
             })
-            .cloned()
-            .collect()
-    }
-
-    pub fn nearest(&self, meet: &BTreeSet<String>) -> BTreeSet<String> {
-        meet.iter()
-            .filter(|f| {
-                let below = self.reach(f);
-                !meet.iter().any(|other| other != *f && below.contains(other))
-            })
-            .cloned()
-            .collect()
-    }
-
-    fn is_branch(&self, name: &str) -> bool {
-        self.found.iter().any(|f| f.name == name && f.roots().len() > 1)
-    }
-
-    pub fn roots_of(&self, name: &str, depth: usize) -> BTreeSet<String> {
-        if depth > DEEPEST {
-            return BTreeSet::new();
-        }
-        if let Some(seed) = self.planted.iter().find(|p| p.label == name) {
-            return self.seed_function(seed).into_iter().collect();
-        }
-        let Some(claim) = self.found.iter().find(|f| f.name == name && !f.roots().is_empty()) else {
-            return BTreeSet::new();
-        };
-        match claim.roots() {
-            [one] => self.roots_of(one, depth + 1),
-            many => {
-                let joined: Vec<BTreeSet<String>> = many.iter().map(|n| self.roots_of(n, depth + 1)).collect();
-                let meet = self.meeting(&joined);
-                self.called_by(claim).intersection(&meet).cloned().collect()
-            }
-        }
-    }
-
-    fn judge(&self, branch: &Paired<'_>) -> Vec<String> {
-        let names = &branch.seeds;
-        let roots: Vec<BTreeSet<String>> = names.iter().map(|n| self.roots_of(n, 0)).collect();
-        let listed = names
-            .iter()
-            .zip(&roots)
-            .map(|(n, r)| format!("{n} ({})", r.iter().map(|k| shown(k)).collect::<Vec<_>>().join(", ")))
-            .collect::<Vec<_>>()
-            .join(" and ");
-        let heading = format!("    {} joins {listed}", branch.claim.name);
-
-        if let Some((name, _)) = names.iter().zip(&roots).find(|(_, r)| r.is_empty()) {
-            let why = match self.is_branch(name) {
-                true => format!("        {name} is a branch that does not go through where its own roots meet"),
-                false => format!("        {name} does not lead back to a function in the program"),
-            };
-            return vec![heading, why];
-        }
-        let every: BTreeSet<&String> = roots.iter().flatten().collect();
-        if every.len() < 2 {
-            let only = every.iter().next().map(|k| shown(k)).unwrap_or_default();
-            return vec![heading, format!("        everything it joins roots in `{only}`; a branch joins different functions")];
-        }
-        let meet = self.meeting(&roots);
-        if meet.is_empty() {
-            return vec![heading, "        nothing in the program calls into all of them".to_string()];
-        }
-        let mut out = Vec::new();
-        for test in std::iter::once(branch.claim).chain(branch.breaks.iter().copied()) {
-            if self.called_by(test).is_disjoint(&meet) {
-                out.push(format!("        {} calls none of the functions where they meet", test.name));
-            }
-        }
-        if out.is_empty() {
-            return out;
-        }
-        let nearest = self.nearest(&meet);
-        let mut shown_meet: Vec<String> = nearest.iter().take(SHOWN).map(|k| shown(k)).collect();
-        if nearest.len() > SHOWN {
-            shown_meet.push(format!("and {} more", nearest.len() - SHOWN));
-        }
-        out.insert(0, heading);
-        out.push(format!("        they meet in {}", shown_meet.join(", ")));
-        out
+            .unwrap_or_else(|| key.to_string())
     }
 }
 
-pub fn check(surface: &Surface, found: &[Found], planted: &[Planted], paired: &[Paired<'_>]) -> Result<(), String> {
-    let graph = Graph::new(surface, found, planted);
-    let unconnected: Vec<String> =
-        paired.iter().filter(|p| p.seeds.len() >= 2).flat_map(|p| graph.judge(p)).collect();
-    match unconnected.is_empty() {
-        true => Ok(()),
-        false => Err(refused(
-            Code::UnconnectedBranch,
-            "A branch has to go through the function where the things it joins meet. These do not:",
-            &unconnected,
-        )),
+pub fn refusals(planted: &[Planted], surface: &Surface) -> Vec<String> {
+    let graph = Graph::of(surface);
+    let mut out = Vec::new();
+    for one in planted.iter().filter(|one| one.chosen) {
+        for block in &one.test.blocks {
+            walk(block, one, &graph, &mut out);
+        }
     }
+    out
+}
+
+fn walk(block: &Block, one: &Planted, graph: &Graph, out: &mut Vec<String>) {
+    if block.kind == Kind::Branch
+        && let Err(why) = connected(block, one, graph)
+    {
+        out.push(format!("{}:{}: branch [{}]\n{why}", one.test.path.display(), block.line, block.targets.join(", ")));
+    }
+    for entry in &block.body {
+        if let Entry::Block(inner) = entry {
+            walk(inner, one, graph, out);
+        }
+    }
+}
+
+fn keys_of(name: &str, one: &Planted, graph: &Graph) -> BTreeSet<String> {
+    one.reached.stands_for.get(name).into_iter().flatten().filter_map(|program| graph.key(program)).collect()
+}
+
+fn connected(block: &Block, one: &Planted, graph: &Graph) -> Result<(), String> {
+    let mut roots: BTreeSet<String> = BTreeSet::new();
+    for target in &block.targets {
+        let found = keys_of(target, one, graph);
+        if found.len() != 1 {
+            return Err(format!("`{target}` leads back to no one function of the program"));
+        }
+        roots.extend(found);
+    }
+    if roots.len() < 2 {
+        return Err(format!("everything it joins roots in `{}`, so there is nothing between them to connect", roots.iter().map(|r| graph.shown(r)).collect::<Vec<_>>().join("`, `")));
+    }
+    let shown_roots = roots.iter().map(|r| format!("`{}`", graph.shown(r))).collect::<Vec<_>>().join(", ");
+    let meeting: BTreeSet<String> = graph.items.iter().map(Item::key).filter(|key| roots.is_subset(&graph.reached_from(key))).collect();
+    if meeting.is_empty() {
+        return Err(format!("nothing in the program calls into all of {shown_roots}"));
+    }
+    let nearest: Vec<String> = meeting
+        .iter()
+        .filter(|key| !meeting.iter().any(|other| other != *key && graph.reached_from(key).contains(other)))
+        .map(|key| format!("`{}`", graph.shown(key)))
+        .collect();
+    for entry in &block.body {
+        let Entry::Check(check) = entry else { continue };
+        let called: BTreeSet<String> = crate::reach::called(&check.expr).iter().flat_map(|name| keys_of(name, one, graph)).collect();
+        if called.is_disjoint(&meeting) {
+            let which = if check.making { "the claim" } else { "a breaking case" };
+            return Err(format!(
+                "line {}: {which} calls none of the functions where {shown_roots} meet; the nearest are {}",
+                check.line,
+                nearest.join(", ")
+            ));
+        }
+    }
+    Ok(())
 }

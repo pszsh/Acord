@@ -29,12 +29,19 @@ pub enum WindowMessage {
     Close(Place),
     ToggleTerminal,
     ToggleFiles,
+    Docked(Message),
+}
+
+pub struct DockedDocument {
+    pub path: std::path::PathBuf,
+    pub state: EditorState,
 }
 
 enum Panel {
     #[cfg(not(target_os = "ios"))]
     Terminal(Terminal),
     Files(FileTree),
+    Document(Box<DockedDocument>),
 }
 
 struct Panels {
@@ -90,6 +97,25 @@ impl Panels {
             Some(Panel::Terminal(terminal)) => Some(terminal),
             _ => None,
         })
+    }
+
+    fn document(&mut self) -> Option<&mut DockedDocument> {
+        [&mut self.side_panel, &mut self.bottom_panel].into_iter().find_map(|slot| match slot {
+            Some(Panel::Document(docked)) => Some(&mut **docked),
+            _ => None,
+        })
+    }
+
+    fn document_evaluating(&self) -> bool {
+        [&self.side_panel, &self.bottom_panel].into_iter().any(|slot| matches!(slot, Some(Panel::Document(docked)) if docked.state.has_pending_eval()))
+    }
+
+    fn typing_in_document(&self) -> Option<&EditorState> {
+        let Pane::Docked(place) = self.keyboard else { return None };
+        match self.holding(place) {
+            Some(Panel::Document(docked)) => Some(&docked.state),
+            _ => None,
+        }
     }
 
     fn files(&mut self) -> Option<&mut FileTree> {
@@ -223,6 +249,10 @@ impl Panels {
             Panel::Files(tree) => {
                 let name = tree.root().file_name().map(|name| name.to_string_lossy().into_owned());
                 (name.unwrap_or_else(|| tree.root().display().to_string()), tree.view().map(WindowMessage::Files))
+            }
+            Panel::Document(docked) => {
+                let name = docked.path.file_name().map(|name| name.to_string_lossy().into_owned());
+                (name.unwrap_or_else(|| docked.path.display().to_string()), docked.state.document_view().map(WindowMessage::Docked))
             }
         };
         let (share, top) = match place {
@@ -448,7 +478,37 @@ impl ViewportHandle {
             WindowMessage::Close(place) => self.panels.close(place),
             WindowMessage::ToggleTerminal => self.panels.toggle_terminal(self.state.doc_dir()),
             WindowMessage::ToggleFiles => self.panels.toggle_files(self.state.doc_dir()),
+            WindowMessage::Docked(message) => {
+                let Some(docked) = self.panels.document() else { return };
+                docked.state.update(message);
+                let Some(ShellAction::Save) = docked.state.pending_shell_action.take() else { return };
+                let text = docked.state.save_doc();
+                let refused = std::fs::write(&docked.path, text).err().map(|why| format!("{} was not saved: {why}", docked.path.display()));
+                if let Some(said) = refused {
+                    self.panels.macros.say(said);
+                }
+            }
         }
+    }
+
+    pub fn open_docked(&mut self, path: &std::path::Path, text: &str, line: usize) {
+        let mut state = EditorState::new();
+        let ext = path.extension().map(|ext| ext.to_string_lossy().into_owned()).unwrap_or_default();
+        state.set_lang_from_ext(&ext);
+        state.load_doc(text);
+        state.scroll_to_line(line.saturating_sub(1));
+        let docked = Panel::Document(Box::new(DockedDocument { path: path.to_path_buf(), state }));
+        let place = match &self.panels.side_panel {
+            None | Some(Panel::Document(_)) => Place::Side,
+            Some(_) => Place::Bottom,
+        };
+        *self.panels.slot(place) = Some(docked);
+        self.panels.keyboard = Pane::Docked(place);
+        self.needs_redraw = true;
+    }
+
+    pub fn docked(&mut self) -> Option<&mut DockedDocument> {
+        self.panels.document()
     }
 
     pub fn state(&self) -> &EditorState {
@@ -475,7 +535,7 @@ impl ViewportHandle {
         self.needs_redraw = true;
         self.panels.macros.wait_for_enter(self.state.settings_view.macros_wait_for_enter);
         match self.panels.macros.feed(&event, std::time::Instant::now()) {
-            Fed::Passed if self.state.reads_only() => self.view_key(event),
+            Fed::Passed if self.state.reads_only() && !self.state.typing_in_a_field => self.view_key(event),
             Fed::Passed => self.events.push(event),
             Fed::Taken => {}
             Fed::Ran(ran) => self.ran(ran),
@@ -549,7 +609,7 @@ impl ViewportHandle {
     }
 
     pub fn wants_frame(&self) -> bool {
-        self.needs_redraw || !self.events.is_empty() || self.state.has_pending_eval() || self.panels.is_fresh()
+        self.needs_redraw || !self.events.is_empty() || self.state.has_pending_eval() || self.panels.document_evaluating() || self.panels.is_fresh()
     }
 
     pub fn pdf(&self, title: &str) -> Vec<u8> {
@@ -696,7 +756,7 @@ pub(crate) fn route_keys(state: &EditorState, events: &[Event]) -> Routed {
             continue;
         }
 
-        if state.reads_only() {
+        if state.reads_only() && !state.typing_in_a_field {
             let is_typing_char = matches!(
                 event,
                 Event::Keyboard(keyboard::Event::KeyPressed { key: keyboard::Key::Character(_), modifiers, .. })
@@ -1107,16 +1167,18 @@ pub(crate) fn flush_clipboard(state: &mut EditorState) {
 fn render(handle: &mut ViewportHandle) {
     let panel_moved = handle.panels.settle();
     let pending_events = !handle.events.is_empty();
-    if !handle.needs_redraw && !handle.state.has_pending_eval() && !pending_events && !panel_moved {
+    if !handle.needs_redraw && !handle.state.has_pending_eval() && !handle.panels.document_evaluating() && !pending_events && !panel_moved {
         return;
     }
     let mut clipboard = clipboard();
     if handle.panels.typing() {
         handle.panels.type_into(&mut handle.events, &mut clipboard);
     }
-    let Routed { messages, consumed, latest_mods, cmd_a: new_cmd_a_armed } =
-        route_keys(&handle.state, &handle.events);
-    let mut messages: Vec<WindowMessage> = messages.into_iter().map(WindowMessage::Document).collect();
+    let (Routed { messages, consumed, latest_mods, cmd_a: new_cmd_a_armed }, docked) = match handle.panels.typing_in_document() {
+        Some(state) => (route_keys(state, &handle.events), true),
+        None => (route_keys(&handle.state, &handle.events), false),
+    };
+    let mut messages: Vec<WindowMessage> = messages.into_iter().map(|m| if docked { WindowMessage::Docked(m) } else { WindowMessage::Document(m) }).collect();
 
     let frame = match handle.gpu.surface.get_current_texture() {
         Ok(f) => f,
@@ -1166,11 +1228,16 @@ fn render(handle: &mut ViewportHandle) {
         }
     }
     state.sync_focused_cell(focused_id.as_ref());
+    state.sync_focused_field(focused_id.as_ref());
 
     for message in messages {
         handle.apply(message);
     }
 
+    if let Some(docked) = handle.panels.document() {
+        flush_clipboard(&mut docked.state);
+        docked.state.tick();
+    }
     let state = &mut handle.state;
     flush_clipboard(state);
 

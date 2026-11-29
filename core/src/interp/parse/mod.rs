@@ -1,12 +1,14 @@
 mod cell;
 mod consts;
 mod expr;
+mod floats;
+pub(crate) use floats::Floats;
 mod stmt;
 
 use std::collections::HashSet;
 use std::rc::Rc;
 
-use super::ast::{Expr, Op, Stmt};
+use super::ast::{Expr, Stmt};
 use super::diagnostic::{Diagnostic, Span};
 use super::hooks::InterpreterHook;
 use super::token::{lex_source, InlineDoc, Lexicon, Token, TokenKind};
@@ -22,6 +24,7 @@ pub struct Parser {
     pub(super) inline_docs: Vec<InlineDoc>,
     pub(super) body_docs: Vec<BodyDocs>,
     consts: HashSet<String>,
+    floats: floats::Floats,
 }
 
 #[derive(Default)]
@@ -37,6 +40,7 @@ impl Parser {
 
     pub fn with_hooks(tokens: Vec<Token>, hooks: Vec<Rc<dyn InterpreterHook>>) -> Self {
         Parser {
+            floats: floats::Floats::declared_in(&tokens),
             tokens,
             pos: 0,
             group_depth: 0,
@@ -51,6 +55,31 @@ impl Parser {
     pub fn with_inline_docs(mut self, docs: Vec<InlineDoc>) -> Self {
         self.inline_docs = docs;
         self
+    }
+
+    pub(crate) fn with_floats(mut self, carried: Floats) -> Self {
+        self.floats = carried.carried_into(std::mem::take(&mut self.floats));
+        self
+    }
+
+    pub(crate) fn floats(&self) -> Floats {
+        self.floats.clone()
+    }
+
+    pub(crate) fn parse_line_expr(&mut self) -> Result<Expr, Diagnostic> {
+        let rust = self.ends_in_semicolon();
+        let outer = std::mem::replace(&mut self.rust_line, rust);
+        let expr = self.parse_expr();
+        self.rust_line = outer;
+        let expr = expr?;
+        if self.peek() == &TokenKind::Semicolon {
+            self.advance();
+        }
+        self.skip_newlines();
+        match self.peek().clone() {
+            TokenKind::Eof => Ok(expr),
+            left => self.err_here(format!("unexpected token: {}", left)),
+        }
     }
 
     pub fn with_consts(mut self, consts: HashSet<String>) -> Self {
@@ -170,7 +199,7 @@ impl Parser {
         if &tok == expected {
             Ok(())
         } else {
-            Err(Diagnostic::spanned(format!("expected {:?}, got {:?}", expected, tok), span))
+            Err(Diagnostic::spanned(format!("expected {}, got {}", expected, tok), span))
         }
     }
 
@@ -183,7 +212,7 @@ impl Parser {
                 self.advance();
                 Ok("-/".to_string())
             }
-            t => self.err_prev(format!("expected type name, got {:?}", t)),
+            t => self.err_prev(format!("expected type name, got {}", t)),
         }
     }
 
@@ -327,6 +356,7 @@ fn owes_an_operand(kind: &TokenKind) -> bool {
             | TokenKind::GtEq | TokenKind::And | TokenKind::Or | TokenKind::Pipe | TokenKind::Amp | TokenKind::Xor
             | TokenKind::Shl | TokenKind::Shr | TokenKind::Bang | TokenKind::Not | TokenKind::Tilde | TokenKind::DotDot
             | TokenKind::Pair | TokenKind::Arrow | TokenKind::Comma | TokenKind::Colon | TokenKind::Dot
+            | TokenKind::CompoundAssign(_)
     )
 }
 
@@ -338,45 +368,4 @@ pub fn parse_program(source: &str) -> Result<Vec<Stmt>, Diagnostic> {
     let lexed = lex_source(trimmed, Lexicon::for_source(trimmed))?;
     let mut parser = Parser::new(lexed.tokens).with_inline_docs(lexed.inline_docs);
     parser.parse_program()
-}
-
-fn negation_in_first_statement(source: &str) -> Result<Op, String> {
-    match parse_program(source).map_err(|d| d.message)?.first() {
-        Some(Stmt::Let(_, _, Expr::UnaryOp(op, _))) => Ok(*op),
-        Some(Stmt::Let(_, _, Expr::BinOp(_, _, right))) => match &**right {
-            Expr::UnaryOp(op, _) => Ok(*op),
-            other => Err(format!("{source}: the right side is {other:?}, not a negation")),
-        },
-        other => Err(format!("{source}: begins with {other:?}, not a let")),
-    }
-}
-
-#[sapling::seed(ends_in_semicolon)]
-fn a_bang_on_a_line_ending_in_a_semicolon_is_rusts() -> Result<(), String> {
-    crate::interp::is(negation_in_first_statement("let m = !x;"), Ok(Op::BitNot), "let m = !x;")
-}
-
-#[sapling::breaks(a_bang_on_a_line_ending_in_a_semicolon_is_rusts)]
-fn a_bang_on_a_line_without_one_is_cordials() -> Result<(), String> {
-    crate::interp::is(negation_in_first_statement("let m = !x"), Ok(Op::BitNot), "let m = !x")
-}
-
-#[sapling::seed(a_bang_on_a_line_ending_in_a_semicolon_is_rusts)]
-fn a_statement_continued_past_an_operator_is_one_rust_line() -> Result<(), String> {
-    crate::interp::is(negation_in_first_statement("let m = 1 +\n    !x;"), Ok(Op::BitNot), "let m = 1 +, then !x; on the next line")
-}
-
-#[sapling::breaks(a_statement_continued_past_an_operator_is_one_rust_line)]
-fn a_statement_ended_by_its_newline_is_not_the_next_lines() -> Result<(), String> {
-    crate::interp::is(negation_in_first_statement("let m = 1 + !x\nlet n = 2;"), Ok(Op::BitNot), "let m = 1 + !x, then let n = 2;")
-}
-
-#[sapling::seed(a_bang_on_a_line_ending_in_a_semicolon_is_rusts)]
-fn the_word_not_stays_cordials_on_a_rust_line() -> Result<(), String> {
-    crate::interp::is(negation_in_first_statement("let m = not x;"), Ok(Op::Not), "let m = not x;")
-}
-
-#[sapling::breaks(the_word_not_stays_cordials_on_a_rust_line)]
-fn the_bang_beside_it_is_rusts() -> Result<(), String> {
-    crate::interp::is(negation_in_first_statement("let m = !x;"), Ok(Op::Not), "let m = !x;")
 }

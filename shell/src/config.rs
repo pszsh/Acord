@@ -55,6 +55,14 @@ impl Config {
         self.get("escapeReachesLive", "true") != "false"
     }
 
+    pub fn tests_open_in(&self) -> &str {
+        self.get("saplingTestsOpenIn", "pane")
+    }
+
+    pub fn tests_inline(&self) -> bool {
+        self.get("saplingTestsInline", "false") == "true"
+    }
+
     pub fn macros_wait_for_enter(&self) -> bool {
         self.get("macrosWaitForEnter", "false") == "true"
     }

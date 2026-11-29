@@ -63,34 +63,3 @@ pub fn fold_constants(func: &mut Function) -> usize {
     }
     found.len()
 }
-
-fn folded_in(text: &str) -> Result<(usize, usize), String> {
-    let mut func = cranelift_reader::parse_functions(text).map_err(|e| format!("{text}: {e}"))?.remove(0);
-    let folded = fold_constants(&mut func);
-    let left = func.layout.blocks().flat_map(|block| func.layout.block_insts(block)).filter(|&inst| func.dfg.insts[inst].opcode() == Opcode::SaddOverflow).count();
-    Ok((folded, left))
-}
-
-fn folds_once(text: &str, what: &str) -> Result<(), String> {
-    let got = folded_in(text);
-    match got == Ok((1, 0)) {
-        true => Ok(()),
-        false => Err(format!("{what}: got {got:?} (folded, checked adds left), wanted Ok((1, 0))")),
-    }
-}
-
-#[sapling::seed(fold_constants)]
-fn a_checked_add_of_two_constants_becomes_a_constant_and_a_constant_flag() -> Result<(), String> {
-    folds_once(
-        "function u0:0() -> i64, i8 {\nblock0:\n    v0 = iconst.i64 3\n    v1 = iconst.i64 12\n    v2, v3 = sadd_overflow v0, v1\n    return v2, v3\n}\n",
-        "3 + 12 checked",
-    )
-}
-
-#[sapling::breaks(a_checked_add_of_two_constants_becomes_a_constant_and_a_constant_flag)]
-fn a_checked_add_of_a_parameter_stays_checked() -> Result<(), String> {
-    folds_once(
-        "function u0:0(i64) -> i64, i8 {\nblock0(v0: i64):\n    v1 = iconst.i64 12\n    v2, v3 = sadd_overflow v0, v1\n    return v2, v3\n}\n",
-        "a parameter + 12 checked",
-    )
-}

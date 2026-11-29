@@ -12,4 +12,3 @@ crate-type = ["rlib"]
 [dependencies]
 cranelift-codegen = "0.135.0"
 cranelift-reader = "0.135.0"
-sapling = { path = "../sapling" }

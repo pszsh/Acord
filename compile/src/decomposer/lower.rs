@@ -266,7 +266,7 @@ pub struct LowerCtx<'a> {
     pub rt: &'a HashMap<&'static str, FuncId>,
     pub fn_ids: &'a HashMap<String, FuncId>,
     pub crate_ids: &'a HashMap<String, FuncId>,
-    pub crate_flat_ids: &'a HashMap<String, FuncId>,
+    pub crate_flat_ids: &'a HashMap<String, (FuncId, super::crate_shim::FlatSignature)>,
     pub fn_ret: &'a HashMap<String, Kind>,
     pub typed: &'a HashSet<String>,
     pub lent: &'a HashMap<String, Vec<bool>>,
@@ -563,7 +563,7 @@ struct Lower<'a, 'b> {
     libm_ids: &'b HashMap<&'static str, FuncId>,
     rt_ids: &'b HashMap<&'static str, FuncId>,
     crate_ids: &'b HashMap<String, FuncId>,
-    crate_flat_ids: &'b HashMap<String, FuncId>,
+    crate_flat_ids: &'b HashMap<String, (FuncId, super::crate_shim::FlatSignature)>,
     ptr_type: types::Type,
     ret_kind: Kind,
     exit: Block,
@@ -3759,20 +3759,52 @@ impl Lower<'_, '_> {
     }
 
     fn called_crate(&mut self, fref: FuncRef, mangled: &str, arg_vals: &[(Value, Kind)], ret: Kind) -> Value {
-        if ret == Kind::Num
-            && arg_vals.iter().all(|&(_, k)| k == Kind::Num)
-            && let Some(&flat_id) = self.crate_flat_ids.get(mangled)
-        {
-            let flat = self.import(flat_id);
-            let errslot = self.crate_slot();
-            let mut plain: Vec<Value> = arg_vals.iter().map(|&(v, _)| v).collect();
-            plain.push(self.fb.ins().stack_addr(self.ptr_type, errslot, 0));
-            let call = self.fb.ins().call(flat, &plain);
-            let value = self.fb.inst_results(call)[0];
-            self.guard_crate_result(errslot);
-            return value;
+        use super::crate_shim::FlatPart;
+        let carries = |part: FlatPart, k: Kind| match part {
+            FlatPart::Number => matches!(k, Kind::Num | Kind::Bool),
+            FlatPart::Text => k == Kind::Str,
+            FlatPart::Numbers => k == Kind::NumArray,
+            FlatPart::Object => k == Kind::Handle,
+        };
+        let Some((flat_id, shape)) = self.crate_flat_ids.get(mangled).cloned() else {
+            return self.call_crate_shim(fref, arg_vals, ret);
+        };
+        let matched = shape.params.len() == arg_vals.len()
+            && shape.params.iter().zip(arg_vals).all(|(&part, &(_, k))| carries(part, k))
+            && carries(shape.ret, ret);
+        if !matched {
+            return self.call_crate_shim(fref, arg_vals, ret);
         }
-        self.call_crate_shim(fref, arg_vals, ret)
+        let flat = self.import(flat_id);
+        let errslot = self.crate_slot();
+        let mut plain: Vec<Value> = Vec::new();
+        for (&part, &(v, _)) in shape.params.iter().zip(arg_vals) {
+            match part {
+                FlatPart::Number | FlatPart::Object => plain.push(v),
+                FlatPart::Text | FlatPart::Numbers => {
+                    plain.push(self.fb.ins().iadd_imm_s(v, super::arrt::DATA as i64));
+                    plain.push(self.fb.ins().load(types::I64, MemFlagsData::trusted(), v, super::arrt::LEN));
+                }
+            }
+        }
+        let length_slot = match shape.ret {
+            FlatPart::Text | FlatPart::Numbers => {
+                let slot = self.fb.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3));
+                plain.push(self.fb.ins().stack_addr(self.ptr_type, slot, 0));
+                Some(slot)
+            }
+            FlatPart::Number | FlatPart::Object => None,
+        };
+        plain.push(self.fb.ins().stack_addr(self.ptr_type, errslot, 0));
+        let call = self.fb.ins().call(flat, &plain);
+        let value = self.fb.inst_results(call)[0];
+        self.guard_crate_result(errslot);
+        let Some(slot) = length_slot else { return value };
+        let len = self.fb.ins().stack_load(self.ptr_type, types::I64, slot, 0);
+        match shape.ret {
+            FlatPart::Numbers => self.call_rt("acord_arr_from_floats", &[value, len]),
+            _ => self.call_rt("acord_str_from_raw", &[value, len]),
+        }
     }
 
     fn lower_str_lit(&mut self, s: &str) -> Value {
@@ -4463,33 +4495,44 @@ impl Lower<'_, '_> {
     }
 }
 
-fn nest_size(inner_bound: &str) -> Result<Option<i128>, String> {
-    let source = format!(
-        "fn f(xs, n) {{\n    let s = 0\n    let y = 0\n    while (y < 4) {{\n        let x = 0\n        while (x < {inner_bound}) {{\n            s = s + xs[y * 4 + x]\n            x = x + 1\n        }}\n        y = y + 1\n    }}\n    return s\n}}"
-    );
-    let program = acord_core::interp::parse_program(&source).map_err(|d| d.message)?;
-    match program.first() {
-        Some(Stmt::FnDef { body, .. }) => Ok(unrolled_size(body)),
-        _ => Err(format!("{source:?} opens with no function")),
+fn shifts_in<'e>(body: &'e [Stmt], out: &mut Vec<&'e str>) {
+    for s in body {
+        match s {
+            Stmt::Let(_, _, e) | Stmt::Assign(_, e) | Stmt::ExprStmt(e) | Stmt::Return(e) => shifts_in_expr(e, out),
+            Stmt::PathAssign(at, e) => {
+                shifts_in_expr(at, out);
+                shifts_in_expr(e, out);
+            }
+            Stmt::While(c, inner) | Stmt::ForLoop(_, c, inner) => {
+                shifts_in_expr(c, out);
+                shifts_in(inner, out);
+            }
+            Stmt::IfElse(c, then, otherwise) => {
+                shifts_in_expr(c, out);
+                shifts_in(then, out);
+                if let Some(otherwise) = otherwise {
+                    shifts_in(otherwise, out);
+                }
+            }
+            _ => {}
+        }
     }
 }
 
-fn unrolls_to_48(inner_bound: &str, what: &str) -> Result<(), String> {
-    let got = nest_size(inner_bound);
-    match got == Ok(Some(48)) {
-        true => Ok(()),
-        false => Err(format!("{what}: got {got:?}, wanted Ok(Some(48))")),
+fn shifts_in_expr<'e>(e: &'e Expr, out: &mut Vec<&'e str>) {
+    match e {
+        Expr::BinOp(Op::Pow, base, exponent) if literal(base) == Some(2) => match &**exponent {
+            Expr::Ident(name) => out.push(name),
+            other => shifts_in_expr(other, out),
+        },
+        Expr::BinOp(_, a, b) | Expr::Index(a, b) => {
+            shifts_in_expr(a, out);
+            shifts_in_expr(b, out);
+        }
+        Expr::UnaryOp(_, a) => shifts_in_expr(a, out),
+        Expr::Call(_, args) => args.iter().for_each(|a| shifts_in_expr(a, out)),
+        _ => {}
     }
-}
-
-#[sapling::seed(unrolled_size)]
-fn a_four_by_four_nest_unrolls_to_every_statement_of_every_pass() -> Result<(), String> {
-    unrolls_to_48("4", "a 4 by 4 nest of two statements a pass")
-}
-
-#[sapling::breaks(a_four_by_four_nest_unrolls_to_every_statement_of_every_pass)]
-fn a_nest_whose_inner_bound_is_a_parameter_does_not_unroll() -> Result<(), String> {
-    unrolls_to_48("n", "the inner loop bounded by n")
 }
 
 #[cfg(test)]
@@ -4554,237 +4597,4 @@ mod tests {
         assert!(recip_pow2(5e-324).is_none());
         assert!(recip_pow2(f64::MIN_POSITIVE / 2.0).is_none());
     }
-}
-
-fn shifts_in<'e>(body: &'e [Stmt], out: &mut Vec<&'e str>) {
-    for s in body {
-        match s {
-            Stmt::Let(_, _, e) | Stmt::Assign(_, e) | Stmt::ExprStmt(e) | Stmt::Return(e) => shifts_in_expr(e, out),
-            Stmt::PathAssign(at, e) => {
-                shifts_in_expr(at, out);
-                shifts_in_expr(e, out);
-            }
-            Stmt::While(c, inner) | Stmt::ForLoop(_, c, inner) => {
-                shifts_in_expr(c, out);
-                shifts_in(inner, out);
-            }
-            Stmt::IfElse(c, then, otherwise) => {
-                shifts_in_expr(c, out);
-                shifts_in(then, out);
-                if let Some(otherwise) = otherwise {
-                    shifts_in(otherwise, out);
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-fn shifts_in_expr<'e>(e: &'e Expr, out: &mut Vec<&'e str>) {
-    match e {
-        Expr::BinOp(Op::Pow, base, exponent) if literal(base) == Some(2) => match &**exponent {
-            Expr::Ident(name) => out.push(name),
-            other => shifts_in_expr(other, out),
-        },
-        Expr::BinOp(_, a, b) | Expr::Index(a, b) => {
-            shifts_in_expr(a, out);
-            shifts_in_expr(b, out);
-        }
-        Expr::UnaryOp(_, a) => shifts_in_expr(a, out),
-        Expr::Call(_, args) => args.iter().for_each(|a| shifts_in_expr(a, out)),
-        _ => {}
-    }
-}
-
-fn prechecked_shifts(step: &str) -> Result<usize, String> {
-    let source = format!(
-        "enable i64\nfn halve(xs, r, n) {{\n    let i = 0\n    while (i < n) {{\n        xs[i] = floor(xs[i] / 2^r)\n        {step}\n        i = i + 1\n    }}\n    return xs\n}}\nfn go(n) {{\n    let xs = map(range(0, 8), |k| k * 100)\n    return halve(xs, xs[1] - n, 8)\n}}\ngo(97)\n"
-    );
-    let program = acord_core::interp::parse_program(&source).map_err(|d| d.message)?;
-    let text = super::engine::Decomposer::disassemble(program, Limits::default())?;
-    let clif = text.split("\n== ").find(|section| section.starts_with("halve") && section.contains("as i64 clif")).ok_or_else(|| format!("no i64 CLIF for halve in:\n{text}"))?;
-    Ok(clif.lines().filter(|line| line.contains(" ule ") && line.contains("= 62")).count())
-}
-
-fn checked_once_before(step: &str, what: &str) -> Result<(), String> {
-    let got = prechecked_shifts(step);
-    match got == Ok(1) {
-        true => Ok(()),
-        false => Err(format!("{what}: got {got:?} prechecks of the shift, wanted Ok(1)")),
-    }
-}
-
-#[sapling::seed(shifts_in)]
-fn a_shift_the_loop_never_changes_is_checked_once_before_the_loop() -> Result<(), String> {
-    checked_once_before("let s = 0", "xs[i] = floor(xs[i] / 2^r) with r left alone")
-}
-
-#[sapling::breaks(a_shift_the_loop_never_changes_is_checked_once_before_the_loop)]
-fn a_shift_the_loop_changes_is_checked_where_it_is_used() -> Result<(), String> {
-    checked_once_before("r = floor(r / 1)", "the same loop setting r again each pass")
-}
-
-fn exits_in_rows(index: &str) -> Result<usize, String> {
-    let source = format!(
-        "enable i64\nfn rows(data, c) {{\n    let s = 0\n    let y = 0\n    while (y < 4) {{\n        let x = 0\n        while (x < 4) {{\n            s = s + data[{index}]\n            x = x + 1\n        }}\n        y = y + 1\n    }}\n    return s\n}}\nfn caller(c) {{\n    return rows(map(range(0, 40), |j| j), c)\n}}\ncaller(3)"
-    );
-    let program = acord_core::interp::parse_program(&source).map_err(|d| d.message)?;
-    let text = crate::decomposer::engine::Decomposer::disassemble_checked(program, Limits::default(), false)?;
-    let start = text.find("== rows<").ok_or("no rows in the disassembly")?;
-    let section = &text[start..];
-    let heading_end = section.find(" as i64 clif ==").ok_or("no integer CLIF for rows")?;
-    let section = &section[heading_end..];
-    let section = &section[..section[1..].find("\n== ").map_or(section.len(), |at| at + 1)];
-    Ok(section.matches(" cold:").count())
-}
-
-fn checked_once_for_the_nest(index: &str, what: &str) -> Result<(), String> {
-    let got = exits_in_rows(index);
-    match got == Ok(5) {
-        true => Ok(()),
-        false => Err(format!("{what}: got {got:?} cold exits, wanted Ok(5): the nest's one precheck and the slow copy's own checks")),
-    }
-}
-
-#[sapling::seed(untouched_boxes)]
-fn a_nest_whose_outer_loop_unrolls_checks_its_reads_once_for_the_whole_nest() -> Result<(), String> {
-    checked_once_for_the_nest("c + y + x * 4", "data[c + y + x * 4] over four unrolled rows")
-}
-
-#[sapling::breaks(a_nest_whose_outer_loop_unrolls_checks_its_reads_once_for_the_whole_nest)]
-fn a_read_no_box_covers_is_checked_in_every_row() -> Result<(), String> {
-    checked_once_for_the_nest("c + y * y + x", "data[c + y * y + x] over four unrolled rows")
-}
-
-fn slot_traffic_in_rows(extra: &str, dir: &str) -> Result<usize, String> {
-    let source = format!(
-        "enable i64\nfn rows(data, c, n) {{\n    let tmp = map(range(0, 16), |k| 0)\n    let y = 0\n    while (y < 4) {{\n        let x = 0\n        while (x < 4) {{\n            tmp[y * 4 + x] = data[c + y + x * 4] % 256\n            x = x + 1\n        }}\n        y = y + 1\n    }}\n    let s = 0\n    let i = 0\n    while (i < 16) {{\n        s = s + tmp[i] * (i + 1)\n        i = i + 1\n    }}\n{extra}    return s\n}}\nfn caller(c) {{\n    return rows(map(range(0, 40), |j| j), 3, c)\n}}\n"
-    );
-    let dir = std::env::temp_dir().join(dir);
-    let _ = std::fs::remove_dir_all(&dir);
-    let program = acord_core::interp::parse_program(&source).map_err(|d| d.message)?;
-    let jit = crate::decomposer::engine::Decomposer::build_recording_passes(program, Limits::default(), dir.clone())?;
-    let mut interp = acord_core::interp::Interpreter::new();
-    interp.exec(&source).map_err(|e| format!("{e:?}"))?;
-    interp.set_compiled_dispatch(std::rc::Rc::new(jit));
-    interp.eval("caller(3)").map_err(|e| format!("{e:?}"))?;
-    let mut found = std::fs::read_dir(&dir).map_err(|e| e.to_string())?.filter_map(|entry| entry.ok()).map(|entry| entry.path());
-    let function = found.find(|path| path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("rows<") && n.ends_with("$int"))).ok_or("rows has no integer build")?;
-    let mut steps: Vec<std::path::PathBuf> = std::fs::read_dir(&function).map_err(|e| e.to_string())?.filter_map(|entry| entry.ok()).map(|entry| entry.path()).filter(|path| path.extension().is_some_and(|e| e == "clif")).collect();
-    steps.sort();
-    let last = steps.last().ok_or("rows has no recorded pass")?;
-    let text = std::fs::read_to_string(last).map_err(|e| e.to_string())?;
-    Ok(text.lines().filter(|line| line.contains("stack_addr")).count())
-}
-
-fn out_of_memory(extra: &str, dir: &str, what: &str) -> Result<(), String> {
-    let got = slot_traffic_in_rows(extra, dir);
-    match got == Ok(0) {
-        true => Ok(()),
-        false => Err(format!("{what}: got {got:?} addresses of a stack slot left in rows, wanted Ok(0)")),
-    }
-}
-
-#[sapling::seed(pinned_everywhere)]
-fn a_small_frame_block_read_only_where_loops_unroll_leaves_memory() -> Result<(), String> {
-    out_of_memory("", "acord-sapling-pinned-tmp", "tmp written in a 4 by 4 nest and read in a loop of 16")
-}
-
-#[sapling::breaks(a_small_frame_block_read_only_where_loops_unroll_leaves_memory)]
-fn a_small_frame_block_read_at_an_unknown_place_stays_in_memory() -> Result<(), String> {
-    out_of_memory("    s = s + tmp[n % 16]\n", "acord-sapling-unpinned-tmp", "the same tmp also read at n % 16")
-}
-
-fn product_checks_in_scaled(other: &str) -> Result<usize, String> {
-    let source = format!(
-        "enable i64\nfn scaled(xs, n, k) {{\n    let s = 0\n    let i = 0\n    while (i < n) {{\n        s = s + xs[i] * {other}\n        i = i + 1\n    }}\n    return s\n}}\nfn caller(v) {{\n    let n = 3\n    return scaled([v, v + 1, v * 2], n, v)\n}}\ncaller(4)"
-    );
-    let program = acord_core::interp::parse_program(&source).map_err(|d| d.message)?;
-    let text = crate::decomposer::engine::Decomposer::disassemble_checked(program, Limits::default(), false)?;
-    let start = text.find("== scaled<").ok_or("no scaled in the disassembly")?;
-    let section = &text[start..];
-    let heading_end = section.find(" as i64 clif ==").ok_or("no integer CLIF for scaled")?;
-    let section = &section[heading_end..];
-    let section = &section[..section[1..].find("\n== ").map_or(section.len(), |at| at + 1)];
-    Ok(section.matches(" cold:").count())
-}
-
-fn product_unchecked(other: &str, what: &str) -> Result<(), String> {
-    let got = product_checks_in_scaled(other);
-    match got == Ok(5) {
-        true => Ok(()),
-        false => Err(format!("{what}: got {got:?} cold exits, wanted Ok(5), with no check on the product")),
-    }
-}
-
-#[sapling::seed(multiplied_arrays)]
-fn an_element_times_a_literal_is_multiplied_unchecked_once_the_element_is_checked_for_32_bits() -> Result<(), String> {
-    product_unchecked("3", "xs[i] * 3, xs made from a parameter")
-}
-
-#[sapling::breaks(an_element_times_a_literal_is_multiplied_unchecked_once_the_element_is_checked_for_32_bits)]
-fn an_element_times_a_parameter_keeps_its_check() -> Result<(), String> {
-    product_unchecked("k", "xs[i] * k, k the caller's parameter")
-}
-
-pub(in crate::decomposer) fn integer_clif_of(function: &str, source: &str) -> Result<String, String> {
-    let program = acord_core::interp::parse_program(source).map_err(|d| d.message)?;
-    let text = crate::decomposer::engine::Decomposer::disassemble_checked(program, Limits::default(), false)?;
-    let named = text.find(&format!("== {function} as i64 clif ==")).or_else(|| text.find(&format!("== {function}<")));
-    let start = named.ok_or_else(|| format!("no integer CLIF for {function}"))?;
-    let section = &text[start..];
-    let heading_end = section.find(" as i64 clif ==").ok_or_else(|| format!("no integer CLIF for {function}"))?;
-    let section = &section[heading_end..];
-    Ok(section[..section[1..].find("\n== ").map_or(section.len(), |at| at + 1)].to_string())
-}
-
-fn differences_checked(right: &str) -> Result<usize, String> {
-    let source = format!(
-        "enable i64\nfn spread(xs, ys, n) {{\n    let t = 0\n    let i = 0\n    while (i < n) {{\n        if (t < 0) {{ return t }}\n        let d = xs[i] - {right}\n        t = d\n        i = i + 1\n    }}\n    return t\n}}\nfn caller(v) {{\n    let xs = map(range(0, 8), |k| k * v)\n    let ys = map(range(0, 8), |k| k + v)\n    return spread(xs, ys, v % 8)\n}}\ncaller(5)"
-    );
-    Ok(integer_clif_of("spread", &source)?.matches("ssub_overflow").count())
-}
-
-fn loads_in_sums(passes: &str) -> Result<usize, String> {
-    let padding: String = (0..84).map(|at| format!("        let pad{at} = k\n")).collect();
-    let source = format!(
-        "enable i64\nfn sums(xs) {{\n    let s = 0\n    let k = 0\n    while (k < {passes}) {{\n{padding}        s = s + xs[k] % 7\n        k = k + 1\n    }}\n    return s\n}}\nfn caller(v) {{\n    return sums(map(range(0, 4), |k| k * v - 9))\n}}\ncaller(5)"
-    );
-    Ok(integer_clif_of("sums", &source)?.matches("load").count())
-}
-
-fn difference_unchecked(right: &str, what: &str) -> Result<(), String> {
-    let got = differences_checked(right);
-    match got == Ok(0) {
-        true => Ok(()),
-        false => Err(format!("{what}: got {got:?} checked subtractions, wanted Ok(0)")),
-    }
-}
-
-#[sapling::seed(multiplied_arrays)]
-fn a_difference_of_two_elements_is_unchecked_once_both_are_checked_for_32_bits() -> Result<(), String> {
-    difference_unchecked("ys[i]", "xs[i] - ys[i], both made from a parameter")
-}
-
-#[sapling::breaks(a_difference_of_two_elements_is_unchecked_once_both_are_checked_for_32_bits)]
-fn an_element_less_a_parameter_keeps_its_check() -> Result<(), String> {
-    difference_unchecked("n", "xs[i] - n, n a parameter")
-}
-
-fn both_passes_read(passes: &str, what: &str) -> Result<(), String> {
-    let got = loads_in_sums(passes);
-    match got == Ok(12) {
-        true => Ok(()),
-        false => Err(format!("{what}: got {got:?} loads, wanted Ok(12), the body's read of xs made once for each pass")),
-    }
-}
-
-#[sapling::seed(unrolls_at)]
-fn a_loop_of_two_passes_unrolls_with_a_body_past_the_size_limit() -> Result<(), String> {
-    both_passes_read("2", "a body of 87 statements, 2 passes")
-}
-
-#[sapling::breaks(a_loop_of_two_passes_unrolls_with_a_body_past_the_size_limit)]
-fn a_loop_of_three_passes_with_the_same_body_stays_a_loop() -> Result<(), String> {
-    both_passes_read("3", "a body of 87 statements, 3 passes")
 }

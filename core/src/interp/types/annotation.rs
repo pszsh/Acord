@@ -14,6 +14,15 @@ impl Interpreter {
             None => Ok(val.clone()),
             Some(a) if canonical_type(a) == "reciprocal" => coerce_to(&reciprocal(val)?, "rational"),
             Some(a) if is_known_type(a) => coerce_to(val, a),
+            Some(a) if self.enums.contains_key(a) => match val {
+                Value::Enum { kind, .. } if kind.as_ref() == a => Ok(val.clone()),
+                other => Err(format!(
+                    "cannot coerce {} {} to {}",
+                    type_name(other),
+                    other.display(),
+                    a
+                )),
+            },
             Some(a) => match self.structs.get(a) {
                 Some(fields) => self.build_declared_struct(val, a, fields),
                 None if self.units_enabled() => apply_unit_annotation(val, a),

@@ -17,6 +17,10 @@ impl Carried {
         self.0.iter().any(|(k, _)| k == key)
     }
 
+    pub fn pairs(&self) -> &[(String, String)] {
+        &self.0
+    }
+
     pub fn onto(&self, building: &mut std::process::Command) {
         building.env_clear();
         for (k, v) in &self.0 {

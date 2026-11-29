@@ -2,7 +2,9 @@ use serde::Serialize;
 
 use crate::doc::{classify_document_with, LineKind};
 use crate::interp::ast::tail_ident;
-use crate::interp::docs::{inner_doc, return_kind, signature_of, struct_signature, trait_signature};
+use crate::interp::docs::{
+    enum_signature, inner_doc, return_kind, signature_of, struct_signature, trait_signature,
+};
 use crate::interp::unparse::visibility;
 
 mod rust;
@@ -21,6 +23,7 @@ pub struct ModuleDoc {
 #[serde(rename_all = "lowercase")]
 pub enum ItemKind {
     Struct,
+    Enum,
     Trait,
     Function,
     Method,
@@ -138,6 +141,12 @@ impl ItemDoc {
         ItemDoc::bare(ItemKind::Struct, name, signature, doc, members_of(fields, doc))
     }
 
+    pub(crate) fn variants(name: &str, variants: &[String], doc: &Doc, public: bool) -> ItemDoc {
+        let signature = format!("{}{}", visibility(public), enum_signature(name, variants));
+        let members = variants.iter().map(|v| MemberDoc::new(v, None, None, doc.member(v))).collect();
+        ItemDoc::bare(ItemKind::Enum, name, signature, doc, members)
+    }
+
     pub(crate) fn trait_of(name: &str, methods: &[String], doc: &Doc, public: bool) -> ItemDoc {
         let signature = format!("{}{}", visibility(public), trait_signature(name, methods));
         let members = methods.iter().map(|m| MemberDoc::new(m, None, None, doc.member(m))).collect();
@@ -145,43 +154,55 @@ impl ItemDoc {
     }
 
     pub fn to_page(&self) -> String {
-        let mut page = self.source.clone().unwrap_or_else(|| self.signature.clone());
+        join(self.page_spans())
+    }
+
+    pub fn page_spans(&self) -> Vec<PageSpan> {
+        let mut spans = Vec::new();
+        push_lines(&mut spans, &self.source.clone().unwrap_or_else(|| self.signature.clone()), PagePart::Signature);
         if let Some(doc) = &self.doc {
-            page.push_str("\n\n");
-            page.push_str(doc);
+            push_lines(&mut spans, &format!("\n\n{doc}"), PagePart::Description);
         }
-        page.push_str("\n\n");
-        page.push_str(self.kind.member_heading());
+        push_lines(&mut spans, &format!("\n\n{}", self.kind.member_heading()), PagePart::Heading);
         match (self.members.is_empty(), self.kind) {
-            (true, _) => page.push_str("\n  void"),
-            (false, ItemKind::Trait) => page.push_str(&columns(self.members.iter().map(|m| [m.name.clone(), m.doc_text()]))),
-            (false, _) => page.push_str(&columns(self.members.iter().map(MemberDoc::row))),
+            (true, _) => push_void(&mut spans),
+            (false, ItemKind::Trait | ItemKind::Enum) => {
+                push_table(&mut spans, self.members.iter().map(name_and_doc).collect())
+            }
+            (false, _) => push_table(&mut spans, self.members.iter().map(MemberDoc::cells).collect()),
         }
         if self.kind.hands_back() {
-            page.push_str("\n\nReturns");
+            push_lines(&mut spans, "\n\nReturns", PagePart::Heading);
             match &self.returns {
-                None => page.push_str("\n  void"),
-                Some(returned) => page.push_str(&columns(std::iter::once(returned.row()))),
+                None => push_void(&mut spans),
+                Some(returned) => push_table(&mut spans, vec![returned.cells()]),
             }
         }
         if !self.locals.is_empty() {
-            page.push_str("\n\nLocals");
-            page.push_str(&columns(self.locals.iter().map(MemberDoc::row)));
+            push_lines(&mut spans, "\n\nLocals", PagePart::Heading);
+            push_table(&mut spans, self.locals.iter().map(MemberDoc::cells).collect());
         }
         if !self.functions.is_empty() {
-            page.push_str("\n\nFunctions");
-            page.push_str(&columns(self.functions.iter().map(|f| [f.signature.clone(), f.summary()])));
+            push_lines(&mut spans, "\n\nFunctions", PagePart::Heading);
+            let rows = self
+                .functions
+                .iter()
+                .map(|f| vec![(f.signature.clone(), PagePart::Code), (f.summary(), PagePart::MemberDoc)])
+                .collect();
+            push_table(&mut spans, rows);
         }
         if !self.implementors.is_empty() {
-            page.push_str("\n\nImplemented by");
-            page.push_str(&columns(self.implementors.iter().map(|t| [t.clone()])));
+            push_lines(&mut spans, "\n\nImplemented by", PagePart::Heading);
+            push_table(&mut spans, self.implementors.iter().map(|t| vec![(t.clone(), PagePart::Name)]).collect());
         }
-        page
+        spans
     }
 
     fn markdown_sections(&self) -> String {
         let members = match self.kind {
-            ItemKind::Trait => self.members.iter().map(|m| bullet(&m.name, "", &m.doc_text())).collect(),
+            ItemKind::Trait | ItemKind::Enum => {
+                self.members.iter().map(|m| bullet(&m.name, "", &m.doc_text())).collect()
+            }
             _ => self.members.iter().map(MemberDoc::bullet).collect(),
         };
         let mut out = markdown_section(self.kind.member_heading(), members);
@@ -208,11 +229,26 @@ impl ItemDoc {
 }
 
 pub fn implementations_page(method: &str, implementations: &[ItemDoc]) -> String {
-    let rows = implementations.iter().map(|item| {
-        let owner = item.name.split_once("::").map_or(item.name.as_str(), |(owner, _)| owner);
-        [owner.to_string(), item.signature.clone(), item.summary()]
-    });
-    format!("fn {method}\n\nImplemented by{}", columns(rows))
+    join(implementations_spans(method, implementations))
+}
+
+pub fn implementations_spans(method: &str, implementations: &[ItemDoc]) -> Vec<PageSpan> {
+    let mut spans = Vec::new();
+    push_lines(&mut spans, &format!("fn {method}"), PagePart::Signature);
+    push_lines(&mut spans, "\n\nImplemented by", PagePart::Heading);
+    let rows = implementations
+        .iter()
+        .map(|item| {
+            let owner = item.name.split_once("::").map_or(item.name.as_str(), |(owner, _)| owner);
+            vec![
+                (owner.to_string(), PagePart::Name),
+                (item.signature.clone(), PagePart::Code),
+                (item.summary(), PagePart::MemberDoc),
+            ]
+        })
+        .collect();
+    push_table(&mut spans, rows);
+    spans
 }
 
 fn self_type(param: &str, owner: Option<&str>) -> Option<String> {
@@ -263,25 +299,79 @@ fn nested_functions(body: &[Stmt]) -> Vec<ItemDoc> {
         .collect()
 }
 
-fn columns<const N: usize>(rows: impl Iterator<Item = [String; N]>) -> String {
-    let rows: Vec<[String; N]> = rows.collect();
-    let mut widths = [0usize; N];
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PagePart {
+    Signature,
+    Description,
+    Heading,
+    Name,
+    Type,
+    MemberDoc,
+    Code,
+    Plain,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageSpan {
+    pub part: PagePart,
+    pub text: String,
+}
+
+fn join(spans: Vec<PageSpan>) -> String {
+    spans.into_iter().map(|span| span.text).collect()
+}
+
+fn push_lines(spans: &mut Vec<PageSpan>, text: &str, part: PagePart) {
+    for (index, line) in text.split('\n').enumerate() {
+        if index > 0 {
+            spans.push(PageSpan { part: PagePart::Plain, text: "\n".to_string() });
+        }
+        if !line.is_empty() {
+            spans.push(PageSpan { part, text: line.to_string() });
+        }
+    }
+}
+
+fn push_void(spans: &mut Vec<PageSpan>) {
+    spans.push(PageSpan { part: PagePart::Plain, text: "\n  ".to_string() });
+    spans.push(PageSpan { part: PagePart::Type, text: "void".to_string() });
+}
+
+fn push_table(spans: &mut Vec<PageSpan>, rows: Vec<Vec<(String, PagePart)>>) {
+    let mut widths = vec![0usize; rows.iter().map(Vec::len).max().unwrap_or(0)];
     for row in &rows {
-        for (width, cell) in widths.iter_mut().zip(row) {
+        for (width, (cell, _)) in widths.iter_mut().zip(row) {
             *width = (*width).max(cell.chars().count());
         }
     }
-    let mut out = String::new();
-    for row in &rows {
-        let mut line = String::from("\n ");
-        for (cell, width) in row.iter().zip(widths) {
-            if width > 0 {
-                line.push_str(&format!(" {cell:<width$} "));
+    for row in rows {
+        let mut line = vec![PageSpan { part: PagePart::Plain, text: "\n ".to_string() }];
+        for ((cell, part), width) in row.iter().zip(&widths) {
+            if *width > 0 {
+                line.push(PageSpan { part: *part, text: format!(" {cell:<width$} ") });
             }
         }
-        out.push_str(line.trim_end());
+        trim_line_end(&mut line);
+        spans.extend(line);
     }
-    out
+}
+
+fn trim_line_end(line: &mut Vec<PageSpan>) {
+    while let Some(last) = line.last_mut() {
+        let trimmed = last.text.trim_end();
+        if trimmed.len() == last.text.len() {
+            return;
+        }
+        last.text.truncate(trimmed.len());
+        if !last.text.is_empty() {
+            return;
+        }
+        line.pop();
+    }
+}
+
+fn name_and_doc(member: &MemberDoc) -> Vec<(String, PagePart)> {
+    vec![(member.name.clone(), PagePart::Name), (member.doc_text(), PagePart::MemberDoc)]
 }
 
 fn markdown_section(heading: &str, bullets: Vec<String>) -> String {
@@ -312,6 +402,7 @@ impl ItemKind {
         match self {
             ItemKind::Function | ItemKind::Method => "Arguments",
             ItemKind::Struct => "Fields",
+            ItemKind::Enum => "Variants",
             ItemKind::Trait => "Methods",
         }
     }
@@ -339,11 +430,15 @@ impl MemberDoc {
     }
 
     pub fn doc_text(&self) -> String {
-        self.doc.clone().unwrap_or_default()
+        self.doc.as_deref().map(|text| text.split_whitespace().collect::<Vec<_>>().join(" ")).unwrap_or_default()
     }
 
-    pub fn row(&self) -> [String; 3] {
-        [self.name.clone(), self.type_text(), self.doc_text()]
+    pub fn cells(&self) -> Vec<(String, PagePart)> {
+        vec![
+            (self.name.clone(), PagePart::Name),
+            (self.type_text(), PagePart::Type),
+            (self.doc_text(), PagePart::MemberDoc),
+        ]
     }
 
     fn bullet(&self) -> String {
@@ -362,6 +457,9 @@ fn items_of(stmts: &[Stmt]) -> Vec<ItemDoc> {
             }
             Stmt::StructDef { name, fields, doc, public } => {
                 items.push(ItemDoc::structure(name, fields, doc, *public));
+            }
+            Stmt::EnumDef { name, variants, doc, public } => {
+                items.push(ItemDoc::variants(name, variants, doc, *public));
             }
             Stmt::TraitDef { name, methods, doc, public } => {
                 traits.push((name, doc));
@@ -409,8 +507,9 @@ pub(crate) fn members_of(members: &[(String, Option<String>)], doc: &Doc) -> Vec
     members.iter().map(|(name, ty)| MemberDoc::new(name, ty.clone(), None, doc.member(name))).collect()
 }
 
-const SECTIONS: [(ItemKind, &str); 4] = [
+const SECTIONS: [(ItemKind, &str); 5] = [
     (ItemKind::Struct, "Structs"),
+    (ItemKind::Enum, "Enums"),
     (ItemKind::Trait, "Traits"),
     (ItemKind::Function, "Functions"),
     (ItemKind::Method, "Methods"),
@@ -482,6 +581,32 @@ mod tests {
 
     fn geometry() -> ModuleDoc {
         module_docs(&Interpreter::new(), "geometry", GEOMETRY).expect("the module parses")
+    }
+
+    #[test]
+    fn a_page_gives_every_cell_the_part_it_plays() {
+        let module = geometry();
+        let item = named(&module, "area");
+        let cells: Vec<(PagePart, String)> = item
+            .page_spans()
+            .into_iter()
+            .filter(|span| !matches!(span.part, PagePart::Plain | PagePart::Signature))
+            .map(|span| (span.part, span.text.trim().to_string()))
+            .collect();
+        assert_eq!(
+            cells,
+            vec![
+                (PagePart::Description, "Area of a rectangle.".to_string()),
+                (PagePart::Heading, "Arguments".to_string()),
+                (PagePart::Name, "w".to_string()),
+                (PagePart::Type, "any".to_string()),
+                (PagePart::MemberDoc, "width".to_string()),
+                (PagePart::Name, "h".to_string()),
+                (PagePart::Type, "int".to_string()),
+                (PagePart::Heading, "Returns".to_string()),
+                (PagePart::Type, "any".to_string()),
+            ],
+        );
     }
 
     #[test]

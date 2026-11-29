@@ -607,44 +607,6 @@ fn rewrite(
     }
 }
 
-fn stored_narrow_then_read(read: &str) -> String {
-    format!(
-        "function u0:0(i64) -> i64 {{\n    ss0 = explicit_slot 8\nblock0(v0: i64):\n    v1 = stack_addr.i64 ss0\n    istore32 notrap aligned v0, v1\n    v2 = {read} notrap aligned v1\n    return v2\n}}\n"
-    )
-}
-
-fn defined_by(func: &Function, value: Value) -> Option<(Opcode, Value)> {
-    let def = func.dfg.value_def(func.dfg.resolve_aliases(value)).inst()?;
-    let arg = *func.dfg.inst_args(def).first()?;
-    Some((func.dfg.insts[def].opcode(), func.dfg.resolve_aliases(arg)))
-}
-
-fn read_back_as_its_low_half_extended(read: &str, what: &str) -> Result<(), String> {
-    let text = stored_narrow_then_read(read);
-    let mut func = cranelift_reader::parse_functions(&text).map_err(|e| format!("{text}: {e}"))?.remove(0);
-    promote_stack_slots(&mut func);
-    let entry = func.layout.entry_block().ok_or("the function has an entry block")?;
-    let ret = func.layout.last_inst(entry).ok_or("the entry block returns")?;
-    let returned = func.dfg.inst_args(ret)[0];
-    let param = func.dfg.block_params(entry)[0];
-    let chain = defined_by(&func, returned).and_then(|(outer, inner)| Some((outer, defined_by(&func, inner)?)));
-    let wanted = Some((Opcode::Sextend, (Opcode::Ireduce, param)));
-    match chain == wanted {
-        true => Ok(()),
-        false => Err(format!("{what}: got {chain:?}, wanted {wanted:?}")),
-    }
-}
-
-#[sapling::seed(promote_stack_slots)]
-fn a_slot_stored_narrow_and_read_back_extended_becomes_its_value_narrowed_and_extended() -> Result<(), String> {
-    read_back_as_its_low_half_extended("sload32.i64", "istore32 then sload32 of the same bytes")
-}
-
-#[sapling::breaks(a_slot_stored_narrow_and_read_back_extended_becomes_its_value_narrowed_and_extended)]
-fn a_read_wider_than_the_narrow_store_takes_bytes_it_never_wrote() -> Result<(), String> {
-    read_back_as_its_low_half_extended("load.i64", "istore32 then an eight-byte load of the same place")
-}
-
 #[cfg(test)]
 mod tests {
     use cranelift_codegen::data_value::DataValue;

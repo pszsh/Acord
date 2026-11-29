@@ -17,10 +17,19 @@ path = "src/lib.rs"
 
 [dependencies]
 acord-core = { path = "../core" }
-sapling = { path = "../sapling" }
+acord-compile = { path = "../compile" }
+spore-cli = { path = "../spore-cli" }
+clif-module = { path = "../clif-module" }
+cranelift-codegen = "0.135.0"
+cranelift-jit = "0.135.0"
+cranelift-module = "0.135.0"
+cranelift-native = "0.135.0"
+libloading = "0.9"
+object = { version = "0.39.1", default-features = false, features = ["std", "read_core", "archive", "macho", "elf", "coff", "pe"] }
+quote = "1"
 tree-sitter = "0.26"
 tree-sitter-rust = "0.24"
-syn = { version = "2", features = ["full", "parsing"] }
+syn = { version = "2", features = ["full", "parsing", "visit", "visit-mut"] }
 proc-macro2 = { version = "1", features = ["span-locations"] }
 toml_edit = "0.25.13"
 serde_json = "1"

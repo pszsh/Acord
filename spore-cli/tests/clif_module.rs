@@ -107,14 +107,14 @@ const HALVED: &str = "#[unsafe(no_mangle)]\npub extern \"C\" fn halved(n: i64) -
 #[test]
 fn a_function_the_fork_kept_runs_in_the_jit_with_everything_it_reaches_in_its_crate() {
     let mut module = jit();
-    let adopted = adopt(compiled("weighted", &weighted("")), &mut module).expect("everything weighted reaches is inside its crate");
+    let adopted = adopt(compiled("weighted", &weighted("")), &[], &["weighted"], &mut module).expect("everything weighted reaches is inside its crate");
     let entry = exported(&adopted, "weighted");
     is(ran(module, units(adopted), entry, 2), 56, "weighted(2), adopted into the JIT")
         .expect("the JIT runs weighted with the static it reads and the function it calls, as the fork compiled them");
 
     let mut module = jit();
     is(
-        adopt(compiled("halved", HALVED), &mut module).map(|_| ()),
+        adopt(compiled("halved", HALVED), &[], &["halved"], &mut module).map(|_| ()),
         Err("the Rust code reaches core::panicking::panic_const::panic_const_div_by_zero, which is outside it".to_string()),
         "adopting halved",
     )
@@ -160,7 +160,7 @@ fn calls_to(func: &Function, callee: FuncId) -> usize {
 
 fn called_through_the_unit_pass(name: &str, attribute: &str) -> (usize, i64) {
     let mut module = jit();
-    let adopted = adopt(compiled(name, &weighted(attribute)), &mut module).expect("everything weighted reaches is inside its crate");
+    let adopted = adopt(compiled(name, &weighted(attribute)), &[], &["weighted"], &mut module).expect("everything weighted reaches is inside its crate");
     let weighted = exported(&adopted, "weighted");
     let (caller, func) = caller(&mut module, weighted);
     let mut units = units(adopted);

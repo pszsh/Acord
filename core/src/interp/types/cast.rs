@@ -25,6 +25,7 @@ pub fn value_is_kind(v: &Value, kind: &str) -> bool {
         ("struct", Value::Struct(_)) => true,
         ("ring", Value::Ring(_)) => true,
         ("void", Value::Void) => true,
+        (_, Value::Enum { kind: owner, .. }) if owner.as_ref() == kind => true,
         _ => false,
     }
 }

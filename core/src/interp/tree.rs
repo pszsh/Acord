@@ -268,6 +268,7 @@ fn node(v: &Value) -> TreeNode {
                     .collect(),
             )
         }
+        Value::Enum { .. } => TreeNode::new(v.display()).role(Role::Name),
         Value::Str(s) => TreeNode::new(format!("\"{s}\"")),
         Value::Number(_) | Value::Big(_) | Value::Spice(..) => {
             TreeNode::new(v.display()).role(Role::Number)

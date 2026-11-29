@@ -12,6 +12,7 @@
 
 extern crate rustc_abi;
 extern crate rustc_ast;
+extern crate rustc_attr_parsing;
 extern crate rustc_attr_ir;
 extern crate rustc_codegen_ssa;
 extern crate rustc_const_eval;
@@ -24,7 +25,6 @@ extern crate rustc_middle;
 extern crate rustc_mir_dataflow;
 extern crate rustc_session;
 extern crate rustc_span;
-#[cfg(feature = "jit")]
 extern crate rustc_structures;
 extern crate rustc_symbol_mangling;
 extern crate rustc_target;
@@ -234,6 +234,12 @@ impl CodegenBackend for CraneliftCodegenBackend {
             #[cfg(not(feature = "jit"))]
             tcx.dcx().fatal("jit support was disabled when compiling rustc_codegen_cranelift");
         } else {
+            if config.clif_module {
+                let named = tcx.output_filenames(()).with_extension(clif_module::EXTENSION);
+                if let Err(why) = forget_kept_units(&named).and_then(|()| keep_native_libraries(tcx, &named.with_extension(clif_module::NATIVE_EXTENSION))) {
+                    tcx.dcx().fatal(why);
+                }
+            }
             Box::new(rustc_codegen_ssa::base::codegen_crate(driver::aot::AotDriver, tcx))
         }
     }
@@ -251,6 +257,46 @@ impl CodegenBackend for CraneliftCodegenBackend {
             .unwrap()
             .join(sess, incr_comp_session, crate_info)
     }
+}
+
+fn keep_native_libraries(tcx: TyCtxt<'_>, path: &std::path::Path) -> Result<(), String> {
+    use rustc_structures::NativeLibKind;
+    let mut lines = String::new();
+    for library in tcx.native_libraries(LOCAL_CRATE) {
+        if let Some(cfg) = &library.cfg
+            && !rustc_attr_parsing::eval_config_entry(tcx.sess, cfg).as_bool()
+        {
+            continue;
+        }
+        let kind = match library.kind {
+            NativeLibKind::Static { .. } => "static",
+            NativeLibKind::Framework { .. } => "framework",
+            NativeLibKind::Dylib { .. } | NativeLibKind::RawDylib { .. } | NativeLibKind::Unspecified => "dylib",
+            NativeLibKind::LinkArg | NativeLibKind::WasmImportModule => continue,
+        };
+        lines.push_str(&format!("{kind} {}\n", library.name));
+    }
+    if lines.is_empty() {
+        return Ok(());
+    }
+    std::fs::write(path, lines).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn forget_kept_units(named: &std::path::Path) -> Result<(), String> {
+    let (Some(dir), Some(stem)) = (named.parent(), named.file_stem().and_then(|stem| stem.to_str())) else { return Ok(()) };
+    let prefix = format!("{stem}.");
+    let Ok(entries) = std::fs::read_dir(dir) else { return Ok(()) };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let ours = path.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.starts_with(&prefix));
+        let kept = path.extension().is_some_and(|e| {
+            e == clif_module::EXTENSION || e == clif_module::ASM_EXTENSION || e == clif_module::ALLOCATOR_EXTENSION || e == clif_module::NATIVE_EXTENSION
+        });
+        if ours && kept {
+            std::fs::remove_file(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+    }
+    Ok(())
 }
 
 /// Determine if the Cranelift ir verifier should run.

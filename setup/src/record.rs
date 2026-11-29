@@ -110,31 +110,3 @@ pub fn notes_dir() -> Result<PathBuf, String> {
     };
     Ok(notes_dir_from(settings.get(NOTES_SETTING).map(String::as_str)))
 }
-
-fn is<T: PartialEq + std::fmt::Debug>(got: T, wanted: T, what: &str) -> Result<(), String> {
-    if got == wanted { Ok(()) } else { Err(format!("{what}: got {got:?}, wanted {wanted:?}")) }
-}
-
-fn recorded(build: &str) -> Record {
-    Record { build: build.to_string(), choices: Choices { spore: true, sapling: false, command: true, fonts: true } }
-}
-
-#[sapling::seed(asking)]
-fn a_build_other_than_the_one_set_up_asks_everything_but_the_notes_folder() -> Result<(), String> {
-    is(asking(Some(&recorded("aaaa")), "bbbb"), Asking::AllButNotes, "a record of build aaaa, opened by build bbbb")
-}
-
-#[sapling::breaks(a_build_other_than_the_one_set_up_asks_everything_but_the_notes_folder)]
-fn the_build_that_was_set_up_asks_nothing() -> Result<(), String> {
-    is(asking(Some(&recorded("aaaa")), "aaaa"), Asking::AllButNotes, "a record of build aaaa, opened by build aaaa")
-}
-
-#[sapling::seed(parsed)]
-fn a_written_record_reads_back_as_the_same_choices() -> Result<(), String> {
-    is(parsed(&written(&recorded("aaaa"))), Ok(recorded("aaaa")), "a record written and read back")
-}
-
-#[sapling::breaks(a_written_record_reads_back_as_the_same_choices)]
-fn a_record_with_a_choice_spelled_wrong_is_refused() -> Result<(), String> {
-    is(parsed(&written(&recorded("aaaa")).replace("spore=", "spores=")), Ok(recorded("aaaa")), "a record whose spore line says spores")
-}

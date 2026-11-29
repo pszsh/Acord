@@ -86,7 +86,7 @@ fn install(args: &[String], call: &Call) -> Result<u8, String> {
         (None, None) => cargo::context::homedir(&call.here).ok_or("spore could not find cargo's home directory")?,
     };
     for installed in placed(&built, &root.join("bin"))? {
-        call.line(&format!("Installed {}", installed.display()));
+        call.line(&call.style().line("Installed", &installed.display().to_string()));
     }
     Ok(0)
 }
@@ -102,30 +102,4 @@ pub fn placed(built: &Built, folder: &Path) -> Result<Vec<PathBuf>, String> {
         placed.push(copy);
     }
     Ok(placed)
-}
-
-fn ran_from(release: bool, name: &str) -> Result<String, String> {
-    let dir = std::env::temp_dir().join("spore-as-cargo").join(name);
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(dir.join("src")).map_err(|e| e.to_string())?;
-    std::fs::write(dir.join("Cargo.toml"), format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n")).map_err(|e| e.to_string())?;
-    std::fs::write(dir.join("src/main.rs"), "fn main() {\n    println!(\"placed\");\n}\n").map_err(|e| e.to_string())?;
-    let call = Call::kept(&dir, &["CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR"])?;
-    let args: Vec<String> = if release { vec!["--release".to_string()] } else { Vec::new() };
-    cargo_build(&args, &call).map_err(|why| format!("{why}\n{}", call.said()))?;
-    let program = dir.join("target").join("release").join(name);
-    let out = std::process::Command::new(&program).output().map_err(|e| format!("{}: {e}", program.display()))?;
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-}
-
-#[sapling::seed(cargo_build)]
-fn a_release_build_a_script_asks_cargo_for_is_where_cargo_would_put_it() -> Result<(), String> {
-    let got = ran_from(true, "placed_release");
-    if got == Ok("placed\n".to_string()) { Ok(()) } else { Err(format!("target/release/placed_release run after `cargo build --release` through spore: got {got:?}")) }
-}
-
-#[sapling::breaks(a_release_build_a_script_asks_cargo_for_is_where_cargo_would_put_it)]
-fn a_build_without_release_leaves_nothing_in_the_release_folder() -> Result<(), String> {
-    let got = ran_from(false, "placed_debug");
-    if got == Ok("placed\n".to_string()) { Ok(()) } else { Err(format!("target/release/placed_debug run after `cargo build` through spore: got {got:?}")) }
 }

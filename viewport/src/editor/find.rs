@@ -194,36 +194,6 @@ impl super::EditorState {
     }
 }
 
-fn matches_after_replacing_all_and_undoing(bar_open: bool) -> usize {
-    use super::Message;
-    let mut ed = super::EditorState::new();
-    ed.set_text("ab ab");
-    ed.update(Message::ToggleFind);
-    ed.update(Message::FindQueryChanged(String::from("ab")));
-    ed.update(Message::ReplaceQueryChanged(String::from("x")));
-    ed.update(Message::ReplaceAll);
-    ed.find.visible = bar_open;
-    ed.update(Message::Undo);
-    ed.find.matches.len()
-}
-
-fn matches_come_back(bar_open: bool) -> Result<(), String> {
-    match matches_after_replacing_all_and_undoing(bar_open) {
-        2 => Ok(()),
-        got => Err(format!("after replacing both ab in \"ab ab\" and undoing, with the find bar open {bar_open}, it showed {got} matches, wanted 2")),
-    }
-}
-
-#[sapling::seed(editor::find::text_hash)]
-fn undoing_a_replacement_brings_its_matches_back_while_the_find_bar_is_open() -> Result<(), String> {
-    matches_come_back(true)
-}
-
-#[sapling::breaks(undoing_a_replacement_brings_its_matches_back_while_the_find_bar_is_open)]
-fn with_the_find_bar_closed_the_matches_are_left_alone() -> Result<(), String> {
-    matches_come_back(false)
-}
-
 #[cfg(test)]
 mod folding {
     use crate::editor::EditorState;
@@ -243,26 +213,4 @@ mod folding {
         assert_eq!(found(text, "\u{130}"), vec![(0, 0, 0, 2), (1, 0, 4, 6), (1, 1, 6, 8), (1, 6, 12, 14)]);
         assert_eq!(found("ab\nAB", "b"), vec![(0, 1, 1, 2), (1, 1, 4, 5)]);
     }
-}
-
-fn paints(painted: std::ops::Range<usize>, wanted: &[(usize, std::ops::Range<usize>)]) -> Result<(), String> {
-    let got: Vec<(usize, std::ops::Range<usize>)> = found_on_lines("ab\ncd", 10, &[(painted.clone(), Tint::Yellow)])
-        .into_iter()
-        .map(|found| (found.line, found.range))
-        .collect();
-    match got == wanted {
-        true => Ok(()),
-        false => Err(format!("a match at bytes {painted:?} of a block holding \"ab\\ncd\" from byte 10 painted {got:?}, wanted {wanted:?}")),
-    }
-}
-
-#[sapling::seed(editor::find::found_on_lines)]
-fn a_match_paints_each_line_it_crosses_in_the_blocks_own_lines() -> Result<(), String> {
-    paints(11..14, &[(0, 1..2), (1, 0..1)])?;
-    paints(4..9, &[])
-}
-
-#[sapling::breaks(a_match_paints_each_line_it_crosses_in_the_blocks_own_lines)]
-fn a_match_ending_on_the_line_break_paints_nothing_of_the_next_line() -> Result<(), String> {
-    paints(11..13, &[(0, 1..2), (1, 0..1)])
 }

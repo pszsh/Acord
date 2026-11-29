@@ -115,25 +115,6 @@ pub fn nearest(from: &str, files: &[String]) -> Option<String> {
     }
 }
 
-#[sapling::seed(surface::nearest)]
-fn a_type_declared_twice_is_taken_from_the_declaration_nearest_the_impl() -> Result<(), String> {
-    nearest_of(&["/c/src/markup/style.rs", "/c/src/interp/parse/mod.rs"], Some("/c/src/interp/parse/mod.rs"))
-}
-
-#[sapling::breaks(a_type_declared_twice_is_taken_from_the_declaration_nearest_the_impl)]
-fn two_declarations_equally_near_the_impl_name_neither() -> Result<(), String> {
-    nearest_of(&["/c/src/interp/parse/mod.rs", "/c/src/interp/parse/other.rs"], Some("/c/src/interp/parse/mod.rs"))
-}
-
-fn nearest_of(files: &[&str], wanted: Option<&str>) -> Result<(), String> {
-    let files: Vec<String> = files.iter().map(|f| f.to_string()).collect();
-    let got = nearest("/c/src/interp/parse/expr.rs", &files);
-    match got.as_deref() == wanted {
-        true => Ok(()),
-        false => Err(format!("nearest to parse/expr.rs among {files:?}: got {got:?}, wanted {wanted:?}")),
-    }
-}
-
 impl Surface {
     pub fn scan(files: &[crate::SourceFile]) -> Result<Surface, String> {
         let mut parser = Parser::new();
@@ -216,6 +197,10 @@ impl Surface {
                 owned.contains_key(&key).then_some(key)
             }
         }
+    }
+
+    pub fn items(&self) -> &[Item] {
+        &self.items
     }
 
     pub fn calls(&self) -> Vec<(String, String)> {

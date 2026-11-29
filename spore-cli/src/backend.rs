@@ -28,7 +28,7 @@ pub fn provide(call: &Call, spore_home: &Path) -> Result<String, String> {
         locked: true,
         offline: false,
         quiet: false,
-        announced: Some("spore is building its code generator"),
+        announced: Some("Building its code generator"),
         target_dir: Some(dir.clone()),
         call: call.clone(),
     };

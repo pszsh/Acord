@@ -54,6 +54,10 @@ pub fn rainbow_color(idx: u32) -> Color {
     highlight_color(USER_IDENT_BASE + slot)
 }
 
+pub fn ident_color(slot: u8) -> Color {
+    highlight_color(USER_IDENT_BASE + slot)
+}
+
 const MD_HEADING_MARKER: u8 = 26;
 const MD_H1: u8 = 27;
 const MD_H2: u8 = 28;
@@ -299,6 +303,7 @@ pub enum LineDecor {
 pub struct SyntaxHighlighter {
     lang: String,
     line_kinds: Vec<LineKind>,
+    inline_doc_lines: Vec<bool>,
     in_fenced_code: bool,
     current_line: usize,
     line_decors: Vec<LineDecor>,
@@ -311,6 +316,18 @@ impl SyntaxHighlighter {
     fn rebuild(&mut self, source: &str) {
         let classified = classify_document(source);
         self.line_kinds = classified.into_iter().map(|cl| cl.kind).collect();
+
+        let mut in_doc = false;
+        self.inline_doc_lines = source
+            .split('\n')
+            .map(|line| {
+                let starts = in_doc;
+                if line.matches("\\\\\\").count() % 2 == 1 {
+                    in_doc = !in_doc;
+                }
+                starts
+            })
+            .collect();
 
         self.line_decors.clear();
         let mut in_fence = false;
@@ -559,18 +576,24 @@ pub fn highlight_eval_spans(line: &str, rules: &SyntaxRules) -> Vec<(Range<usize
 }
 
 pub fn highlight_code_spans(line: &str, user_idents: &HashMap<String, u8>, rules: &SyntaxRules) -> Vec<(Range<usize>, u8)> {
-    highlight_cordial(line, user_idents, rules)
+    highlight_cordial(line, user_idents, rules, false)
         .into_iter()
         .map(|(r, SyntaxHighlight { kind })| (r, kind))
         .collect()
 }
 
-fn highlight_cordial(line: &str, user_idents: &HashMap<String, u8>, rules: &SyntaxRules) -> Vec<(Range<usize>, SyntaxHighlight)> {
+fn highlight_cordial(line: &str, user_idents: &HashMap<String, u8>, rules: &SyntaxRules, starts_in_doc: bool) -> Vec<(Range<usize>, SyntaxHighlight)> {
     let bytes = line.as_bytes();
     let len = bytes.len();
     let mut spans: Vec<(Range<usize>, SyntaxHighlight)> = Vec::new();
     let mut i = 0;
     let mut naming = Naming::Nothing;
+
+    if starts_in_doc {
+        let close = line.find("\\\\\\").map(|at| at + 3).unwrap_or(len);
+        spans.push((0..close, SyntaxHighlight { kind: COR_COMMENT }));
+        i = close;
+    }
 
     // /= sigil green, | table suffix yellow, \ tree suffix red.
     let leading = line.len() - line.trim_start().len();
@@ -599,13 +622,33 @@ fn highlight_cordial(line: &str, user_idents: &HashMap<String, u8>, rules: &Synt
             continue;
         }
 
-        // line comment
+        if c == b'/' && i + 2 < len && bytes[i + 1] == b'/' && bytes[i + 2] == b'*' {
+            let close = line[i + 3..].find("*//").map(|at| i + 3 + at + 3).unwrap_or(len);
+            spans.push((i..close, SyntaxHighlight { kind: COR_COMMENT }));
+            i = close;
+            continue;
+        }
+
+        if c == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            let close = line[i + 2..].find("*/").map(|at| i + 2 + at + 2).unwrap_or(len);
+            spans.push((i..close, SyntaxHighlight { kind: COR_COMMENT }));
+            i = close;
+            continue;
+        }
+
         if c == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
             spans.push((i..len, SyntaxHighlight { kind: COR_COMMENT }));
             break;
         }
 
-        // inline doc
+        if c == b'\\' && i + 2 < len && bytes[i + 1] == b'\\' && bytes[i + 2] == b'\\' {
+            let start = i;
+            let close = line[i + 3..].find("\\\\\\").map(|at| i + 3 + at + 3).unwrap_or(len);
+            spans.push((start..close, SyntaxHighlight { kind: COR_COMMENT }));
+            i = close;
+            continue;
+        }
+
         if c == b'\\' && i + 1 < len && bytes[i + 1] == b'\\' {
             let start = i;
             let close = line[i + 2..].find("\\\\").map(|at| i + 2 + at + 2).unwrap_or(len);
@@ -795,7 +838,7 @@ fn is_cordial_keyword(w: &str) -> bool {
 }
 
 fn is_cordial_definition(w: &str) -> bool {
-    matches!(w, "Struct" | "struct" | "trait" | "impl")
+    matches!(w, "Struct" | "struct" | "enum" | "trait" | "impl")
 }
 
 fn is_cordial_builtin(w: &str) -> bool {
@@ -804,6 +847,8 @@ fn is_cordial_builtin(w: &str) -> bool {
         "sin" | "cos" | "tan" | "asin" | "acos" | "atan"
         | "atan2" | "hypot" | "pow" | "copysign" | "fmod"
         | "sqrt" | "abs" | "floor" | "ceil" | "round" | "ln" | "log"
+        // text
+        | "format" | "println"
         // collections
         | "len" | "range" | "push"
         // higher-order
@@ -1159,6 +1204,7 @@ impl highlighter::Highlighter for SyntaxHighlighter {
         let mut h = SyntaxHighlighter {
             lang: settings.lang.clone(),
             line_kinds: Vec::new(),
+            inline_doc_lines: Vec::new(),
             in_fenced_code: false,
             current_line: 0,
             line_decors: Vec::new(),
@@ -1197,13 +1243,20 @@ impl highlighter::Highlighter for SyntaxHighlighter {
             return vec![(0..line.len(), SyntaxHighlight { kind: EVAL_ERROR_KIND })].into_iter();
         }
 
-        // pure-code mode bypasses cordial and markdown classifiers.
         let is_pure_code = !self.lang.is_empty();
+
+        if !is_pure_code
+            && matches!(self.line_kinds.get(ln), Some(LineKind::Comment | LineKind::Doc))
+        {
+            return vec![(0..line.len(), SyntaxHighlight { kind: COR_COMMENT })].into_iter();
+        }
+
+        let starts_in_doc = self.inline_doc_lines.get(ln).copied().unwrap_or(false);
 
         if !is_pure_code && self.rules.assume_cordial && !self.in_fenced_code
             && !trimmed.starts_with("```")
         {
-            return highlight_cordial(line, &self.user_idents, &self.rules).into_iter();
+            return highlight_cordial(line, &self.user_idents, &self.rules, starts_in_doc).into_iter();
         }
 
         if !is_pure_code && self.line_kinds.get(ln) == Some(&LineKind::Style) {
@@ -1212,10 +1265,10 @@ impl highlighter::Highlighter for SyntaxHighlighter {
 
         if !is_pure_code
             && ln < self.line_kinds.len()
-            && matches!(self.line_kinds[ln], LineKind::Cordial | LineKind::Eval | LineKind::Comment | LineKind::Doc)
+            && matches!(self.line_kinds[ln], LineKind::Cordial | LineKind::Eval)
         {
             if self.in_fenced_code { self.in_fenced_code = false; }
-            return highlight_cordial(line, &self.user_idents, &self.rules).into_iter();
+            return highlight_cordial(line, &self.user_idents, &self.rules, starts_in_doc).into_iter();
         }
 
         let is_markdown = !is_pure_code
@@ -1771,6 +1824,59 @@ mod inline_doc_tests {
     #[test]
     fn pub_is_a_keyword() {
         assert_eq!(kinds_of("pub fn"), vec![("pub".to_string(), COR_KEYWORD), ("fn".to_string(), COR_KEYWORD)]);
+    }
+}
+
+#[cfg(test)]
+mod block_forms_tests {
+    use super::*;
+
+    fn drawn(source: &str) -> Vec<Vec<(String, u8)>> {
+        shown_lines(source, "", HashMap::new(), false)
+            .into_iter()
+            .map(|line| {
+                let text = line.text;
+                line.spans.into_iter().map(|(range, kind)| (text[range].to_string(), kind)).collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_block_comment_is_drawn_as_one_comment() {
+        assert_eq!(drawn("/* note */")[0], vec![("/* note */".to_string(), COR_COMMENT)]);
+    }
+
+    #[test]
+    fn the_same_words_without_the_markers_are_prose() {
+        assert_eq!(drawn("note"), vec![Vec::new()]);
+    }
+
+    #[test]
+    fn a_block_doc_and_its_body_are_drawn_as_comment() {
+        let lines = drawn("//* Adds two numbers.\nIt takes any two.\n*//\nlet x = 5");
+        assert_eq!(lines[0], vec![("//* Adds two numbers.".to_string(), COR_COMMENT)]);
+        assert_eq!(lines[1], vec![("It takes any two.".to_string(), COR_COMMENT)]);
+        assert_eq!(lines[2], vec![("*//".to_string(), COR_COMMENT)]);
+    }
+
+    #[test]
+    fn a_multiline_inline_doc_is_one_comment_span() {
+        assert_eq!(
+            drawn("\\\\\\ count \\\\\\")[0],
+            vec![("\\\\\\ count \\\\\\".to_string(), COR_COMMENT)],
+        );
+    }
+
+    #[test]
+    fn the_same_words_without_the_doc_are_not_a_comment() {
+        assert_eq!(drawn("count")[0], Vec::new());
+    }
+
+    #[test]
+    fn a_multiline_inline_doc_is_comment_on_every_line_it_touches() {
+        let source = concat!("let x = 1 ", r"\\\ note", "\n", r"that goes on \\\", "\n", "let y = 2");
+        assert_eq!(drawn(source)[1], vec![(r"that goes on \\\".to_string(), COR_COMMENT)]);
+        assert_eq!(drawn("let x = 1\nthat goes on\nlet y = 2")[1], Vec::new());
     }
 }
 

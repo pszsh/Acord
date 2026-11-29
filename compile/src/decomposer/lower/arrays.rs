@@ -2286,34 +2286,3 @@ mod tests {
         assert_eq!(spans(&["a * 2 + b", "b * 2 + a"]), vec![vec![0], vec![1]]);
     }
 }
-
-fn read_past(at: &str) -> Result<(Result<String, String>, usize), String> {
-    let source = "enable i64\nfn f(xs, at) {\n    return xs[at + 1]\n}";
-    let program = acord_core::interp::parse_program(source).map_err(|d| d.message)?;
-    let jit = std::rc::Rc::new(crate::decomposer::engine::Decomposer::build(program, acord_core::interp::limits::Limits::default())?);
-    let mut compiled = acord_core::interp::Interpreter::new();
-    compiled.exec(source).map_err(|d| d.message)?;
-    compiled.set_compiled_dispatch(jit.clone());
-    compiled.eval("f([1, 2, 3], 1)").map_err(|d| d.message)?;
-    let answer = compiled.eval(&format!("f([1, 2, 3], {at})")).map(|v| v.display()).map_err(|d| d.message);
-    Ok((answer, acord_core::interp::CompiledDispatch::compiled_types(&*jit, &compiled, "f").len()))
-}
-
-fn reads_as_bigint(at: &str, what: &str) -> Result<(), String> {
-    let got = read_past(at);
-    let wanted = Ok((Err("cannot index array with bigint".to_string()), 1));
-    match got == wanted {
-        true => Ok(()),
-        false => Err(format!("{what}: got {got:?}, wanted {wanted:?}")),
-    }
-}
-
-#[sapling::seed(literal)]
-fn a_compiled_index_whose_sum_passes_64_bits_is_refused_as_a_bigint() -> Result<(), String> {
-    reads_as_bigint("9223372036854775807", "xs[at + 1] with at the largest whole number")
-}
-
-#[sapling::breaks(a_compiled_index_whose_sum_passes_64_bits_is_refused_as_a_bigint)]
-fn a_compiled_index_past_the_end_that_fits_is_refused_as_out_of_bounds() -> Result<(), String> {
-    reads_as_bigint("5", "xs[at + 1] with at 5")
-}

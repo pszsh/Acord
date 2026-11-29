@@ -80,7 +80,10 @@ impl Editor {
             macros_wait_for_enter: config.macros_wait_for_enter(),
             find_highlight: config.find_highlight(),
             search_highlight: config.search_highlight(),
+            tests_open_in: config.tests_open_in().to_string(),
+            tests_inline: config.tests_inline(),
         };
+        state.tests_inline = config.tests_inline();
         state.follow_the_searches();
         self.viewport.set_side(acord_viewport::dock::Side::from_name(config.side_pane()));
     }
@@ -365,23 +368,6 @@ fn counts_as_unsaved(file: Option<&Path>, text: &str, clean: Option<&str>, notes
         Some(path) if !files::is_note(path, notes_dir) => Some(text) != clean,
         Some(_) => false,
     }
-}
-
-fn a_new_document_holding(text: &str) -> Result<(), String> {
-    match counts_as_unsaved(None, text, None, Path::new("/notes")) {
-        true => Ok(()),
-        false => Err(format!("a new document holding {text:?} does not count as unsaved, so quitting would not ask to save it")),
-    }
-}
-
-#[sapling::seed(counts_as_unsaved)]
-fn quitting_asks_to_save_a_new_document_with_writing_in_it() -> Result<(), String> {
-    a_new_document_holding("# whatevah\nlet tau = pi")
-}
-
-#[sapling::breaks(quitting_asks_to_save_a_new_document_with_writing_in_it)]
-fn a_new_document_holding_only_its_empty_heading_is_not_asked_about() -> Result<(), String> {
-    a_new_document_holding("# ")
 }
 
 #[cfg(test)]

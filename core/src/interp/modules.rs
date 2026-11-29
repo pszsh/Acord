@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use crate::interp::ast::{Doc, Stmt};
 use crate::interp::parse::Parser;
 use crate::interp::token::{tokenize, Lexicon};
-use crate::interp::{FnDef, Interpreter, SolvedFnDef, StructFields};
+use crate::interp::{EnumVariants, FnDef, Interpreter, SolvedFnDef, StructFields};
 
 #[derive(Debug, Clone, Default)]
 pub struct ModuleExports {
@@ -13,6 +13,7 @@ pub struct ModuleExports {
     pub solved_fns: HashMap<String, SolvedFnDef>,
     pub methods: HashMap<(String, String), FnDef>,
     pub structs: HashMap<String, StructFields>,
+    pub enums: HashMap<String, EnumVariants>,
     pub traits: HashMap<String, Vec<String>>,
     pub trait_impls: HashMap<String, Vec<String>>,
     pub docs: HashMap<String, Doc>,
@@ -48,6 +49,7 @@ impl Interpreter {
             solved_fns: self.solved_fns.clone(),
             methods: self.methods.clone(),
             structs: self.structs.clone(),
+            enums: self.enums.clone(),
             traits: self.traits.clone(),
             trait_impls: self.trait_impls.clone(),
             docs: self.docs.clone(),
@@ -70,6 +72,9 @@ impl Interpreter {
         }
         for (name, fields) in &exports.structs {
             self.structs.insert(name.clone(), fields.clone());
+        }
+        for (name, variants) in &exports.enums {
+            self.enums.insert(name.clone(), variants.clone());
         }
         for (name, reqs) in &exports.traits {
             self.traits.insert(name.clone(), reqs.clone());
@@ -106,6 +111,10 @@ impl Interpreter {
         }
         if let Some(fields) = exports.structs.get(item) {
             self.structs.insert(item.to_string(), fields.clone());
+            found = true;
+        }
+        if let Some(variants) = exports.enums.get(item) {
+            self.enums.insert(item.to_string(), variants.clone());
             found = true;
         }
         if let Some(reqs) = exports.traits.get(item) {

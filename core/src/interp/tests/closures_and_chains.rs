@@ -26,7 +26,7 @@ mod parse_lambda {
 
             session()
                 .eval("|a b| a")
-                .fails("expected ',' or '|' in closure parameters, got Ident(\"b\")")
+                .fails("expected ',' or '|' in closure parameters, got `b`")
                 .expect("the comma is what separates parameters, not adjacency");
         }
 

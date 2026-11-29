@@ -82,6 +82,7 @@ pub(super) fn lowers_in_place(body: &[Stmt], in_loop: bool) -> bool {
         | Stmt::TraitDef { .. }
         | Stmt::ImplBlock { .. }
         | Stmt::StructDef { .. }
+        | Stmt::EnumDef { .. }
         | Stmt::FnDef { .. } => false,
         Stmt::Return(_) => !in_loop,
         Stmt::While(_, body) | Stmt::ForLoop(_, _, body) => lowers_in_place(body, true),
@@ -327,7 +328,12 @@ impl<'e> Closures<'e> {
                     self.need_values_in(lhs, native, out);
                     self.need_values_in(e, native, out);
                 }
-                Stmt::Use(..) | Stmt::Enable(..) | Stmt::SolveDef { .. } | Stmt::TraitDef { .. } | Stmt::StructDef { .. } => {}
+                Stmt::Use(..)
+                | Stmt::Enable(..)
+                | Stmt::SolveDef { .. }
+                | Stmt::TraitDef { .. }
+                | Stmt::StructDef { .. }
+                | Stmt::EnumDef { .. } => {}
             }
         }
     }

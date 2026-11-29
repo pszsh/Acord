@@ -3,6 +3,7 @@ use std::str::FromStr;
 use dashu::integer::{IBig, UBig};
 use dashu::rational::RBig;
 
+use super::ast::Op;
 use super::diagnostic::{Diagnostic, Span};
 use super::spice::parse_spice_suffix;
 use super::value::{Num, Value};
@@ -68,11 +69,86 @@ pub enum TokenKind {
     Impl,
     Trait,
     Struct,
+    Enum,
     Pub,
     ColonColon,
+    CompoundAssign(Op),
     DocComment(String),
     Newline,
     Eof,
+}
+
+impl std::fmt::Display for TokenKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let glyph = match self {
+            TokenKind::Number(n) => return write!(f, "`{}`", super::value::format_number(*n)),
+            TokenKind::BigInt(n) => return write!(f, "`{n}`"),
+            TokenKind::Rational(n) => return write!(f, "`{n}`"),
+            TokenKind::Spice(n, unit) => return write!(f, "`{}{unit}`", super::value::format_number(*n)),
+            TokenKind::Str(s) => return write!(f, "`{s:?}`"),
+            TokenKind::Bool(b) => return write!(f, "`{b}`"),
+            TokenKind::Ident(name) => return write!(f, "`{name}`"),
+            TokenKind::DocComment(_) => return write!(f, "a doc comment"),
+            TokenKind::Newline => return write!(f, "the end of the line"),
+            TokenKind::Eof => return write!(f, "the end of the text"),
+            TokenKind::Semicolon => ";",
+            TokenKind::Pair => ";;",
+            TokenKind::Plus => "+",
+            TokenKind::Minus => "-",
+            TokenKind::Star => "*",
+            TokenKind::Slash => "/",
+            TokenKind::Percent => "%",
+            TokenKind::Caret => "^",
+            TokenKind::LParen => "(",
+            TokenKind::RParen => ")",
+            TokenKind::LBrace => "{",
+            TokenKind::RBrace => "}",
+            TokenKind::LBracket => "[",
+            TokenKind::RBracket => "]",
+            TokenKind::Comma => ",",
+            TokenKind::Eq => "=",
+            TokenKind::EqEq => "==",
+            TokenKind::BangEq => "!=",
+            TokenKind::Lt => "<",
+            TokenKind::Gt => ">",
+            TokenKind::LtEq => "<=",
+            TokenKind::GtEq => ">=",
+            TokenKind::And => "&&",
+            TokenKind::Or => "||",
+            TokenKind::Pipe => "|",
+            TokenKind::Amp => "&",
+            TokenKind::Xor => "xor",
+            TokenKind::Shl => "<<",
+            TokenKind::Shr => ">>",
+            TokenKind::Bang => "!",
+            TokenKind::Not => "not",
+            TokenKind::Tilde => "~",
+            TokenKind::Colon => ":",
+            TokenKind::DotDot => "..",
+            TokenKind::Dot => ".",
+            TokenKind::Arrow => "->",
+            TokenKind::At => "@",
+            TokenKind::Let => "let",
+            TokenKind::Const => "const",
+            TokenKind::While => "while",
+            TokenKind::Fn => "fn",
+            TokenKind::If => "if",
+            TokenKind::Else => "else",
+            TokenKind::For => "for",
+            TokenKind::In => "in",
+            TokenKind::Return => "return",
+            TokenKind::Is => "is",
+            TokenKind::Use => "use",
+            TokenKind::Impl => "impl",
+            TokenKind::Trait => "trait",
+            TokenKind::Struct => "struct",
+            TokenKind::Enum => "enum",
+            TokenKind::Pub => "pub",
+            TokenKind::ColonColon => "::",
+            TokenKind::CompoundAssign(op) => COMPOUND_ASSIGNMENTS.iter().find(|(_, o)| o == op).map_or("=", |(text, _)| text),
+        };
+        write!(f, "`{glyph}`")
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -92,15 +168,20 @@ impl Lexicon {
 pub struct Token {
     pub kind: TokenKind,
     pub span: Span,
+    pub written_as_float: bool,
 }
 
 impl Token {
     pub fn new(kind: TokenKind, span: Span) -> Self {
-        Token { kind, span }
+        Token { kind, span, written_as_float: false }
     }
 
     pub fn synthetic(kind: TokenKind) -> Self {
-        Token { kind, span: Span::zero() }
+        Token { kind, span: Span::zero(), written_as_float: false }
+    }
+
+    fn number(kind: TokenKind, span: Span, written_as_float: bool) -> Self {
+        Token { kind, span, written_as_float }
     }
 
     pub fn splice(
@@ -130,6 +211,60 @@ fn doc_comment_text(comment: &str) -> Option<String> {
         return None;
     }
     Some(rest.strip_prefix(' ').unwrap_or(rest).trim_end().to_string())
+}
+
+fn block_comment_close(chars: &[char], open: usize, at: Span) -> Result<usize, Diagnostic> {
+    let len = chars.len();
+    let mut depth = 1usize;
+    let mut i = open + 2;
+    while i + 1 < len {
+        if chars[i] == '/' && chars[i + 1] == '*' {
+            depth += 1;
+            i += 2;
+        } else if chars[i] == '*' && chars[i + 1] == '/' {
+            depth -= 1;
+            i += 2;
+            if depth == 0 {
+                return Ok(i);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    Err(Diagnostic::spanned("unclosed `/*` comment: close it with `*/`", at))
+}
+
+fn block_doc_close(chars: &[char], body: usize, at: Span) -> Result<usize, Diagnostic> {
+    let len = chars.len();
+    let mut i = body;
+    while i + 2 < len {
+        if chars[i] == '*' && chars[i + 1] == '/' && chars[i + 2] == '/' {
+            return Ok(i);
+        }
+        i += 1;
+    }
+    Err(Diagnostic::spanned("unclosed `//*` doc: close it with `*//`", at))
+}
+
+fn block_doc_text(body: &str) -> String {
+    let body = body.trim();
+    let mut lines = body.lines();
+    let mut out: Vec<String> = Vec::new();
+    if let Some(first) = lines.next() {
+        out.push(first.trim_end().to_string());
+    }
+    let rest: Vec<&str> = lines.collect();
+    let indent = rest
+        .iter()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| line.len() - line.trim_start().len())
+        .min()
+        .unwrap_or(0);
+    for line in rest {
+        let line = line.trim_end();
+        out.push(if line.len() > indent { line[indent..].to_string() } else { String::new() });
+    }
+    out.join("\n")
 }
 
 fn try_consume_exponent(chars: &[char], i: &mut usize) -> Option<String> {
@@ -174,6 +309,7 @@ fn finalize_number(
     let exponent = try_consume_exponent(chars, i);
     let literal: String = chars[num_start..*i].iter().collect();
     let literal_span = Span::new(byte_offsets[num_start], byte_offsets[*i]);
+    let written_as_float = digits.contains('.') || exponent.is_some();
     let out_of_range = || Diagnostic::spanned(format!("number out of range: {literal}"), literal_span);
     let value: f64 = literal.parse().map_err(|_| Diagnostic::spanned(format!("invalid number: {literal}"), literal_span))?;
     let len = chars.len();
@@ -205,9 +341,10 @@ fn finalize_number(
             if value.is_infinite() {
                 return Err(out_of_range());
             }
-            tokens.push(Token::new(
+            tokens.push(Token::number(
                 TokenKind::Number(value),
                 Span::new(byte_offsets[num_start], byte_offsets[run_end]),
+                true,
             ));
             *i = run_end;
             return Ok(());
@@ -216,7 +353,7 @@ fn finalize_number(
     if exact {
         let exp: i32 = exponent.as_deref().map_or(Ok(0), str::parse).map_err(|_| out_of_range())?;
         if let Some(kind) = exact_literal(&digits, exp) {
-            tokens.push(Token::new(kind, literal_span));
+            tokens.push(Token::number(kind, literal_span, written_as_float));
             push_implicit_star(tokens, chars, *i, byte_offsets);
             return Ok(());
         }
@@ -232,7 +369,7 @@ fn finalize_number(
     if value.is_infinite() {
         return Err(out_of_range());
     }
-    tokens.push(Token::new(TokenKind::Number(value), literal_span));
+    tokens.push(Token::number(TokenKind::Number(value), literal_span, written_as_float));
     push_implicit_star(tokens, chars, *i, byte_offsets);
     Ok(())
 }
@@ -256,6 +393,28 @@ pub struct InlineDoc {
 pub struct Lexed {
     pub tokens: Vec<Token>,
     pub inline_docs: Vec<InlineDoc>,
+}
+
+const COMPOUND_ASSIGNMENTS: [(&str, Op); 10] = [
+    ("<<=", Op::Shl),
+    (">>=", Op::Shr),
+    ("+=", Op::Add),
+    ("-=", Op::Sub),
+    ("*=", Op::Mul),
+    ("/=", Op::Div),
+    ("%=", Op::Mod),
+    ("^=", Op::Pow),
+    ("&=", Op::BitAnd),
+    ("|=", Op::BitOr),
+];
+
+fn compound_assignment(rest: &[char]) -> Option<(usize, Op)> {
+    COMPOUND_ASSIGNMENTS.iter().find_map(|(text, op)| {
+        let width = text.chars().count();
+        let spelled = rest.len() >= width && rest.iter().take(width).copied().eq(text.chars());
+        let not_equality = rest.get(width) != Some(&'=');
+        (spelled && not_equality).then_some((width, *op))
+    })
 }
 
 pub fn tokenize(input: &str, lex: Lexicon) -> Result<Vec<Token>, Diagnostic> {
@@ -285,6 +444,11 @@ pub fn lex_source(input: &str, lex: Lexicon) -> Result<Lexed, Diagnostic> {
     while i < len {
         let start = i;
         let c = chars[i];
+        if let Some((width, op)) = compound_assignment(&chars[i..]) {
+            tokens.push(Token::new(TokenKind::CompoundAssign(op), span(start, start + width)));
+            i += width;
+            continue;
+        }
         match c {
             ' ' | '\t' | '\r' => { i += 1; }
             '\n' => { tokens.push(Token::new(TokenKind::Newline, span(start, start + 1))); i += 1; }
@@ -326,13 +490,21 @@ pub fn lex_source(input: &str, lex: Lexicon) -> Result<Lexed, Diagnostic> {
             }
             '*' => { tokens.push(Token::new(TokenKind::Star, span(start, start + 1))); i += 1; }
             '/' => {
-                if i + 1 < len && chars[i + 1] == '/' {
+                let at_line_start = matches!(tokens.last().map(|t: &Token| &t.kind), None | Some(TokenKind::Newline));
+                if at_line_start && i + 2 < len && chars[i + 1] == '/' && chars[i + 2] == '*' {
+                    let body = i + 3;
+                    let close = block_doc_close(&chars, body, span(start, start + 3))?;
+                    let text: String = chars[body..close].iter().collect();
+                    tokens.push(Token::new(TokenKind::DocComment(block_doc_text(&text)), span(start, close + 3)));
+                    i = close + 3;
+                } else if i + 1 < len && chars[i + 1] == '/' {
                     while i < len && chars[i] != '\n' { i += 1; }
-                    let at_line_start = matches!(tokens.last().map(|t: &Token| &t.kind), None | Some(TokenKind::Newline));
                     let text: String = chars[start..i].iter().collect();
                     if at_line_start && let Some(doc) = doc_comment_text(&text) {
                         tokens.push(Token::new(TokenKind::DocComment(doc), span(start, i)));
                     }
+                } else if i + 1 < len && chars[i + 1] == '*' {
+                    i = block_comment_close(&chars, i, span(start, start + 2))?;
                 } else {
                     tokens.push(Token::new(TokenKind::Slash, span(start, start + 1)));
                     i += 1;
@@ -372,6 +544,18 @@ pub fn lex_source(input: &str, lex: Lexicon) -> Result<Lexed, Diagnostic> {
                 }
             }
             '~' => { tokens.push(Token::new(TokenKind::Tilde, span(start, start + 1))); i += 1; }
+            '\\' if i + 2 < len && chars[i + 1] == '\\' && chars[i + 2] == '\\' => {
+                let body = i + 3;
+                let close = (body..len.saturating_sub(2))
+                    .find(|&j| chars[j] == '\\' && chars[j + 1] == '\\' && chars[j + 2] == '\\')
+                    .ok_or_else(|| Diagnostic::spanned(
+                        "unclosed `\\\\\\` doc: close it with `\\\\\\`",
+                        span(start, start + 3),
+                    ))?;
+                let text: String = chars[body..close].iter().collect();
+                inline_docs.push(InlineDoc { span: span(start, close + 3), text: text.trim().to_string() });
+                i = close + 3;
+            }
             '\\' if i + 1 < len && chars[i + 1] == '\\' => {
                 let body = i + 2;
                 let close = (body..len.saturating_sub(1))
@@ -484,6 +668,7 @@ pub fn lex_source(input: &str, lex: Lexicon) -> Result<Lexed, Diagnostic> {
                     "impl" => TokenKind::Impl,
                     "trait" => TokenKind::Trait,
                     "Struct" | "struct" => TokenKind::Struct,
+                    "enum" => TokenKind::Enum,
                     "pub" => TokenKind::Pub,
                     _ => TokenKind::Ident(word),
                 };

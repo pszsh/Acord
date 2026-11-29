@@ -1,10 +1,7 @@
 use std::collections::{HashMap, HashSet};
-use std::f64::consts::FRAC_PI_2;
 
 use crate::geometry::{pt, Point};
-use crate::is;
 use crate::outline::{Contour, Path, Vertex};
-use crate::pen::{End, Nib, Spine, Stroke};
 
 const GRID: f64 = 64.0;
 const SIDE: f64 = 1.0 / 1024.0;
@@ -283,38 +280,4 @@ pub fn merged(paths: &[Path]) -> Vec<Contour> {
         .filter(|chain| area(chain).abs() >= 1.0)
         .map(|chain| Contour::fitted(&path(chain, &known, &crossings)))
         .collect()
-}
-
-fn bar(from: Point, to: Point) -> Stroke {
-    let across = if from.y == to.y { FRAC_PI_2 } else { 0.0 };
-    Stroke::new(Spine::from(from).line(to), Nib::round(40.0), (End::Cut(across), End::Cut(across)))
-}
-
-fn shape(strokes: &[Stroke]) -> Vec<(usize, i64)> {
-    let paths: Vec<Path> = strokes.iter().flat_map(Stroke::paths).collect();
-    merged(&paths).iter().map(|c| (c.segments.len(), c.area().round() as i64)).collect()
-}
-
-fn outlines(strokes: &[Stroke]) -> usize {
-    let paths: Vec<Path> = strokes.iter().flat_map(Stroke::paths).collect();
-    merged(&paths).len()
-}
-
-#[sapling::seed(merge::merged)]
-fn strokes_that_overlap_share_an_edge_or_meet_end_to_end_merge_into_one_outline() -> Result<(), String> {
-    let cross = [bar(pt(-100.0, 0.0), pt(100.0, 0.0)), bar(pt(0.0, -100.0), pt(0.0, 100.0))];
-    let ell = [bar(pt(0.0, 0.0), pt(0.0, 200.0)), bar(pt(-20.0, 20.0), pt(200.0, 20.0))];
-    let round = |from: Point, to: Point| Stroke::new(Spine::from(from).line(to), Nib::round(40.0), (End::Round, End::Round));
-    let elbow = [round(pt(0.0, 0.0), pt(100.0, 0.0)), round(pt(100.0, 0.0), pt(100.0, 100.0))];
-    is(
-        (shape(&cross), shape(&ell), outlines(&elbow)),
-        (vec![(12, -14400)], vec![(6, -15200)], 1),
-        "the sides and signed area of two bars crossing and of a stem and a bar sharing its foot, then how many outlines two round-ended strokes meeting end to end make",
-    )
-}
-
-#[sapling::breaks(strokes_that_overlap_share_an_edge_or_meet_end_to_end_merge_into_one_outline)]
-fn strokes_apart_stay_two_outlines() -> Result<(), String> {
-    let apart = [bar(pt(-100.0, 0.0), pt(100.0, 0.0)), bar(pt(-100.0, 300.0), pt(100.0, 300.0))];
-    is(shape(&apart).len(), 1, "how many outlines two bars 300 units apart make")
 }

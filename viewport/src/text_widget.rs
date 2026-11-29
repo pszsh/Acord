@@ -482,6 +482,10 @@ fn flow_line(
 }
 
 const GUTTER_FADE_CYCLES: f32 = 2.5;
+const SEED_MARK_WIDTH: f32 = 6.0;
+const SEED_MARK_HEIGHT: f32 = 9.0;
+const SEED_MARK_GAP: f32 = 3.0;
+const SEED_MARKS_WIDTH: f32 = 2.0 + SEED_MARK_WIDTH * 2.0 + SEED_MARK_GAP + 6.0;
 fn gutter_fade_t(distance: usize) -> f32 {
     let max_d = GUTTER_FADE_CYCLES * crate::syntax::USER_IDENT_PALETTE_SIZE as f32;
     (distance as f32 / max_d).min(1.0)
@@ -719,6 +723,8 @@ pub struct TextEditor<
     conceal: bool,
     markup: &'a [LineMarkup],
     on_note: Option<Box<dyn Fn(NoteEvent) -> Message + 'a>>,
+    seed_marks: Vec<crate::seeds::SeedMark>,
+    on_seed: Option<Box<dyn Fn(std::path::PathBuf, usize) -> Message + 'a>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -775,6 +781,8 @@ where
             conceal: true,
             markup: &[],
             on_note: None,
+            seed_marks: Vec::new(),
+            on_seed: None,
         }
     }
 
@@ -917,6 +925,8 @@ where
             conceal: self.conceal,
             markup: self.markup,
             on_note: self.on_note,
+            seed_marks: self.seed_marks,
+            on_seed: self.on_seed,
         }
     }
 
@@ -1153,6 +1163,16 @@ where
         self
     }
 
+    pub fn seed_marks(mut self, marks: Vec<crate::seeds::SeedMark>) -> Self {
+        self.seed_marks = marks;
+        self
+    }
+
+    pub fn on_seed(mut self, on_seed: impl Fn(std::path::PathBuf, usize) -> Message + 'a) -> Self {
+        self.on_seed = Some(Box::new(on_seed));
+        self
+    }
+
     /// gutter strip width for the given line count.
     fn gutter_width_for(&self, line_count: usize) -> f32 {
         if !self.show_gutter { return 0.0; }
@@ -1163,7 +1183,59 @@ where
             .map(f32::from)
             .unwrap_or(14.0);
         let char_width = crate::fonts::monospace_cell(crate::fonts::CODE_FONT, font_size);
-        (digits.max(2) as f32 * char_width + 16.0).ceil()
+        let marks = if self.seed_marks.is_empty() { 0.0 } else { SEED_MARKS_WIDTH };
+        (digits.max(2) as f32 * char_width + 16.0 + marks).ceil()
+    }
+
+    fn draw_seed_mark(&self, renderer: &mut iced_wgpu::Renderer, mark: &crate::seeds::SeedMark, bounds: Rectangle, y: f32, line_h: f32, p: &crate::palette::Palette) -> Option<Rectangle> {
+        use crate::seeds::Standing;
+        let left = bounds.x + self.padding.left + 2.0;
+        let top = y + (line_h - SEED_MARK_HEIGHT) / 2.0;
+        let quad = |renderer: &mut iced_wgpu::Renderer, x: f32, w: f32, radius: f32, color: Color| {
+            renderer.fill_quad(
+                renderer::Quad {
+                    bounds: Rectangle::new(Point::new(x, top), Size::new(w, SEED_MARK_HEIGHT)),
+                    border: Border { radius: radius.into(), ..Border::default() },
+                    ..renderer::Quad::default()
+                },
+                Background::Color(color),
+            );
+        };
+        let slash = |renderer: &mut iced_wgpu::Renderer, x: f32| {
+            let steps = 8;
+            for step in 0..steps {
+                let t = step as f32 / (steps - 1) as f32;
+                renderer.fill_quad(
+                    renderer::Quad {
+                        bounds: Rectangle::new(Point::new(x - 1.0 + t * (SEED_MARK_WIDTH + 1.0), top + SEED_MARK_HEIGHT - t * SEED_MARK_HEIGHT - 0.75), Size::new(1.5, 1.5)),
+                        border: Border::default(),
+                        ..renderer::Quad::default()
+                    },
+                    Background::Color(p.red),
+                );
+            }
+        };
+        let tint = |standing: Standing| match standing {
+            Standing::Passing => p.green,
+            _ => p.overlay1,
+        };
+        if mark.seed == Standing::Absent {
+            return None;
+        }
+        quad(renderer, left, SEED_MARK_WIDTH, SEED_MARK_WIDTH / 2.0, tint(mark.seed));
+        if mark.seed == Standing::NotPassing {
+            slash(renderer, left);
+        }
+        let split = left + SEED_MARK_WIDTH + SEED_MARK_GAP;
+        if mark.breaking != Standing::Absent {
+            let half = (SEED_MARK_WIDTH - 1.0) / 2.0;
+            quad(renderer, split, half, half, tint(mark.breaking));
+            quad(renderer, split + half + 1.0, half, half, tint(mark.breaking));
+            if mark.breaking == Standing::NotPassing {
+                slash(renderer, split);
+            }
+        }
+        Some(Rectangle::new(Point::new(left, y), Size::new(SEED_MARKS_WIDTH - 4.0, line_h)))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1506,6 +1578,7 @@ pub struct State<Highlighter: text::Highlighter> {
     geometry: Geometry,
     note_regions: RefCell<Vec<(Rectangle, usize)>>,
     hovered_note: std::cell::Cell<Option<usize>>,
+    seed_regions: RefCell<Vec<(Rectangle, std::path::PathBuf, usize)>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -1604,6 +1677,7 @@ where
             geometry: Geometry::default(),
             note_regions: RefCell::new(Vec::new()),
             hovered_note: std::cell::Cell::new(None),
+            seed_regions: RefCell::new(Vec::new()),
         })
     }
 
@@ -1924,6 +1998,23 @@ where
         };
 
         let state = tree.state.downcast_mut::<State<Highlighter>>();
+        if let (Some(on_seed), Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)), Some(p)) = (self.on_seed.as_ref(), event, cursor.position()) {
+            let hit = state.seed_regions.borrow().iter().find(|(region, _, _)| region.contains(p)).map(|(_, test, line)| (test.clone(), *line));
+            if let Some((test, line)) = hit {
+                shell.publish(on_seed(test, line));
+                shell.capture_event();
+                return;
+            }
+        }
+        if let (Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)), Some(p)) = (event, cursor.position_in(layout.bounds())) {
+            let line_h: f32 = self.line_height.to_absolute(self.text_size.unwrap_or_else(|| renderer.default_size())).into();
+            let mut pos = p - Vector::new(self.padding.left, self.padding.top);
+            pos.x = (pos.x - state.gutter_width.get()).max(0.0);
+            let metrics = state.line_metrics.borrow();
+            pos.y = widget_y_to_cosmic_y(&metrics, pos.y, line_h);
+            drop(metrics);
+            shell.publish(on_edit(Action::Click(pos)));
+        }
         if let Some(on_note) = self.on_note.as_ref() {
             let over = cursor
                 .position()
@@ -2377,6 +2468,7 @@ where
             let mut paras = state.retained_paragraphs.borrow_mut();
             paras.clear();
             state.note_regions.borrow_mut().clear();
+            state.seed_regions.borrow_mut().clear();
             let span_ink = SpanInk { size: font_size_px, line_h, fallback: style.value };
             let below_after = |line: usize| {
                 self.anchored_children.iter().any(|c| c.after_line == line && c.placement == Placement::Below)
@@ -2491,6 +2583,11 @@ where
 
                     if self.show_gutter {
                         self.draw_gutter_line(renderer, line_i, bounds, y, line_h, gw, p, font_size_px);
+                        if let Some(mark) = self.seed_marks.iter().find(|m| m.line == line_i)
+                            && let Some(region) = self.draw_seed_mark(renderer, mark, bounds, y, line_h, p)
+                        {
+                            state.seed_regions.borrow_mut().push((region, mark.test.clone(), mark.test_line));
+                        }
                     }
 
                     let line_len = line_text.len();
@@ -3368,36 +3465,6 @@ pub fn convert_macos_shortcut(
     };
 
     Some(keyboard::Key::Named(key))
-}
-
-fn tops_of_two_lines(first: &str) -> Vec<f32> {
-    crate::fonts::install();
-    let mut system = iced_graphics::text::font_system().write().expect("the font system lock");
-    let system = system.raw();
-    let mut buffer = cosmic_text::Buffer::new(system, cosmic_text::Metrics::new(14.0, 20.0));
-    let attrs = iced_graphics::text::to_attributes(crate::fonts::TEXT_FONT);
-    buffer.set_rich_text(system, [(format!("{first}\nb").as_str(), attrs.clone())], &attrs, cosmic_text::Shaping::Advanced, None);
-    buffer.shape_until_scroll(system, false);
-    let shown = |widget_y: f32| LineMetric { widget_y, viewport_y: widget_y, visual_rows: 1, shift: 0.0 };
-    line_spans(&buffer, &[shown(0.0), shown(20.0), LineMetric::default()], 0, &[], 20.0, 3.0, 0.0, &|_| false).0.iter().map(|span| span.top).collect()
-}
-
-fn starts_three_lower(first: &str) -> Result<(), String> {
-    let got = tops_of_two_lines(first);
-    match got == [3.0, 23.0] {
-        true => Ok(()),
-        false => Err(format!("tops of \"{first}\" and \"b\" with an accent gap of 3: got {got:?}, wanted [3.0, 23.0]")),
-    }
-}
-
-#[sapling::seed(line_spans)]
-fn a_line_holding_an_accented_capital_starts_an_accent_gap_lower() -> Result<(), String> {
-    starts_three_lower("Été")
-}
-
-#[sapling::breaks(a_line_holding_an_accented_capital_starts_an_accent_gap_lower)]
-fn a_line_whose_accents_are_all_lowercase_keeps_its_place() -> Result<(), String> {
-    starts_three_lower("été")
 }
 
 #[cfg(test)]

@@ -90,10 +90,18 @@ pub struct Asked {
     pub platforms: Vec<String>,
 }
 
+#[derive(Default)]
+pub struct Native {
+    pub searched: Vec<String>,
+    pub linked: Vec<String>,
+}
+
 pub struct Built {
     pub compiles: Vec<String>,
     pub binaries: Vec<PathBuf>,
     pub cdylibs: Vec<PathBuf>,
+    pub units: Vec<PathBuf>,
+    pub native: Native,
     pub ran: usize,
     pub target_dir: PathBuf,
     run: Option<Invocation>,
@@ -151,6 +159,27 @@ pub(crate) fn opened<'g>(scope: &Scope, gctx: &'g GlobalContext, settings: &Sett
     Ok(ws)
 }
 
+pub(crate) fn kept_units(read: &read::Read, units: &units::Units, plan: &Plan, with_allocator: bool) -> Vec<PathBuf> {
+    let mut prefixes = Vec::new();
+    let mut dirs = std::collections::BTreeSet::new();
+    for (at, unit) in units.units.iter().enumerate() {
+        let target = &read.packages[unit.package].targets[unit.target];
+        if unit.run || unit.role != units::Role::Normal || units::for_host(target) {
+            continue;
+        }
+        for produced in plan.produced(at).into_iter().filter(|p| p.flavor != crate::command::Flavor::Metadata) {
+            let (Some(stem), Some(dir)) = (produced.path.file_stem().and_then(|stem| stem.to_str()), produced.path.parent()) else { continue };
+            prefixes.push(format!("{}.", stem.strip_prefix("lib").unwrap_or(stem)));
+            dirs.insert(dir.to_path_buf());
+        }
+    }
+    dirs.iter()
+        .flat_map(|dir| std::fs::read_dir(dir).into_iter().flatten().flatten().map(|entry| entry.path()))
+        .filter(|path| path.extension().is_some_and(|e| e == clif_module::EXTENSION || e == clif_module::ASM_EXTENSION || e == clif_module::NATIVE_EXTENSION || (with_allocator && e == clif_module::ALLOCATOR_EXTENSION)))
+        .filter(|path| path.file_name().is_some_and(|name| prefixes.iter().any(|prefix| name.to_string_lossy().starts_with(prefix.as_str()))))
+        .collect()
+}
+
 pub fn build(task: Task, scope: &Scope, compiler: &Compiler, settings: &Settings) -> Result<Built, String> {
     let read = read::read(scope, compiler, settings)?;
     let units = units::units(&read, task)?;
@@ -180,7 +209,16 @@ pub fn build(task: Task, scope: &Scope, compiler: &Compiler, settings: &Settings
             Some(plan.program(root, &executed.outputs)?)
         }
     };
-    Ok(Built { compiles: executed.compiles, binaries, cdylibs, ran: executed.ran.iter().filter(|r| **r).count(), target_dir: read.target_dir.clone(), run })
+    let kept = kept_units(&read, &units, &plan, false);
+    let mut native = Native::default();
+    for (&run, output) in &executed.outputs {
+        if units.units[run].role != units::Role::Script {
+            continue;
+        }
+        native.searched.extend(output.library_paths.iter().map(|path| path.flag.clone()));
+        native.linked.extend(output.library_links.iter().cloned());
+    }
+    Ok(Built { compiles: executed.compiles, binaries, cdylibs, units: kept, native, ran: executed.ran.iter().filter(|r| **r).count(), target_dir: read.target_dir.clone(), run })
 }
 
 pub fn process(built: &Built, program_args: &[String]) -> Result<Command, String> {

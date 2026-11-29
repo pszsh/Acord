@@ -11,6 +11,7 @@ pub(crate) mod math;
 pub(crate) mod random;
 pub(crate) mod sort;
 pub(crate) mod spit;
+pub(crate) mod text;
 pub(crate) mod tower;
 
 pub use random::seed_rng;
@@ -34,8 +35,8 @@ use crate::interp::Interpreter;
 pub const NAMES: &[&str] = &[
     "abs", "acos", "all", "any", "asin", "assert", "assert_eq", "atan", "atan2", "avg", "big", "cbrt", "ceil", "chunk",
     "complex", "copysign", "cos", "count", "delta", "distinct", "drop", "each", "filter", "find",
-    "flat_map", "flatten", "floor", "fmod", "fold", "hooks", "hypot", "inspect", "iter", "len", "ln",
-    "log", "map", "max", "min", "module_paths", "module_subpaths", "panic", "pow", "push", "rand", "range",
+    "flat_map", "flatten", "floor", "fmod", "fold", "format", "hooks", "hypot", "inspect", "iter", "len", "ln",
+    "log", "map", "max", "min", "module_paths", "module_subpaths", "panic", "pow", "println", "push", "rand", "range",
     "rational", "read", "read_to_string", "real", "reduce", "round", "scan", "seed", "sin", "skip", "skip_while", "sort",
     "sort_by", "sqrt", "std_devp", "std_devs", "sum", "take", "take_while", "tan", "tap", "unique",
     "window", "zip",
@@ -67,6 +68,7 @@ pub(crate) fn dispatch(
     if let Some(r) = ring_builtins::try_call(interp, name, args, depth) { return Some(r); }
     if let Some(r) = introspect::try_call(interp, name, args, depth) { return Some(r); }
     if let Some(r) = checks::try_call(interp, name, args, depth) { return Some(r); }
+    if let Some(r) = text::try_call(interp, name, args, depth) { return Some(r); }
     if let Some(r) = files::try_call(interp, name, args, depth) { return Some(r); }
     None
 }

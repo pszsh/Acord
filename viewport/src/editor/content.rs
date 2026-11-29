@@ -313,6 +313,11 @@ impl super::EditorState {
     }
 
     /// per-frame focus synchronization with iced
+    pub fn sync_focused_field(&mut self, focused_id: Option<&WidgetId>) {
+        let fields = [WidgetId::from(self.ids.find.clone()), WidgetId::from(self.ids.replace.clone())];
+        self.typing_in_a_field = focused_id.is_some_and(|id| fields.contains(id));
+    }
+
     pub fn sync_focused_cell(&mut self, focused_id: Option<&WidgetId>) {
         for block in self.registry.values_mut() {
             if let Some(tb) = block.as_any_mut().downcast_mut::<TableBlock>() {

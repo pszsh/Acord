@@ -1,10 +1,12 @@
 use std::ffi::OsString;
-use std::io::{IsTerminal, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Output, Stdio};
 use std::sync::{Arc, Mutex};
 
 use cargo_util_terminal::Shell;
+
+use crate::style::Style;
 
 pub const ANSWERING: &str = "SPORE_ANSWERS";
 
@@ -15,28 +17,48 @@ pub enum Words {
 }
 
 #[derive(Clone)]
+pub enum CodeGenerator {
+    Carried,
+    Installed(PathBuf),
+}
+
+#[derive(Clone)]
 pub struct Call {
     pub here: PathBuf,
     pub words: Words,
     pub spore: PathBuf,
     pub unset: Vec<String>,
     pub added: Vec<(String, OsString)>,
+    pub code_generator: CodeGenerator,
 }
 
 pub fn own_executable() -> Result<PathBuf, String> {
     std::env::current_exe().map_err(|e| format!("spore could not find its own executable: {e}"))
 }
 
+pub fn installed_spore() -> Result<PathBuf, String> {
+    let own = own_executable()?;
+    if own.file_stem().and_then(|name| name.to_str()) == Some("spore") {
+        return Ok(own);
+    }
+    let beside = own.parent().map(|dir| dir.join("spore")).filter(|path| path.is_file());
+    let on_path = || {
+        let path = std::env::var_os("PATH")?;
+        std::env::split_paths(&path).map(|dir| dir.join("spore")).find(|candidate| candidate.is_file())
+    };
+    beside.or_else(on_path).ok_or_else(|| "spore is not installed".to_string())
+}
+
 impl Call {
     pub fn terminal() -> Result<Call, String> {
         let here = std::env::current_dir().map_err(|e| format!("spore could not read its working directory: {e}"))?;
-        Ok(Call { here, words: Words::Terminal, spore: own_executable()?, unset: Vec::new(), added: Vec::new() })
+        Ok(Call { here, words: Words::Terminal, spore: own_executable()?, unset: Vec::new(), added: Vec::new(), code_generator: CodeGenerator::Carried })
     }
 
     pub fn kept(here: &Path, unset: &[&str]) -> Result<Call, String> {
         let words = Words::Kept(Arc::new(Mutex::new(Vec::new())));
         let unset = unset.iter().map(|name| name.to_string()).collect();
-        Ok(Call { here: here.to_path_buf(), words, spore: own_executable()?, unset, added: Vec::new() })
+        Ok(Call { here: here.to_path_buf(), words, spore: own_executable()?, unset, added: Vec::new(), code_generator: CodeGenerator::Carried })
     }
 
     pub fn said(&self) -> String {
@@ -75,7 +97,11 @@ impl Call {
     }
 
     pub fn color(&self) -> bool {
-        matches!(self.words, Words::Terminal) && std::io::stderr().is_terminal()
+        matches!(self.words, Words::Terminal) && crate::style::wants_colour()
+    }
+
+    pub fn style(&self) -> Style {
+        Style::new(self.color())
     }
 
     pub fn var(&self, name: &str) -> Option<OsString> {

@@ -34,6 +34,7 @@ pub struct Report<'a> {
 
 struct Status<'a> {
     call: &'a crate::call::Call,
+    style: crate::style::Style,
     width: Option<usize>,
     shown: bool,
 }
@@ -58,18 +59,14 @@ impl Status<'_> {
 
     fn show(&mut self, finished: usize, count: usize, running: &[&str]) {
         let Some(width) = self.width else { return };
-        let mut text = format!("{:>12} {finished}/{count}: {}", "Building", running.join(", "));
-        if text.chars().count() >= width {
-            text = text.chars().take(width.saturating_sub(2)).collect::<String>() + "…";
-        }
-        self.call.say(&format!("\r\x1b[2K{text}"));
+        self.call.say(&format!("\r\x1b[2K{}", self.style.progress(finished, count, running, width)));
         self.shown = true;
     }
 }
 
 pub fn execute(plan: &Plan, report: Report) -> Result<Executed, String> {
     let quiet = report.quiet;
-    let mut status = Status { call: plan.call, width: if quiet { None } else { plan.call.shell().err_width().progress_max_width() }, shown: false };
+    let mut status = Status { call: plan.call, style: plan.call.style(), width: if quiet { None } else { plan.call.shell().err_width().progress_max_width() }, shown: false };
     let mut running_names: Vec<(usize, &str)> = Vec::new();
     let started = Instant::now();
     let units = &plan.units.units;
@@ -120,7 +117,7 @@ pub fn execute(plan: &Plan, report: Report) -> Result<Executed, String> {
                         status.line(line);
                     }
                     if !quiet && announced.insert(package) {
-                        status.line(&format!("{:>12} {} v{}", "Compiling", p.name, p.version.text));
+                        status.line(&status.style.compiling(&p.name, &p.version.text));
                     }
                     running_names.push((at, p.name.as_str()));
                     status.show(finished, count, &running_names.iter().map(|(_, name)| *name).collect::<Vec<_>>());
@@ -160,7 +157,11 @@ pub fn execute(plan: &Plan, report: Report) -> Result<Executed, String> {
         return Err(format!("{} of the build's {count} steps never became ready", count - finished));
     }
     if !quiet && (report.announced.is_none() || !announced.is_empty()) {
-        plan.call.line(&format!("{:>12} `{}` profile in {:.2}s", "Finished", plan.read.profile, started.elapsed().as_secs_f64()));
+        let elapsed = started.elapsed().as_secs_f64();
+        plan.call.line(&match announced.is_empty() {
+            true => status.style.fresh(&plan.read.profile, elapsed),
+            false => status.style.finished(&plan.read.profile, elapsed),
+        });
     }
     Ok(executed)
 }
@@ -189,7 +190,9 @@ fn static_part(invocation: &Invocation, deps: &[usize], executed: &Executed) -> 
     env.sort();
     let mut parts = vec![invocation.output_line(), invocation.cwd.display().to_string()];
     parts.extend(env);
-    parts.extend(deps.iter().map(|&dep| executed.fingerprints[dep].clone()));
+    let mut fingerprints: Vec<String> = deps.iter().map(|&dep| executed.fingerprints[dep].clone()).collect();
+    fingerprints.sort();
+    parts.extend(fingerprints);
     let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
     hashed(&parts)
 }
@@ -321,36 +324,4 @@ fn linked(from: &Path, to: &Path) -> Result<(), String> {
         std::fs::remove_file(to).map_err(|e| format!("{}: {e}", to.display()))?;
     }
     std::fs::hard_link(from, to).map_err(|e| format!("{}: {e}", to.display()))
-}
-
-fn first_line_of_an_announced_build(name: &str, built_before: bool) -> Result<String, String> {
-    let dir = std::env::temp_dir().join("spore-announced").join(name);
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(dir.join("src")).map_err(|e| e.to_string())?;
-    std::fs::write(dir.join("Cargo.toml"), format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n")).map_err(|e| e.to_string())?;
-    std::fs::write(dir.join("src/main.rs"), "fn main() {}\n").map_err(|e| e.to_string())?;
-    let call = crate::call::Call::kept(&dir, &["CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR"])?;
-    let compiler = crate::plain_compiler(&call)?;
-    let settings = crate::workspace::Settings { announced: Some("the build is announced"), target_dir: Some(dir.join("target")), ..crate::workspace::Settings::spore(call.clone()) };
-    let scope = crate::workspace::Scope::Directory(dir.clone());
-    if built_before {
-        crate::workspace::build(crate::workspace::Task::Build, &scope, &compiler, &settings)?;
-        call.said();
-    }
-    crate::workspace::build(crate::workspace::Task::Build, &scope, &compiler, &settings)?;
-    let said = call.said();
-    let first = said.lines().find(|line| *line == "the build is announced" || line.trim_start().starts_with("Compiling"));
-    Ok(first.unwrap_or_default().to_string())
-}
-
-#[sapling::seed(execute)]
-fn an_announced_build_says_its_line_before_it_compiles() -> Result<(), String> {
-    let got = first_line_of_an_announced_build("announced_first", false);
-    if got == Ok("the build is announced".to_string()) { Ok(()) } else { Err(format!("the first line of a first build announced as \"the build is announced\": got {got:?}")) }
-}
-
-#[sapling::breaks(an_announced_build_says_its_line_before_it_compiles)]
-fn an_announced_build_with_nothing_to_compile_says_nothing() -> Result<(), String> {
-    let got = first_line_of_an_announced_build("announced_again", true);
-    if got == Ok("the build is announced".to_string()) { Ok(()) } else { Err(format!("the first line of the same build run a second time: got {got:?}")) }
 }

@@ -9,7 +9,7 @@ use acord_core::interp::{
     builtin_constant, fn_identity, held_annotation, integer_of, is_pure_numeric_body, whole_number, CompiledDispatch, CompiledTypes, ExternHandle, Expr,
     Interpreter, LambdaDef, Stmt, Value,
 };
-use cranelift_codegen::ir::AbiParam;
+use cranelift_codegen::ir::{types, AbiParam};
 use cranelift_codegen::isa::OwnedTargetIsa;
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_jit::{JITBuilder, JITModule};
@@ -141,7 +141,12 @@ fn stmt_has_pair(s: &Stmt) -> bool {
         }
         Stmt::FnDef { body, .. } => body.iter().any(stmt_has_pair),
         Stmt::ImplBlock { methods, .. } => methods.iter().any(stmt_has_pair),
-        Stmt::Use(..) | Stmt::Enable(..) | Stmt::SolveDef { .. } | Stmt::TraitDef { .. } | Stmt::StructDef { .. } => false,
+        Stmt::Use(..)
+        | Stmt::Enable(..)
+        | Stmt::SolveDef { .. }
+        | Stmt::TraitDef { .. }
+        | Stmt::StructDef { .. }
+        | Stmt::EnumDef { .. } => false,
     }
 }
 
@@ -188,7 +193,12 @@ fn closures_in(stmts: &[Stmt]) -> Vec<Rc<LambdaDef>> {
                 }
                 Stmt::FnDef { body, .. } => stmts_in(body, out),
                 Stmt::ImplBlock { methods, .. } => stmts_in(methods, out),
-                Stmt::Use(..) | Stmt::Enable(..) | Stmt::SolveDef { .. } | Stmt::TraitDef { .. } | Stmt::StructDef { .. } => {}
+                Stmt::Use(..)
+                | Stmt::Enable(..)
+                | Stmt::SolveDef { .. }
+                | Stmt::TraitDef { .. }
+                | Stmt::StructDef { .. }
+                | Stmt::EnumDef { .. } => {}
             }
         }
     }
@@ -296,7 +306,7 @@ type CompiledSlot = (*const u8, Kind);
 
 pub struct Decomposer {
     module: RefCell<JITModule>,
-    _lib: Option<std::sync::Arc<libloading::Library>>,
+    _lib: Option<std::sync::Arc<dyn super::foreign_hook::Symbols>>,
     pool: RefCell<Pool>,
     candidates: HashMap<String, CandInfo>,
     typed: HashSet<String>,
@@ -311,13 +321,13 @@ pub struct Decomposer {
     libm: HashMap<&'static str, FuncId>,
     rt: HashMap<&'static str, FuncId>,
     crate_ids: HashMap<String, FuncId>,
-    crate_flat_ids: HashMap<String, FuncId>,
+    crate_flat_ids: HashMap<String, (FuncId, super::crate_shim::FlatSignature)>,
     name_counter: RefCell<u32>,
     slots: RefCell<HashMap<SpecKey, CompiledSlot>>,
     var_kinds: RefCell<HashMap<SpecKey, HashMap<String, Kind>>>,
     failed: RefCell<HashSet<SpecKey>>,
     dynamic: RefCell<HashMap<String, Compiled>>,
-    dynamic_failed: RefCell<HashSet<String>>,
+    dynamic_failed: RefCell<HashMap<String, String>>,
     closures: HashMap<u64, Closure>,
     layouts: RefCell<LayoutRegistry>,
     integral: Integrality,
@@ -370,6 +380,19 @@ impl Decomposer {
         unsafe { Self::build_with_crate(stmts, &shim.symbols, Some(shim.lib.clone()), limits) }
     }
 
+    pub fn build_with_symbols(
+        stmts: Vec<Stmt>,
+        lib: std::sync::Arc<dyn super::foreign_hook::Symbols>,
+        mangled: &[String],
+        limits: Limits,
+    ) -> Result<Self, String> {
+        let symbols = mangled
+            .iter()
+            .map(|m| lib.address(m).map(|at| (m.clone(), at)).ok_or_else(|| format!("no adopted code defines {m}")))
+            .collect::<Result<Vec<_>, _>>()?;
+        unsafe { Self::build_with_crate(stmts, &symbols, Some(lib), limits) }
+    }
+
     pub fn disassemble(stmts: Vec<Stmt>, limits: Limits) -> Result<String, String> {
         Self::disassemble_checked(stmts, limits, checks_facts())
     }
@@ -387,7 +410,7 @@ impl Decomposer {
     pub(crate) unsafe fn build_with_crate(
         stmts: Vec<Stmt>,
         crate_symbols: &[(String, *const u8)],
-        lib: Option<std::sync::Arc<libloading::Library>>,
+        lib: Option<std::sync::Arc<dyn super::foreign_hook::Symbols>>,
         limits: Limits,
     ) -> Result<Self, String> {
         deep(|| Self::compile_stmts(stmts, crate_symbols, lib, limits, None, checks_facts(), None))
@@ -396,7 +419,7 @@ impl Decomposer {
     fn compile_stmts(
         mut stmts: Vec<Stmt>,
         crate_symbols: &[(String, *const u8)],
-        lib: Option<std::sync::Arc<libloading::Library>>,
+        lib: Option<std::sync::Arc<dyn super::foreign_hook::Symbols>>,
         limits: Limits,
         disasm: Option<&RefCell<Vec<(String, String)>>>,
         checks: bool,
@@ -439,7 +462,7 @@ impl Decomposer {
             var_kinds: RefCell::new(HashMap::new()),
             failed: RefCell::new(HashSet::new()),
             dynamic: RefCell::new(HashMap::new()),
-            dynamic_failed: RefCell::new(HashSet::new()),
+            dynamic_failed: RefCell::new(HashMap::new()),
             closures: HashMap::new(),
             layouts: RefCell::new(LayoutRegistry::default()),
             integral: Integrality::default(),
@@ -596,13 +619,17 @@ impl Decomposer {
         }
         jit.lent = candidates.iter().map(|c| (c.name.clone(), lent_params(&c.params, &c.kinds, &c.body, &jit.lending))).collect();
 
+        let mut tagged = crate_calls.clone();
+        if let Some(lib) = &jit._lib {
+            unsafe { super::crate_shim::classify_arg_kinds(&mut tagged, lib.as_ref()) };
+        }
         {
             let mut module = jit.module.borrow_mut();
             jit.libm = declare_libm(&mut module)?;
             jit.rt = declare_runtime(&mut module)?;
             let pt = module.target_config().pointer_type();
             let provided: HashSet<&str> = crate_symbols.iter().map(|(name, _)| name.as_str()).collect();
-            for c in crate_calls.iter().filter(|c| provided.contains(c.mangled.as_str())) {
+            for c in tagged.iter().filter(|c| provided.contains(c.mangled.as_str())) {
                 let mut sig = module.make_signature();
                 sig.params.push(AbiParam::new(pt));
                 sig.params.push(AbiParam::new(pt));
@@ -611,15 +638,12 @@ impl Decomposer {
                     jit.crate_ids.insert(c.mangled.clone(), id);
                 }
                 let flat = format!("{}__flat", c.mangled);
-                if provided.contains(flat.as_str()) {
-                    let mut fsig = module.make_signature();
-                    for _ in 0..c.arity {
-                        fsig.params.push(AbiParam::new(super::lower::F64));
-                    }
-                    fsig.params.push(AbiParam::new(pt));
-                    fsig.returns.push(AbiParam::new(super::lower::F64));
+                if provided.contains(flat.as_str())
+                    && let Some(shape) = super::crate_shim::flat_signature(c)
+                {
+                    let fsig = flat_entry_signature(&module, &shape);
                     if let Ok(id) = module.declare_function(&flat, Linkage::Import, &fsig) {
-                        jit.crate_flat_ids.insert(c.mangled.clone(), id);
+                        jit.crate_flat_ids.insert(c.mangled.clone(), (id, shape));
                     }
                 }
             }
@@ -760,8 +784,8 @@ impl Decomposer {
                 let plan = DynPlan { specs: Some(&specializer), regions: jit.regions.get(&c.name), ..c.plan() };
                 match define_dynamic(&mut module, &jit.rt, jit.limits, &plan, &mut pool, &jit.layouts.borrow(), &mut batch) {
                     Ok((function, entry)) => dynamic_ids.push((c.name.clone(), function, entry)),
-                    Err(_) => {
-                        jit.dynamic_failed.borrow_mut().insert(c.name.clone());
+                    Err(why) => {
+                        jit.dynamic_failed.borrow_mut().insert(c.name.clone(), why);
                     }
                 }
             }
@@ -1279,11 +1303,11 @@ impl Decomposer {
 
     fn reset_shim_call(&self) {
         if let Some(lib) = self._lib.as_ref() {
-            if let Ok(f) = unsafe { lib.get::<unsafe extern "C" fn()>(b"acord__call_reset") } {
-                unsafe { f() };
-            }
-            if let Ok(f) = unsafe { lib.get::<unsafe extern "C" fn()>(b"acord__strbuf_reset") } {
-                unsafe { f() };
+            for reset in ["acord__call_reset", "acord__strbuf_reset"] {
+                if let Some(f) = lib.address(reset) {
+                    let f = unsafe { std::mem::transmute::<*const u8, unsafe extern "C" fn()>(f) };
+                    unsafe { f() };
+                }
             }
         }
     }
@@ -1298,10 +1322,7 @@ impl Decomposer {
             handle: u64,
         }
         let lib = self._lib.as_ref()?;
-        let f = unsafe {
-            lib.get::<unsafe extern "C" fn(u64, *mut AbiBuf)>(b"acord__obj_typename")
-        }
-        .ok()?;
+        let f = unsafe { std::mem::transmute::<*const u8, unsafe extern "C" fn(u64, *mut AbiBuf)>(lib.address("acord__obj_typename")?) };
         let mut out = AbiBuf { tag: 0, num: 0.0, ptr: std::ptr::null(), len: 0, handle: 0 };
         unsafe { f(id as u64, &mut out) };
         if out.ptr.is_null() || out.len == 0 {
@@ -1313,7 +1334,7 @@ impl Decomposer {
 }
 
 pub struct LoadedShim {
-    lib: std::sync::Arc<libloading::Library>,
+    lib: std::sync::Arc<dyn super::foreign_hook::Symbols>,
     symbols: Vec<(String, *const u8)>,
     path: std::path::PathBuf,
 }
@@ -1333,15 +1354,14 @@ impl LoadedShim {
     }
 
     pub fn load(path: &std::path::Path, mangled: &[String]) -> Result<Self, String> {
-        let lib = unsafe { libloading::Library::new(path) }.map_err(|e| e.to_string())?;
+        let lib: std::sync::Arc<dyn super::foreign_hook::Symbols> =
+            std::sync::Arc::new(unsafe { libloading::Library::new(path) }.map_err(|e| e.to_string())?);
         let mut symbols = Vec::new();
         for m in mangled {
-            let sym: libloading::Symbol<unsafe extern "C" fn()> =
-                unsafe { lib.get(m.as_bytes()) }.map_err(|e| format!("{m}: {e}"))?;
-            let ptr: *const u8 = *sym as *const u8;
+            let ptr = lib.address(m).ok_or_else(|| format!("{m}: {} does not define it", path.display()))?;
             symbols.push((m.clone(), ptr));
         }
-        Ok(LoadedShim { lib: std::sync::Arc::new(lib), symbols, path: path.to_path_buf() })
+        Ok(LoadedShim { lib, symbols, path: path.to_path_buf() })
     }
 }
 
@@ -1405,6 +1425,8 @@ pub(super) fn checks_facts() -> bool {
     CHECKS_FACTS.load(std::sync::atomic::Ordering::Relaxed) && std::env::var_os("TEMP_UNCHECKED").is_none()
 }
 
+pub const WITHIN_PAGE_REACH: usize = 1 << 31;
+
 pub(super) fn make_module(crate_symbols: &[(String, *const u8)], checks: bool) -> Result<(JITModule, Optimizer), String> {
     let mut flags = settings::builder();
     flags.set("use_colocated_libcalls", "false").map_err(|e| e.to_string())?;
@@ -1416,6 +1438,9 @@ pub(super) fn make_module(crate_symbols: &[(String, *const u8)], checks: bool) -
     let optimizing = isa_at(flags.clone(), "speed")?;
     let compiling = isa_at(flags, "none")?;
     let mut jb = JITBuilder::with_isa(compiling, default_libcall_names());
+    let arena = cranelift_jit::ArenaMemoryProvider::new_with_size(WITHIN_PAGE_REACH)
+        .map_err(|e| format!("could not reserve {WITHIN_PAGE_REACH} bytes for compiled code: {e}"))?;
+    jb.memory_provider(Box::new(arena));
     for sym in runtime_symbols() {
         jb.symbol(sym.name, sym.ptr);
     }
@@ -1638,7 +1663,7 @@ impl Decomposer {
         if let Some(built) = self.dynamic.borrow().get(name) {
             return Some(built.entry);
         }
-        if self.dynamic_failed.borrow().contains(name) {
+        if self.dynamic_failed.borrow().contains_key(name) {
             return None;
         }
         let cand = self.candidates.get(name)?;
@@ -1672,8 +1697,8 @@ impl Decomposer {
                 self.dynamic.borrow_mut().insert(name.to_string(), built);
                 Some(built.entry)
             }
-            Err(_) => {
-                self.dynamic_failed.borrow_mut().insert(name.to_string());
+            Err(why) => {
+                self.dynamic_failed.borrow_mut().insert(name.to_string(), why);
                 None
             }
         }
@@ -1853,9 +1878,20 @@ fn is_buffer(kind: Kind) -> bool {
 }
 
 impl Decomposer {
+    pub fn declined(&self, name: &str) -> Option<String> {
+        self.dynamic_failed.borrow().get(name).cloned()
+    }
+
+    pub(crate) fn crate_call(&self, segments: &[String], args: &[Value]) -> Option<Result<Value, String>> {
+        let lib = self._lib.as_ref()?;
+        let symbol = super::crate_shim::mangle(&segments[1..]);
+        let hook = super::foreign_hook::ForeignHook::new(lib.clone(), std::sync::Arc::from(vec![symbol.clone()]));
+        Some(hook.call(&symbol, args).unwrap_or_else(|| Err(format!("`{}` names no adopted function that takes these arguments", segments.join("::")))))
+    }
+
     #[cfg(test)]
     pub(super) fn uncompiled(&self, stmts: &[Stmt]) -> Vec<String> {
-        let mut out: Vec<String> = self.dynamic_failed.borrow().iter().cloned().collect();
+        let mut out: Vec<String> = self.dynamic_failed.borrow().keys().cloned().collect();
         for def in closures_in(stmts) {
             if !self.closures.contains_key(&def.identity) {
                 out.push(format!("closure${:016x}", def.identity));
@@ -1890,14 +1926,14 @@ fn resolve_as_compiled(interp: &Interpreter, assumed: &[String]) -> bool {
 
 fn with_flat_wrappers(
     crate_symbols: &[(String, *const u8)],
-    lib: &Option<std::sync::Arc<libloading::Library>>,
+    lib: &Option<std::sync::Arc<dyn super::foreign_hook::Symbols>>,
 ) -> Vec<(String, *const u8)> {
     let mut symbols = crate_symbols.to_vec();
     let Some(lib) = lib else { return symbols };
     for (name, _) in crate_symbols {
         let flat = format!("{name}__flat");
-        if let Ok(found) = unsafe { lib.get::<unsafe extern "C" fn()>(flat.as_bytes()) } {
-            symbols.push((flat, *found as *const u8));
+        if let Some(found) = lib.address(&flat) {
+            symbols.push((flat, found));
         }
     }
     symbols
@@ -1921,16 +1957,42 @@ fn kind_of_tag(tag: u16) -> Option<Kind> {
     }
 }
 
+fn flat_entry_signature(module: &JITModule, shape: &super::crate_shim::FlatSignature) -> cranelift_codegen::ir::Signature {
+    use super::crate_shim::FlatPart;
+    let pt = module.target_config().pointer_type();
+    let mut sig = module.make_signature();
+    for part in &shape.params {
+        match part {
+            FlatPart::Number => sig.params.push(AbiParam::new(super::lower::F64)),
+            FlatPart::Object => sig.params.push(AbiParam::new(types::I64)),
+            FlatPart::Text | FlatPart::Numbers => {
+                sig.params.push(AbiParam::new(pt));
+                sig.params.push(AbiParam::new(types::I64));
+            }
+        }
+    }
+    match shape.ret {
+        FlatPart::Number => sig.returns.push(AbiParam::new(super::lower::F64)),
+        FlatPart::Object => sig.returns.push(AbiParam::new(types::I64)),
+        FlatPart::Text | FlatPart::Numbers => {
+            sig.params.push(AbiParam::new(pt));
+            sig.returns.push(AbiParam::new(pt));
+        }
+    }
+    sig.params.push(AbiParam::new(pt));
+    sig
+}
+
 fn query_crate_kinds(
     calls: &[super::crate_shim::CrateCall],
     symbols: &[(String, *const u8)],
-    lib: &Option<std::sync::Arc<libloading::Library>>,
+    lib: &Option<std::sync::Arc<dyn super::foreign_hook::Symbols>>,
 ) -> HashMap<String, Kind> {
     let mut out = HashMap::new();
     for c in calls {
         let name = format!("{}__kind", c.mangled);
         let given = symbols.iter().find(|(n, _)| *n == name).map(|&(_, at)| at);
-        let loaded = || lib.as_ref().and_then(|lib| unsafe { lib.get::<unsafe extern "C" fn() -> u16>(name.as_bytes()) }.ok().map(|f| *f as *const u8));
+        let loaded = || lib.as_ref().and_then(|lib| lib.address(&name));
         let Some(at) = given.or_else(loaded) else { continue };
         let kind_of = unsafe { std::mem::transmute::<*const u8, unsafe extern "C" fn() -> u16>(at) };
         if let Some(k) = kind_of_tag(unsafe { kind_of() }) {
@@ -2212,6 +2274,7 @@ mod tests {
         crate_symbols: &[(String, *const u8)],
         lib: Option<std::sync::Arc<libloading::Library>>,
     ) -> Result<Decomposer, String> {
+        let lib = lib.map(|lib| lib as std::sync::Arc<dyn super::super::foreign_hook::Symbols>);
         unsafe { Decomposer::build_with_crate(parse_program(src).map_err(|e| e.to_string())?, crate_symbols, lib, Limits::default()) }
     }
 

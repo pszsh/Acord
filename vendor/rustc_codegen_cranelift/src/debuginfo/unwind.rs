@@ -1,21 +1,16 @@
 //! Unwind info generation (`.eh_frame`)
 
-use cranelift_codegen::FinalizedMachExceptionHandler;
 use cranelift_codegen::ir::Endianness;
 use cranelift_codegen::isa::unwind::UnwindInfo;
 use cranelift_object::ObjectProduct;
-use gimli::write::{Address, CieId, EhFrame, FrameTable, Section};
-use gimli::{Encoding, Format, RunTimeEndian};
+use gimli::RunTimeEndian;
+use gimli::write::{CieId, EhFrame, FrameTable, Section};
 
 use super::emit::{address_for_data, address_for_except_table, address_for_func};
-use super::gcc_except_table::{
-    Action, ActionKind, ActionTable, CallSite, CallSiteTable, GccExceptTable, TypeInfoTable,
-};
 use super::object::WriteDebugInfo;
 use crate::prelude::*;
 
-pub(crate) const EXCEPTION_HANDLER_CLEANUP: u32 = 0;
-pub(crate) const EXCEPTION_HANDLER_CATCH: u32 = 1;
+pub(crate) use clif_module::except_table::{EXCEPTION_HANDLER_CATCH, EXCEPTION_HANDLER_CLEANUP};
 
 pub(crate) struct UnwindContext {
     endian: RunTimeEndian,
@@ -147,65 +142,12 @@ impl UnwindContext {
 
                 // FIXME only add personality function and lsda when necessary: https://github.com/rust-lang/rust/blob/1f76d219c906f0112bb1872f33aa977164c53fa6/compiler/rustc_codegen_ssa/src/mir/mod.rs#L200-L204
                 if cfg!(feature = "unwinding") {
-                    let encoding = Encoding {
-                        format: Format::Dwarf32,
-                        version: 1,
-                        address_size: module.isa().frontend_config().pointer_bytes(),
-                    };
-
-                    let mut gcc_except_table_data = GccExceptTable {
-                        call_sites: CallSiteTable(vec![]),
-                        actions: ActionTable::new(),
-                        type_info: TypeInfoTable::new(gimli::DW_EH_PE_udata4),
-                    };
-
-                    let catch_type = gcc_except_table_data.type_info.add(Address::Constant(0));
-                    let catch_action = gcc_except_table_data
-                        .actions
-                        .add(Action { kind: ActionKind::Catch(catch_type), next_action: None });
-
-                    for call_site in context.compiled_code().unwrap().buffer.call_sites() {
-                        if call_site.exception_handlers.is_empty() {
-                            gcc_except_table_data.call_sites.0.push(CallSite {
-                                start: u64::from(call_site.ret_addr - 1),
-                                length: 1,
-                                landing_pad: 0,
-                                action_entry: None,
-                            });
-                        }
-                        for &handler in call_site.exception_handlers {
-                            match handler {
-                                FinalizedMachExceptionHandler::Tag(tag, landingpad) => {
-                                    match tag.as_u32() {
-                                        EXCEPTION_HANDLER_CLEANUP => {
-                                            gcc_except_table_data.call_sites.0.push(CallSite {
-                                                start: u64::from(call_site.ret_addr - 1),
-                                                length: 1,
-                                                landing_pad: u64::from(landingpad),
-                                                action_entry: None,
-                                            })
-                                        }
-                                        EXCEPTION_HANDLER_CATCH => {
-                                            gcc_except_table_data.call_sites.0.push(CallSite {
-                                                start: u64::from(call_site.ret_addr - 1),
-                                                length: 1,
-                                                landing_pad: u64::from(landingpad),
-                                                action_entry: Some(catch_action),
-                                            })
-                                        }
-                                        _ => unreachable!(),
-                                    }
-                                }
-                                _ => unreachable!(),
-                            }
-                        }
-                    }
-
-                    let mut table = super::emit::WriterRelocate::new(self.endian);
-                    gcc_except_table_data.write(&mut table, encoding).unwrap();
-                    assert!(table.relocs.is_empty(), "an exception table catches everything and names no symbol");
+                    let table = clif_module::except_table::exception_table(
+                        context.compiled_code().unwrap(),
+                        module.isa().frontend_config().pointer_bytes(),
+                    );
                     fde.lsda = Some(address_for_except_table(self.except_tables.len()));
-                    self.except_tables.push(table.writer.into_vec());
+                    self.except_tables.push(table);
                 }
 
                 self.frame_table.add_fde(self.cie_id.unwrap(), fde);

@@ -35,7 +35,7 @@ pub const COMPONENTS: [&str; 2] = ["rustc-dev", "rust-src"];
 
 pub fn provide(call: &Call) -> Result<(), String> {
     if !nightly_installed(call)? {
-        call.line(&format!("spore is installing the {TOOLCHAIN} toolchain with {}", COMPONENTS.join(" and ")));
+        call.line(&call.style().line("Installing", &format!("the {TOOLCHAIN} toolchain with {}", COMPONENTS.join(" and "))));
         let mut args = vec!["toolchain", "install", TOOLCHAIN, "--profile", "minimal"];
         for component in COMPONENTS {
             args.extend(["--component", component]);
@@ -44,7 +44,7 @@ pub fn provide(call: &Call) -> Result<(), String> {
         return install(call, &args, TOOLCHAIN);
     }
     for component in missing(&installed_components(call)?) {
-        call.line(&format!("spore is adding {component} to the {TOOLCHAIN} toolchain"));
+        call.line(&call.style().line("Adding", &format!("{component} to the {TOOLCHAIN} toolchain")));
         install(call, &["component", "add", component, "--toolchain", TOOLCHAIN], component)?;
     }
     Ok(())

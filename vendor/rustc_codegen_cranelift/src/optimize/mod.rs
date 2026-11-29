@@ -27,7 +27,7 @@ pub(crate) fn optimize_unit(
             overlaps: std::mem::take(&mut function.overlaps),
         })
         .collect();
-    clif_optimize::inline_bottom_up(&mut units, module.isa(), &mut HashMap::new());
+    clif_optimize::inline_bottom_up(&mut units, module.isa(), &mut HashMap::new(), &mut |_, _, _| {});
     let dead = match inlining {
         true => clif_optimize::dead(&units, &roots(functions, module, global_asm)),
         false => vec![false; units.len()],

@@ -5,13 +5,14 @@ use super::ast::{Doc, Stmt};
 use super::jit::CompiledTypes;
 use super::value::Value;
 use super::Interpreter;
-use crate::docgen::{implementations_page, FnShape, ItemDoc, ItemKind, MemberDoc, ModuleDoc};
+use crate::docgen::{implementations_spans, FnShape, ItemDoc, ItemKind, MemberDoc, ModuleDoc, PageSpan};
 
 const ROW_HEADER: [&str; 4] = ["kind", "name", "signature", "doc"];
 
 fn kind_word(item: &ItemDoc) -> &'static str {
     match item.kind {
         ItemKind::Struct => "struct",
+        ItemKind::Enum => "enum",
         ItemKind::Trait => "trait",
         ItemKind::Function => "function",
         ItemKind::Method => "method",
@@ -109,12 +110,23 @@ impl Interpreter {
         }
     }
 
+    pub fn page_parts(&self, term: &str) -> Option<Vec<PageSpan>> {
+        if let Some(item) = self.user_item(term) {
+            return Some(item.page_spans());
+        }
+        self.implementations_parts(term)
+    }
+
     fn implementations(&self, method: &str) -> Option<String> {
+        self.implementations_parts(method).map(|parts| parts.into_iter().map(|span| span.text).collect())
+    }
+
+    fn implementations_parts(&self, method: &str) -> Option<Vec<PageSpan>> {
         let mut owners: Vec<&String> =
             self.methods.keys().filter(|(_, name)| name == method).map(|(owner, _)| owner).collect();
         owners.sort();
         let items: Vec<ItemDoc> = owners.iter().filter_map(|owner| self.user_item(&format!("{owner}::{method}"))).collect();
-        (!items.is_empty()).then(|| implementations_page(method, &items))
+        (!items.is_empty()).then(|| implementations_spans(method, &items))
     }
 
     fn user_item(&self, term: &str) -> Option<ItemDoc> {
@@ -141,6 +153,9 @@ impl Interpreter {
         }
         if let Some(fields) = self.structs.get(term) {
             return Some(ItemDoc::structure(term, fields, doc, public));
+        }
+        if let Some(variants) = self.enums.get(term) {
+            return Some(ItemDoc::variants(term, variants, doc, public));
         }
         if let Some(methods) = self.traits.get(term) {
             let mut item = ItemDoc::trait_of(term, methods, doc, public);
@@ -177,6 +192,13 @@ pub(crate) fn struct_signature(name: &str, fields: &[(String, Option<String>)]) 
     match fields.is_empty() {
         true => format!("Struct {name} {{}}"),
         false => format!("Struct {} {{ {} }}", name, typed_list(fields)),
+    }
+}
+
+pub(crate) fn enum_signature(name: &str, variants: &[String]) -> String {
+    match variants.is_empty() {
+        true => format!("enum {name} {{}}"),
+        false => format!("enum {} {{ {} }}", name, variants.join(", ")),
     }
 }
 
@@ -236,12 +258,19 @@ pub(crate) fn member_list(members: &[(String, Option<String>)], doc: Option<&Doc
                 None => name.clone(),
             };
             match doc.and_then(|d| d.member(name)) {
-                Some(text) => format!("{typed} \\\\ {text} \\\\"),
+                Some(text) => format!("{typed} {}", inline_doc(text)),
                 None => typed,
             }
         })
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+pub(crate) fn inline_doc(text: &str) -> String {
+    match text.contains('\n') {
+        true => format!("\\\\\\ {text} \\\\\\"),
+        false => format!("\\\\ {text} \\\\"),
+    }
 }
 
 fn hands_back(body: &[Stmt]) -> bool {
@@ -282,6 +311,7 @@ pub(crate) fn builtin_doc(term: &str) -> Option<&'static str> {
         "enable" => "Directive. Turns part of the language on: `enable spice`, `enable f64`",
         "disable" => "Directive. Turns part of the language off: `disable i64`",
         "Struct" => "Struct declaration. Names a record type and its fields: `Struct Point { x, y: int }`",
+        "enum" => "Enum declaration. Names a type and its variants: `enum Color { Red, Green, Blue }`. A variant is a value: `Color::Red`",
         "trait" => "Trait declaration. Names the methods a type must provide: `trait Shape { fn area(self) }`",
         "impl" => "Implementation. Attaches methods to a type: `impl Point { fn len(self) { ... } }`, `impl Shape for Point { ... }`",
         "self" => "The value a method was called on: `fn len(self) { self.x }`",
@@ -323,9 +353,12 @@ pub(crate) fn builtin_doc(term: &str) -> Option<&'static str> {
         ">>" => "Right shift. Moves the bits of a down by b places, rounding toward negative infinity: `a >> 3`",
         "@" => "Table reference. Reads a table, cell or range: `@Table`, `@Table:A1`, `@Table:A1:B3`",
         "//" => "Comment. The rest of the line is ignored: `// note`",
+        "/*" => "Block comment. Runs to the matching `*/`, across lines: `/* note */`",
         "///" => "Doc comment. Documents the definition below it, in Markdown: `/// Adds two numbers.`",
         "//!" => "Inner doc comment. Documents the module it opens, in Markdown: `//! Geometry helpers.`",
+        "//*" => "Block doc comment. Documents the definition below it, across lines: `//* Adds two numbers. *//`",
         "\\\\" => "Inline doc. Documents the parameter, field or binding it follows, closed on the same line: `fn f(n \\\\ count \\\\)`",
+        "\\\\\\" => "Multi-line inline doc. Documents the parameter, field or binding it follows, across lines: `\\\\\\ count \\\\\\`",
         "/=" => "Evaluate. Shows a value inline: `/= x + 1`",
         "/=|" => "Evaluate as a table: `/=| rows`",
         "/=\\" => "Evaluate as a tree: `/=\\ data`",
@@ -390,6 +423,8 @@ fn builtin_fn_doc(name: &str) -> Option<&'static str> {
         "len" => "Number of elements, or characters in a string: `len(xs)`",
         "range" => "Whole numbers from a up to, not including, b: `range(0, 5)`",
         "push" => "Array with v appended; a ring takes v in place: `push(xs, v)`",
+        "println" => "A formatted line, shown where it is evaluated. `{}` takes the next argument, `{:?}` shows its debug form: `println!(\"sum: {}\", total)`",
+        "format" => "Formatted text. `{}` takes the next argument, `{:?}` shows its debug form: `format!(\"{} + {} = {}\", a, b, a + b)`",
         "panic" => "Fails with a message of your own: `panic!(\"out of range\")`",
         "assert" => "Fails when the condition is false, with the condition or a message: `assert!(n > 0)`",
         "assert_eq" => "Fails when the two values differ, showing both: `assert_eq!(a, b)`",

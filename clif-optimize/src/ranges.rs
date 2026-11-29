@@ -3,10 +3,11 @@ use std::collections::HashMap;
 use cranelift_codegen::cursor::{Cursor, FuncCursor};
 use cranelift_codegen::dominator_tree::DominatorTree;
 use cranelift_codegen::flowgraph::ControlFlowGraph;
+use cranelift_codegen::loop_analysis::LoopAnalysis;
 use cranelift_codegen::ir::condcodes::{CondCode, IntCC};
 use cranelift_codegen::ir::{types, Block, BlockArg, Function, Inst, InstBuilder, InstructionData, Opcode, Type, Value, ValueDef};
 
-const SWEEPS: usize = 64;
+const VISITS_PER_BLOCK: usize = 64;
 const WIDEN_AFTER: usize = 3;
 const NARROWINGS: usize = 3;
 
@@ -80,14 +81,28 @@ fn tracked(ty: Type) -> bool {
 
 type Edge = (Block, Vec<BlockArg>, Vec<(Value, Interval)>);
 
+struct Visited {
+    changed: bool,
+    moved: Vec<Value>,
+}
+
+struct Links {
+    downstream: Vec<Vec<usize>>,
+    readers: HashMap<Value, Vec<usize>>,
+    successors: Vec<Vec<usize>>,
+}
+
 struct Solver<'f> {
     func: &'f Function,
     cfg: &'f ControlFlowGraph,
     domtree: &'f DominatorTree,
     order: Vec<Block>,
+    place: HashMap<Block, usize>,
     results: HashMap<Value, Interval>,
     params: HashMap<Value, Interval>,
-    facts: HashMap<Block, HashMap<Value, Interval>>,
+    visited: std::collections::HashSet<Block>,
+    entered: HashMap<Block, Vec<(Value, Interval)>>,
+    refined: HashMap<Value, Vec<Block>>,
 }
 
 impl Solver<'_> {
@@ -103,10 +118,48 @@ impl Solver<'_> {
     fn at(&self, block: Block, v: Value) -> Interval {
         let v = self.func.dfg.resolve_aliases(v);
         let base = self.base(v);
-        match self.facts.get(&block).and_then(|known| known.get(&v)) {
-            Some(&fact) => base.meet(fact),
+        match self.fact(block, v) {
+            Some(fact) => base.meet(fact),
             None => base,
         }
+    }
+
+    fn fact(&self, block: Block, v: Value) -> Option<Interval> {
+        let mut held: Option<Interval> = None;
+        for &up in self.refined.get(&v)? {
+            if !self.domtree.block_dominates(up, block) {
+                continue;
+            }
+            for &(_, fact) in self.entered[&up].iter().filter(|(w, _)| *w == v) {
+                held = Some(held.map_or(fact, |h| h.meet(fact)));
+            }
+        }
+        held
+    }
+
+    fn enter(&mut self, block: Block, own: Vec<(Value, Interval)>) -> Vec<Value> {
+        let had = self.entered.get(&block).cloned().unwrap_or_default();
+        if had == own {
+            return Vec::new();
+        }
+        let mut moved: Vec<Value> = had.iter().chain(&own).map(|&(v, _)| v).collect();
+        moved.sort();
+        moved.dedup();
+        for &(v, _) in &had {
+            if let Some(blocks) = self.refined.get_mut(&v) {
+                blocks.retain(|&b| b != block);
+            }
+        }
+        for &(v, _) in &own {
+            let blocks = self.refined.entry(v).or_default();
+            if !blocks.contains(&block) {
+                let at = self.place[&block];
+                let slot = blocks.partition_point(|b| self.place[b] < at);
+                blocks.insert(slot, block);
+            }
+        }
+        self.entered.insert(block, own);
+        moved
     }
 
     fn constant(&self, v: Value) -> Option<i128> {
@@ -446,7 +499,7 @@ impl Solver<'_> {
         let mut joined: Vec<Option<Interval>> = vec![None; params.len()];
         let mut whole = vec![false; params.len()];
         for pred in self.cfg.pred_iter(block) {
-            if !self.facts.contains_key(&pred.block) {
+            if !self.visited.contains(&pred.block) {
                 continue;
             }
             for (to, args, refined) in self.edges(pred.block, pred.inst) {
@@ -479,69 +532,131 @@ impl Solver<'_> {
         }
     }
 
-    fn sweep(&mut self, widen: bool, narrow: bool) -> bool {
+    fn visit(&mut self, block: Block, raised: &mut HashMap<Value, usize>, narrow: bool) -> Visited {
+        let mut changed = false;
+        let params: Vec<Value> = self.func.dfg.block_params(block).to_vec();
+        let entry = Some(block) == self.func.layout.entry_block();
+        let incoming = if entry { vec![None; params.len()] } else { self.incoming(block) };
+        for (&param, found) in params.iter().zip(incoming) {
+            let ty = self.func.dfg.value_type(param);
+            if !tracked(ty) {
+                continue;
+            }
+            let found = found.unwrap_or_else(|| Interval::of_type(ty));
+            let old = self.params.get(&param).copied();
+            let widening = raised.get(&param).copied().unwrap_or(0) >= WIDEN_AFTER;
+            let new = match old {
+                Some(_) if narrow => found,
+                Some(old) if widening && old != found => Interval {
+                    lo: if found.lo < old.lo { Interval::of_type(ty).lo } else { old.lo },
+                    hi: if found.hi > old.hi { Interval::of_type(ty).hi } else { old.hi },
+                },
+                Some(old) => old.join(found),
+                None => found,
+            };
+            if old != Some(new) {
+                changed = true;
+                *raised.entry(param).or_default() += 1;
+                self.params.insert(param, new);
+            }
+        }
+        let first = self.visited.insert(block);
+        let own = self.entered_by(block).unwrap_or_default();
+        let moved = self.enter(block, own);
+        changed |= first || !moved.is_empty();
+        for inst in self.func.layout.block_insts(block) {
+            let found = self.transfer(block, inst);
+            for (&result, found) in self.func.dfg.inst_results(inst).iter().zip(found) {
+                if tracked(self.func.dfg.value_type(result)) && self.results.insert(result, found) != Some(found) {
+                    changed = true;
+                }
+            }
+        }
+        Visited { changed, moved }
+    }
+
+    fn sweep(&mut self, raised: &mut HashMap<Value, usize>, narrow: bool) -> bool {
         let mut changed = false;
         for at in 0..self.order.len() {
-            let block = self.order[at];
-            let params: Vec<Value> = self.func.dfg.block_params(block).to_vec();
-            let entry = Some(block) == self.func.layout.entry_block();
-            let incoming = if entry { vec![None; params.len()] } else { self.incoming(block) };
-            for (&param, found) in params.iter().zip(incoming) {
-                let ty = self.func.dfg.value_type(param);
-                if !tracked(ty) {
-                    continue;
-                }
-                let found = found.unwrap_or_else(|| Interval::of_type(ty));
-                let old = self.params.get(&param).copied();
-                let new = match (old, widen) {
-                    (Some(old), true) if old != found => Interval {
-                        lo: if found.lo < old.lo { Interval::of_type(ty).lo } else { old.lo },
-                        hi: if found.hi > old.hi { Interval::of_type(ty).hi } else { old.hi },
-                    },
-                    (Some(old), false) if !narrow => old.join(found),
-                    _ => found,
-                };
-                if old != Some(new) {
-                    changed = true;
-                    self.params.insert(param, new);
-                }
-            }
-            let mut known = self.domtree.idom(block).and_then(|up| self.facts.get(&up)).cloned().unwrap_or_default();
-            if let Some(refined) = self.entered_by(block) {
-                for (v, fact) in refined {
-                    let held = known.entry(v).or_insert(fact);
-                    *held = held.meet(fact);
-                }
-            }
-            self.facts.insert(block, known);
-            for inst in self.func.layout.block_insts(block) {
-                let found = self.transfer(block, inst);
-                for (&result, found) in self.func.dfg.inst_results(inst).iter().zip(found) {
-                    if tracked(self.func.dfg.value_type(result)) && self.results.insert(result, found) != Some(found) {
-                        changed = true;
-                    }
-                }
-            }
+            changed |= self.visit(self.order[at], raised, narrow).changed;
         }
         changed
     }
 
-    fn solve(&mut self) -> bool {
-        let mut settled = false;
-        for at in 0..SWEEPS {
-            if !self.sweep(at >= WIDEN_AFTER, false) {
-                settled = true;
-                break;
+    fn links(&self) -> Links {
+        let placed = |block: Block| self.place.get(&block).copied();
+        let mut defined_in: HashMap<Value, usize> = HashMap::new();
+        for (at, &block) in self.order.iter().enumerate() {
+            for &param in self.func.dfg.block_params(block) {
+                defined_in.insert(param, at);
             }
-        }
-        if settled {
-            for _ in 0..NARROWINGS {
-                if !self.sweep(false, true) {
-                    break;
+            for inst in self.func.layout.block_insts(block) {
+                for &result in self.func.dfg.inst_results(inst) {
+                    defined_in.insert(result, at);
                 }
             }
         }
-        settled
+        let mut downstream: Vec<std::collections::BTreeSet<usize>> = vec![Default::default(); self.order.len()];
+        let mut readers: HashMap<Value, std::collections::BTreeSet<usize>> = HashMap::new();
+        let mut successors = Vec::with_capacity(self.order.len());
+        for (at, &block) in self.order.iter().enumerate() {
+            let next: Vec<usize> = self.cfg.succ_iter(block).filter_map(placed).collect();
+            downstream[at].extend(&next);
+            for inst in self.func.layout.block_insts(block) {
+                for read in self.func.dfg.inst_values(inst) {
+                    let read = self.func.dfg.resolve_aliases(read);
+                    readers.entry(read).or_default().insert(at);
+                    let Some(&from) = defined_in.get(&read) else { continue };
+                    downstream[from].insert(at);
+                    downstream[from].extend(&next);
+                }
+            }
+            successors.push(next);
+        }
+        Links {
+            downstream: downstream.into_iter().map(|set| set.into_iter().collect()).collect(),
+            readers: readers.into_iter().map(|(v, set)| (v, set.into_iter().collect())).collect(),
+            successors,
+        }
+    }
+
+    fn solve(&mut self) -> bool {
+        let Links { downstream, readers, successors } = self.links();
+        let mut raised = HashMap::new();
+        let mut pending: std::collections::BTreeSet<usize> = (0..self.order.len()).collect();
+        let mut visits = 0;
+        let most = VISITS_PER_BLOCK * self.order.len();
+        loop {
+            while let Some(at) = pending.pop_first() {
+                visits += 1;
+                if visits > most {
+                    return false;
+                }
+                let block = self.order[at];
+                let visited = self.visit(block, &mut raised, false);
+                if visited.changed {
+                    pending.extend(&downstream[at]);
+                }
+                for v in visited.moved {
+                    for &reader in readers.get(&v).into_iter().flatten() {
+                        if self.domtree.block_dominates(block, self.order[reader]) {
+                            pending.insert(reader);
+                            pending.extend(&successors[reader]);
+                        }
+                    }
+                }
+            }
+            if !self.sweep(&mut raised, false) {
+                break;
+            }
+            pending.extend(0..self.order.len());
+        }
+        for _ in 0..NARROWINGS {
+            if !self.sweep(&mut raised, true) {
+                break;
+            }
+        }
+        true
     }
 
     fn decided_compare(&self, block: Block, inst: Inst) -> Option<bool> {
@@ -712,12 +827,54 @@ fn settle_constant_branches(func: &mut Function) -> usize {
     settled
 }
 
+fn loops_kept_together(func: &Function, cfg: &ControlFlowGraph, domtree: &DominatorTree) -> Vec<Block> {
+    let mut loops = LoopAnalysis::new();
+    loops.compute(func, cfg, domtree);
+    let exits_last = |block: Block| -> Vec<Block> {
+        let (inside, outside): (Vec<Block>, Vec<Block>) = cfg
+            .succ_iter(block)
+            .partition(|&next| loops.innermost_loop(block).is_some_and(|lp| loops.is_in_loop(next, lp)));
+        inside.into_iter().chain(outside).collect()
+    };
+    let Some(entry) = func.layout.entry_block() else { return Vec::new() };
+    let mut seen = std::collections::HashSet::from([entry]);
+    let mut finished = Vec::new();
+    let mut stack = vec![(entry, exits_last(entry))];
+    while let Some((block, next)) = stack.last_mut() {
+        match next.pop() {
+            Some(next) if seen.insert(next) => {
+                let after = exits_last(next);
+                stack.push((next, after));
+            }
+            Some(_) => {}
+            None => {
+                finished.push(*block);
+                stack.pop();
+            }
+        }
+    }
+    finished.reverse();
+    finished
+}
+
 pub fn prove_ranges(func: &mut Function) -> usize {
     let cfg = ControlFlowGraph::with_function(func);
     let domtree = DominatorTree::with_function(func, &cfg);
-    let order: Vec<Block> = domtree.cfg_rpo().copied().collect();
+    let order = loops_kept_together(func, &cfg, &domtree);
     let proofs = {
-        let mut solver = Solver { func, cfg: &cfg, domtree: &domtree, order, results: HashMap::new(), params: HashMap::new(), facts: HashMap::new() };
+        let place = order.iter().enumerate().map(|(at, &block)| (block, at)).collect();
+        let mut solver = Solver {
+            func,
+            cfg: &cfg,
+            domtree: &domtree,
+            order,
+            place,
+            results: HashMap::new(),
+            params: HashMap::new(),
+            visited: Default::default(),
+            entered: HashMap::new(),
+            refined: HashMap::new(),
+        };
         match solver.solve() {
             true => proved(&solver),
             false => Vec::new(),
@@ -728,146 +885,4 @@ pub fn prove_ranges(func: &mut Function) -> usize {
         rewrite(func, proof);
     }
     count + settle_constant_branches(func)
-}
-
-fn checks_left(text: &str) -> Result<usize, String> {
-    let mut func = cranelift_reader::parse_functions(text).map_err(|e| format!("{text}: {e}"))?.remove(0);
-    prove_ranges(&mut func);
-    let checked = |inst: Inst| {
-        matches!(
-            func.dfg.insts[inst].opcode(),
-            Opcode::SaddOverflow | Opcode::SsubOverflow | Opcode::SmulOverflow | Opcode::UaddOverflow | Opcode::UsubOverflow | Opcode::UmulOverflow
-        )
-    };
-    Ok(func.layout.blocks().flat_map(|block| func.layout.block_insts(block)).filter(|&inst| checked(inst)).count())
-}
-
-fn moved_toward(toward: &str) -> String {
-    format!(
-        "function u0:0(i64, i64) -> i64 {{\nblock0(v0: i64, v1: i64):\n    v2 = iconst.i64 {toward}\n    v3, v4 = ssub_overflow v2, v0\n    brif v4, block1, block2\nblock1:\n    v9 = iconst.i64 0\n    return v9\nblock2:\n    v5 = sshr v3, v1\n    v6, v7 = sadd_overflow v0, v5\n    brif v7, block1, block3\nblock3:\n    return v6\n}}\n"
-    )
-}
-
-fn only_the_subtraction_is_checked(text: &str, what: &str) -> Result<(), String> {
-    let left = checks_left(text);
-    match left == Ok(1) {
-        true => Ok(()),
-        false => Err(format!("{what}: got {left:?} checked operations left, wanted Ok(1)")),
-    }
-}
-
-#[sapling::seed(prove_ranges)]
-fn a_value_moved_part_way_toward_a_constant_is_added_unchecked() -> Result<(), String> {
-    only_the_subtraction_is_checked(&moved_toward("32768"), "x + ((32768 - x) >> r)")
-}
-
-#[sapling::breaks(a_value_moved_part_way_toward_a_constant_is_added_unchecked)]
-fn a_value_moved_by_a_shifted_other_value_stays_checked() -> Result<(), String> {
-    let text = moved_toward("32768").replace("v5 = sshr v3, v1", "v5 = sshr v1, v1");
-    only_the_subtraction_is_checked(&text, "x + (r >> r)")
-}
-
-fn loop_counted_down(passes: &str) -> String {
-    format!(
-        "function u0:0(i64) -> i64 {{\nblock0(v0: i64):\n    v1 = iconst.i64 {passes}\n    jump block1(v1)\nblock1(v2: i64):\n    brif v2, block2, block3\nblock2:\n    v3 = iconst.i64 -1\n    v4 = iadd v2, v3\n    v5 = iconst.i64 0\n    v6 = icmp sgt v4, v5\n    brif v6, block1(v4), block3\nblock3:\n    return v2\n}}\n"
-    )
-}
-
-fn decided_compares(text: &str) -> Result<usize, String> {
-    let mut func = cranelift_reader::parse_functions(text).map_err(|e| format!("{text}: {e}"))?.remove(0);
-    let before = func.layout.blocks().flat_map(|block| func.layout.block_insts(block)).filter(|&inst| func.dfg.insts[inst].opcode() == Opcode::Icmp).count();
-    prove_ranges(&mut func);
-    let after = func.layout.blocks().flat_map(|block| func.layout.block_insts(block)).filter(|&inst| func.dfg.insts[inst].opcode() == Opcode::Icmp).count();
-    Ok(before - after)
-}
-
-fn the_count_down_compare_stays(passes: &str) -> Result<(), String> {
-    let decided = decided_compares(&loop_counted_down(passes));
-    match decided == Ok(0) {
-        true => Ok(()),
-        false => Err(format!("a loop counted down from {passes}, entered while the count is nonzero: got {decided:?} compares decided, wanted Ok(0)")),
-    }
-}
-
-#[sapling::seed(prove_ranges)]
-fn a_branch_on_a_whole_number_teaches_only_that_it_is_not_zero() -> Result<(), String> {
-    the_count_down_compare_stays("10")
-}
-
-#[sapling::breaks(a_branch_on_a_whole_number_teaches_only_that_it_is_not_zero)]
-fn a_count_down_from_one_is_decided_after_its_first_pass() -> Result<(), String> {
-    the_count_down_compare_stays("1")
-}
-
-fn remainder_then_scaled(mask: &str) -> String {
-    format!(
-        "function u0:0(i64) -> i64 {{\nblock0(v0: i64):\n    v1 = iconst.i64 0x7fff_ffff_ffff_ffff\n    v2 = band v0, v1\n    v3 = iconst.i64 5\n    v4 = sshr v2, v3\n    v5 = iconst.i64 58\n    v6 = ushr v4, v5\n    v7 = iadd v2, v6\n    v8 = iconst.i64 {mask}\n    v9 = band v7, v8\n    v10 = isub v2, v9\n    v11 = iconst.i64 0x0100_0000_0000_0000\n    v12 = imul v10, v11\n    v13 = iconst.i64 0x4000_0000_0000_0000\n    v14, v15 = sadd_overflow v12, v13\n    brif v15, block1, block2\nblock1:\n    return v0\nblock2:\n    return v14\n}}\n"
-    )
-}
-
-fn no_checks_left(text: &str, what: &str) -> Result<(), String> {
-    let left = checks_left(text);
-    match left == Ok(0) {
-        true => Ok(()),
-        false => Err(format!("{what}: got {left:?} checked operations left, wanted Ok(0)")),
-    }
-}
-
-#[sapling::seed(prove_ranges)]
-fn a_remainder_by_sixty_four_of_a_count_is_below_sixty_four() -> Result<(), String> {
-    no_checks_left(&remainder_then_scaled("-64"), "(c % 64) * 2^56 + 2^62")
-}
-
-#[sapling::breaks(a_remainder_by_sixty_four_of_a_count_is_below_sixty_four)]
-fn masking_by_other_than_a_power_of_two_proves_nothing() -> Result<(), String> {
-    no_checks_left(&remainder_then_scaled("-63"), "(c - ((c + bias) & -63)) * 2^56 + 2^62")
-}
-
-#[sapling::seed(prove_ranges)]
-fn a_product_by_zero_or_one_is_never_past_sixty_four_bits() -> Result<(), String> {
-    let text = "function u0:0(i64, i64) -> i64 {\nblock0(v0: i64, v1: i64):\n    v2 = iconst.i64 9\n    v3 = icmp ult v0, v2\n    v4 = uextend.i64 v3\n    v9, v10 = umul_overflow v4, v1\n    brif v10, block1, block2\nblock1:\n    return v0\nblock2:\n    return v9\n}\n";
-    no_checks_left(text, "(x < 9) * y, unsigned")
-}
-
-#[sapling::breaks(a_product_by_zero_or_one_is_never_past_sixty_four_bits)]
-fn a_product_by_two_can_pass_sixty_four_bits() -> Result<(), String> {
-    let text = "function u0:0(i64, i64) -> i64 {\nblock0(v0: i64, v1: i64):\n    v2 = iconst.i64 9\n    v3 = icmp ult v0, v2\n    v4 = uextend.i64 v3\n    v5 = iconst.i64 1\n    v6 = iadd v4, v5\n    v9, v10 = umul_overflow v6, v1\n    brif v10, block1, block2\nblock1:\n    return v0\nblock2:\n    return v9\n}\n";
-    no_checks_left(text, "((x < 9) + 1) * y, unsigned")
-}
-
-fn narrowed_and_widened(wide: &str, narrow: &str, mask: &str) -> String {
-    let masked = match wide {
-        "i64" => format!("    v1 = iconst.i64 {mask}\n"),
-        _ => format!("    v5 = iconst.i64 {mask}\n    v1 = uextend.{wide} v5\n"),
-    };
-    format!("function u0:0({wide}) -> {wide} {{\nblock0(v0: {wide}):\n{masked}    v2 = band v0, v1\n    v3 = ireduce.{narrow} v2\n    v4 = sextend.{wide} v3\n    return v4\n}}\n")
-}
-
-fn returns_the_masked_value(wide: &str, narrow: &str, mask: &str, what: &str) -> Result<(), String> {
-    let text = narrowed_and_widened(wide, narrow, mask);
-    let mut func = cranelift_reader::parse_functions(&text).map_err(|e| format!("{text}: {e}"))?.remove(0);
-    prove_ranges(&mut func);
-    let entry = func.layout.entry_block().ok_or("the function has an entry block")?;
-    let ret = func.layout.last_inst(entry).ok_or("the entry block returns")?;
-    let returned = func.dfg.resolve_aliases(func.dfg.inst_args(ret)[0]);
-    let returned_by = func.dfg.value_def(returned).inst().map(|inst| func.dfg.insts[inst].opcode());
-    match returned_by == Some(Opcode::Band) {
-        true => Ok(()),
-        false => Err(format!("{what}: the function returns the result of {returned_by:?}, wanted Some(Band)")),
-    }
-}
-
-#[sapling::seed(prove_ranges)]
-fn a_value_narrowed_and_widened_back_is_itself_when_it_fits_the_narrow_width() -> Result<(), String> {
-    returns_the_masked_value("i64", "i32", "0xffff", "x & 0xffff, narrowed to 32 bits and sign-extended")
-}
-
-#[sapling::breaks(a_value_narrowed_and_widened_back_is_itself_when_it_fits_the_narrow_width)]
-fn a_value_past_the_narrow_width_keeps_its_round_trip() -> Result<(), String> {
-    returns_the_masked_value("i64", "i32", "0xffff_ffff", "x & 0xffff_ffff, narrowed to 32 bits and sign-extended")
-}
-
-#[sapling::breaks(a_value_narrowed_and_widened_back_is_itself_when_it_fits_the_narrow_width)]
-fn a_value_wider_than_sixty_four_bits_keeps_its_round_trip_for_the_ranges_do_not_reach_it() -> Result<(), String> {
-    returns_the_masked_value("i128", "i64", "0xffff", "an i128 x & 0xffff, narrowed to 64 bits and sign-extended")
 }

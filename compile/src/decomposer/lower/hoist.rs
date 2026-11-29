@@ -328,35 +328,3 @@ impl Lower<'_, '_> {
         })
     }
 }
-
-fn exits_in_taps(written: &str) -> Result<usize, String> {
-    let source = format!(
-        "enable i64\nfn taps(hor, ptrs, n) {{\n    let s = 0\n    let i = 0\n    while (i < n) {{\n        let k = 0\n        while (k < 3) {{\n            s = s + hor[ptrs[k] + i]\n            k = k + 1\n        }}\n{written}        i = i + 1\n    }}\n    return s\n}}\nfn caller(n) {{\n    return taps(map(range(0, 40), |j| j), [0, 10, 20], n)\n}}\ncaller(5)"
-    );
-    let program = acord_core::interp::parse_program(&source).map_err(|d| d.message)?;
-    let text = crate::decomposer::engine::Decomposer::disassemble_checked(program, acord_core::interp::limits::Limits::default(), false)?;
-    let start = text.find("== taps<").ok_or("no taps in the disassembly")?;
-    let section = &text[start..];
-    let heading_end = section.find(" as i64 clif ==").ok_or("no integer CLIF for taps")?;
-    let section = &section[heading_end..];
-    let section = &section[..section[1..].find("\n== ").map_or(section.len(), |at| at + 1)];
-    Ok(section.matches(" cold:").count())
-}
-
-fn exits_once_per_overflow(written: &str, what: &str) -> Result<(), String> {
-    let got = exits_in_taps(written);
-    match got == Ok(7) {
-        true => Ok(()),
-        false => Err(format!("{what}: got {got:?} cold exits, wanted Ok(7): the overflow of each pass's sum in both copies of the loop and the read of ptrs where nothing is hoisted")),
-    }
-}
-
-#[sapling::seed(per_pass)]
-fn a_read_past_a_base_the_loop_reads_from_an_array_it_never_writes_is_checked_once_for_each_pass() -> Result<(), String> {
-    exits_once_per_overflow("", "hor[ptrs[k] + i] with k unrolled and ptrs never written")
-}
-
-#[sapling::breaks(a_read_past_a_base_the_loop_reads_from_an_array_it_never_writes_is_checked_once_for_each_pass)]
-fn a_base_read_from_an_array_the_loop_writes_keeps_a_check_at_every_read() -> Result<(), String> {
-    exits_once_per_overflow("        ptrs[0] = ptrs[0]\n", "hor[ptrs[k] + i] with ptrs written in the loop")
-}

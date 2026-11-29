@@ -12,6 +12,7 @@ pub enum Op {
     And, Or, Not, Neg,
     Strip,
     BitAnd, BitOr, Xor, Shl, Shr, BitNot,
+    RustDiv,
 }
 
 impl Op {
@@ -25,7 +26,7 @@ impl Op {
             Op::Add => "add",
             Op::Sub => "sub",
             Op::Mul => "mul",
-            Op::Div => "div",
+            Op::Div | Op::RustDiv => "div",
             Op::Mod => "rem",
             Op::Pow => "pow",
             Op::Eq => "eq",
@@ -100,6 +101,12 @@ pub enum Stmt {
         doc: Doc,
         public: bool,
     },
+    EnumDef {
+        name: String,
+        variants: Vec<String>,
+        doc: Doc,
+        public: bool,
+    },
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Hash)]
@@ -145,11 +152,16 @@ pub fn tail_ident(body: &[Stmt]) -> Option<&str> {
 
 impl Stmt {
     pub(crate) fn with_doc_text(mut self, text: Option<String>) -> Stmt {
-        match &mut self {
-            Stmt::FnDef { doc, .. } | Stmt::StructDef { doc, .. } | Stmt::TraitDef { doc, .. } => {
-                doc.text = text;
+        if let Some(text) = text {
+            match &mut self {
+                Stmt::FnDef { doc, .. }
+                | Stmt::StructDef { doc, .. }
+                | Stmt::EnumDef { doc, .. }
+                | Stmt::TraitDef { doc, .. } => {
+                    doc.text = Some(text);
+                }
+                _ => {}
             }
-            _ => {}
         }
         self
     }
@@ -171,6 +183,9 @@ impl Stmt {
             },
             Stmt::StructDef { name, fields, public, .. } => {
                 Stmt::StructDef { name, fields, doc: Doc::default(), public }
+            }
+            Stmt::EnumDef { name, variants, public, .. } => {
+                Stmt::EnumDef { name, variants, doc: Doc::default(), public }
             }
             Stmt::TraitDef { name, methods, public, .. } => {
                 Stmt::TraitDef { name, methods, doc: Doc::default(), public }
@@ -202,13 +217,20 @@ impl Stmt {
                 body(els.as_deref().unwrap_or_default(), f);
             }
             Stmt::FnDef { body: stmts, .. } | Stmt::ImplBlock { methods: stmts, .. } => body(stmts, f),
-            Stmt::Use(..) | Stmt::Enable(..) | Stmt::SolveDef { .. } | Stmt::TraitDef { .. } | Stmt::StructDef { .. } => {}
+            Stmt::Use(..)
+            | Stmt::Enable(..)
+            | Stmt::SolveDef { .. }
+            | Stmt::TraitDef { .. }
+            | Stmt::StructDef { .. }
+            | Stmt::EnumDef { .. } => {}
         }
     }
 
     pub(crate) fn made_public(mut self) -> Stmt {
-        if let Stmt::FnDef { public, .. } | Stmt::StructDef { public, .. } | Stmt::TraitDef { public, .. } =
-            &mut self
+        if let Stmt::FnDef { public, .. }
+        | Stmt::StructDef { public, .. }
+        | Stmt::EnumDef { public, .. }
+        | Stmt::TraitDef { public, .. } = &mut self
         {
             *public = true;
         }

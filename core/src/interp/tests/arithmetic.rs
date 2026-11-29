@@ -110,14 +110,12 @@ use super::helpers::*;
     fn implicit_mul_only_fires_adjacent() {
         let mut i = Interpreter::new();
         let v_adj = i.eval("2pi").unwrap();
-        let v_space = i.eval("2 pi").unwrap();
-        match (v_adj, v_space) {
-            (Value::Number(a), Value::Number(b)) => {
-                assert!(approx(a, 2.0 * std::f64::consts::PI));
-                assert_eq!(b, 2.0);
-            }
+        let v_space = i.eval("2 pi").map_err(|d| d.message);
+        match v_adj {
+            Value::Number(a) => assert!(approx(a, 2.0 * std::f64::consts::PI)),
             _ => panic!("unexpected shapes"),
         }
+        assert_eq!(v_space.map(|v| v.display()), Err("unexpected token: `pi`".to_string()));
     }
 
     #[test]

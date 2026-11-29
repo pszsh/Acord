@@ -1,9 +1,5 @@
 use std::path::{Path, PathBuf};
 
-use crate::sandbox::Paired;
-
-pub const VERDICTS: &str = "verdicts.tsv";
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
     pub seed: String,
@@ -38,39 +34,6 @@ pub struct Session {
 }
 
 impl Session {
-    pub fn gather(paired: &[Paired<'_>], verdicts: &str) -> Session {
-        let entries = paired
-            .iter()
-            .flat_map(|one| {
-                let roots: Vec<String> = match one.seeds.len() {
-                    1 => one.seeds.clone(),
-                    _ => vec![one.seeds.join(" + ")],
-                };
-                roots.into_iter().map(move |seed| {
-                    let (verdict, reason) = look_up(verdicts, &one.claim.name);
-                    Entry {
-                        seed,
-                        claim: one.claim.name.clone(),
-                        breaks: one.breaks[0].name.clone(),
-                        source: one.claim.source.clone(),
-                        line: one.claim.line,
-                        verdict,
-                        reason,
-                        text: {
-                            let mut out = one.claim.text.trim_end().to_string();
-                            for b in &one.breaks {
-                                out.push_str("\n\n");
-                                out.push_str(b.text.trim_end());
-                            }
-                            out
-                        },
-                    }
-                })
-            })
-            .collect();
-        Session { entries }
-    }
-
     pub fn write(&self, dir: &Path) -> Result<Vec<PathBuf>, String> {
         let _ = std::fs::remove_dir_all(dir);
         let pristine = dir.join("as-found");
@@ -128,7 +91,8 @@ impl Session {
 }
 
 fn put(dir: &Path, number: usize, entry: &Entry) -> Result<(PathBuf, String), String> {
-    let name = format!("{number:03}-{}.md", entry.claim);
+    let slug: String = entry.claim.chars().map(|c| if c.is_alphanumeric() { c } else { '-' }).collect();
+    let name = format!("{number:03}-{}.md", slug.trim_matches('-'));
     let landing = dir.join(&name);
     let note = entry.note();
     std::fs::write(&landing, &note).map_err(|e| format!("{}: {e}", landing.display()))?;
@@ -141,18 +105,6 @@ fn put(dir: &Path, number: usize, entry: &Entry) -> Result<(PathBuf, String), St
         .collect();
     let line = format!("{name}\t{}\t{}\t{}\t{}\t{reason}\n", entry.source, entry.verdict, entry.claim, entry.seed);
     Ok((landing, line))
-}
-
-fn look_up(verdicts: &str, claim: &str) -> (String, String) {
-    for line in verdicts.lines() {
-        let mut columns = line.split('\t');
-        if columns.next() == Some(claim) {
-            let verdict = columns.next().unwrap_or("not run").to_string();
-            let reason = columns.next().unwrap_or("").to_string();
-            return (verdict, reason);
-        }
-    }
-    ("not run".to_string(), String::new())
 }
 
 pub const EVALUATES: &str = "/= test";
@@ -195,4 +147,25 @@ impl Entry {
         let next = splice(&source, &self.text, &edited)?;
         std::fs::write(&self.source, next).map_err(|e| format!("{}: {e}", self.source))
     }
+}
+
+pub const VERDICTS: &str = "verdicts.tsv";
+
+pub fn remember(stage: &Path, entries: &[Entry]) -> Result<(), String> {
+    let at = stage.join(VERDICTS);
+    let mut held = verdicts(stage);
+    for entry in entries {
+        held.insert(entry.claim.clone(), entry.verdict.clone());
+    }
+    let text: String = held.iter().map(|(claim, verdict)| format!("{claim}\t{verdict}\n")).collect();
+    std::fs::write(&at, text).map_err(|e| format!("{}: {e}", at.display()))
+}
+
+pub fn verdicts(stage: &Path) -> std::collections::BTreeMap<String, String> {
+    std::fs::read_to_string(stage.join(VERDICTS))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| line.split_once('\t'))
+        .map(|(claim, verdict)| (claim.to_string(), verdict.to_string()))
+        .collect()
 }

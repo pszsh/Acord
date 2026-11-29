@@ -1,64 +1,28 @@
 use std::path::Path;
 
-use toml_edit::{DocumentMut, Item, Table, Value};
+use toml_edit::{DocumentMut, Item, Table};
 
-pub fn stage_member(
-    manifest: &str,
-    was_at: &Path,
-    marker: Option<&(String, Value)>,
-) -> Result<String, String> {
+pub fn stage_member(manifest: &str, was_at: &Path) -> Result<String, String> {
     let mut doc: DocumentMut =
         manifest.parse().map_err(|e| format!("{}: {e}", was_at.display()))?;
     for table in ["dependencies", "dev-dependencies", "build-dependencies"] {
         absolute_paths(&mut doc, table, was_at);
     }
-    if let Some(reached) = marker
-        && doc.get("package").is_some()
-        && doc.get("dependencies").and_then(|d| d.get("sapling")).is_none()
-    {
-        if doc.get("dependencies").is_none() {
-            doc["dependencies"] = Item::Table(Table::new());
-        }
-        let mut entry = toml_edit::InlineTable::new();
-        entry.insert(&reached.0, reached.1.clone());
-        doc["dependencies"]["sapling"] = Item::Value(Value::InlineTable(entry));
-    }
     Ok(doc.to_string())
 }
 
-pub fn plot_marker(root_manifest: &str) -> Option<(String, Value)> {
-    let doc: DocumentMut = root_manifest.parse().ok()?;
-    let entry = doc
-        .get("workspace")
-        .and_then(|w| w.get("dependencies"))
-        .and_then(|d| d.get("sapling"))
-        .or_else(|| doc.get("dependencies").and_then(|d| d.get("sapling")))?;
-    for how in ["path", "git", "version"] {
-        if let Some(value) = entry.get(how).and_then(|v| v.as_value()) {
-            return Some((how.to_string(), value.clone()));
-        }
+pub fn unwinding(manifest: &str, was_at: &Path) -> Result<String, String> {
+    let mut doc: DocumentMut = manifest.parse().map_err(|e| format!("{}: {e}", was_at.display()))?;
+    let profiles = doc.entry("profile").or_insert_with(|| Item::Table(Table::new()));
+    let profiles = profiles.as_table_mut().ok_or_else(|| format!("{}: `profile` is not a table", was_at.display()))?;
+    profiles.set_implicit(true);
+    let spore = profiles.entry(spore_cli::workspace::PROFILE).or_insert_with(|| Item::Table(Table::new()));
+    let spore = spore.as_table_mut().ok_or_else(|| format!("{}: `profile.{}` is not a table", was_at.display(), spore_cli::workspace::PROFILE))?;
+    if !spore.contains_key("inherits") {
+        spore["inherits"] = toml_edit::value("release");
     }
-    entry.as_str().map(|v| ("version".to_string(), Value::from(v)))
-}
-
-pub fn root_takes_harness(manifest: &Path, harness: &str) -> Result<(), String> {
-    let text =
-        std::fs::read_to_string(manifest).map_err(|e| format!("{}: {e}", manifest.display()))?;
-    let mut doc: DocumentMut =
-        text.parse().map_err(|e| format!("{}: {e}", manifest.display()))?;
-
-    if doc.get("workspace").is_none() {
-        doc["workspace"] = Item::Table(Table::new());
-    }
-    let members = doc["workspace"]["members"].or_insert(Item::Value(Value::Array(
-        toml_edit::Array::new(),
-    )));
-    if let Some(array) = members.as_array_mut()
-        && !array.iter().any(|m| m.as_str() == Some(harness))
-    {
-        array.push(harness);
-    }
-    std::fs::write(manifest, doc.to_string()).map_err(|e| format!("{}: {e}", manifest.display()))
+    spore["panic"] = toml_edit::value("unwind");
+    Ok(doc.to_string())
 }
 
 fn absolute_paths(doc: &mut DocumentMut, table: &str, was_at: &Path) {
@@ -84,61 +48,45 @@ fn absolute_paths(doc: &mut DocumentMut, table: &str, was_at: &Path) {
 }
 
 
-pub fn marker_crate() -> std::path::PathBuf {
-    let beside = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("sapling");
-    beside.canonicalize().unwrap_or(beside)
-}
-
-pub fn marker_source() -> (String, Value) {
-    match option_env!("CARGO_PKG_REPOSITORY") {
-        Some(url) if !url.trim().is_empty() => ("git".to_string(), Value::from(url)),
-        _ => ("path".to_string(), Value::from(marker_crate().display().to_string())),
+pub fn a_library_of_its_tests(manifest: &str, was_at: &Path, crate_types: &[&str]) -> Result<String, String> {
+    let mut doc: DocumentMut = manifest.parse().map_err(|e| format!("{}: {e}", was_at.display()))?;
+    if doc.get("lib").is_none() {
+        doc["lib"] = Item::Table(Table::new());
     }
-}
-
-pub fn names_marker(manifest: &str) -> bool {
-    let Ok(doc) = manifest.parse::<DocumentMut>() else { return false };
-    ["dependencies", "dev-dependencies", "build-dependencies"]
-        .iter()
-        .any(|t| doc.get(t).and_then(|d| d.get("sapling")).is_some())
-}
-
-pub fn take_marker(manifest: &str, reached: (String, Value)) -> Result<String, String> {
-    let mut doc: DocumentMut = manifest.parse().map_err(|e| format!("{e}"))?;
-    if doc.get("dependencies").is_none() {
+    let lib = doc["lib"].as_table_mut().ok_or_else(|| format!("{}: `lib` is not a table", was_at.display()))?;
+    lib["crate-type"] = toml_edit::value(crate_types.iter().copied().collect::<toml_edit::Array>());
+    let testing: Vec<(String, Item)> = match doc.get("dev-dependencies").and_then(|d| d.as_table_like()) {
+        Some(table) => table.iter().map(|(name, item)| (name.to_string(), item.clone())).collect(),
+        None => Vec::new(),
+    };
+    if !testing.is_empty() && doc.get("dependencies").is_none() {
         doc["dependencies"] = Item::Table(Table::new());
     }
-    let (how, where_) = reached;
-    let mut entry = toml_edit::InlineTable::new();
-    entry.insert(&how, where_);
-    doc["dependencies"]["sapling"] = Item::Value(Value::InlineTable(entry));
+    let package = doc.get("package").and_then(|p| p.get("name")).and_then(|n| n.as_str()).unwrap_or_default().to_string();
+    for (name, item) in testing {
+        if depends_back(&item, was_at, &package) {
+            continue;
+        }
+        if doc["dependencies"].get(&name).is_none() {
+            doc["dependencies"][&name] = item;
+        }
+    }
     Ok(doc.to_string())
 }
 
-pub fn is_workspace(manifest: &str) -> bool {
-    manifest.parse::<DocumentMut>().map(|d| d.get("workspace").is_some()).unwrap_or(false)
+fn depends_back(item: &Item, was_at: &Path, package: &str) -> bool {
+    let Some(path) = item.get("path").and_then(|p| p.as_str()) else { return false };
+    let dir = was_at.parent().unwrap_or(was_at).join(path);
+    let Ok(text) = std::fs::read_to_string(dir.join("Cargo.toml")) else { return false };
+    let Ok(theirs) = text.parse::<DocumentMut>() else { return false };
+    let targeted = theirs.get("target").and_then(|t| t.as_table_like()).into_iter().flat_map(|targets| {
+        targets.iter().flat_map(|(_, target)| ["dependencies", "build-dependencies"].map(|table| target.get(table)))
+    });
+    ["dependencies", "build-dependencies"]
+        .map(|table| theirs.get(table))
+        .into_iter()
+        .chain(targeted)
+        .flatten()
+        .filter_map(|table| table.as_table_like())
+        .any(|table| table.iter().any(|(name, dep)| name == package || dep.get("package").and_then(|p| p.as_str()) == Some(package)))
 }
-
-pub fn workspace_offers_marker(manifest: &str) -> bool {
-    let Ok(doc) = manifest.parse::<DocumentMut>() else { return false };
-    doc.get("workspace")
-        .and_then(|w| w.get("dependencies"))
-        .and_then(|d| d.get("sapling"))
-        .is_some()
-}
-
-pub fn workspace_takes_marker(manifest: &str, reached: (String, Value)) -> Result<String, String> {
-    let mut doc: DocumentMut = manifest.parse().map_err(|e| format!("{e}"))?;
-    if doc.get("workspace").is_none() {
-        doc["workspace"] = Item::Table(Table::new());
-    }
-    if doc["workspace"].get("dependencies").is_none() {
-        doc["workspace"]["dependencies"] = Item::Table(Table::new());
-    }
-    let (how, where_) = reached;
-    let mut entry = toml_edit::InlineTable::new();
-    entry.insert(&how, where_);
-    doc["workspace"]["dependencies"]["sapling"] = Item::Value(Value::InlineTable(entry));
-    Ok(doc.to_string())
-}
-

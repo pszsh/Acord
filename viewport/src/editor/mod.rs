@@ -71,6 +71,7 @@ use iced_wgpu::core::widget::Id as WidgetId;
 use crate::block::{Block as BlockTrait, ViewCtx};
 use crate::heading_block::HeadingBlock;
 use crate::hr_block::HrBlock;
+use acord_core::docgen::{PagePart, PageSpan};
 use crate::oklab;
 use crate::palette;
 use crate::syntax::{self, SyntaxHighlighter, SyntaxSettings, compute_line_decors};
@@ -305,6 +306,8 @@ impl EditorState {
                         .cursor_line(if is_focused { Some(cursor_line) } else { None })
                         .link_line(self.link_line)
                         .changed_lines(self.changed_lines.clone())
+                        .seed_marks(self.seed_marks.clone())
+                        .on_seed(Message::OpenTest)
                         .line_indicator(self.line_indicator)
                         .gutter_rainbow(self.gutter_rainbow)
                         .line_decors(decors)
@@ -650,25 +653,70 @@ impl EditorState {
     }
 
     fn highlighted_code<'a>(&self, line: &str) -> Element<'a, Message, Theme, iced_wgpu::Renderer> {
+        let rich = self.code_spans(line, crate::fonts::CODE_FONT);
+        iced_widget::text::Rich::with_spans(rich).font(crate::fonts::CODE_FONT).size(self.font_size).into()
+    }
+
+    fn code_spans<'a>(&self, line: &str, base: Font) -> Vec<iced_wgpu::core::text::Span<'a, ()>> {
         let plain = palette::current().text;
         let spans = syntax::highlight_code_spans(line, &self.cached_user_idents, &self.syntax_rules);
         let mut rich: Vec<iced_wgpu::core::text::Span<'a, ()>> = Vec::new();
         let mut cursor = 0usize;
         for (range, kind) in &spans {
             if range.start > cursor {
-                rich.push(iced_widget::span(line[cursor..range.start].to_string()).color(plain));
+                rich.push(iced_widget::span(line[cursor..range.start].to_string()).color(plain).font(base));
             }
-            let mut s = iced_widget::span(line[range.start..range.end].to_string()).color(syntax::highlight_color(*kind));
-            if let Some(f) = syntax::highlight_font(*kind, crate::fonts::CODE_FONT) {
+            let mut s = iced_widget::span(line[range.start..range.end].to_string()).color(syntax::highlight_color(*kind)).font(base);
+            if let Some(f) = syntax::highlight_font(*kind, base) {
                 s = s.font(f);
             }
             rich.push(s);
             cursor = range.end;
         }
         if cursor < line.len() {
-            rich.push(iced_widget::span(line[cursor..].to_string()).color(plain));
+            rich.push(iced_widget::span(line[cursor..].to_string()).color(plain).font(base));
         }
-        iced_widget::text::Rich::with_spans(rich).font(crate::fonts::CODE_FONT).size(self.font_size).into()
+        rich
+    }
+
+    fn doc_page<'a>(&self, parts: &[PageSpan]) -> iced_widget::Container<'a, Message, Theme, iced_wgpu::Renderer> {
+        let split = parts
+            .iter()
+            .position(|span| !matches!(span.part, PagePart::Signature | PagePart::Plain))
+            .unwrap_or(parts.len());
+        let signature: String = parts[..split].iter().map(|span| span.text.as_str()).collect();
+        let mut rich: Vec<iced_wgpu::core::text::Span<'a, ()>> = Vec::new();
+        for span in &parts[split..] {
+            rich.extend(self.doc_spans(span.part, &span.text));
+        }
+        let column = iced_widget::column(signature.trim_end().lines().map(|line| self.highlighted_code(line)))
+            .push(iced_widget::text::Rich::with_spans(rich).size(self.font_size));
+        iced_widget::container(column)
+            .padding(Padding { top: 0.0, right: 8.0, bottom: 0.0, left: 40.0 })
+            .width(Length::Fill)
+    }
+
+    fn doc_spans<'a>(&self, part: PagePart, text: &str) -> Vec<iced_wgpu::core::text::Span<'a, ()>> {
+        use iced_wgpu::core::font::{Style as FontStyle, Weight};
+        if matches!(part, PagePart::Code | PagePart::Signature) {
+            return self.code_spans(text, crate::fonts::CODE_FONT);
+        }
+        let p = palette::current();
+        let (font, color) = match part {
+            PagePart::Description => (
+                Font { weight: Weight::Bold, style: FontStyle::Italic, ..crate::fonts::TEXT_FONT },
+                p.text,
+            ),
+            PagePart::Heading => (Font { weight: Weight::Bold, ..crate::fonts::TEXT_FONT }, p.teal),
+            PagePart::Name => {
+                let color = self.cached_user_idents.get(text.trim()).map_or(p.text, |slot| syntax::ident_color(*slot));
+                (crate::fonts::TEXT_FONT, color)
+            }
+            PagePart::Type => (Font { style: FontStyle::Italic, ..crate::fonts::TEXT_FONT }, p.subtext0),
+            PagePart::MemberDoc => (Font { weight: Weight::Bold, ..crate::fonts::TEXT_FONT }, p.text),
+            _ => (crate::fonts::TEXT_FONT, p.subtext1),
+        };
+        vec![iced_widget::span(text.to_string()).font(font).color(oklab::lighten_for_size(color, self.font_size))]
     }
 
     fn build_anchored_items<'a>(
@@ -681,6 +729,7 @@ impl EditorState {
         let mut anchored = self.section_labels(block_id);
         anchored.reserve(items.len() + 1);
         anchored.extend(self.notes_lists(block_id));
+        anchored.extend(self.inline_tests_under(block_id));
 
         for (after_line, item) in &items {
             match item {
@@ -704,19 +753,24 @@ impl EditorState {
                         .padding(Padding { top: 0.0, right: 8.0, bottom: 0.0, left: 40.0 })
                         .width(Length::Fill)
                     } else if r.kind == ResultKind::Doc {
-                        let page = r.text.strip_prefix(RESULT_PREFIX).unwrap_or(&r.text);
-                        let (code, body) = page.split_once("\n\n").unwrap_or((page, ""));
-                        let body_color = oklab::lighten_for_size(p.subtext1, self.font_size);
-                        let column = iced_widget::column(code.lines().map(|line| self.highlighted_code(line)))
-                            .push(
-                                iced_widget::text(format!("\n{body}"))
-                                    .font(crate::fonts::TEXT_FONT)
-                                    .size(self.font_size)
-                                    .color(body_color),
-                            );
-                        iced_widget::container(column)
-                            .padding(Padding { top: 0.0, right: 8.0, bottom: 0.0, left: 40.0 })
-                            .width(Length::Fill)
+                        match &r.page {
+                            Some(parts) => self.doc_page(parts),
+                            None => {
+                                let page = r.text.strip_prefix(RESULT_PREFIX).unwrap_or(&r.text);
+                                let (code, body) = page.split_once("\n\n").unwrap_or((page, ""));
+                                let body_color = oklab::lighten_for_size(p.subtext1, self.font_size);
+                                let column = iced_widget::column(code.lines().map(|line| self.highlighted_code(line)))
+                                    .push(
+                                        iced_widget::text(format!("\n{body}"))
+                                            .font(crate::fonts::TEXT_FONT)
+                                            .size(self.font_size)
+                                            .color(body_color),
+                                    );
+                                iced_widget::container(column)
+                                    .padding(Padding { top: 0.0, right: 8.0, bottom: 0.0, left: 40.0 })
+                                    .width(Length::Fill)
+                            }
+                        }
                     } else {
                         let value = r.text
                             .strip_prefix(RESULT_PREFIX)
@@ -903,6 +957,8 @@ impl EditorState {
             .gutter_offset(this_global_line)
             .focused(is_focused)
             .cursor_line(if is_focused { Some(cursor_line) } else { None })
+            .seed_marks(self.seed_marks_in(this_global_line, tb.content.line_count()))
+            .on_seed(Message::OpenTest)
             .line_indicator(self.line_indicator)
             .gutter_rainbow(self.gutter_rainbow)
             .line_decors(decors)
@@ -1057,6 +1113,38 @@ impl EditorState {
         .into()
     }
 
+    fn inline_tests_under<'a>(&'a self, block_id: crate::selection::BlockId) -> Vec<AnchoredItem<'a, Message>> {
+        if !self.tests_inline || self.layout.first() != Some(&block_id) || self.layout.len() != 1 {
+            return Vec::new();
+        }
+        let lh = self.line_height();
+        self.inline_tests
+            .iter()
+            .map(|(line, text)| AnchoredItem {
+                after_line: *line,
+                height: text.lines().count() as f32 * lh,
+                element: iced_widget::column(text.lines().map(|row| self.highlighted_code(row))).into(),
+                placement: text_widget::Placement::Below,
+            })
+            .collect()
+    }
+
+    fn seed_marks_in(&self, first: usize, count: usize) -> Vec<crate::seeds::SeedMark> {
+        self.seed_marks
+            .iter()
+            .filter(|mark| mark.line >= first && mark.line < first + count)
+            .map(|mark| crate::seeds::SeedMark { line: mark.line - first, ..mark.clone() })
+            .collect()
+    }
+
+    fn seedable_line(&self) -> Option<usize> {
+        if !self.sapling || !self.source_file {
+            return None;
+        }
+        let line = self.cursor_global_line()?;
+        self.seed_marks.iter().any(|mark| mark.line == line).then_some(line + 1)
+    }
+
     fn context_menu_view(
         &self,
         state: &ContextMenuState,
@@ -1114,7 +1202,14 @@ impl EditorState {
                 ]
             }
             CtxTarget::Section { at } => self.section_menu_rows(*at),
-            CtxTarget::Text => vec![item("Clear Style", Message::ClearStyle)],
+            CtxTarget::Text => {
+                let mut rows = vec![item("Clear Style", Message::ClearStyle)];
+                if let Some(line) = self.seedable_line() {
+                    rows.push(sep());
+                    rows.push(item("Add seed", Message::AddSeed(line)));
+                }
+                rows
+            }
         };
 
         let size = menu::dropdown_size(&rows, spacing);
@@ -1369,6 +1464,28 @@ impl EditorState {
             |v| Message::Shell(ShellAction::SetViewShows(v.to_string())),
         );
 
+        let tests_open_row = dialog::segmented_row(
+            "Sapling tests open in",
+            &[
+                ("A pane", "pane"),
+                ("A window", "window"),
+            ],
+            &self.settings_view.tests_open_in,
+            spacing,
+            |v| Message::Shell(ShellAction::SetTestsOpenIn(v.to_string())),
+        );
+
+        let tests_inline_row = dialog::segmented_row(
+            "Sapling tests under their functions",
+            &[
+                ("Shown", "true"),
+                ("Hidden", "false"),
+            ],
+            if self.settings_view.tests_inline { "true" } else { "false" },
+            spacing,
+            |v| Message::Shell(ShellAction::SetTestsInline(v == "true")),
+        );
+
         let escape_row = dialog::segmented_row(
             "Escape cycles through Live",
             &[
@@ -1462,7 +1579,7 @@ impl EditorState {
         .into();
 
         let mut rows: Vec<Element<'_, Message, Theme, iced_wgpu::Renderer>> =
-            vec![theme_row, line_row, view_row, escape_row, macro_row, find_tint_row, search_tint_row, rainbow_row, side_row];
+            vec![theme_row, line_row, view_row, escape_row, macro_row, find_tint_row, search_tint_row, rainbow_row, side_row, tests_open_row, tests_inline_row];
         rows.extend(quit_row);
         rows.push(dir_row);
         rows
@@ -1705,7 +1822,7 @@ pub fn lang_from_extension(ext: &str) -> Option<String> {
 }
 
 pub fn is_source_extension(ext: &str) -> bool {
-    lang_from_extension(ext).is_some() || matches!(ext, "cord" | "cordial")
+    lang_from_extension(ext).is_some() || matches!(ext, "cord" | "cordial" | "b")
 }
 
 
@@ -2019,6 +2136,7 @@ mod tree_folds {
 #[cfg(test)]
 mod extracting_a_result {
     use crate::editor::{EditorState, ResultKind};
+    use acord_core::docgen::PagePart;
 
     fn extracted(doc: &str) -> EditorState {
         let mut ed = EditorState::new();
@@ -2037,6 +2155,51 @@ mod extracting_a_result {
     fn caret(ed: &EditorState) -> (usize, usize) {
         let c = ed.content().cursor();
         (c.position.line, c.position.column)
+    }
+
+    #[test]
+    fn a_page_name_keeps_the_colour_the_document_gives_it() {
+        let source = "fn area(w, h) {\n    w * h\n}\n/= area\n";
+        let mut ed = EditorState::new();
+        ed.load_doc(source);
+        ed.run_eval();
+        let spans = crate::syntax::highlight_code_spans("area(w, h)", &ed.cached_user_idents, &ed.syntax_rules);
+        for (name, at) in [("w", 5), ("h", 8)] {
+            let kind = spans
+                .iter()
+                .find(|(range, _)| range.start == at)
+                .map(|(_, kind)| *kind)
+                .expect("the signature colours each argument name");
+            let document = crate::oklab::lighten_for_size(crate::syntax::highlight_color(kind), ed.font_size);
+            let page = ed.doc_spans(PagePart::Name, &format!(" {name} "));
+            assert_eq!(page[0].color, Some(document), "{name} keeps the colour it has in the document");
+        }
+    }
+
+    #[test]
+    fn a_doc_page_arrives_with_every_cell_it_styles() {
+        let source = concat!("fn f(x ", r"\\ count \\", ") ", r"\\ doubles x \\", " {\n    x * 2\n}\n/= f\n");
+        let mut ed = EditorState::new();
+        ed.load_doc(source);
+        ed.run_eval();
+        let page = ed.eval_results[0].page.clone().expect("the page arrives split into its parts");
+        let cells: Vec<(PagePart, String)> = page
+            .into_iter()
+            .filter(|span| !matches!(span.part, PagePart::Plain | PagePart::Signature))
+            .map(|span| (span.part, span.text.trim().to_string()))
+            .collect();
+        assert_eq!(
+            cells,
+            vec![
+                (PagePart::Description, "doubles x".to_string()),
+                (PagePart::Heading, "Arguments".to_string()),
+                (PagePart::Name, "x".to_string()),
+                (PagePart::Type, "any".to_string()),
+                (PagePart::MemberDoc, "count".to_string()),
+                (PagePart::Heading, "Returns".to_string()),
+                (PagePart::Type, "any".to_string()),
+            ],
+        );
     }
 
     #[test]

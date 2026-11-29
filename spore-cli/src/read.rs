@@ -150,7 +150,7 @@ pub fn locked(target_dir: &Path, call: &Call) -> Result<std::fs::File, String> {
     match file.try_lock() {
         Ok(()) => Ok(file),
         Err(std::fs::TryLockError::WouldBlock) => {
-            call.line(&format!("spore is waiting for another build in {} to finish", target_dir.display()));
+            call.line(&call.style().line("Waiting", &format!("for another build in {} to finish", target_dir.display())));
             file.lock().map_err(|e| format!("{}: {e}", path.display()))?;
             Ok(file)
         }
@@ -162,18 +162,17 @@ pub fn lockfile(root: &Path, target_dir: &Path) -> Result<PathBuf, String> {
     let dir = target_dir.join(".spore");
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let ours = dir.join("Cargo.lock");
+    let copied = dir.join("Cargo.lock.copied");
     let theirs = root.join("Cargo.lock");
-    if theirs.is_file() && newer(&theirs, &ours)? {
-        std::fs::copy(&theirs, &ours).map_err(|e| format!("{}: {e}", ours.display()))?;
+    if !theirs.is_file() {
+        return Ok(ours);
+    }
+    let held = std::fs::read(&theirs).map_err(|e| format!("{}: {e}", theirs.display()))?;
+    if !ours.is_file() || std::fs::read(&copied).ok().as_deref() != Some(held.as_slice()) {
+        std::fs::write(&ours, &held).map_err(|e| format!("{}: {e}", ours.display()))?;
+        std::fs::write(&copied, &held).map_err(|e| format!("{}: {e}", copied.display()))?;
     }
     Ok(ours)
-}
-
-fn newer(theirs: &Path, ours: &Path) -> Result<bool, String> {
-    let modified = |path: &Path| std::fs::metadata(path).and_then(|m| m.modified());
-    let Ok(our_time) = modified(ours) else { return Ok(true) };
-    let their_time = modified(theirs).map_err(|e| format!("{}: {e}", theirs.display()))?;
-    Ok(their_time > our_time)
 }
 
 pub fn read(scope: &Scope, compiler: &Compiler, settings: &Settings) -> Result<Read, String> {

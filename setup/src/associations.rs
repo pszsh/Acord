@@ -56,21 +56,3 @@ fn extension(item: &str) -> Result<String, String> {
         false => Err(format!("`- {item}` names no single extension")),
     }
 }
-
-fn is<T: PartialEq + std::fmt::Debug>(got: T, wanted: T, what: &str) -> Result<(), String> {
-    if got == wanted { Ok(()) } else { Err(format!("{what}: got {got:?}, wanted {wanted:?}")) }
-}
-
-fn md_and_txt() -> Result<Vec<String>, String> {
-    Ok(vec!["md".to_string(), "txt".to_string()])
-}
-
-#[sapling::seed(extensions)]
-fn bullets_name_extensions_with_or_without_a_dot_and_prose_is_skipped() -> Result<(), String> {
-    is(extensions("# Heading\n\nSome prose.\n- .md\n- txt\n"), md_and_txt(), "a note with a heading, prose and two bullets")
-}
-
-#[sapling::breaks(bullets_name_extensions_with_or_without_a_dot_and_prose_is_skipped)]
-fn a_bullet_of_two_words_is_refused() -> Result<(), String> {
-    is(extensions("# Heading\n\n- .md\n- plain text\n"), md_and_txt(), "a note whose second bullet is two words")
-}

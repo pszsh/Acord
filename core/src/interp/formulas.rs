@@ -176,6 +176,7 @@ fn collect_stmt_formula_refs(stmt: &Stmt, current_table: &str, out: &mut Vec<For
         | Stmt::Enable(..)
         | Stmt::SolveDef { .. }
         | Stmt::TraitDef { .. }
-        | Stmt::StructDef { .. } => {}
+        | Stmt::StructDef { .. }
+        | Stmt::EnumDef { .. } => {}
     }
 }

@@ -32,6 +32,7 @@ pub fn definition_name(stmt: &Stmt) -> Option<String> {
         Stmt::FnDef { name, .. } => Some(name.clone()),
         Stmt::SolveDef { name, .. } => Some(name.clone()),
         Stmt::StructDef { name, .. } => Some(name.clone()),
+        Stmt::EnumDef { name, .. } => Some(name.clone()),
         Stmt::TraitDef { name, .. } => Some(name.clone()),
         Stmt::ImplBlock { type_name, trait_name, methods } => {
             let mut names: Vec<&str> = methods

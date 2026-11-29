@@ -81,10 +81,10 @@ fn hush_expected_panics() {
     });
 }
 
-fn attempt(check: Check) -> Result<(), String> {
+fn attempt(check: &Check) -> Result<(), String> {
     hush_expected_panics();
     let outer = EXPECTING.with(|e| e.replace(true));
-    let outcome = std::panic::catch_unwind(check);
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| check()));
     EXPECTING.with(|e| e.set(outer));
     match outcome {
         Ok(outcome) => outcome,
@@ -102,13 +102,13 @@ fn panic_message(payload: &(dyn Any + Send)) -> String {
     "Box<dyn Any>".to_string()
 }
 
-fn judge(passing: Check, failing: Check, whose: &str) -> Verdict {
+fn judge(passing: &Check, failing: &[Check], whose: &str) -> Verdict {
     if let Err(why) = attempt(passing) {
         return Verdict::Failed(why);
     }
-    match attempt(failing) {
-        Err(_) => Verdict::Passed,
-        Ok(()) => Verdict::Rejected(format!(
+    match failing.iter().any(|breaking| attempt(breaking).is_ok()) {
+        false => Verdict::Passed,
+        true => Verdict::Rejected(format!(
             "the breaking case for {whose} passed, so there is nothing {whose} could get wrong"
         )),
     }
@@ -181,7 +181,7 @@ fn walk(tests: &Tests, chain: &[usize]) -> Vec<(usize, Verdict)> {
                 if growth.on.is_some_and(|on| !growth_passed[on]) {
                     continue;
                 }
-                let verdict = judge(growth.passing, growth.failing, growth.name);
+                let verdict = judge(&growth.passing, &growth.failing, &growth.name);
                 growth_passed[g] = verdict.passed();
                 verdict
             }
@@ -194,7 +194,7 @@ fn walk(tests: &Tests, chain: &[usize]) -> Vec<(usize, Verdict)> {
                 if !ready {
                     continue;
                 }
-                let verdict = match attempt(connector.passing) {
+                let verdict = match attempt(&connector.passing) {
                     Err(why) => Verdict::Failed(why),
                     Ok(()) => connector
                         .joins
@@ -202,7 +202,7 @@ fn walk(tests: &Tests, chain: &[usize]) -> Vec<(usize, Verdict)> {
                         .zip(&connector.failing)
                         .find_map(|(joined, failing)| {
                             let whose = format!("{} on {}", joined.label, connector.name);
-                            match attempt(*failing) {
+                            match attempt(failing) {
                                 Err(_) => None,
                                 Ok(()) => Some(Verdict::Rejected(format!(
                                     "the breaking case for {whose} passed, so there is nothing {whose} could get wrong"
@@ -272,8 +272,8 @@ pub fn render(tests: &Tests, report: &Report, debt: f64) -> String {
     let mut out = String::new();
     for (step, verdict) in &report.steps {
         let name = match *step {
-            Step::Growth(g) => tests.growths[g].name,
-            Step::Connector(c) => tests.connectors[c].name,
+            Step::Growth(g) => &tests.growths[g].name,
+            Step::Connector(c) => &tests.connectors[c].name,
         };
         out.push_str(&format!("{:<7} {:<52} {}", tests.kind_of(*step).name(), name, verdict.label()));
         let told = verdict.why();

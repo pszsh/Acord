@@ -1,12 +1,11 @@
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use acord_core::interp::{Act, Lead, Role, Tree, TreeNode};
 
-use crate::extract::Found;
 use crate::hook::{role_of, CENTRE};
 use crate::session::{Entry, Session, Walked};
-use crate::stage::{self, Planted, Stage};
+use crate::stage::{self, Stage};
 use crate::surface::{Item, Surface};
 
 pub const PLANT: &str = "plant";
@@ -15,38 +14,45 @@ pub const ADD_TEST: &str = "Add a test";
 const NOT_RUN: &str = "not run";
 const WORST_FIRST: [&str; 4] = ["failed", "rejected", NOT_RUN, "passed"];
 
+pub struct Seeded {
+    pub source: PathBuf,
+    pub target: String,
+}
+
 pub struct Scanned {
     pub surface: Surface,
-    pub found: Vec<Found>,
-    pub planted: Vec<Planted>,
+    pub seeded: Vec<Seeded>,
 }
 
 pub fn scan(stage: &Stage) -> Result<Scanned, String> {
     let root = stage.root.display().to_string();
     let files = crate::read_rust_files(&[root.as_str()])?;
-    Ok(Scanned {
-        surface: Surface::scan(&files)?,
-        found: crate::extract::find(&files)?,
-        planted: stage.planted()?,
-    })
+    let mut seeded = Vec::new();
+    for (source, test) in crate::growing::test_files(&stage.root, &files)? {
+        let read = crate::test_file::read(&test)?;
+        for (_, target) in crate::reach::targets(&read) {
+            seeded.push(Seeded { source: source.clone(), target });
+        }
+    }
+    Ok(Scanned { surface: Surface::scan(&files)?, seeded })
 }
 
-fn is_test(item: &Item, found: &[Found]) -> bool {
-    item.owner.is_none() && found.iter().any(|f| f.source == item.module && f.name == item.name)
-}
-
-fn same_file(a: &str, b: &str) -> bool {
+fn same_file(a: &Path, b: &Path) -> bool {
     match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
         (Ok(a), Ok(b)) => a == b,
         _ => false,
     }
 }
 
-pub fn planted_on<'a>(item: &Item, planted: &'a [Planted]) -> Option<&'a Planted> {
-    planted
-        .iter()
-        .filter(|p| same_file(&p.source, &item.module))
-        .find(|p| stage::within(item).ok().as_deref() == Some(p.within.as_str()))
+fn names(target: &str, item: &Item) -> bool {
+    let bare = |owner: &str| owner.split('<').next().unwrap_or(owner).trim().to_string();
+    let parts: Vec<&str> = target.split("::").map(str::trim).filter(|s| !s.is_empty() && *s != "crate").collect();
+    let Some((name, above)) = parts.split_last() else { return false };
+    *name == item.name && above.last().is_none_or(|owner| item.owner.as_deref().map(bare).as_deref() == Some(bare(owner).as_str()) || item.owner.is_none())
+}
+
+pub fn is_seeded(item: &Item, seeded: &[Seeded]) -> bool {
+    seeded.iter().any(|s| same_file(&s.source, Path::new(&item.module)) && names(&s.target, item))
 }
 
 fn plant_act(item: &Item) -> Act {
@@ -61,12 +67,16 @@ fn worst<'a>(grown: &[&'a Walked]) -> &'a str {
         .unwrap_or(NOT_RUN)
 }
 
-fn card(item: &Item, planted: Option<&Planted>, plot: &[Walked]) -> TreeNode {
+fn card(item: &Item, seeded: bool, plot: &[Walked]) -> TreeNode {
     let named = TreeNode::new(stage::qualified(item));
-    let Some(seed) = planted else {
+    if !seeded {
         return named.role(Role::Muted).action(MAKE_SEED, plant_act(item));
-    };
-    let grown: Vec<&Walked> = plot.iter().filter(|w| w.seed == seed.label).collect();
+    }
+    let tests = tests_beside(item);
+    let grown: Vec<&Walked> = plot
+        .iter()
+        .filter(|w| same_file(Path::new(&w.source), &tests) && w.seed.split(" + ").any(|target| names(target, item)))
+        .collect();
     let Some(first) = grown.first() else {
         return named.role(Role::Plain).badge("planted").action(ADD_TEST, plant_act(item));
     };
@@ -82,9 +92,16 @@ fn card(item: &Item, planted: Option<&Planted>, plot: &[Walked]) -> TreeNode {
         .action(ADD_TEST, plant_act(item))
 }
 
+fn tests_beside(item: &Item) -> PathBuf {
+    let source = Path::new(&item.module);
+    match crate::paths::project_root(source) {
+        Ok(root) => crate::paths::tests_for(&root, source),
+        Err(_) => source.with_extension(crate::test_file::EXTENSION),
+    }
+}
+
 pub fn function_map(scanned: &Scanned, plot: &[Walked]) -> Tree {
-    let functions: Vec<&Item> =
-        scanned.surface.items.iter().filter(|i| !is_test(i, &scanned.found)).collect();
+    let functions: Vec<&Item> = scanned.surface.items.iter().collect();
     let mut at: HashMap<String, usize> = HashMap::new();
     for (i, item) in functions.iter().enumerate() {
         at.entry(item.key()).or_insert(i);
@@ -101,91 +118,44 @@ pub fn function_map(scanned: &Scanned, plot: &[Walked]) -> Tree {
         nodes: functions
             .iter()
             .zip(links)
-            .map(|(item, to)| card(item, planted_on(item, &scanned.planted), plot).linked_to(to))
+            .map(|(item, to)| card(item, is_seeded(item, &scanned.seeded), plot).linked_to(to))
             .collect(),
         lead: Lead::Tips,
     }
 }
 
-fn bare(owner: &str) -> &str {
-    owner.split('<').next().unwrap_or(owner).trim()
-}
-
-fn slot(what: &str) -> String {
-    format!("todo!(\"{}\")", what.replace('{', "{{").replace('}', "}}").replace('"', "\\\""))
-}
-
-pub fn call_of(item: &Item) -> String {
-    let mut args: Vec<String> =
-        item.signature.args.iter().map(|(p, t)| slot(&format!("{p}: {t}"))).collect();
-    match (&item.owner, &item.signature.receiver) {
-        (None, _) => format!("{}({})", item.name, args.join(", ")),
-        (Some(owner), None) => format!("{}::{}({})", bare(owner), item.name, args.join(", ")),
-        (Some(owner), Some(_)) => {
-            args.insert(0, slot(&format!("the {}", bare(owner))));
-            format!("{}::{}({})", bare(owner), item.name, args.join(", "))
-        }
+pub fn skeleton(item: &Item) -> String {
+    let target = stage::seeded_as(item);
+    let mut arguments: Vec<String> = item.signature.args.iter().map(|(name, _)| name.clone()).collect();
+    if let (Some(owner), Some(_)) = (&item.owner, &item.signature.receiver) {
+        arguments.insert(0, owner.split('<').next().unwrap_or(owner).trim().to_lowercase());
     }
+    let call = format!("{target}({})", arguments.join(", "));
+    format!("seed {target} {{\n    make {call} when wanted\n    break {call} when wanted\n}}\n")
 }
 
-pub fn wrapper(item: &Item, label: &str, claim: &str, breaks: &str) -> String {
-    let call = call_of(item);
-    let name = &item.name;
-    let holds = slot(&format!("check what {name} returned, and return Ok when it is right"));
-    let breaks_it = slot(&format!("check what {name} returned in the case that breaks {claim}"));
-    format!(
-        "#[{marker}({label})]
-fn {claim}() -> Result<(), String> {{
-    let got = {call};
-    {holds}
-}}
-
-#[sapling::breaks({claim})]
-fn {breaks}() -> Result<(), String> {{
-    let got = {call};
-    {breaks_it}
-}}",
-        marker = stage::MARKER,
-    )
+pub fn write_skeleton(root: &Path, item: &Item) -> Result<(PathBuf, usize), String> {
+    let file = crate::paths::tests_for(root, Path::new(&item.module));
+    let held = std::fs::read_to_string(&file).unwrap_or_default();
+    let lead = match held.trim_end().is_empty() {
+        true => String::new(),
+        false => format!("{}\n\n", held.trim_end()),
+    };
+    let line = lead.lines().count() + 1;
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    std::fs::write(&file, format!("{lead}{}", skeleton(item))).map_err(|e| format!("{}: {e}", file.display()))?;
+    Ok((file, line))
 }
 
-pub fn placed(source: &str, at: usize, pair: &str) -> (String, usize) {
-    let line = source[..at].matches('\n').count() + 3;
-    (format!("{}\n\n{pair}{}", &source[..at], &source[at..]), line)
-}
-
-fn unused(wanted: &str, source: &str, found: &[Found]) -> String {
-    let taken = |name: &str| source.contains(&format!("fn {name}(")) || found.iter().any(|f| f.name == name);
-    std::iter::once(wanted.to_string())
-        .chain((2..).map(|n| format!("{wanted}_{n}")))
-        .find(|name| !taken(name))
-        .expect("the numbered names never run out")
-}
-
-fn free_label(item: &Item, planted: &[Planted]) -> String {
-    let stem = Path::new(&item.module).file_stem().and_then(|s| s.to_str()).unwrap_or("here");
-    let owner = item.owner.as_deref().map(|o| bare(o).to_lowercase());
-    let tried = [
-        Some(item.name.clone()),
-        Some(format!("{stem}_{}", item.name)),
-        owner.map(|o| format!("{stem}_{o}_{}", item.name)),
-    ];
-    let free = |label: &str| planted.iter().all(|p| p.label != label);
-    tried
-        .into_iter()
-        .flatten()
-        .chain((2..).map(|n| format!("{}_{n}", item.name)))
-        .find(|label| free(label))
-        .expect("the numbered labels never run out")
-}
-
-pub struct Seeded {
+pub struct Planted {
     pub label: String,
     pub claim: String,
     pub planted_now: bool,
 }
 
-pub fn seed_from_map(project: &Path, session: &Path, module: &str, key: &str) -> Result<Seeded, String> {
+pub fn seed_from_map(project: &Path, session: &Path, module: &str, key: &str) -> Result<Planted, String> {
     let stage = Stage::open(project)?;
     let scanned = scan(&stage)?;
     let item = scanned
@@ -194,40 +164,22 @@ pub fn seed_from_map(project: &Path, session: &Path, module: &str, key: &str) ->
         .iter()
         .find(|i| i.module == module && i.key() == key)
         .ok_or_else(|| format!("`{key}` is no longer in {module}; re-run to pick up the change"))?;
-    let (seed, planted_now) = match planted_on(item, &scanned.planted) {
-        Some(seed) => (seed.clone(), false),
-        None => {
-            let within = stage::within(item)?;
-            let seed = Planted {
-                label: free_label(item, &scanned.planted),
-                path: within.clone(),
-                within,
-                source: item.module.clone(),
-            };
-            stage.plant(&seed)?;
-            (seed, true)
-        }
-    };
-
-    let source = std::fs::read_to_string(module).map_err(|e| format!("{module}: {e}"))?;
-    let claim = unused(&format!("{}_holds", seed.label), &source, &scanned.found);
-    let breaks = unused(&format!("{}_breaks", seed.label), &source, &scanned.found);
-    let pair = wrapper(item, &seed.label, &claim, &breaks);
-    let (written, line) = placed(&source, item.room_after, &pair);
-    std::fs::write(module, written).map_err(|e| format!("{module}: {e}"))?;
-
+    let planted_now = !is_seeded(item, &scanned.seeded);
+    let (file, line) = write_skeleton(&stage.root, item)?;
+    let target = stage::seeded_as(item);
+    let claim = format!("{}:{line} {target}", file.strip_prefix(&stage.root).unwrap_or(&file).display());
     Session::append(
         session,
         &Entry {
-            seed: seed.label.clone(),
+            seed: target.clone(),
             claim: claim.clone(),
-            breaks,
-            source: module.to_string(),
+            breaks: String::new(),
+            source: file.display().to_string(),
             line,
             verdict: NOT_RUN.to_string(),
             reason: String::new(),
-            text: pair,
+            text: skeleton(item).trim_end().to_string(),
         },
     )?;
-    Ok(Seeded { label: seed.label, claim, planted_now })
+    Ok(Planted { label: target, claim, planted_now })
 }

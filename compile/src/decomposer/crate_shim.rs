@@ -63,12 +63,30 @@ impl FromAbi for bool { #[inline] fn from_abi(a: &Abi) -> bool { a.num != 0.0 } 
 macro_rules! acord_int_abi {
     ($($t:ty),*) => {
         $(
-            impl IntoAbi for $t { #[inline] fn into_abi(self) -> Abi { Abi::num(self as f64) } }
-            impl FromAbi for $t { #[inline] fn from_abi(a: &Abi) -> $t { a.num as $t } }
+            impl IntoAbi for $t {
+                #[inline]
+                fn into_abi(self) -> Abi {
+                    let n = self as f64;
+                    match n.abs() <= 9007199254740992.0 && n as i128 == self as i128 {
+                        true => Abi::num(n),
+                        false => acord_err_abi(format!("{self} is past the whole numbers a number holds exactly")),
+                    }
+                }
+            }
+            impl FromAbi for $t {
+                #[inline]
+                fn from_abi(a: &Abi) -> $t {
+                    let n = a.num;
+                    match n.fract() == 0.0 && (n as $t) as i128 == n as i128 {
+                        true => n as $t,
+                        false => panic!("{n} is not a whole number a {} holds", stringify!($t)),
+                    }
+                }
+            }
         )*
     };
 }
-acord_int_abi!(i8, i16, i32, i64, isize, u8, u16, u32, u64, usize);
+acord_int_abi!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize);
 
 fn acord_seq_abi(items: Vec<Abi>) -> Abi {
     SEQBUF.with(|b| {
@@ -144,6 +162,48 @@ fn acord_err_abi(msg: String) -> Abi {
     a
 }
 
+fn acord_flat_number(a: Abi, err: *mut Abi) -> f64 {
+    match a.tag {
+        8 => {
+            unsafe { std::ptr::write(err, a); }
+            f64::NAN
+        }
+        _ => a.num,
+    }
+}
+
+fn acord_flat_text(a: Abi, out_len: *mut usize, err: *mut Abi) -> *const u8 {
+    match a.tag {
+        8 => {
+            unsafe { std::ptr::write(err, a); *out_len = 0; }
+            std::ptr::null()
+        }
+        _ => {
+            unsafe { *out_len = a.len; }
+            a.ptr
+        }
+    }
+}
+
+fn acord_flat_numbers(a: Abi, out_len: *mut usize, err: *mut Abi) -> *const u8 {
+    if a.tag == 8 {
+        unsafe { std::ptr::write(err, a); *out_len = 0; }
+        return std::ptr::null();
+    }
+    if let Some(cell) = acord_seq_parts(&a).iter().find(|cell| cell.tag == 8) {
+        unsafe { std::ptr::write(err, acord_err_abi(<String as FromAbi>::from_abi(cell))); *out_len = 0; }
+        return std::ptr::null();
+    }
+    let floats: Vec<f64> = acord_seq_parts(&a).iter().map(|cell| cell.num).collect();
+    FLOATBUF.with(|b| {
+        let mut b = b.borrow_mut();
+        b.push(floats);
+        let held = b.last().unwrap();
+        unsafe { *out_len = held.len(); }
+        held.as_ptr() as *const u8
+    })
+}
+
 fn acord_panic_text(payload: Box<dyn std::any::Any + Send>) -> String {
     match payload.downcast::<String>() {
         Ok(s) => *s,
@@ -178,6 +238,7 @@ thread_local! {
     static OBJECTS: std::cell::RefCell<Vec<Option<(std::rc::Rc<dyn std::any::Any>, &'static str)>>> =
         const { std::cell::RefCell::new(Vec::new()) };
     static SEQBUF: std::cell::RefCell<Vec<Vec<Abi>>> = const { std::cell::RefCell::new(Vec::new()) };
+    static FLOATBUF: std::cell::RefCell<Vec<Vec<f64>>> = const { std::cell::RefCell::new(Vec::new()) };
     static STRBUF: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -189,6 +250,7 @@ pub extern "C" fn acord__obj_reset() {
 #[no_mangle]
 pub extern "C" fn acord__call_reset() {
     SEQBUF.with(|r| r.borrow_mut().clear());
+    FLOATBUF.with(|r| r.borrow_mut().clear());
 }
 
 #[no_mangle]
@@ -208,9 +270,23 @@ fn acord_obj_held(a: &Abi) -> std::rc::Rc<dyn std::any::Any> {
     if a.tag != 4 {
         panic!("a crate function was given something that is not one of its objects");
     }
+    acord_obj_at(a.handle)
+}
+
+fn acord_obj_at(handle: u64) -> std::rc::Rc<dyn std::any::Any> {
     OBJECTS
-        .with(|t| t.borrow().get(a.handle as usize).and_then(|held| held.as_ref()).map(|(o, _)| o.clone()))
+        .with(|t| t.borrow().get(handle as usize).and_then(|held| held.as_ref()).map(|(o, _)| o.clone()))
         .expect("this crate object is no longer held")
+}
+
+fn acord_flat_handle(a: Abi, err: *mut Abi) -> i64 {
+    match a.tag {
+        8 => {
+            unsafe { std::ptr::write(err, a); }
+            0
+        }
+        _ => a.handle as i64,
+    }
 }
 
 fn acord_obj_ref<T: std::any::Any>(o: &std::rc::Rc<dyn std::any::Any>) -> &T {
@@ -272,7 +348,7 @@ impl<T: AbiTag, E> AbiTag for Result<T, E> { const TAG: u16 = T::TAG | 0x4000; }
 macro_rules! acord_int_tag {
     ($($t:ty),*) => { $( impl AbiTag for $t { const TAG: u16 = 1; } )* };
 }
-acord_int_tag!(i8, i16, i32, i64, isize, u8, u16, u32, u64, usize);
+acord_int_tag!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize);
 
 pub struct Probe<T: ?Sized>(pub std::marker::PhantomData<T>);
 pub trait ProbeScalar {
@@ -351,19 +427,51 @@ pub fn flat_arity(c: &CrateCall) -> Option<usize> {
     c.arg_tags.iter().all(|&t| t == 1).then_some(c.arity)
 }
 
-pub(crate) unsafe fn classify_arg_kinds(calls: &mut [CrateCall], lib: &libloading::Library) {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FlatPart {
+    Number,
+    Text,
+    Numbers,
+    Object,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct FlatSignature {
+    pub params: Vec<FlatPart>,
+    pub ret: FlatPart,
+}
+
+pub fn flat_part(tag: u16) -> Option<FlatPart> {
+    match (tag_base(tag), tag_elem(tag)) {
+        (1 | 2, _) => Some(FlatPart::Number),
+        (3, _) => Some(FlatPart::Text),
+        (4, _) => Some(FlatPart::Object),
+        (TAG_SEQ, 1) => Some(FlatPart::Numbers),
+        _ => None,
+    }
+}
+
+pub fn flat_signature(c: &CrateCall) -> Option<FlatSignature> {
+    if c.member != Member::Path || c.arg_tags.len() != c.arity {
+        return None;
+    }
+    let params = c.arg_tags.iter().map(|&t| flat_part(t)).collect::<Option<Vec<_>>>()?;
+    Some(FlatSignature { params, ret: flat_part(c.ret_tag)? })
+}
+
+pub(crate) unsafe fn classify_arg_kinds(calls: &mut [CrateCall], lib: &dyn super::foreign_hook::Symbols) {
     for c in calls.iter_mut() {
-        let kind_sym = format!("{}__kind", c.mangled);
-        if let Ok(k) = unsafe { lib.get::<unsafe extern "C" fn() -> u16>(kind_sym.as_bytes()) } {
+        if let Some(k) = lib.address(&format!("{}__kind", c.mangled)) {
+            let k = unsafe { std::mem::transmute::<*const u8, unsafe extern "C" fn() -> u16>(k) };
             c.ret_tag = unsafe { k() };
         }
         if c.arity == 0 {
             continue;
         }
-        let sym = format!("{}__argtags", c.mangled);
-        let Ok(f) = (unsafe { lib.get::<unsafe extern "C" fn(*mut u16)>(sym.as_bytes()) }) else {
+        let Some(f) = lib.address(&format!("{}__argtags", c.mangled)) else {
             continue;
         };
+        let f = unsafe { std::mem::transmute::<*const u8, unsafe extern "C" fn(*mut u16)>(f) };
         let mut tags = vec![0u16; c.arity];
         unsafe { f(tags.as_mut_ptr()) };
         c.arg_kinds = tags
@@ -480,7 +588,12 @@ fn rewrite_stmt(s: &mut Stmt, aliases: &Aliases) {
         Stmt::ImplBlock { methods, .. } => {
             methods.iter_mut().for_each(|s| rewrite_stmt(s, aliases))
         }
-        Stmt::Use(..) | Stmt::Enable(..) | Stmt::SolveDef { .. } | Stmt::TraitDef { .. } | Stmt::StructDef { .. } => {}
+        Stmt::Use(..)
+        | Stmt::Enable(..)
+        | Stmt::SolveDef { .. }
+        | Stmt::TraitDef { .. }
+        | Stmt::StructDef { .. }
+        | Stmt::EnumDef { .. } => {}
     }
 }
 
@@ -749,11 +862,11 @@ fn emit_rettypename_probe(c: &CrateCall) -> String {
     )
 }
 
-pub(crate) unsafe fn query_rettypenames(calls: &[CrateCall], lib: &libloading::Library) -> HashMap<String, String> {
+pub(crate) unsafe fn query_rettypenames(calls: &[CrateCall], lib: &dyn super::foreign_hook::Symbols) -> HashMap<String, String> {
     let mut out = HashMap::new();
     for c in calls {
-        let sym = format!("{}__rettypename", c.mangled);
-        if let Ok(f) = unsafe { lib.get::<unsafe extern "C" fn(*mut HookAbi)>(sym.as_bytes()) } {
+        if let Some(f) = lib.address(&format!("{}__rettypename", c.mangled)) {
+            let f = unsafe { std::mem::transmute::<*const u8, unsafe extern "C" fn(*mut HookAbi)>(f) };
             let mut a = HookAbi::empty();
             unsafe { f(&mut a) };
             if !a.ptr.is_null() && a.len > 0 {
@@ -833,7 +946,7 @@ fn emit_wrapper_flat_abi(c: &CrateCall, arity: usize) -> String {
     let args: Vec<String> =
         (0..arity).map(|i| format!("FromAbi::from_abi(&Abi::num(a{i}))")).collect();
     format!(
-        "#[no_mangle]\npub extern \"C\" fn {mangled}__flat({params}) -> f64 {{\n    std::panic::catch_unwind(|| IntoAbi::into_abi({path}({args})).num)\n        .unwrap_or_else(|p| {{\n            unsafe {{ std::ptr::write(err, acord_err_abi(acord_panic_text(p))); }}\n            f64::NAN\n        }})\n}}\n",
+        "#[no_mangle]\npub extern \"C\" fn {mangled}__flat({params}) -> f64 {{\n    let a = std::panic::catch_unwind(|| IntoAbi::into_abi({path}({args})))\n        .unwrap_or_else(|p| acord_err_abi(acord_panic_text(p)));\n    acord_flat_number(a, err)\n}}\n",
         mangled = c.mangled,
         params = params.join(", "),
         path = c.rust_path,

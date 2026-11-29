@@ -4,7 +4,11 @@ fn plural(n: usize) -> &'static str {
     if n == 1 { "" } else { "s" }
 }
 
-pub type Check = fn() -> Result<(), String>;
+pub type Check = std::sync::Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
+
+pub fn check(f: impl Fn() -> Result<(), String> + Send + Sync + 'static) -> Check {
+    std::sync::Arc::new(f)
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
@@ -40,11 +44,11 @@ pub struct Node {
 }
 
 pub struct Growth {
-    pub name: &'static str,
+    pub name: String,
     pub host: usize,
     pub on: Option<usize>,
     pub passing: Check,
-    pub failing: Check,
+    pub failing: Vec<Check>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -73,7 +77,7 @@ pub struct Joined {
 }
 
 pub struct Connector {
-    pub name: &'static str,
+    pub name: String,
     pub joins: Vec<Joined>,
     pub passing: Check,
     pub failing: Vec<Check>,
@@ -108,7 +112,15 @@ impl Tests {
         NodeId(self.nodes.len() - 1)
     }
 
-    pub fn grow(&mut self, on: impl Into<Item>, name: &'static str, passing: Check, failing: Check) -> GrowthId {
+    pub fn grow<P, F>(&mut self, on: impl Into<Item>, name: &str, passing: P, failing: F) -> GrowthId
+    where
+        P: Fn() -> Result<(), String> + Send + Sync + 'static,
+        F: Fn() -> Result<(), String> + Send + Sync + 'static,
+    {
+        self.grow_checks(on, name.to_string(), check(passing), vec![check(failing)])
+    }
+
+    pub fn grow_checks(&mut self, on: impl Into<Item>, name: String, passing: Check, failing: Vec<Check>) -> GrowthId {
         let growth = match on.into() {
             Item::Node(host) => {
                 assert!(host.0 < self.nodes.len(), "{name} hangs off a node from another tests");
@@ -129,7 +141,16 @@ impl Tests {
         GrowthId(id)
     }
 
-    pub fn join(&mut self, name: &'static str, items: &[Item], passing: Check, failing: &[Check]) -> NodeId {
+    pub fn join<P, F>(&mut self, name: &str, items: &[Item], passing: P, failing: &[F]) -> NodeId
+    where
+        P: Fn() -> Result<(), String> + Send + Sync + 'static,
+        F: Fn() -> Result<(), String> + Send + Sync + Clone + 'static,
+    {
+        let failing = failing.iter().cloned().map(check).collect();
+        self.join_checks(name.to_string(), items, check(passing), failing)
+    }
+
+    pub fn join_checks(&mut self, name: String, items: &[Item], passing: Check, failing: Vec<Check>) -> NodeId {
         assert!(
             items.len() >= 2,
             "{name} joins {} item{}; two is the fewest that can be joined",
@@ -146,9 +167,9 @@ impl Tests {
         );
         let joins: Vec<Joined> = items.iter().map(|item| self.joined(*item)).collect();
         let level = joins.iter().map(|j| j.level).max().unwrap_or(0) + 1;
-        self.nodes.push(Node { label: name.to_string(), level, grown_by: Some(self.connectors.len()) });
+        self.nodes.push(Node { label: name.clone(), level, grown_by: Some(self.connectors.len()) });
         let produces = self.nodes.len() - 1;
-        self.connectors.push(Connector { name, joins, passing, failing: failing.to_vec(), produces });
+        self.connectors.push(Connector { name, joins, passing, failing, produces });
         self.order.push(Step::Connector(self.connectors.len() - 1));
         NodeId(produces)
     }
@@ -156,7 +177,7 @@ impl Tests {
     fn joined(&self, item: Item) -> Joined {
         match item {
             Item::Growth(g) => Joined {
-                label: self.growths[g.0].name.to_string(),
+                label: self.growths[g.0].name.clone(),
                 growths: vec![g.0],
                 made_by: None,
                 level: self.level_of(g),

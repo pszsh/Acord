@@ -14,10 +14,10 @@ pub fn provide(backend: &Path, fork: &Compiler, home: &Path, call: &Call) -> Res
     let root = home.join("sysroot").join(staged);
     let ready = root.join("ready");
     let _lock = read::locked(&root, call)?;
-    if ready.is_file() {
+    if ready.is_file() && units_of_the_standard_library(&root).is_dir() {
         return Ok(root);
     }
-    call.line("spore is building the standard library through its code generator");
+    call.line(&call.style().line("Building", "the standard library through its code generator"));
     let source = prepared(&root, call)?;
     let settings = Settings {
         profile: "release",
@@ -40,10 +40,20 @@ pub fn provide(backend: &Path, fork: &Compiler, home: &Path, call: &Call) -> Res
     }
     let units = units::units(&read, Task::Build)?;
     let jobs = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let plan = Plan::new(&read, &units, fork, call, jobs);
+    let keeping = Compiler {
+        rustc: fork.rustc.clone(),
+        libraries: fork.libraries.clone(),
+        sysroot: fork.sysroot.clone(),
+        rustflags: fork.rustflags.iter().cloned().chain([format!("-Cllvm-args={}", clif_module::FLAG)]).collect(),
+        llvm_for: fork.llvm_for.clone(),
+    };
+    let plan = Plan::new(&read, &units, &keeping, call, jobs);
     jobs::execute(&plan, jobs::Report { quiet: false, announced: None }).map_err(|why| format!("spore could not build the standard library: {why}"))?;
     let rustlib = root.join("lib").join("rustlib").join(&read.host);
     let lib = rustlib.join("lib");
+    if lib.exists() {
+        std::fs::remove_dir_all(&lib).map_err(|e| format!("{}: {e}", lib.display()))?;
+    }
     std::fs::create_dir_all(&lib).map_err(|e| format!("{}: {e}", lib.display()))?;
     for (at, unit) in units.units.iter().enumerate() {
         if unit.run || read.packages[unit.package].targets[unit.target].kind == Kind::Script {
@@ -55,6 +65,12 @@ pub fn provide(backend: &Path, fork: &Compiler, home: &Path, call: &Call) -> Res
             std::fs::copy(&produced.path, &to).map_err(|e| format!("{}: {e}", to.display()))?;
         }
     }
+    let kept = units_of_the_standard_library(&root);
+    std::fs::create_dir_all(&kept).map_err(|e| format!("{}: {e}", kept.display()))?;
+    for module in crate::workspace::kept_units(&read, &units, &plan, true) {
+        let name = module.file_name().ok_or_else(|| format!("{} names no file", module.display()))?;
+        std::fs::copy(&module, kept.join(name)).map_err(|e| format!("{}: {e}", module.display()))?;
+    }
     let tools = toolchain::sysroot(call)?.join("lib").join("rustlib").join(&read.host).join("bin");
     let linked = rustlib.join("bin");
     if !linked.exists() {
@@ -62,6 +78,10 @@ pub fn provide(backend: &Path, fork: &Compiler, home: &Path, call: &Call) -> Res
     }
     std::fs::write(&ready, "").map_err(|e| format!("{}: {e}", ready.display()))?;
     Ok(root)
+}
+
+pub fn units_of_the_standard_library(sysroot: &Path) -> PathBuf {
+    sysroot.join("lib").join("rustlib").join("clif")
 }
 
 fn prepared(root: &Path, call: &Call) -> Result<PathBuf, String> {

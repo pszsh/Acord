@@ -61,3 +61,31 @@ pub fn cache_dir(from: &Path) -> Result<PathBuf, String> {
     };
     Ok(target.join(STAGE))
 }
+
+pub const CONFIG: &str = "config.toml";
+pub const KEPT_IN_THE_STAGE: &str = ".sapling";
+pub const KEPT_BESIDE: &str = "beside";
+
+pub fn tests_for(root: &Path, source: &Path) -> PathBuf {
+    let beside = source.with_extension(crate::test_file::EXTENSION);
+    let staged = source.strip_prefix(root).ok().map(|rest| root.join(STAGE).join(rest).with_extension(crate::test_file::EXTENSION));
+    if beside.is_file() {
+        return beside;
+    }
+    match staged {
+        Some(staged) if staged.is_file() || kept_in_the_stage(root, source) => staged,
+        _ => beside,
+    }
+}
+
+fn kept_in_the_stage(root: &Path, source: &Path) -> bool {
+    let layers = crate_root(source).ok().into_iter().chain(std::iter::once(root.to_path_buf()));
+    for layer in layers {
+        let Ok(text) = std::fs::read_to_string(layer.join(STAGE).join(CONFIG)) else { continue };
+        let Ok(config) = text.parse::<toml_edit::DocumentMut>() else { continue };
+        if let Some(kept) = config.get("tests").and_then(|t| t.as_str()) {
+            return kept == KEPT_IN_THE_STAGE;
+        }
+    }
+    false
+}

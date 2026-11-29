@@ -20,6 +20,7 @@ pub fn entry(name: &str) -> Option<Entry> {
         "acord_arr_release_many" => vec![Reads(Bytes::Argument(1, 8)), Value],
         "acord_arr_copy" => vec![Writes(Bytes::Argument(2, 1)), Reads(Bytes::Argument(2, 1)), Value],
         "acord_arr_from_seq" => vec![Reads(Bytes::Argument(1, 16)), Value],
+        "acord_arr_from_floats" => vec![Reads(Bytes::Argument(1, 8)), Value],
         "acord_str_from_raw" => vec![text(1), Value],
         "acord_struct_push" | "acord_struct_get" => vec![Value, Value],
         "acord_str_num" | "acord_str_bool" | "acord_str_int" => vec![Value],

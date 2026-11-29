@@ -249,7 +249,12 @@ fn compile_cgu(
         }
     });
 
-    aot_module.module.write_kept(&output_filenames.temp_path_ext_for_cgu(clif_module::EXTENSION, &cgu_name))?;
+    let kept_as = match kind {
+        ModuleKind::Allocator => clif_module::ALLOCATOR_EXTENSION,
+        _ => clif_module::EXTENSION,
+    };
+    let keeping = aot_module.module.keeps();
+    aot_module.module.write_kept(&output_filenames.temp_path_ext_for_cgu(kept_as, &cgu_name))?;
 
     let global_asm_object_file =
         prof.generic_activity_with_arg("compile assembly", &*cgu_name).run(|| {
@@ -263,6 +268,11 @@ fn compile_cgu(
                 aot_module.global_asm,
                 &global_asm_object_file,
             )?;
+
+            if keeping {
+                let kept = output_filenames.temp_path_ext_for_cgu(clif_module::ASM_EXTENSION, &cgu_name);
+                std::fs::copy(&global_asm_object_file, &kept).map_err(|e| format!("{}: {e}", kept.display()))?;
+            }
 
             Ok(Some(global_asm_object_file))
         })?;

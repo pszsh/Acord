@@ -32,6 +32,30 @@ fn fails(src: &str, wanted: &str) -> Result<(), String> {
 mod a_user_function_shows_its_page {
     use super::*;
 
+
+    #[test]
+    fn a_doc_after_the_signature_describes_the_function() {
+        shows(
+            concat!("fn twice(n) ", r"\\ doubles n \\", " {\n    n * 2\n}\n/= twice"),
+            "fn twice(n) -> value\n\ndoubles n\n\nArguments\n  n  any\n\nReturns\n  any",
+        )
+        .expect("a doc after the closing parenthesis follows the function itself");
+    }
+
+    #[test]
+    fn a_multiline_doc_after_the_signature_describes_the_function() {
+        let source = concat!("fn twice(n) ", r"\\\ doubles n", "\n", r"and nothing else \\\", " {\n    n * 2\n}\n/= twice");
+        shows(source, "fn twice(n) -> value\n\ndoubles n\nand nothing else\n\nArguments\n  n  any\n\nReturns\n  any")
+            .expect("the multi-line form describes the function the same way");
+    }
+
+    #[test]
+    fn a_doc_above_the_definition_wins_over_the_one_after_the_signature() {
+        let source = concat!("/// From above.\nfn twice(n) ", r"\\ after \\", " {\n    n * 2\n}\n/= twice");
+        shows(source, "fn twice(n) -> value\n\nFrom above.\n\nArguments\n  n  any\n\nReturns\n  any")
+            .expect("`///` documents the definition below it, and the inline doc adds nothing to it");
+    }
+
     #[test]
     fn a_body_ending_in_an_expression_hands_back_a_value() {
         shows(
@@ -164,7 +188,7 @@ mod pub_marks_a_definition_public {
     fn pub_before_anything_else_is_an_error() {
         assert_eq!(
             Interpreter::new().exec("pub let x = 1").map(|_| ()).map_err(|d| d.to_string()),
-            Err("`pub` goes before `fn`, `Struct` or `trait`, not Let".to_string()),
+            Err("`pub` goes before `fn`, `Struct`, `enum` or `trait`, not Let".to_string()),
         );
     }
 
@@ -810,5 +834,98 @@ mod a_module_documents_itself {
     #[test]
     fn an_inner_doc_after_code_is_not_the_modules() {
         assert_eq!(crate::interp::inner_doc("fn f(x) { x }\n//! late"), None);
+    }
+}
+
+mod the_block_forms {
+    use super::*;
+
+    #[test]
+    fn a_block_doc_documents_the_definition_below_it() {
+        assert_eq!(
+            last_line(evaluate_document("//* Adds two numbers. *//\nfn add(a, b) {\n    a + b\n}\n/= add")),
+            Ok("fn add(a, b) -> value\n\nAdds two numbers.\n\nArguments\n  a  any\n  b  any\n\nReturns\n  any".to_string()),
+        );
+    }
+
+    #[test]
+    fn a_block_doc_spanning_lines_keeps_every_line() {
+        assert_eq!(
+            last_line(evaluate_document("//* Adds two numbers.\nIt takes any two. *//\nfn add(a, b) {\n    a + b\n}\n/= add")),
+            Ok("fn add(a, b) -> value\n\nAdds two numbers.\nIt takes any two.\n\nArguments\n  a  any\n  b  any\n\nReturns\n  any".to_string()),
+        );
+    }
+
+    #[test]
+    fn the_same_words_without_the_markers_are_not_a_doc() {
+        assert_eq!(
+            last_line(evaluate_document("Adds two numbers.\nfn add(a, b) {\n    a + b\n}\n/= add")),
+            Ok("fn add(a, b) -> value\n\nArguments\n  a  any\n  b  any\n\nReturns\n  any".to_string()),
+        );
+    }
+
+    #[test]
+    fn a_closed_block_doc_lexes_and_an_unclosed_one_is_an_error() {
+        assert_eq!(
+            crate::interp::tokenize("//* Adds two numbers. *//", crate::interp::Lexicon::default())
+                .map(|tokens| tokens.into_iter().filter_map(|t| match t.kind {
+                    crate::interp::TokenKind::DocComment(text) => Some(text),
+                    _ => None,
+                }).collect::<Vec<_>>()),
+            Ok(vec!["Adds two numbers.".to_string()]),
+        );
+        assert_eq!(
+            crate::interp::tokenize("//* Adds two numbers.", crate::interp::Lexicon::default()).map_err(|e| e.to_string()),
+            Err("unclosed `//*` doc: close it with `*//`".to_string()),
+        );
+    }
+
+    #[test]
+    fn a_multiline_inline_doc_documents_the_parameter_it_follows() {
+        let source = concat!(r"fn f(n \\\ count", "\n", r"for it \\\", "\n", ") {\n    n\n}\n/= f");
+        assert_eq!(section(source, "Arguments"), rows(&["n  any  count for it"]));
+    }
+
+    #[test]
+    fn a_closed_multiline_inline_doc_lexes_and_an_unclosed_one_is_an_error() {
+        let closed = concat!("f(n ", r"\\\ count", "\n", r"for it \\\", "\n", ")");
+        assert_eq!(
+            crate::interp::lex_source(closed, crate::interp::Lexicon::default())
+                .map(|lexed| lexed.inline_docs.into_iter().map(|doc| doc.text).collect::<Vec<_>>()),
+            Ok(vec!["count\nfor it".to_string()]),
+        );
+        assert_eq!(
+            crate::interp::tokenize(concat!("fn f(n ", r"\\\ open", ") {\n    n\n}"), crate::interp::Lexicon::default())
+                .map_err(|e| e.to_string()),
+            Err(concat!("unclosed `", r"\\\", "` doc: close it with `", r"\\\", "`").to_string()),
+        );
+    }
+
+    #[test]
+    fn a_block_comment_changes_nothing() {
+        assert_eq!(shows("/* two plus three */\n/= 2 + 3", "5"), Ok(()));
+        assert_eq!(shows("/= 2 + 3 /* two plus three */", "5"), Ok(()));
+    }
+
+    fn token_kinds(source: &str) -> Result<Vec<crate::interp::TokenKind>, String> {
+        crate::interp::tokenize(source, crate::interp::Lexicon::default())
+            .map(|tokens| tokens.into_iter().map(|t| t.kind).filter(|k| *k != crate::interp::TokenKind::Eof).collect())
+            .map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn a_block_comment_leaves_the_token_stream_alone_and_an_unclosed_one_is_an_error() {
+        assert_eq!(token_kinds("2 + 3 /* note */"), token_kinds("2 + 3"));
+        assert_eq!(
+            token_kinds("2 + 3 /* note"),
+            Err("unclosed `/*` comment: close it with `*/`".to_string()),
+        );
+    }
+
+    #[test]
+    fn spit_writes_a_multiline_doc_back_in_its_own_form() {
+        let source = concat!(r"fn f(n \\\ count", "\n", r"for it \\\", "\n", ") {\n    n\n}\n/= f.spit()");
+        let wanted = concat!(r"fn f(n \\\ count", "\n", r"for it \\\) {", "\n", "    return n\n}");
+        assert_eq!(shows(source, wanted), Ok(()));
     }
 }

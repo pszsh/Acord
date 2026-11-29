@@ -20,13 +20,13 @@ pub struct ClassifiedLine {
 pub fn classify_line(index: usize, raw: &str) -> ClassifiedLine {
     let trimmed = raw.trim();
 
-    let kind = if trimmed.starts_with("/=") {
+    let kind = if trimmed.starts_with("/=") || trimmed.starts_with("println!(") {
         LineKind::Eval
-    } else if trimmed.starts_with("///") && !trimmed.starts_with("////") {
+    } else if (trimmed.starts_with("///") && !trimmed.starts_with("////")) || trimmed.starts_with("//*") {
         LineKind::Doc
     } else if trimmed.starts_with("//") {
         LineKind::Comment
-    } else if is_cordial(trimmed) {
+    } else if trimmed.starts_with("\\\\") || is_cordial(trimmed) {
         LineKind::Cordial
     } else {
         LineKind::Markdown
@@ -66,13 +66,18 @@ fn is_cordial(line: &str) -> bool {
     if line.starts_with("while ") || line.starts_with("while(") { return true; }
     if line.starts_with("fn ") { return true; }
     if let Some(rest) = line.strip_prefix("pub ")
-        && (rest.starts_with("fn ") || rest.starts_with("Struct ") || rest.starts_with("struct ") || rest.starts_with("trait "))
+        && (rest.starts_with("fn ")
+            || rest.starts_with("Struct ")
+            || rest.starts_with("struct ")
+            || rest.starts_with("enum ")
+            || rest.starts_with("trait "))
     {
         return true;
     }
     if line.starts_with("impl ") { return true; }
     if line.starts_with("trait ") { return true; }
     if line.starts_with("Struct ") || line.starts_with("struct ") { return true; }
+    if line.starts_with("enum ") { return true; }
     if line.starts_with("if ") || line.starts_with("if(") { return true; }
     if line.starts_with("else ") || line == "else" || line.starts_with("else{") { return true; }
     if line.starts_with("for ") { return true; }
@@ -91,6 +96,13 @@ fn is_cordial(line: &str) -> bool {
 
     if let Some(eq_pos) = line.find('=') && eq_pos > 0 {
         let before = &line[..eq_pos];
+        let compound = ["<<", ">>", "+", "-", "*", "/", "%", "^", "&", "|"].into_iter().find_map(|op| before.strip_suffix(op));
+        if let Some(target) = compound
+            && line.as_bytes().get(eq_pos + 1) != Some(&b'=')
+            && (is_assignment_target(target.trim()) || is_path_target(target.trim()))
+        {
+            return true;
+        }
         let after_eq = line.as_bytes().get(eq_pos + 1);
         if after_eq != Some(&b'=') && !before.ends_with('!') && !before.ends_with('<') && !before.ends_with('>') {
             let candidate = before.trim();
@@ -206,7 +218,10 @@ pub fn classify_document_with(
 ) -> Vec<ClassifiedLine> {
     let mut result = Vec::new();
     let mut comment_depth: usize = 0;
+    let mut in_doc_block = false;
+    let mut in_inline_doc = false;
     let mut brace_depth: i32 = 0;
+    let mut paren_depth: i32 = 0;
     let lines: Vec<&str> = text.lines().collect();
     let styles = crate::markup::style_blocks(&lines);
 
@@ -216,16 +231,20 @@ pub fn classify_document_with(
             continue;
         }
         let was_in_comment = comment_depth > 0;
-        comment_depth = scan_comment_depth(line, comment_depth);
+        let was_in_doc = in_doc_block;
+        let was_in_inline_doc = in_inline_doc;
+        (comment_depth, in_doc_block) = scan_blocks(line, comment_depth, in_doc_block);
+        if line.matches("\\\\\\").count() % 2 == 1 { in_inline_doc = !in_inline_doc; }
+        let trimmed = line.trim();
 
-        if was_in_comment || line.trim().starts_with("/*") {
+        if was_in_comment || trimmed.starts_with("/*") {
             result.push(ClassifiedLine { index: i, kind: LineKind::Comment, content: line.to_string() });
-        } else if brace_depth > 0 {
-            let trimmed = line.trim();
-            let opens = trimmed.matches('{').count() as i32;
-            let closes = trimmed.matches('}').count() as i32;
-            brace_depth += opens - closes;
-            if brace_depth < 0 { brace_depth = 0; }
+        } else if was_in_doc || trimmed.starts_with("//*") {
+            result.push(ClassifiedLine { index: i, kind: LineKind::Doc, content: line.to_string() });
+        } else if brace_depth > 0 || paren_depth > 0 || was_in_inline_doc || in_inline_doc {
+            let (braces, parens) = delimiter_delta(line, was_in_inline_doc);
+            brace_depth = (brace_depth + braces).max(0);
+            paren_depth = (paren_depth + parens).max(0);
             result.push(ClassifiedLine { index: i, kind: LineKind::Cordial, content: line.to_string() });
         } else {
             let base = classify_line(i, line);
@@ -239,11 +258,9 @@ pub fn classify_document_with(
                 }
             };
             if cl.kind == LineKind::Cordial {
-                let trimmed = line.trim();
-                let opens = trimmed.matches('{').count() as i32;
-                let closes = trimmed.matches('}').count() as i32;
-                brace_depth += opens - closes;
-                if brace_depth < 0 { brace_depth = 0; }
+                let (braces, parens) = delimiter_delta(line, was_in_inline_doc);
+                brace_depth = (brace_depth + braces).max(0);
+                paren_depth = (paren_depth + parens).max(0);
             }
             result.push(cl);
         }
@@ -252,27 +269,80 @@ pub fn classify_document_with(
     result
 }
 
-fn scan_comment_depth(line: &str, mut depth: usize) -> usize {
+pub(crate) fn delimiter_delta(line: &str, starts_in_doc: bool) -> (i32, i32) {
+    let bytes = line.as_bytes();
+    let mut braces = 0;
+    let mut parens = 0;
+    let mut in_string = false;
+    let mut i = 0;
+    if starts_in_doc {
+        i = match closing_backslashes(bytes, 0, 3) {
+            Some(at) => at + 3,
+            None => bytes.len(),
+        };
+    }
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => in_string = !in_string,
+            b'\\' if in_string => i += 1,
+            _ if in_string => {}
+            b'/' if bytes.get(i + 1) == Some(&b'/') => break,
+            b'\\' if bytes.get(i + 1) == Some(&b'\\') => {
+                let width = if bytes.get(i + 2) == Some(&b'\\') { 3 } else { 2 };
+                match closing_backslashes(bytes, i + width, width) {
+                    Some(at) => i = at + width - 1,
+                    None if width == 3 => break,
+                    None => i += 1,
+                }
+            }
+            b'{' => braces += 1,
+            b'}' => braces -= 1,
+            b'(' | b'[' => parens += 1,
+            b')' | b']' => parens -= 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    (braces, parens)
+}
+
+fn closing_backslashes(bytes: &[u8], from: usize, width: usize) -> Option<usize> {
+    (from..bytes.len().saturating_sub(width - 1)).find(|&j| bytes[j..j + width].iter().all(|b| *b == b'\\'))
+}
+
+fn scan_blocks(line: &str, mut depth: usize, mut in_doc: bool) -> (usize, bool) {
     let bytes = line.as_bytes();
     let len = bytes.len();
     let mut i = 0;
     while i < len.saturating_sub(1) {
-        if bytes[i] == b'/' && bytes[i + 1] == b'*' {
+        if bytes[i] == b'/' && bytes[i + 1] == b'/' && bytes.get(i + 2) == Some(&b'*') {
+            in_doc = true;
+            i += 3;
+        } else if bytes[i] == b'*' && bytes[i + 1] == b'/' && bytes.get(i + 2) == Some(&b'/') {
+            in_doc = false;
+            i += 3;
+        } else if bytes[i] == b'/' && bytes[i + 1] == b'*' {
             depth += 1;
             i += 2;
         } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
             depth = depth.saturating_sub(1);
             i += 2;
+        } else if depth == 0 && !in_doc && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            break;
         } else {
             i += 1;
         }
     }
-    depth
+    (depth, in_doc)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn kinds(source: &str) -> Vec<LineKind> {
+        classify_document(source).into_iter().map(|l| l.kind).collect()
+    }
 
     #[test]
     fn markdown_line() {
@@ -382,6 +452,63 @@ mod tests {
         assert_eq!(lines[2].kind, LineKind::Comment);
         assert_eq!(lines[3].kind, LineKind::Comment);
         assert_eq!(lines[4].kind, LineKind::Cordial);
+    }
+
+    #[test]
+    fn a_block_doc_line_is_a_doc() {
+        let lines = classify_document("//* Adds two numbers. *//\nfn add(a, b) { a + b }");
+        assert_eq!(lines[0].kind, LineKind::Doc);
+        assert_eq!(lines[1].kind, LineKind::Cordial);
+    }
+
+    #[test]
+    fn a_block_comment_line_is_a_comment() {
+        let lines = classify_document("/* Adds two numbers. */\nfn add(a, b) { a + b }");
+        assert_eq!(lines[0].kind, LineKind::Comment);
+        assert_eq!(lines[1].kind, LineKind::Cordial);
+    }
+
+    #[test]
+    fn every_line_inside_a_block_doc_is_a_doc() {
+        assert_eq!(
+            kinds("//* Adds two numbers.\nIt takes any two.\n*//\nlet x = 5"),
+            vec![LineKind::Doc, LineKind::Doc, LineKind::Doc, LineKind::Cordial],
+        );
+    }
+
+    #[test]
+    fn every_line_inside_a_block_comment_is_a_comment() {
+        assert_eq!(
+            kinds("/* Adds two numbers.\nIt takes any two.\n*/\nlet x = 5"),
+            vec![LineKind::Comment, LineKind::Comment, LineKind::Comment, LineKind::Cordial],
+        );
+    }
+
+    #[test]
+    fn every_line_inside_a_multiline_inline_doc_is_cordial() {
+        let doc = concat!("let x = 1 ", r"\\\ note", "\n", r"that goes on \\\", "\n", "let y = 2");
+        assert_eq!(kinds(doc), vec![LineKind::Cordial, LineKind::Cordial, LineKind::Cordial]);
+        assert_eq!(
+            kinds("let x = 1\nthat goes on\nlet y = 2"),
+            vec![LineKind::Cordial, LineKind::Markdown, LineKind::Cordial],
+        );
+    }
+
+    #[test]
+    fn a_paren_in_a_comment_opens_nothing() {
+        assert_eq!(kinds("let x = 1 // (note\nprose"), vec![LineKind::Cordial, LineKind::Markdown]);
+        assert_eq!(kinds("let x = (1 +\n2)"), vec![LineKind::Cordial, LineKind::Cordial]);
+    }
+
+    #[test]
+    fn a_line_that_opens_an_inline_doc_is_cordial() {
+        assert_eq!(classify_line(0, "\\\\ twice n \\\\").kind, LineKind::Cordial);
+        assert_eq!(classify_line(0, "\\\\\\ twice n \\\\\\").kind, LineKind::Cordial);
+    }
+
+    #[test]
+    fn prose_that_names_no_cordial_is_markdown() {
+        assert_eq!(classify_line(0, "twice n").kind, LineKind::Markdown);
     }
 
     #[test]

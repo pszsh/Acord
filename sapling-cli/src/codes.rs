@@ -4,7 +4,6 @@ pub enum Code {
     ClaimFalse,
     AmbiguousSeed,
     NoSuchFunction,
-    UnrootedSeed,
     StagedBuild,
     NotPrepared,
     UnconnectedBranch,
@@ -15,7 +14,6 @@ pub const ALL: &[Code] = &[
     Code::ClaimFalse,
     Code::AmbiguousSeed,
     Code::NoSuchFunction,
-    Code::UnrootedSeed,
     Code::StagedBuild,
     Code::NotPrepared,
     Code::UnconnectedBranch,
@@ -28,7 +26,6 @@ impl Code {
             Code::ClaimFalse => "E::Claim_False",
             Code::AmbiguousSeed => "E::Ambiguous_Seed",
             Code::NoSuchFunction => "E::No_Such_Function",
-            Code::UnrootedSeed => "E::Unrooted_Seed",
             Code::StagedBuild => "E::Staged_Build",
             Code::NotPrepared => "E::Not_Prepared",
             Code::UnconnectedBranch => "E::Unconnected_Branch",
@@ -41,7 +38,6 @@ impl Code {
             Code::ClaimFalse => "the claim came out false",
             Code::AmbiguousSeed => "a seed roots on one function",
             Code::NoSuchFunction => "a seed roots on a function that is here",
-            Code::UnrootedSeed => "a planted function with nothing rooted on it",
             Code::StagedBuild => "the tests did not build",
             Code::NotPrepared => "running .sapling/prepare failed",
             Code::UnconnectedBranch => "a branch goes through where its roots meet",
@@ -54,7 +50,6 @@ impl Code {
             Code::ClaimFalse => EXPLAIN_CLAIM_FALSE,
             Code::AmbiguousSeed => EXPLAIN_AMBIGUOUS_SEED,
             Code::NoSuchFunction => EXPLAIN_NO_SUCH_FUNCTION,
-            Code::UnrootedSeed => EXPLAIN_UNROOTED_SEED,
             Code::StagedBuild => EXPLAIN_STAGED_BUILD,
             Code::NotPrepared => EXPLAIN_NOT_PREPARED,
             Code::UnconnectedBranch => EXPLAIN_UNCONNECTED_BRANCH,
@@ -142,34 +137,14 @@ resolve to exactly one function; two is too many and none is too few, and both o
 one reason, which is that the root was never established. A test is a claim about a program. Where
 there is no program at that path, there is nothing the claim could be about.
 
-Sapling reads the real sources when a seed is planted rather than at the moment a test runs, so this
-is caught while you are still standing at the terminal with the path in your hand. The usual causes
+Sapling reads the real sources before any test runs, so this is caught while you are still standing
+at the terminal with the path in your hand. The usual causes
 are ordinary: the path is spelt for a module that does not hold it, the function was renamed since,
 or it is a method and the type it hangs from is missing from the front of the path.
 
 Summary: Remember, a seed names a function in the program, and the program is the authority on which
-functions there are. Not the note, not the test, and not the name you were expecting to work. It is
+functions there are. Not the `.b` file, not the test, and not the name you were expecting to work. It is
 therefore a minimum requirement.
-";
-
-const EXPLAIN_UNROOTED_SEED: &str = "\
-A planted function with nothing rooted on it claims nothing. A root with no structure above it is not a test, it
-is an intention, because nothing has yet been said that could come out false.
-
-Rather, really, the planted function was never the test. It is the place tests attach to, and it
-scores one point for existing because existing is all it does. Everything that carries weight is a
-seed or a branch, and all of those are written in the source they test rather than in the
-note. A plot full of
-planted seeds and no marked tests reports a perfect run over an empty structure, which is the most
-comfortable lie a test suite can tell.
-
-So the run stops instead of reporting. It names the seed, and it says the marker to write and where
-to write it, because the gap between planting and claiming is exactly one attribute and it should
-never take longer than that to cross.
-
-Summary: Remember, planting a seed says where tests will go. It does not say anything about the
-program yet, and a report over nothing is not a green suite. Mark the pair in the source the seed
-names. It is therefore a minimum requirement.
 ";
 
 const EXPLAIN_STAGED_BUILD: &str = "\
@@ -177,10 +152,10 @@ The tests did not build. Source which does not compile has made no claim, becaus
 before it can be true or false.
 
 Rather, really, the build is the first test and it is one sapling did not have to write. Everything
-the staged copy does to your code is answerable at compile time: the seed proof is a `const _` that
-names the function, visibility raising is a text insert that either resolves or does not, and the
-harness depends on every crate that holds a marked test. Any of those being wrong fails here, loudly,
-rather than quietly changing what the run measured.
+the staged copy does to your code is answerable at compile time: each function a `.b` file calls is
+reached by a wrapper that names it, the tests' Rust helpers are compiled into the crate they sit
+beside, and each crate under test is built as a library to load. Any of those being wrong fails here,
+loudly, rather than quietly changing what the run measured.
 
 The compiler's own words follow, unedited. Sapling adds nothing to them and softens nothing, because
 the error is about your program and rustc is better at saying so than a wrapper around it would be.

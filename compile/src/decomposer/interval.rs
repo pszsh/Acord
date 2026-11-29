@@ -1,4 +1,4 @@
-use acord_core::interp::{Expr, Op, Stmt};
+use acord_core::interp::{Expr, Op};
 
 use super::arrt::Stored;
 use super::integral::{whole_literal, EXACT_INT_LIMIT};
@@ -397,34 +397,4 @@ pub fn bound(op: Op, other: Interval, whole: bool) -> Option<Interval> {
         _ => return None,
     };
     (!fact.is_unknown()).then_some(fact)
-}
-
-fn moved_part_way(step: &str) -> Result<Option<Interval>, String> {
-    let source = format!("fn f(x, y, r) {{\n    return {step}\n}}\n");
-    let program = acord_core::interp::parse_program(&source).map_err(|d| d.message)?;
-    let Some(Stmt::FnDef { body, .. }) = program.first() else { return Err(format!("{source:?} opens with no function")) };
-    let Some(Stmt::Return(e)) = body.first() else { return Err(format!("{source:?} returns nothing")) };
-    Ok(toward(e, &mut |term| match term {
-        Expr::Ident(name) if name == "x" || name == "y" => Interval::between(0, 32768),
-        Expr::BinOp(Op::Pow, _, _) => Interval::between(1, 1 << 62),
-        other => literal(other).map_or_else(Interval::default, Interval::exactly),
-    }))
-}
-
-fn stays_between(step: &str, what: &str) -> Result<(), String> {
-    let got = moved_part_way(step);
-    match got == Ok(Some(Interval::between(0, 32768))) {
-        true => Ok(()),
-        false => Err(format!("{what}: got {got:?}, wanted Ok(Some(0 to 32768))")),
-    }
-}
-
-#[sapling::seed(toward)]
-fn a_value_moved_part_way_toward_a_target_stays_between_the_two() -> Result<(), String> {
-    stays_between("x + floor((32768 - x) / 2^r)", "x + floor((32768 - x) / 2^r), x in 0 to 32768")
-}
-
-#[sapling::breaks(a_value_moved_part_way_toward_a_target_stays_between_the_two)]
-fn a_value_moved_by_how_far_another_is_from_the_target_is_not_held() -> Result<(), String> {
-    stays_between("x + floor((32768 - y) / 2^r)", "x + floor((32768 - y) / 2^r)")
 }

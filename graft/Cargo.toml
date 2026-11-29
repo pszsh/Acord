@@ -10,4 +10,3 @@ license-file = "../LICENCE"
 cranelift-codegen = { version = "0.135.0", default-features = false, features = ["std", "riscv64"] }
 cranelift-reader = "0.135.0"
 target-lexicon = "0.13"
-sapling = { path = "../sapling" }

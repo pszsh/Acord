@@ -118,13 +118,6 @@ impl Point {
     pub fn holds(&self, package: &str, path: &str) -> bool {
         package == self.package && (self.within.is_empty() || path == self.within || path.starts_with(&format!("{}::", self.within)))
     }
-
-    pub fn holds_seed(&self, seed: &crate::stage::Planted) -> bool {
-        let Some(module) = crate::sandbox::module_of(&self.root, &seed.source) else { return false };
-        let name = seed.path.rsplit("::").next().unwrap_or_default();
-        let path = if module.is_empty() { name.to_string() } else { format!("{module}::{name}") };
-        self.holds(&self.package, &path)
-    }
 }
 
 pub fn packages(files: &[SourceFile]) -> Result<BTreeMap<String, PathBuf>, String> {
@@ -136,6 +129,15 @@ pub fn packages(files: &[SourceFile]) -> Result<BTreeMap<String, PathBuf>, Strin
         }
     }
     Ok(out)
+}
+
+pub fn point_at(path: &Path, packages: &BTreeMap<String, PathBuf>) -> Option<Point> {
+    let (package, root) = packages.iter().filter(|(_, root)| path.starts_with(root)).max_by_key(|(_, root)| root.components().count())?;
+    let within = match path.is_file() {
+        true => crate::sandbox::module_of(root, &path.with_extension("rs").display().to_string()).unwrap_or_default(),
+        false => String::new(),
+    };
+    Some(Point { package: package.clone(), root: root.clone(), within })
 }
 
 pub fn point(named: &str, packages: &BTreeMap<String, PathBuf>) -> Option<Point> {
@@ -278,116 +280,4 @@ pub fn markdown(tree: &Tree) -> String {
     }
     out.push_str(&format!("\n{}\n", tally(tree)));
     out
-}
-
-fn source(text: &str) -> SourceFile {
-    SourceFile { module: "/plot/src/fonts.rs".to_string(), text: text.to_string(), publishable: true }
-}
-
-const TESTED: &str = "fn helper() {}\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn second_in_name() {}\n    #[test]\n    fn first_in_name() {}\n}\n";
-
-fn finds(text: &str) -> Result<(), String> {
-    let got: Vec<(String, usize)> = in_file(&source(text), "plot", Path::new("/plot")).into_iter().map(|s| (s.path, s.line)).collect();
-    let wanted = vec![("fonts::tests::second_in_name".to_string(), 5), ("fonts::tests::first_in_name".to_string(), 7)];
-    if got == wanted {
-        return Ok(());
-    }
-    Err(format!("the tests found in a file's test module, with their lines: got {got:?}, wanted {wanted:?}"))
-}
-
-#[sapling::seed(in_file)]
-fn tests_in_a_test_module_are_found_in_source_order_under_their_module_path() -> Result<(), String> {
-    finds(TESTED)
-}
-
-#[sapling::breaks(tests_in_a_test_module_are_found_in_source_order_under_their_module_path)]
-fn functions_not_marked_test_are_not_found() -> Result<(), String> {
-    finds(&TESTED.replace("#[test]\n", ""))
-}
-
-const RAN: &str = "running 3 tests\ntest fonts::tests::a ... ok\ntest fonts::tests::b ... FAILED\ntest fonts::tests::c ... ignored, slow\n\ntest result: FAILED. 1 passed; 1 failed; 1 ignored\n";
-
-fn reads(stdout: &str) -> Result<(), String> {
-    let got = outcomes(stdout);
-    let wanted = vec![("fonts::tests::a".to_string(), Outcome::Passed), ("fonts::tests::b".to_string(), Outcome::Failed), ("fonts::tests::c".to_string(), Outcome::Ignored)];
-    if got == wanted {
-        return Ok(());
-    }
-    Err(format!("the outcomes read from a test binary's output: got {got:?}, wanted {wanted:?}"))
-}
-
-#[sapling::seed(outcomes)]
-fn each_test_line_a_binary_prints_is_read_as_passed_failed_or_ignored() -> Result<(), String> {
-    reads(RAN)
-}
-
-#[sapling::breaks(each_test_line_a_binary_prints_is_read_as_passed_failed_or_ignored)]
-fn doc_test_lines_are_not_ordinary_tests() -> Result<(), String> {
-    reads(&RAN.replace("test fonts::tests::", "test src/fonts.rs - "))
-}
-
-fn reaches(named: &str) -> Result<(), String> {
-    let packages: BTreeMap<String, PathBuf> = [("acord-viewport".to_string(), PathBuf::from("/plot/viewport"))].into();
-    let at = point(named, &packages).ok_or_else(|| format!("{named} names no place in a plot holding acord-viewport"))?;
-    let got: Vec<bool> = [("acord-viewport", "fonts::tests::a"), ("acord-viewport", "fonts"), ("acord-viewport", "fonts_more::b"), ("foundry", "fonts::tests::a")].iter().map(|(p, path)| at.holds(p, path)).collect();
-    let wanted = vec![true, true, false, false];
-    if got == wanted {
-        return Ok(());
-    }
-    Err(format!("whether {named} holds fonts::tests::a, fonts, fonts_more::b, then foundry's fonts::tests::a: got {got:?}, wanted {wanted:?}"))
-}
-
-#[sapling::seed(point)]
-fn a_place_in_the_tree_holds_the_tests_under_its_module_and_nothing_beside_it() -> Result<(), String> {
-    reaches("acord-viewport::fonts")
-}
-
-#[sapling::breaks(a_place_in_the_tree_holds_the_tests_under_its_module_and_nothing_beside_it)]
-fn a_place_must_start_with_a_package_of_the_plot() -> Result<(), String> {
-    reaches("viewport::fonts")
-}
-
-fn reaches_the_seed_in(source: &str) -> Result<(), String> {
-    let packages: BTreeMap<String, PathBuf> = [("acord-viewport".to_string(), PathBuf::from("/plot/viewport")), ("foundry".to_string(), PathBuf::from("/plot/foundry"))].into();
-    let at = point("acord-viewport", &packages).ok_or("acord-viewport names no place in the plot")?;
-    let seed = crate::stage::Planted { label: "with_bundled".to_string(), path: "fonts::with_bundled".to_string(), within: "fonts::with_bundled".to_string(), source: source.to_string() };
-    match at.holds_seed(&seed) {
-        true => Ok(()),
-        false => Err(format!("whether the place acord-viewport reaches the seed fonts::with_bundled in {source}: got false, wanted true")),
-    }
-}
-
-#[sapling::seed(point)]
-fn a_package_reaches_a_seed_in_its_own_sources_however_the_seed_path_is_spelled() -> Result<(), String> {
-    reaches_the_seed_in("/plot/viewport/src/fonts.rs")
-}
-
-#[sapling::breaks(a_package_reaches_a_seed_in_its_own_sources_however_the_seed_path_is_spelled)]
-fn a_package_does_not_reach_a_seed_in_another_package() -> Result<(), String> {
-    reaches_the_seed_in("/plot/foundry/src/fonts.rs")
-}
-
-fn artifact(name: &str, test: bool) -> String {
-    format!(
-        r#"{{"reason":"compiler-artifact","manifest_path":"/plot/Cargo.toml","target":{{"name":"{name}","src_path":"/plot/src/main.rs"}},"profile":{{"test":{test}}},"executable":"/plot/target/debug/{name}"}}"#
-    )
-}
-
-fn runs_only(said: &str) -> Result<(), String> {
-    let got: Vec<PathBuf> = test_binaries(said).into_iter().map(|b| b.executable).collect();
-    let wanted = vec![PathBuf::from("/plot/target/debug/agent-1f2e")];
-    if got == wanted {
-        return Ok(());
-    }
-    Err(format!("the binaries run as tests: got {got:?}, wanted {wanted:?}"))
-}
-
-#[sapling::seed(test_binaries)]
-fn only_artifacts_built_as_tests_are_run_and_the_program_itself_is_not() -> Result<(), String> {
-    runs_only(&format!("{}\n{}\n", artifact("agent", false), artifact("agent-1f2e", true)))
-}
-
-#[sapling::breaks(only_artifacts_built_as_tests_are_run_and_the_program_itself_is_not)]
-fn a_program_built_as_a_test_is_run() -> Result<(), String> {
-    runs_only(&format!("{}\n{}\n", artifact("agent", true), artifact("agent-1f2e", true)))
 }

@@ -34,14 +34,29 @@ impl HookAbi {
 
 pub const FOREIGN_HOOK_NAME: &str = "acord_foreign";
 
+pub trait Symbols: Send + Sync {
+    fn address(&self, name: &str) -> Option<*const u8>;
+}
+
+impl Symbols for libloading::Library {
+    fn address(&self, name: &str) -> Option<*const u8> {
+        unsafe { self.get::<*const u8>(name.as_bytes()) }.ok().map(|symbol| *symbol)
+    }
+}
+
 pub struct ForeignHook {
-    lib: Arc<libloading::Library>,
+    lib: Arc<dyn Symbols>,
     wrappers: Arc<[String]>,
 }
 
 impl ForeignHook {
-    pub fn new(lib: Arc<libloading::Library>, wrappers: Arc<[String]>) -> Self {
+    pub fn new(lib: Arc<dyn Symbols>, wrappers: Arc<[String]>) -> Self {
         ForeignHook { lib, wrappers }
+    }
+
+    fn function<F: Copy>(&self, name: &str) -> Option<F> {
+        let at = self.lib.address(name)?;
+        Some(unsafe { std::mem::transmute_copy::<*const u8, F>(&at) })
     }
 
     fn symbol(kind: &str, member: &str) -> String {
@@ -60,15 +75,16 @@ impl ForeignHook {
             Value::Number(n) => HookAbi::scalar(*n),
             Value::Bool(b) => HookAbi { tag: 2, num: if *b { 1.0 } else { 0.0 }, ptr: std::ptr::null(), len: 0, handle: 0 },
             Value::Extern(h) => HookAbi { tag: 4, num: f64::NAN, ptr: std::ptr::null(), len: 0, handle: h.id },
+            Value::Big(_) => {
+                let whole = acord_core::interp::integer_of(v).filter(|n| (*n as f64) as i128 == *n)?;
+                HookAbi::scalar(whole as f64)
+            }
             _ => return None,
         })
     }
 
     fn typename(&self, id: u64) -> Option<String> {
-        let f = unsafe {
-            self.lib.get::<unsafe extern "C" fn(u64, *mut HookAbi)>(b"acord__obj_typename")
-        }
-        .ok()?;
+        let f = self.function::<unsafe extern "C" fn(u64, *mut HookAbi)>("acord__obj_typename")?;
         let mut out = HookAbi::empty();
         unsafe { f(id, &mut out) };
         if out.ptr.is_null() || out.len == 0 {
@@ -114,15 +130,15 @@ impl ForeignHook {
         }))
     }
 
+    pub fn call(&self, symbol: &str, args: &[Value]) -> Option<Result<Value, String>> {
+        self.invoke(symbol, None, args)
+    }
+
     fn invoke(&self, symbol: &str, recv: Option<u64>, args: &[Value]) -> Option<Result<Value, String>> {
         if !self.wrappers.iter().any(|wrapper| wrapper == symbol) {
             return None;
         }
-        let f = unsafe {
-            self.lib
-                .get::<unsafe extern "C" fn(*mut HookAbi, *const HookAbi, usize)>(symbol.as_bytes())
-        }
-        .ok()?;
+        let f = self.function::<unsafe extern "C" fn(*mut HookAbi, *const HookAbi, usize)>(symbol)?;
         let mut abis: Vec<HookAbi> = Vec::with_capacity(1 + args.len());
         if let Some(id) = recv {
             abis.push(HookAbi { tag: 4, num: f64::NAN, ptr: std::ptr::null(), len: 0, handle: id });
@@ -207,19 +223,49 @@ impl InterpreterHook for ForeignHook {
         _depth: u32,
     ) -> Option<Result<Value, String>> {
         let tail = Self::crate_tail(segments)?;
-        self.invoke(&Self::path_symbol(tail), None, args)
+        let (last, named) = tail.split_last()?;
+        let symbol = match last.split_once("::<") {
+            Some((name, typed)) => {
+                let mut segments: Vec<String> = named.iter().map(|s| s.to_string()).collect();
+                segments.push(name.to_string());
+                let type_args = top_level_types(typed.strip_suffix('>').unwrap_or(typed));
+                crate::decomposer::crate_shim::mangle_with(&segments, &type_args)
+            }
+            None => Self::path_symbol(tail),
+        };
+        self.invoke(&symbol, None, args)
     }
+}
+
+fn top_level_types(list: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut current = String::new();
+    for c in list.chars() {
+        match c {
+            '<' | '(' | '[' => depth += 1,
+            '>' | ')' | ']' => depth -= 1,
+            ',' if depth == 0 => {
+                out.push(std::mem::take(&mut current).trim().to_string());
+                continue;
+            }
+            _ => {}
+        }
+        current.push(c);
+    }
+    out.push(current.trim().to_string());
+    out
 }
 
 /// a loaded crate shim, movable across threads.
 #[derive(Clone)]
 pub struct CrateLayer {
-    lib: Arc<libloading::Library>,
+    lib: Arc<dyn Symbols>,
     wrappers: Arc<[String]>,
 }
 
 impl CrateLayer {
-    pub fn new(lib: Arc<libloading::Library>, wrappers: Arc<[String]>) -> Self {
+    pub fn new(lib: Arc<dyn Symbols>, wrappers: Arc<[String]>) -> Self {
         CrateLayer { lib, wrappers }
     }
 

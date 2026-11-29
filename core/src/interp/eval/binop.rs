@@ -30,6 +30,12 @@ impl Interpreter {
     }
 
     pub fn binop_values(&mut self, op: &Op, l_raw: Value, r_raw: Value, depth: u32) -> Result<Value, String> {
+        if *op == Op::RustDiv {
+            return match crate::interp::value_tower::rust_quotient(&l_raw, &r_raw) {
+                Some(quotient) => quotient,
+                None => self.binop_values(&Op::Div, l_raw, r_raw, depth),
+            };
+        }
         self.within_number_limit(*op, &l_raw, &r_raw)?;
         if let (Value::Number(a), Value::Number(b)) = (&l_raw, &r_raw)
             && let Some(done) = self.numbers(*op, *a, *b)
@@ -39,7 +45,12 @@ impl Interpreter {
         if let Some(res) = self.try_binop_overload(*op, &l_raw, &r_raw, depth) {
             return res;
         }
-        let aggregates = matches!((&l_raw, &r_raw), (Value::Array(_), Value::Array(_)) | (Value::Struct(_), Value::Struct(_)));
+        let aggregates = matches!(
+            (&l_raw, &r_raw),
+            (Value::Array(_), Value::Array(_))
+                | (Value::Struct(_), Value::Struct(_))
+                | (Value::Enum { .. }, Value::Enum { .. })
+        );
         if matches!(op, Op::Eq | Op::Neq) && aggregates {
             let equal = self.equal(&l_raw, &r_raw, depth)?;
             return Ok(Value::Bool(equal == matches!(op, Op::Eq)));
@@ -157,6 +168,10 @@ impl Interpreter {
         }
     }
 
+    pub fn same(&mut self, a: &Value, b: &Value) -> Result<bool, String> {
+        self.equal(a, b, 0)
+    }
+
     fn equal(&mut self, a: &Value, b: &Value, depth: u32) -> Result<bool, String> {
         match (a, b) {
             (Value::Array(xs), Value::Array(ys)) => {
@@ -184,6 +199,10 @@ impl Interpreter {
                 }
                 Ok(true)
             }
+            (
+                Value::Enum { kind: ak, variant: av },
+                Value::Enum { kind: bk, variant: bv },
+            ) => Ok(ak == bk && av == bv),
             _ => self.binop_values(&Op::Eq, a.clone(), b.clone(), depth).map(|v| v.truthy()),
         }
     }

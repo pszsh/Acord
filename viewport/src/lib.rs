@@ -48,6 +48,7 @@ pub mod embed;
 pub mod fonts;
 pub mod spacing;
 pub mod scroll;
+pub mod seeds;
 
 pub use acord_core::*;
 

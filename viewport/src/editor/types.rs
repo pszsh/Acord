@@ -74,6 +74,8 @@ pub enum Message {
     ClearStyle,
     Wheel(iced_wgpu::core::mouse::ScrollDelta),
     ShowTextContextMenu(usize),
+    OpenTest(std::path::PathBuf, usize),
+    AddSeed(usize),
     /// wraps the selection in matching delimiters, or unwraps an existing pair
     WrapWith(&'static str, &'static str),
     /// inserts paired brackets and places the cursor between them
@@ -235,6 +237,10 @@ pub enum ShellAction {
     OpenSaved(usize),
     Revert(std::path::PathBuf),
     ShowChanges(std::path::PathBuf),
+    OpenTest { path: std::path::PathBuf, line: usize },
+    SetTestsOpenIn(String),
+    SetTestsInline(bool),
+    AddSeed { line: usize },
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -276,6 +282,7 @@ pub struct InlineResult {
     pub text: String,
     pub source: Option<String>,
     pub kind: ResultKind,
+    pub page: Option<Vec<acord_core::docgen::PageSpan>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -584,6 +591,8 @@ pub struct SettingsView {
     pub macros_wait_for_enter: bool,
     pub find_highlight: crate::palette::Tint,
     pub search_highlight: crate::palette::Tint,
+    pub tests_open_in: String,
+    pub tests_inline: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -610,6 +619,8 @@ impl Default for SettingsView {
             macros_wait_for_enter: false,
             find_highlight: crate::palette::Tint::Peach,
             search_highlight: crate::palette::Tint::Yellow,
+            tests_open_in: "pane".to_string(),
+            tests_inline: false,
         }
     }
 }

@@ -93,9 +93,10 @@ impl DocumentLayer {
     }
 
     fn prepare(&self, interp: &Interpreter, hooks: Vec<String>, limits: Limits) -> Result<Prepared, String> {
-        let stmts = interp
-            .parse_program_for_compile(&self.source)
-            .map_err(|e| e.to_string())?;
+        let stmts = interp.parse_program_for_compile(&self.source).map_err(|e| match e.span {
+            Some(span) => format!("line {}: {}", self.source[..span.start.min(self.source.len())].matches('\n').count() + 1, e.message),
+            None => e.message,
+        })?;
         let (crate_layer, jit) = match &self.shim {
             Some(shim) => {
                 let loaded = LoadedShim::load(&shim.path, &shim.mangled)?;
@@ -347,7 +348,7 @@ mod tests {
     #[test]
     fn the_base_language_cannot_parse_a_hook_extended_document() {
         let e = parse_program(DECLARED).expect_err("base parser has no decl syntax");
-        assert!(e.message.contains("Colon"), "{}", e.message);
+        assert!(e.message.contains("`:`"), "{}", e.message);
     }
 
     #[test]

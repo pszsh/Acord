@@ -40,6 +40,7 @@ impl Parser {
             TokenKind::Trait => self.parse_trait_def(),
             TokenKind::Impl => self.parse_impl_block(),
             TokenKind::Struct => self.parse_struct_def(),
+            TokenKind::Enum => self.parse_enum_def(),
             TokenKind::Pub => self.parse_public(),
             TokenKind::At => {
                 let saved = self.pos;
@@ -126,6 +127,22 @@ impl Parser {
                 }
                 self.pos = saved;
                 let expr = self.parse_expr()?;
+                if let TokenKind::CompoundAssign(op) = self.peek().clone()
+                    && is_lvalue(&expr)
+                {
+                    let target_end = self.pos;
+                    self.advance();
+                    self.skip_newlines();
+                    let rhs_start = self.pos;
+                    let rhs = self.parse_expr()?;
+                    let op = self.on_this_line(op, saved..target_end, rhs_start..self.pos);
+                    let value = Expr::BinOp(op, Box::new(expr.clone()), Box::new(rhs));
+                    self.skip_newlines();
+                    return Ok(match &expr {
+                        Expr::Ident(name) => Stmt::Assign(name.clone(), value),
+                        _ => Stmt::PathAssign(expr, value),
+                    });
+                }
                 if self.peek() == &TokenKind::Eq && is_lvalue(&expr) {
                     self.advance();
                     self.skip_newlines();
@@ -151,7 +168,7 @@ impl Parser {
         self.expect(&TokenKind::Let)?;
         let name = match self.advance() {
             TokenKind::Ident(n) => n,
-            t => return self.err_prev(format!("expected identifier after 'let', got {:?}", t)),
+            t => return self.err_prev(format!("expected identifier after 'let', got {}", t)),
         };
         if self.peek() == &TokenKind::LParen {
             return self.parse_let_with_params(name);
@@ -164,7 +181,7 @@ impl Parser {
         self.expect(&TokenKind::Const)?;
         let name = match self.advance() {
             TokenKind::Ident(n) => n,
-            t => return self.err_prev(format!("expected identifier after 'const', got {:?}", t)),
+            t => return self.err_prev(format!("expected identifier after 'const', got {}", t)),
         };
         let (type_ann, expr) = self.parse_binding(&name)?;
         Ok(Stmt::Const(name, type_ann, expr))
@@ -179,7 +196,13 @@ impl Parser {
         };
         self.expect(&TokenKind::Eq)?;
         self.skip_newlines();
+        let start = self.pos;
         let expr = self.parse_expr()?;
+        let float = match type_ann.as_deref() {
+            Some(ty) => super::floats::is_float_type(ty),
+            None => self.shows_a_float(start..self.pos),
+        };
+        self.floats.bind(name, float);
         self.note_local(name);
         self.skip_newlines();
         Ok((type_ann, expr))
@@ -196,7 +219,7 @@ impl Parser {
                         self.note_member(&p, &mut members);
                         params.push(p);
                     }
-                    t => return self.err_prev(format!("expected parameter name, got {:?}", t)),
+                    t => return self.err_prev(format!("expected parameter name, got {}", t)),
                 }
                 if self.peek() != &TokenKind::Comma {
                     break;
@@ -217,20 +240,20 @@ impl Parser {
             self.advance();
             let source_fn = match self.advance() {
                 TokenKind::Ident(n) => n,
-                t => return self.err_prev(format!("expected source function name after 'where', got {:?}", t)),
+                t => return self.err_prev(format!("expected source function name after 'where', got {}", t)),
             };
             self.expect(&TokenKind::LParen)?;
             let mut source_args = Vec::new();
             if self.peek() != &TokenKind::RParen {
                 match self.advance() {
                     TokenKind::Ident(a) => source_args.push(a),
-                    t => return self.err_prev(format!("expected argument name, got {:?}", t)),
+                    t => return self.err_prev(format!("expected argument name, got {}", t)),
                 }
                 while self.peek() == &TokenKind::Comma {
                     self.advance();
                     match self.advance() {
                         TokenKind::Ident(a) => source_args.push(a),
-                        t => return self.err_prev(format!("expected argument name, got {:?}", t)),
+                        t => return self.err_prev(format!("expected argument name, got {}", t)),
                     }
                 }
             }
@@ -238,7 +261,7 @@ impl Parser {
             self.expect(&TokenKind::Eq)?;
             let result_var = match self.advance() {
                 TokenKind::Ident(n) => n,
-                t => return self.err_prev(format!("expected result variable after '=', got {:?}", t)),
+                t => return self.err_prev(format!("expected result variable after '=', got {}", t)),
             };
             self.skip_newlines();
             return Ok(Stmt::SolveDef {
@@ -337,7 +360,7 @@ impl Parser {
         self.expect(&TokenKind::For)?;
         let var = match self.advance() {
             TokenKind::Ident(n) => n,
-            t => return self.err_prev(format!("expected loop variable, got {:?}", t)),
+            t => return self.err_prev(format!("expected loop variable, got {}", t)),
         };
         self.expect(&TokenKind::In)?;
         let iter = self.parse_expr()?;
@@ -374,14 +397,14 @@ impl Parser {
         let mut wildcard = false;
         match self.advance() {
             TokenKind::Ident(name) => segments.push(name),
-            other => return self.err_prev(format!("expected module name after 'use', got {:?}", other)),
+            other => return self.err_prev(format!("expected module name after 'use', got {}", other)),
         }
         while self.peek() == &TokenKind::ColonColon {
             self.advance();
             match self.advance() {
                 TokenKind::Ident(name) => segments.push(name),
                 TokenKind::Star => { wildcard = true; break; }
-                other => return self.err_prev(format!("expected name or '*' after '::', got {:?}", other)),
+                other => return self.err_prev(format!("expected name or '*' after '::', got {}", other)),
             }
         }
         let alias = match self.peek() {
@@ -389,7 +412,7 @@ impl Parser {
                 self.advance();
                 match self.advance() {
                     TokenKind::Ident(name) => Some(name),
-                    other => return self.err_prev(format!("expected a name after 'as', got {:?}", other)),
+                    other => return self.err_prev(format!("expected a name after 'as', got {}", other)),
                 }
             }
             _ => None,
@@ -402,7 +425,7 @@ impl Parser {
         self.expect(&TokenKind::Trait)?;
         let name = match self.advance() {
             TokenKind::Ident(n) => n,
-            other => return self.err_prev(format!("expected trait name, got {:?}", other)),
+            other => return self.err_prev(format!("expected trait name, got {}", other)),
         };
         self.skip_newlines();
         self.expect(&TokenKind::LBrace)?;
@@ -420,7 +443,7 @@ impl Parser {
                         }
                         methods.push(m)
                     }
-                    other => return self.err_prev(format!("expected method name in trait, got {:?}", other)),
+                    other => return self.err_prev(format!("expected method name in trait, got {}", other)),
                 }
                 while !matches!(self.peek(), TokenKind::Newline | TokenKind::LBrace | TokenKind::RBrace | TokenKind::Eof) {
                     self.advance();
@@ -448,13 +471,13 @@ impl Parser {
         self.expect(&TokenKind::Impl)?;
         let first_name = match self.advance() {
             TokenKind::Ident(n) => n,
-            other => return self.err_prev(format!("expected type name after 'impl', got {:?}", other)),
+            other => return self.err_prev(format!("expected type name after 'impl', got {}", other)),
         };
         let (type_name, trait_name) = if self.peek() == &TokenKind::For {
             self.advance();
             let tn = match self.advance() {
                 TokenKind::Ident(n) => n,
-                other => return self.err_prev(format!("expected type name after 'for', got {:?}", other)),
+                other => return self.err_prev(format!("expected type name after 'for', got {}", other)),
             };
             (tn, Some(first_name))
         } else {
@@ -486,7 +509,7 @@ impl Parser {
         self.expect(&TokenKind::Struct)?;
         let name = match self.advance() {
             TokenKind::Ident(n) => n,
-            other => return self.err_prev(format!("expected struct name, got {:?}", other)),
+            other => return self.err_prev(format!("expected struct name, got {}", other)),
         };
         self.skip_newlines();
         self.expect(&TokenKind::LBrace)?;
@@ -513,11 +536,48 @@ impl Parser {
         Ok(Stmt::StructDef { name, fields, doc: Doc { members, ..Doc::default() }, public: false })
     }
 
+    fn parse_enum_def(&mut self) -> Result<Stmt, Diagnostic> {
+        self.expect(&TokenKind::Enum)?;
+        let name = match self.advance() {
+            TokenKind::Ident(n) => n,
+            other => return self.err_prev(format!("expected enum name, got {}", other)),
+        };
+        self.skip_newlines();
+        self.expect(&TokenKind::LBrace)?;
+        self.skip_newlines();
+        let mut variants: Vec<String> = Vec::new();
+        let mut members: Vec<(String, String)> = Vec::new();
+        while self.peek() != &TokenKind::RBrace && self.peek() != &TokenKind::Eof {
+            let above = self.take_doc();
+            if self.peek() == &TokenKind::RBrace {
+                break;
+            }
+            let variant = match self.advance() {
+                TokenKind::Ident(v) => v,
+                other => return self.err_prev(format!("expected variant name, got {}", other)),
+            };
+            if variants.contains(&variant) {
+                return self.err_prev(format!("`{}` already names a variant of `{}`", variant, name));
+            }
+            let inline = self.inline_doc_after_last();
+            if let Some(text) = inline.or(above) {
+                members.push((variant.clone(), text));
+            }
+            variants.push(variant);
+            while self.peek() == &TokenKind::Comma || self.peek() == &TokenKind::Newline {
+                self.advance();
+            }
+        }
+        self.expect(&TokenKind::RBrace)?;
+        self.skip_newlines();
+        Ok(Stmt::EnumDef { name, variants, doc: Doc { members, ..Doc::default() }, public: false })
+    }
+
     pub(super) fn parse_fn_def(&mut self) -> Result<Stmt, Diagnostic> {
         self.expect(&TokenKind::Fn)?;
         let name = match self.advance() {
             TokenKind::Ident(n) => n,
-            t => return self.err_prev(format!("expected function name, got {:?}", t)),
+            t => return self.err_prev(format!("expected function name, got {}", t)),
         };
         self.expect(&TokenKind::LParen)?;
         self.enter_group();
@@ -542,9 +602,15 @@ impl Parser {
         } else {
             None
         };
+        let text = self.inline_doc_after_last();
         self.skip_newlines();
         self.body_docs.push(Default::default());
+        let outer_floats = self.floats.clone();
+        for (param, ty) in &params {
+            self.floats.bind(param, ty.as_deref().is_some_and(super::floats::is_float_type));
+        }
         let body = self.parse_block();
+        self.floats = outer_floats;
         let frame = self.body_docs.pop().unwrap_or_default();
         let body = body?;
         let returns = match (frame.returns, body.last()) {
@@ -557,7 +623,7 @@ impl Parser {
             params,
             return_type,
             body,
-            doc: Doc { members, locals: frame.locals, returns, ..Doc::default() },
+            doc: Doc { text, members, locals: frame.locals, returns },
             public: false,
         })
     }
@@ -567,10 +633,13 @@ impl Parser {
         let item = match self.peek() {
             TokenKind::Fn => self.parse_fn_def()?,
             TokenKind::Struct => self.parse_struct_def()?,
+            TokenKind::Enum => self.parse_enum_def()?,
             TokenKind::Trait => self.parse_trait_def()?,
             other => {
                 let other = other.clone();
-                return self.err_prev(format!("`pub` goes before `fn`, `Struct` or `trait`, not {other:?}"));
+                return self.err_prev(format!(
+                    "`pub` goes before `fn`, `Struct`, `enum` or `trait`, not {other:?}"
+                ));
             }
         };
         Ok(item.made_public())
@@ -579,7 +648,7 @@ impl Parser {
     fn parse_typed_param(&mut self) -> Result<(String, Option<String>), Diagnostic> {
         let name = match self.advance() {
             TokenKind::Ident(p) => p,
-            t => return self.err_prev(format!("expected parameter name, got {:?}", t)),
+            t => return self.err_prev(format!("expected parameter name, got {}", t)),
         };
         let ty = if self.peek() == &TokenKind::Colon {
             self.advance();
@@ -589,29 +658,4 @@ impl Parser {
         };
         Ok((name, ty))
     }
-}
-
-fn refusal(source: &str) -> Result<String, String> {
-    match crate::interp::parse_program(source) {
-        Ok(parsed) => Err(format!("{source}: parsed as {parsed:?}")),
-        Err(refused) => Ok(refused.message),
-    }
-}
-
-#[sapling::seed(parse_if_value)]
-fn an_if_used_as_a_value_without_an_else_is_refused() -> Result<(), String> {
-    crate::interp::is(
-        refusal("let su = if (p) { -1 }\nlet q = 2"),
-        Ok("an `if` used as a value needs an `else`".to_string()),
-        "a let whose if has no else",
-    )
-}
-
-#[sapling::breaks(an_if_used_as_a_value_without_an_else_is_refused)]
-fn an_else_if_chain_ending_in_else_parses() -> Result<(), String> {
-    crate::interp::is(
-        refusal("let su = if (p) { -1 } else if (q) { 0 } else { 1 }"),
-        Ok("an `if` used as a value needs an `else`".to_string()),
-        "a let whose if ends in else",
-    )
 }

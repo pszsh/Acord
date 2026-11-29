@@ -23,6 +23,7 @@ use crate::{Action, Wake};
 use crate::dialog::{Asked, Dialogs};
 
 mod diffs;
+mod seeds;
 mod workspaces;
 
 const TICK: Duration = Duration::from_millis(100);
@@ -159,8 +160,9 @@ impl App {
         let Some(editor) = self.editor(id) else { return };
         if let Err(Unread::NotText) = editor.load(path, &notes) {
             let name = crate::files::display_name(path);
-            self.notice(id, Ask::notice(&format!("{name} is not UTF-8 text, so Acord did not open it."), None));
+            return self.notice(id, Ask::notice(&format!("{name} is not UTF-8 text, so Acord did not open it."), None));
         }
+        self.refresh_seeds(id);
     }
 
     fn open_path(&mut self, event_loop: &ActiveEventLoop, path: &Path, main: bool) {
@@ -203,6 +205,7 @@ impl App {
         match saved {
             Saved::Written => {
                 self.workspaces_changed();
+                self.refresh_seeds(id);
                 true
             }
             Saved::Held => false,
@@ -697,6 +700,14 @@ impl App {
                 self.config.set("escapeReachesLive", if on { "true" } else { "false" });
                 self.apply_settings();
             }
+            ShellAction::SetTestsOpenIn(place) => {
+                self.config.set("saplingTestsOpenIn", &place);
+                self.apply_settings();
+            }
+            ShellAction::SetTestsInline(on) => {
+                self.config.set("saplingTestsInline", if on { "true" } else { "false" });
+                self.apply_settings();
+            }
             ShellAction::SetMacrosWaitForEnter(on) => {
                 self.config.set("macrosWaitForEnter", if on { "true" } else { "false" });
                 self.apply_settings();
@@ -730,6 +741,8 @@ impl App {
             ShellAction::OpenSaved(index) => self.open_saved(event_loop, index),
             ShellAction::Revert(path) => self.revert(id, &path),
             ShellAction::ShowChanges(path) => self.show_changes(event_loop, id, &path),
+            ShellAction::OpenTest { path, line } => self.open_test(event_loop, id, &path, line),
+            ShellAction::AddSeed { line } => self.add_seed(event_loop, id, line),
         }
     }
 

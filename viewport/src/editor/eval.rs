@@ -131,7 +131,6 @@ const CRATE_POLL_MS: u128 = 100;
 const CRATE_READY: &str = "✓";
 const CRATE_WORKING: &str = "…";
 
-const SHIM_PACKAGE: &str = "acord_compilercache";
 
 const SHIM_LIB: &str = if cfg!(target_os = "windows") {
     "acord_compilercache.dll"
@@ -1027,7 +1026,7 @@ impl super::EditorState {
 
     fn spawn_shim_build(spore: Spore, build_dir: PathBuf) -> std::thread::JoinHandle<Result<PathBuf, String>> {
         std::thread::spawn(move || -> Result<PathBuf, String> {
-            let (succeeded, said) = spore.asked(&build_dir, &["build", "--llvm", SHIM_PACKAGE])?;
+            let (succeeded, said) = spore.asked(&build_dir, &["build"])?;
             if !succeeded {
                 return Err(said);
             }
@@ -1259,6 +1258,7 @@ impl super::EditorState {
                     text: format!("{}{}", RESULT_PREFIX, r.result),
                     source: r.source.clone(),
                     kind: ResultKind::Value,
+                    page: None,
                 });
             } else if r.format == "tree" {
                 match serde_json::from_str::<acord_core::interp::Tree>(&r.result) {
@@ -1273,6 +1273,7 @@ impl super::EditorState {
                             text: format!("{}{}", RESULT_PREFIX, r.result),
                             source: r.source.clone(),
                             kind: ResultKind::Value,
+                            page: None,
                         });
                     }
                 }
@@ -1286,6 +1287,7 @@ impl super::EditorState {
                     text: format!("{}{}", RESULT_PREFIX, r.result),
                     source: r.source.clone(),
                     kind,
+                    page: r.page.clone(),
                 });
             }
         }
@@ -1311,6 +1313,7 @@ impl super::EditorState {
                 text,
                 source: detail,
                 kind: ResultKind::Error,
+                page: None,
             });
         }
 
@@ -1334,6 +1337,7 @@ impl super::EditorState {
                     true => ResultKind::Warning,
                     false => ResultKind::Error,
                 },
+                page: None,
             });
         }
 
@@ -1389,6 +1393,7 @@ impl super::EditorState {
                     true => ResultKind::Error,
                     false => ResultKind::Value,
                 },
+                page: None,
             });
         }
     }

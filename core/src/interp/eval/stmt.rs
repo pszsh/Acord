@@ -493,6 +493,12 @@ impl Interpreter {
                 self.record_visibility(name.clone(), *public);
                 Ok(Value::Void)
             }
+            Stmt::EnumDef { name, variants, doc, public } => {
+                self.enums.insert(name.clone(), variants.clone());
+                self.record_doc(name.clone(), doc);
+                self.record_visibility(name.clone(), *public);
+                Ok(Value::Void)
+            }
         }
     }
 

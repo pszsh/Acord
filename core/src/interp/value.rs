@@ -168,6 +168,7 @@ pub enum Value {
     Str(String),
     Array(Vec<Value>),
     Struct(Rc<BTreeMap<String, Value>>),
+    Enum { kind: Rc<str>, variant: Rc<str> },
     Ring(Rc<RefCell<RingBuf>>),
     Fn(Rc<FnRef>),
     Extern(ExternHandle),
@@ -235,6 +236,7 @@ impl Value {
                     _ => body,
                 }
             }
+            Value::Enum { kind, variant } => format!("{}::{}", kind, variant),
             Value::Void => String::new(),
             Value::Error(e) => format!("error: {}", e),
         }
@@ -255,6 +257,7 @@ impl Value {
             Value::Ring(r) => r.borrow().len > 0,
             Value::Fn(_) => true,
             Value::Struct(s) => !s.is_empty(),
+            Value::Enum { .. } => true,
             Value::Extern(_) => true,
             Value::Void => false,
             Value::Error(_) => false,
@@ -350,6 +353,7 @@ pub(crate) fn type_name(v: &Value) -> &'static str {
         Value::Ring(_) => "ring",
         Value::Fn(_) => "fn",
         Value::Struct(_) => "struct",
+        Value::Enum { .. } => "enum",
         Value::Extern(_) => "extern",
         Value::Void => "void",
         Value::Error(_) => "error",
@@ -369,6 +373,10 @@ pub(crate) fn values_equal(a: &Value, b: &Value) -> bool {
         (Value::Number(x), Value::Number(y)) => x == y,
         (Value::Bool(x), Value::Bool(y)) => x == y,
         (Value::Str(x), Value::Str(y)) => x == y,
+        (
+            Value::Enum { kind: ak, variant: av },
+            Value::Enum { kind: bk, variant: bv },
+        ) => ak == bk && av == bv,
         _ if is_numeric(a) && is_numeric(b) => super::value_tower::num_eq(a, b),
         _ => false,
     }

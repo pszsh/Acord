@@ -14,6 +14,7 @@ pub mod fresh;
 pub mod jobs;
 pub mod read;
 pub mod script;
+pub mod style;
 pub mod sysroot;
 pub mod templates;
 pub mod toolchain;
@@ -99,6 +100,7 @@ fn dispatch(args: &[String], call: &Call, base: Option<&Path>, expanding: &mut V
         Some("add") => changed("add", &args[1..], workspace::add, call),
         Some("remove") => changed("remove", &args[1..], workspace::remove, call),
         Some("metadata") => metadata_command(&args[1..], call),
+        Some(CODE_GENERATOR) => code_generator_command(call),
         Some(other) => workspace_command(other, &args[1..], call, expanding),
         None => Err("spore needs a command, such as `run` or `build`".to_string()),
     }
@@ -130,6 +132,7 @@ pub struct Named {
     pub quiet: bool,
     pub locked: bool,
     pub offline: bool,
+    pub units: bool,
     pub program_args: Vec<String>,
 }
 
@@ -163,6 +166,7 @@ pub fn named(command: &str, args: &[String], takes: &str) -> Result<Named, Strin
             }
             "--package" | "-p" => named.packages.push(value()?),
             "--workspace" | "--all" if command == "build" => named.workspace = true,
+            "--units" if command == "build" => named.units = true,
             "--manifest-path" => named.manifest = Some(PathBuf::from(value()?)),
             "--path" if command == "install" => named.path = Some(PathBuf::from(value()?)),
             "--root" if command == "install" => named.root = Some(PathBuf::from(value()?)),
@@ -223,8 +227,22 @@ fn build_command(args: &[String], call: &Call, base: Option<&Path>) -> Result<u8
             Err(format!("`spore build` takes a directory, package or crate, and {} is none of those", path.display()))
         }
         Input::Scope(scope) => {
-            let compiler = Compiler { llvm_for, ..spore_compiler(call)? };
-            workspace::build(Task::Build, &scope, &compiler, &settings)?;
+            let mut compiler = Compiler { llvm_for, ..spore_compiler(call)? };
+            if named.units {
+                compiler.rustflags.push(format!("-Cllvm-args={}", clif_module::FLAG));
+            }
+            let built = workspace::build(Task::Build, &scope, &compiler, &settings)?;
+            if named.units {
+                for unit in &built.units {
+                    println!("{}", unit.display());
+                }
+                for searched in &built.native.searched {
+                    println!("{SEARCHED} {searched}");
+                }
+                for linked in &built.native.linked {
+                    println!("{LINKED} {linked}");
+                }
+            }
             Ok(0)
         }
     }
@@ -240,7 +258,7 @@ fn check_command(args: &[String], call: &Call, base: Option<&Path>) -> Result<u8
             let stmts = acord_core::interp::parse_program(&acord_core::doc::cordial_source(&text)).map_err(|e| format!("{}: {e}", path.display()))?;
             match acord_compile::Decomposer::build(stmts, acord_core::interp::limits::Limits::default()) {
                 Ok(_) => {
-                    call.line(&format!("{} checked", path.display()));
+                    call.line(&call.style().line("Checked", &path.display().to_string()));
                     Ok(0)
                 }
                 Err(why) => Err(format!("{}: {why}", path.display())),
@@ -329,17 +347,58 @@ fn metadata_command(args: &[String], call: &Call) -> Result<u8, String> {
 
 pub fn spore_compiler(call: &Call) -> Result<Compiler, String> {
     toolchain::provide(call)?;
+    let (backend, sysroot) = match &call.code_generator {
+        call::CodeGenerator::Carried => code_generator(call)?,
+        call::CodeGenerator::Installed(spore) => asked_for_code_generator(call, spore)?,
+    };
+    Ok(Compiler {
+        rustc: toolchain::rustc(call)?,
+        libraries: toolchain::libraries(call)?,
+        sysroot: Some(sysroot),
+        rustflags: through_cranelift(&backend),
+        llvm_for: None,
+    })
+}
+
+pub const RUSTC_UNOPTIMIZED: &str = "-Zmir-opt-level=0";
+
+pub fn through_cranelift(backend: &str) -> Vec<String> {
+    vec![format!("-Zcodegen-backend={backend}"), RUSTC_UNOPTIMIZED.to_string()]
+}
+
+fn code_generator(call: &Call) -> Result<(String, PathBuf), String> {
     let home = spore_home()?;
     let backend = backend::provide(call, &home)?;
     let fork = Compiler {
         rustc: toolchain::rustc(call)?,
         libraries: toolchain::libraries(call)?,
         sysroot: None,
-        rustflags: vec![format!("-Zcodegen-backend={backend}")],
+        rustflags: through_cranelift(&backend),
         llvm_for: None,
     };
     let sysroot = sysroot::provide(Path::new(&backend), &fork, &home, call)?;
-    Ok(Compiler { sysroot: Some(sysroot), ..fork })
+    Ok((backend, sysroot))
+}
+
+fn asked_for_code_generator(call: &Call, spore: &Path) -> Result<(String, PathBuf), String> {
+    let asked = call.command(spore).arg(CODE_GENERATOR).output().map_err(|e| format!("{} would not start: {e}", spore.display()))?;
+    let said = String::from_utf8_lossy(&asked.stdout).into_owned();
+    let lines: Vec<&str> = said.lines().collect();
+    match (asked.status.success(), lines.as_slice()) {
+        (true, [backend, sysroot]) => Ok((backend.to_string(), PathBuf::from(sysroot))),
+        _ => Err(format!("{} gave no code generator: {}", spore.display(), String::from_utf8_lossy(&asked.stderr).trim_end())),
+    }
+}
+
+const CODE_GENERATOR: &str = "code-generator";
+pub const SEARCHED: &str = "link-search";
+pub const LINKED: &str = "link-lib";
+
+fn code_generator_command(call: &Call) -> Result<u8, String> {
+    toolchain::provide(call)?;
+    let (backend, sysroot) = code_generator(call)?;
+    println!("{backend}\n{}", sysroot.display());
+    Ok(0)
 }
 
 pub(crate) fn plain_compiler(call: &Call) -> Result<Compiler, String> {

@@ -82,6 +82,15 @@ impl Interpreter {
                     return crate::interp::value::builtin_constant(segment)
                         .ok_or_else(|| format!("no builtin 'cord::{}'", segment));
                 }
+                if let Some(variants) = self.enums.get(base) {
+                    if !variants.contains(segment) {
+                        return Err(format!("`{}` has no variant `{}`", base, segment));
+                    }
+                    return Ok(Value::Enum {
+                        kind: Rc::from(base.as_str()),
+                        variant: Rc::from(segment.as_str()),
+                    });
+                }
                 let hooks_snapshot = self.hooks.hooks.clone();
                 for hook in &hooks_snapshot {
                     if let Some(r) = hook.resolve_qualified(self, base, segment) {
@@ -90,9 +99,12 @@ impl Interpreter {
                 }
                 Err(format!("unresolved path '{}::{}'", base, segment))
             }
-            Expr::Path { segments, args, .. } => {
+            Expr::Path { segments, args, type_args } => {
                 if let Some(args) = args {
-                    return self.call_path(segments, args, depth);
+                    return match type_args.is_empty() {
+                        true => self.call_path(segments, args, depth),
+                        false => self.call_path(&with_type_args(segments, type_args), args, depth),
+                    };
                 }
                 let seg_refs: Vec<&str> = segments.iter().map(|s| s.as_str()).collect();
                 let hooks_snapshot = self.hooks.hooks.clone();
@@ -177,6 +189,13 @@ impl Interpreter {
                 }
                 let fndef = self.methods.get(&(type_name_str.clone(), method.clone())).cloned();
                 let Some(fndef) = fndef else {
+                    if let Some(handler) = self.custom_builtins.get(&format!("{type_name_str}::{method}")).cloned() {
+                        let mut eval_args = Vec::with_capacity(args.len());
+                        for a in args {
+                            eval_args.push(self.eval_expr(a, depth)?);
+                        }
+                        return handler(self, &eval_args);
+                    }
                     if self.crate_aliases.contains_key(type_name_str) {
                         let segments = vec![type_name_str.clone(), method.clone()];
                         return self.call_path(&segments, args, depth);
@@ -384,22 +403,10 @@ impl Interpreter {
     }
 }
 
-fn last_value(source: &str) -> Result<String, String> {
-    let mut interp = Interpreter::new();
-    let last = interp.exec(source).map_err(|d| d.message)?;
-    last.map(|v| v.display()).ok_or_else(|| format!("{source}: left no value"))
-}
-
-fn signed(reversed: bool) -> Result<String, String> {
-    last_value(&format!("let p = {{value: {reversed}}}\nlet su = if (p.value) {{\n    let k = 2\n    -1\n}} else {{ 1 }}\nsu * 10"))
-}
-
-#[sapling::seed(exec_branch)]
-fn an_if_used_as_a_value_is_the_last_expression_of_the_branch_taken() -> Result<(), String> {
-    crate::interp::is(signed(true), Ok("-10".to_string()), "su from the branch taken when p.value is true")
-}
-
-#[sapling::breaks(an_if_used_as_a_value_is_the_last_expression_of_the_branch_taken)]
-fn the_other_branch_gives_the_other_value() -> Result<(), String> {
-    crate::interp::is(signed(false), Ok("-10".to_string()), "su from the branch taken when p.value is false")
+pub fn with_type_args(segments: &[String], type_args: &[String]) -> Vec<String> {
+    let mut out = segments.to_vec();
+    if let Some(last) = out.last_mut() {
+        last.push_str(&format!("::<{}>", type_args.join(", ")));
+    }
+    out
 }

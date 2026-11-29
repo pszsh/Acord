@@ -28,7 +28,7 @@ mod a_newline_ends_a_statement {
 
             session()
                 .eval("(\n    1\n    2\n)")
-                .fails("expected RParen, got Number(2.0)")
+                .fails("expected `)`, got `2`")
                 .expect("inside a group a break is whitespace, so two expressions run together");
         }
 
@@ -43,7 +43,7 @@ mod a_newline_ends_a_statement {
             session()
                 .given("fn bigger(a, b) {\n    if (a > b) { return a }\n    return b\n}")
                 .eval("bigger(\n    4\n    9\n)")
-                .fails("expected RParen, got Number(9.0)")
+                .fails("expected `)`, got `9`")
                 .expect("the comma separates arguments, and the break does not stand in for it");
         }
 
@@ -56,7 +56,7 @@ mod a_newline_ends_a_statement {
 
             session()
                 .eval("[\n    1\n    2\n]")
-                .fails("expected RBracket, got Number(2.0)")
+                .fails("expected `]`, got `2`")
                 .expect("inside the brackets a break is whitespace, so the items run together");
         }
 
@@ -89,7 +89,7 @@ mod a_newline_ends_a_statement {
             session()
                 .given("let a = 1\n+ 2")
                 .eval("a")
-                .fails("setup `let a = 1\n+ 2` did not run: unexpected token: Plus")
+                .fails("setup `let a = 1\n+ 2` did not run: unexpected token: `+`")
                 .expect("an operator at the start of a line is owed nothing and joins nothing");
         }
 
@@ -104,7 +104,7 @@ mod a_newline_ends_a_statement {
             session()
                 .given("let a = 42\n= 7")
                 .eval("a")
-                .fails("setup `let a = 42\n= 7` did not run: unexpected token: Eq")
+                .fails("setup `let a = 42\n= 7` did not run: unexpected token: `=`")
                 .expect("a complete binding does not reach across the break for a second value");
         }
     }
@@ -121,7 +121,7 @@ mod a_newline_ends_a_statement {
 
             session()
                 .eval("\n    .len()")
-                .fails("unexpected token: Dot")
+                .fails("unexpected token: `.`")
                 .expect("with no receiver above it the dot has nothing to continue, and says so");
         }
     }

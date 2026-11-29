@@ -87,7 +87,10 @@ impl Parser {
     }
 
     fn parse_xor(&mut self) -> Result<Expr, Diagnostic> {
-        self.parse_left_assoc(&[(TokenKind::Xor, Op::Xor)], Self::parse_bit_and)
+        match self.rust_line {
+            true => self.parse_left_assoc(&[(TokenKind::Xor, Op::Xor), (TokenKind::Caret, Op::Xor)], Self::parse_bit_and),
+            false => self.parse_left_assoc(&[(TokenKind::Xor, Op::Xor)], Self::parse_bit_and),
+        }
     }
 
     fn parse_bit_and(&mut self) -> Result<Expr, Diagnostic> {
@@ -123,7 +126,7 @@ impl Parser {
                     TokenKind::Ident(t) => t,
                     TokenKind::Struct => "struct".to_string(),
                     t => {
-                        return self.err_prev(format!("expected type name after 'is', got {:?}", t));
+                        return self.err_prev(format!("expected type name after 'is', got {}", t));
                     }
                 };
                 left = Expr::IsCheck(Box::new(left), type_name);
@@ -163,8 +166,10 @@ impl Parser {
     }
 
     fn parse_multiplicative(&mut self) -> Result<Expr, Diagnostic> {
+        let start = self.pos;
         let mut left = self.parse_power()?;
         loop {
+            let left_end = self.pos;
             let op = match self.peek() {
                 TokenKind::Star => Op::Mul,
                 TokenKind::Slash => Op::Div,
@@ -173,15 +178,29 @@ impl Parser {
             };
             self.advance();
             self.skip_newlines();
+            let right_start = self.pos;
             let right = self.parse_power()?;
+            let op = self.on_this_line(op, start..left_end, right_start..self.pos);
             left = Expr::BinOp(op, Box::new(left), Box::new(right));
         }
         Ok(left)
     }
 
+    pub(super) fn on_this_line(&self, op: Op, left: std::ops::Range<usize>, right: std::ops::Range<usize>) -> Op {
+        match (op, self.rust_line) {
+            (Op::Div, true) if !self.shows_a_float(left) && !self.shows_a_float(right) => Op::RustDiv,
+            (Op::Pow, true) => Op::Xor,
+            _ => op,
+        }
+    }
+
+    pub(super) fn shows_a_float(&self, tokens: std::ops::Range<usize>) -> bool {
+        self.floats.shown_in(&self.tokens[tokens])
+    }
+
     fn parse_power(&mut self) -> Result<Expr, Diagnostic> {
         let base = self.parse_unary()?;
-        if self.peek() == &TokenKind::Caret {
+        if self.peek() == &TokenKind::Caret && !self.rust_line {
             self.advance();
             self.skip_newlines();
             let exp = self.parse_power()?;
@@ -229,12 +248,12 @@ impl Parser {
             loop {
                 match self.advance() {
                     TokenKind::Ident(p) => params.push(p),
-                    t => return self.err_prev(format!("expected closure parameter name, got {:?}", t)),
+                    t => return self.err_prev(format!("expected closure parameter name, got {}", t)),
                 }
                 match self.peek() {
                     TokenKind::Comma => { self.advance(); }
                     TokenKind::Pipe => { self.advance(); break; }
-                    t => return self.err_prev(format!("expected ',' or '|' in closure parameters, got {:?}", t)),
+                    t => return self.err_prev(format!("expected ',' or '|' in closure parameters, got {}", t)),
                 }
             }
         }
@@ -353,7 +372,7 @@ impl Parser {
                     self.advance();
                     let field = match self.advance() {
                         TokenKind::Ident(name) => name,
-                        other => return self.err_prev(format!("expected field name after '.', got {:?}", other)),
+                        other => return self.err_prev(format!("expected field name after '.', got {}", other)),
                     };
                     if self.peek() == &TokenKind::LParen {
                         let args = self.parse_arg_list()?;
@@ -445,7 +464,7 @@ impl Parser {
                     let key = match self.advance() {
                         TokenKind::Ident(name) => name,
                         TokenKind::Str(s) => s,
-                        other => return self.err_prev(format!("expected field name in struct literal, got {:?}", other)),
+                        other => return self.err_prev(format!("expected field name in struct literal, got {}", other)),
                     };
                     self.expect(&TokenKind::Colon)?;
                     let val = self.parse_expr()?;
@@ -457,69 +476,7 @@ impl Parser {
                 self.leave_group();
                 Ok(Expr::Struct(fields))
             }
-            t => self.err_here(format!("unexpected token: {:?}", t)),
+            t => self.err_here(format!("unexpected token: {}", t)),
         }
     }
-}
-
-fn parsed(source: &str) -> Result<Vec<Stmt>, String> {
-    super::parse_program(source).map_err(|d| d.message)
-}
-
-fn named(name: &str) -> Box<Expr> {
-    Box::new(Expr::Ident(name.to_string()))
-}
-
-fn masked_against_zero() -> Result<Vec<Stmt>, String> {
-    let masked = Expr::BinOp(Op::BitAnd, named("x"), named("mask"));
-    Ok(vec![Stmt::ExprStmt(Expr::BinOp(Op::Eq, Box::new(masked), Box::new(Expr::Num(0.0))))])
-}
-
-#[sapling::seed(parse_bit_or)]
-fn a_bitwise_and_binds_tighter_than_a_comparison() -> Result<(), String> {
-    crate::interp::is(parsed("x & mask == 0"), masked_against_zero(), "x & mask == 0")
-}
-
-#[sapling::breaks(a_bitwise_and_binds_tighter_than_a_comparison)]
-fn a_logical_and_binds_looser_than_a_comparison() -> Result<(), String> {
-    crate::interp::is(parsed("x && mask == 0"), masked_against_zero(), "x && mask == 0")
-}
-
-fn closure_body(source: &str) -> Result<Vec<Stmt>, String> {
-    match parsed(source)?.as_slice() {
-        [Stmt::ExprStmt(Expr::Call(_, args))] => match args.as_slice() {
-            [Expr::Lambda(def)] => Ok(def.body.clone()),
-            other => Err(format!("{source}: the argument is {other:?}, not one closure")),
-        },
-        other => Err(format!("{source}: parsed as {other:?}, not one call")),
-    }
-}
-
-#[sapling::seed(parse_bit_or)]
-fn a_bar_after_a_value_is_bitwise_or_inside_a_closure() -> Result<(), String> {
-    let wanted = vec![Stmt::Return(Expr::BinOp(Op::BitOr, named("x"), Box::new(Expr::Num(1.0))))];
-    crate::interp::is(closure_body("f(|x| x | 1)"), Ok(wanted), "the body of |x| x | 1")
-}
-
-#[sapling::breaks(a_bar_after_a_value_is_bitwise_or_inside_a_closure)]
-fn a_double_bar_after_a_value_is_logical_or_inside_a_closure() -> Result<(), String> {
-    let wanted = vec![Stmt::Return(Expr::BinOp(Op::BitOr, named("x"), Box::new(Expr::Num(1.0))))];
-    crate::interp::is(closure_body("f(|x| x || 1)"), Ok(wanted), "the body of |x| x || 1")
-}
-
-fn turbofish_types(source: &str) -> Result<Vec<String>, String> {
-    match parsed(source)?.as_slice() {
-        [Stmt::ExprStmt(Expr::Path { type_args, .. })] => Ok(type_args.clone()),
-        other => Err(format!("{source}: parsed as {other:?}, not one path")),
-    }
-}
-
-#[sapling::seed(parse_type_args)]
-fn a_turbofish_closing_on_a_shift_closes_two_levels() -> Result<(), String> {
-    crate::interp::is(turbofish_types("crate::f::<Vec<Vec<i64>>>(1)"), Ok(vec!["Vec<Vec<i64>>".to_string()]), "the type argument")
-}
-
-#[sapling::breaks(a_turbofish_closing_on_a_shift_closes_two_levels)]
-fn a_turbofish_with_one_closer_too_many_is_refused() -> Result<(), String> {
-    crate::interp::is(turbofish_types("crate::f::<Vec<Vec<i64>>>>(1)"), Ok(vec!["Vec<Vec<i64>>".to_string()]), "the type argument")
 }

@@ -149,45 +149,6 @@ pub fn with_bundled(locale: String, mut db: fontdb::Database) -> cosmic_text::Fo
 
 struct Bundled;
 
-fn source_of(installed_as: &str) -> Result<String, String> {
-    let file = std::env::temp_dir().join("acord-fonts").join(installed_as);
-    std::fs::create_dir_all(file.parent().ok_or("a scratch font has a folder")?).map_err(|e| e.to_string())?;
-    let index = (0..).map_while(decoded).position(|sfnt| {
-        let mut one = fontdb::Database::new();
-        one.load_font_data(sfnt);
-        one.faces().any(|face| face.families.iter().any(|(name, _)| name == CODE) && face.weight == fontdb::Weight::NORMAL && face.style == fontdb::Style::Normal)
-    });
-    let sfnt = decoded(index.ok_or("pll has a regular face")?).ok_or("the regular pll decodes")?;
-    std::fs::write(&file, sfnt).map_err(|e| e.to_string())?;
-    let mut db = fontdb::Database::new();
-    db.load_font_file(&file).map_err(|e| e.to_string())?;
-    let loaded: Vec<fontdb::FaceInfo> = db.faces().cloned().collect();
-    for mut face in loaded {
-        db.remove_face(face.id);
-        face.families = vec![(installed_as.to_string(), fontdb::Language::English_UnitedStates)];
-        db.push_face_info(face);
-    }
-    let system = with_bundled(String::new(), db);
-    let query = fontdb::Query { families: &[fontdb::Family::Name(installed_as)], ..fontdb::Query::default() };
-    let id = system.db().query(&query).ok_or_else(|| format!("a {installed_as} face is found"))?;
-    Ok(match system.db().face(id).map(|face| &face.source) {
-        Some(fontdb::Source::Binary(_)) => "bundled".to_string(),
-        _ => "installed".to_string(),
-    })
-}
-
-#[sapling::seed(with_bundled)]
-fn an_installed_copy_of_a_bundled_family_is_never_drawn_with() -> Result<(), String> {
-    let got = source_of(CODE);
-    if got == Ok("bundled".to_string()) { Ok(()) } else { Err(format!("pll with an installed copy loaded before the bundled faces: got {got:?}, wanted the bundled face")) }
-}
-
-#[sapling::breaks(an_installed_copy_of_a_bundled_family_is_never_drawn_with)]
-fn an_installed_face_of_a_family_acord_does_not_bundle_is_kept() -> Result<(), String> {
-    let got = source_of("pll Mono");
-    if got == Ok("bundled".to_string()) { Ok(()) } else { Err(format!("pll Mono, installed and not bundled: got {got:?}, wanted the bundled face")) }
-}
-
 impl Fallback for Bundled {
     fn common_fallback(&self) -> &[&'static str] {
         static COMMON: OnceLock<Vec<&'static str>> = OnceLock::new();

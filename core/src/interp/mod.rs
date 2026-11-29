@@ -96,6 +96,8 @@ pub(crate) type CustomBuiltin = Rc<dyn Fn(&mut Interpreter, &[Value]) -> Result<
 
 pub type StructFields = Vec<(String, Option<String>)>;
 
+pub type EnumVariants = Vec<String>;
+
 pub struct Interpreter {
     pub(crate) vars: Vars,
     pub(crate) var_types: VarTypes,
@@ -111,6 +113,7 @@ pub struct Interpreter {
     pub(crate) table_writes: Vec<TableWrite>,
     pub(crate) methods: HashMap<(String, String), FnDef>,
     pub(crate) structs: HashMap<String, StructFields>,
+    pub(crate) enums: HashMap<String, EnumVariants>,
     pub(crate) traits: HashMap<String, Vec<String>>,
     pub(crate) trait_impls: HashMap<String, Vec<String>>,
     pub(crate) hooks: HookList,
@@ -126,6 +129,7 @@ pub struct Interpreter {
     pub(crate) document_dir: Option<std::path::PathBuf>,
     pub(crate) enables: Vec<bool>,
     pub(crate) consts: std::collections::HashSet<String>,
+    pub(crate) floats: parse::Floats,
 }
 
 impl Default for Interpreter {
@@ -151,6 +155,7 @@ impl Interpreter {
             table_writes: Vec::new(),
             methods: HashMap::new(),
             structs: HashMap::new(),
+            enums: HashMap::new(),
             traits: HashMap::new(),
             trait_impls: HashMap::new(),
             hooks: HookList::new(),
@@ -166,6 +171,7 @@ impl Interpreter {
             document_dir: None,
             enables: enables::defaults(),
             consts: std::collections::HashSet::new(),
+            floats: parse::Floats::default(),
         }
     }
 
@@ -378,6 +384,16 @@ impl Interpreter {
     }
 
     /// hook-aware Value rendering for inline/table/tree formats.
+    pub fn page_parts_of(&self, v: &Value) -> Option<Vec<crate::docgen::PageSpan>> {
+        match v {
+            Value::Fn(f) => match f.as_ref() {
+                value::FnRef::Named(name) => self.page_parts(name),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     pub fn page_of(&self, v: &Value) -> Option<String> {
         match v {
             Value::Fn(f) => match f.as_ref() {
@@ -570,8 +586,12 @@ impl Interpreter {
         for hook in &hooks_snapshot {
             hook.rewrite_tokens(&mut tokens);
         }
-        let mut parser = Parser::with_hooks(tokens, hooks_snapshot).with_inline_docs(inline_docs).with_consts(self.consts.clone());
+        let mut parser = Parser::with_hooks(tokens, hooks_snapshot)
+            .with_inline_docs(inline_docs)
+            .with_consts(self.consts.clone())
+            .with_floats(self.floats.clone());
         let stmts = parser.parse_program_spanned()?;
+        self.floats = parser.floats();
         let mut last = Value::Void;
         for (stmt, span) in stmts {
             last = self.exec_stmt(&stmt, 0).map_err(|e| Diagnostic::spanned(e, span))?;
@@ -599,8 +619,8 @@ impl Interpreter {
         for hook in &hooks_snapshot {
             hook.rewrite_tokens(&mut tokens);
         }
-        let mut parser = Parser::with_hooks(tokens, hooks_snapshot).with_inline_docs(inline_docs);
-        let e = parser.parse_expr()?;
+        let mut parser = Parser::with_hooks(tokens, hooks_snapshot).with_inline_docs(inline_docs).with_floats(self.floats.clone());
+        let e = parser.parse_line_expr()?;
         self.eval_expr(&e, 0).map_err(|msg| Diagnostic::spanned(msg, Span::new(0, trimmed.len())))
     }
 
@@ -618,6 +638,10 @@ impl Interpreter {
 
     pub fn declared_structs(&self) -> impl Iterator<Item = (&String, &StructFields)> {
         self.structs.iter()
+    }
+
+    pub fn enum_variants(&self, name: &str) -> Option<&EnumVariants> {
+        self.enums.get(name)
     }
 
     /// installs an embedder-side builtin.
@@ -680,6 +704,7 @@ pub struct InterpResult {
     pub value: Option<Value>,
     pub format: EvalFormat,
     pub span: Option<Span>,
+    pub page: Option<Vec<crate::docgen::PageSpan>>,
 }
 
 impl InterpResult {
@@ -719,6 +744,9 @@ pub fn interpret_document_with(interp: &mut Interpreter, lines: &[(usize, &str, 
     let mut results = Vec::new();
 
     let mut brace_depth: i32 = 0;
+    let mut in_doc_block = false;
+    let mut in_inline_doc = false;
+    let mut paren_depth: i32 = 0;
     let mut block_acc: Vec<String> = Vec::new();
     let mut block_start: usize = 0;
     let mut block_lead: usize = 0;
@@ -735,7 +763,7 @@ pub fn interpret_document_with(interp: &mut Interpreter, lines: &[(usize, &str, 
                 brace_depth = 0;
                 if let Err(e) = interp.exec(&block_text) {
                     let (line, span) = resolve_error(block_start, &block_text, block_lead, &e);
-                    results.push(InterpResult { line, value: Some(Value::Error(e.to_string())), format: EvalFormat::Inline, span });
+                    results.push(InterpResult { line, value: Some(Value::Error(e.to_string())), format: EvalFormat::Inline, span, page: None });
                     continue;
                 }
             }
@@ -755,7 +783,7 @@ pub fn interpret_document_with(interp: &mut Interpreter, lines: &[(usize, &str, 
                 _ => (EvalFormat::Inline, trimmed),
             };
             if expr.is_empty() {
-                results.push(InterpResult { line: idx, value: Some(Value::Error("empty expression".into())), format, span: None });
+                results.push(InterpResult { line: idx, value: Some(Value::Error("empty expression".into())), format, span: None, page: None });
                 continue;
             }
             let lead = content.len() - content.trim_start().len();
@@ -765,11 +793,12 @@ pub fn interpret_document_with(interp: &mut Interpreter, lines: &[(usize, &str, 
                 Ok(val) => match (&format, interp.page_of(&val)) {
                     (EvalFormat::Inline, Some(page)) => results.push(InterpResult {
                         line: idx,
+                        page: interp.page_parts_of(&val),
                         value: Some(Value::Str(page)),
                         format: EvalFormat::Doc,
                         span: None,
                     }),
-                    _ => results.push(InterpResult { line: idx, value: Some(val), format, span: None }),
+                    _ => results.push(InterpResult { line: idx, value: Some(val), format, span: None, page: None }),
                 },
                 Err(e) => match interp.doc_value(expr, &format) {
                     Some(doc) => {
@@ -777,20 +806,26 @@ pub fn interpret_document_with(interp: &mut Interpreter, lines: &[(usize, &str, 
                             EvalFormat::Inline => EvalFormat::Doc,
                             other => other,
                         };
-                        results.push(InterpResult { line: idx, value: Some(doc), format, span: None })
+                        results.push(InterpResult { line: idx, value: Some(doc), format, span: None, page: interp.page_parts(expr) })
                     }
                     None => {
                         let (line, span) = resolve_error(idx, expr, frag_col_offset, &e);
-                        results.push(InterpResult { line, value: Some(Value::Error(e.to_string())), format, span });
+                        results.push(InterpResult { line, value: Some(Value::Error(e.to_string())), format, span, page: None });
                     }
                 },
             }
         } else {
             let trimmed = content.trim();
             let lead = content.len() - content.trim_start().len();
-            let opens = trimmed.matches('{').count() as i32;
-            let closes = trimmed.matches('}').count() as i32;
-            let is_doc_line = trimmed.starts_with("///");
+            let opens_doc_block = trimmed.starts_with("//*");
+            let is_doc_line = trimmed.starts_with("///") || in_doc_block || opens_doc_block;
+            if opens_doc_block { in_doc_block = true; }
+            if in_doc_block && trimmed.contains("*//") { in_doc_block = false; }
+            let was_in_inline_doc = in_inline_doc;
+            if trimmed.matches("\\\\\\").count() % 2 == 1 { in_inline_doc = !in_inline_doc; }
+            let (braces, parens) = crate::doc::delimiter_delta(trimmed, was_in_inline_doc);
+            let spans_inline_doc = was_in_inline_doc || in_inline_doc;
+            let closed_inline_doc = was_in_inline_doc && !in_inline_doc;
             let docs_waiting = brace_depth == 0 && !block_acc.is_empty();
 
             if docs_waiting && idx != last_idx + 1 {
@@ -804,46 +839,38 @@ pub fn interpret_document_with(interp: &mut Interpreter, lines: &[(usize, &str, 
                     block_lead = lead;
                 }
                 block_acc.push(trimmed.to_string());
-            } else if brace_depth > 0 || !block_acc.is_empty() {
+            } else if brace_depth > 0 || paren_depth > 0 || !block_acc.is_empty() || spans_inline_doc {
+                if block_acc.is_empty() {
+                    block_start = idx;
+                    block_lead = lead;
+                }
                 block_acc.push(trimmed.to_string());
-                brace_depth += opens - closes;
-                if brace_depth <= 0 {
+                brace_depth = (brace_depth + braces).max(0);
+                paren_depth = (paren_depth + parens).max(0);
+                if brace_depth == 0 && paren_depth == 0 && !in_inline_doc && !closed_inline_doc {
                     let block_text = block_acc.join("\n");
                     block_acc.clear();
-                    brace_depth = 0;
                     if let Err(e) = interp.exec(&block_text) {
                         let (line, span) = resolve_error(block_start, &block_text, block_lead, &e);
-                        results.push(InterpResult { line, value: Some(Value::Error(e.to_string())), format: EvalFormat::Inline, span });
+                        results.push(InterpResult { line, value: Some(Value::Error(e.to_string())), format: EvalFormat::Inline, span, page: None });
                     }
                 }
-            } else if opens > closes {
+            } else if braces > 0 || parens > 0 {
                 block_start = idx;
                 block_lead = lead;
                 block_acc.push(trimmed.to_string());
-                brace_depth = opens - closes;
+                brace_depth = braces;
+                paren_depth = parens;
             } else {
                 if let Err(e) = interp.exec(trimmed) {
                     let (line, span) = resolve_error(idx, trimmed, lead, &e);
-                    results.push(InterpResult { line, value: Some(Value::Error(e.to_string())), format: EvalFormat::Inline, span });
+                    results.push(InterpResult { line, value: Some(Value::Error(e.to_string())), format: EvalFormat::Inline, span, page: None });
                 }
             }
         }
     }
 
     results
-}
-
-pub(crate) fn is<T: PartialEq + std::fmt::Debug>(got: T, wanted: T, what: &str) -> Result<(), String> {
-    match got == wanted {
-        true => Ok(()),
-        false => Err(format!("{what}: got {got:?}, wanted {wanted:?}")),
-    }
-}
-
-pub(crate) fn shown_after(program: &str, expr: &str) -> Result<String, String> {
-    let mut interp = Interpreter::new();
-    interp.exec(program).map_err(|d| d.message)?;
-    interp.eval(expr).map(|v| v.display()).map_err(|d| d.message)
 }
 
 #[cfg(test)]
