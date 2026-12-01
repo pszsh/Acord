@@ -32,12 +32,28 @@ impl Style {
         Style { on }
     }
 
+    pub fn on(&self) -> bool {
+        self.on
+    }
+
+    pub fn italic(&self, text: &str) -> String {
+        self.paint("3", text)
+    }
+
+    pub fn bold(&self, text: &str) -> String {
+        self.paint("1", text)
+    }
+
+    pub fn bold_italic(&self, text: &str) -> String {
+        self.paint("1;3", text)
+    }
+
     pub fn line(&self, word: &str, rest: &str) -> String {
         format!("{} {rest}", self.label(word))
     }
 
     pub fn compiling(&self, name: &str, version: &str) -> String {
-        format!("{} {} {}", self.label("Compiling"), self.paint("1", name), self.paint("2", &format!("v{version}")))
+        format!("{} {} {}", self.paint("2", &format!("{:>12}", "Compiling")), self.paint("1", name), self.paint("2", &format!("v{version}")))
     }
 
     pub fn progress(&self, done: usize, total: usize, names: &[&str], width: usize) -> String {
@@ -47,15 +63,15 @@ impl Style {
             true => rest,
             false => format!("{}…", rest.chars().take(budget.saturating_sub(1)).collect::<String>()),
         };
-        format!("{} {} {done}/{total} — {shown}", self.label("Building"), self.bar(done, total))
+        format!("{} {} {done}/{total} {shown}", self.label("Building"), self.bar(done, total))
     }
 
     pub fn finished(&self, profile: &str, secs: f64) -> String {
-        format!("{} Finished `{profile}` profile in {}", self.paint("32", "✓"), duration(secs))
+        format!("{} {} `{profile}` profile in {}", self.paint("32", "✓"), self.paint("2", "Finished"), duration(secs))
     }
 
     pub fn fresh(&self, profile: &str, secs: f64) -> String {
-        format!("{} Fresh `{profile}` profile in {}", self.paint("32", "✓"), duration(secs))
+        format!("{} {} `{profile}` profile in {}", self.paint("32", "✓"), self.paint("2", "Fresh"), duration(secs))
     }
 
     fn label(&self, word: &str) -> String {
@@ -105,6 +121,15 @@ mod checks {
         let line = plain().compiling("acord-core", "0.1.0");
         assert_eq!(line, "   Compiling acord-core v0.1.0");
         assert!(!line.contains('\x1b'));
+    }
+
+    #[test]
+    fn the_compiling_label_is_dimmed_only_when_coloured() {
+        let plain_line = plain().compiling("acord-core", "0.1.0");
+        let coloured_line = coloured().compiling("acord-core", "0.1.0");
+        assert!(!plain_line.contains('\x1b'));
+        assert!(coloured_line.contains("\x1b[2m"));
+        assert!(coloured_line.contains("\x1b[1macord-core\x1b[0m"));
     }
 
     #[test]

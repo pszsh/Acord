@@ -23,6 +23,7 @@ cargo-util-terminal = "0.1.2"
 clif-module = { path = "../clif-module" }
 flate2 = "1.1.9"
 libz-sys = { version = "1.1.29", features = ["static"] }
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tar = "0.4.46"
 

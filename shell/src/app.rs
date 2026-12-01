@@ -756,6 +756,7 @@ impl App {
         self.edited();
         if let Some(browser) = &self.browser
             && browser.visible
+            && browser.handle.wants_frame()
         {
             browser.window.request_redraw();
         }

@@ -28,7 +28,15 @@ pub struct BrowserState {
     pub pending_copy: Vec<String>,
     pub scroll_y: f32,
     cache: PathBuf,
-    pending_scan: Option<Receiver<(PathBuf, Vec<BrowserItem>)>>,
+    pending_scan: Option<Receiver<Scan>>,
+}
+
+type Scan = (PathBuf, (ScanPhase, Vec<BrowserItem>));
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanPhase {
+    Metadata,
+    Previews,
 }
 
 /// pixels the cursor has to move past the press point before a drag activates.
@@ -137,10 +145,7 @@ impl BrowserState {
     }
 
     pub fn refresh(&mut self) {
-        self.pending_scan = None;
-        self.items = model::scan_directory(&self.current, &self.items);
-        self.prune_selection();
-        model::save_cache_entry(&self.cache, &self.current, &self.items);
+        self.reload_async();
     }
 
     pub fn reload_async(&mut self) {
@@ -153,9 +158,11 @@ impl BrowserState {
         let cache = self.cache.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let items = model::scan_directory(&dir, &known);
-            model::save_cache_entry(&cache, &dir, &items);
-            let _ = tx.send((dir, items));
+            let listed = model::list_directory(&dir, &known);
+            let _ = tx.send((dir.clone(), (ScanPhase::Metadata, listed.clone())));
+            let previewed = model::fill_previews(&listed, &known);
+            model::save_cache_entry(&cache, &dir, &previewed);
+            let _ = tx.send((dir, (ScanPhase::Previews, previewed)));
         });
         self.pending_scan = Some(rx);
     }
@@ -166,14 +173,27 @@ impl BrowserState {
             None => return false,
         };
         match result {
-            Ok((dir, items)) => {
-                self.pending_scan = None;
-                if dir == self.current {
-                    self.items = items;
-                    self.prune_selection();
-                    true
-                } else {
-                    false
+            Ok((dir, (phase, items))) => {
+                match phase {
+                    ScanPhase::Metadata => {
+                        if dir == self.current {
+                            self.items = items;
+                            self.prune_selection();
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    ScanPhase::Previews => {
+                        self.pending_scan = None;
+                        if dir == self.current {
+                            self.items = items;
+                            self.prune_selection();
+                            true
+                        } else {
+                            false
+                        }
+                    }
                 }
             }
             Err(TryRecvError::Empty) => false,

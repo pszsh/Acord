@@ -11,7 +11,9 @@ pub mod backend;
 pub mod call;
 pub mod command;
 pub mod fresh;
+pub mod help;
 pub mod jobs;
+pub mod learn;
 pub mod read;
 pub mod script;
 pub mod style;
@@ -92,6 +94,9 @@ fn dispatched(args: &[String], call: &Call) -> u8 {
 }
 
 fn dispatch(args: &[String], call: &Call, base: Option<&Path>, expanding: &mut Vec<String>) -> Result<u8, String> {
+    if args.first().is_some_and(|first| first == "--help" || first == "-h") {
+        return help::show(None, false, None, call);
+    }
     match args.first().map(String::as_str) {
         Some("run") => run_command(&args[1..], call, base),
         Some("build") => build_command(&args[1..], call, base),
@@ -100,6 +105,9 @@ fn dispatch(args: &[String], call: &Call, base: Option<&Path>, expanding: &mut V
         Some("add") => changed("add", &args[1..], workspace::add, call),
         Some("remove") => changed("remove", &args[1..], workspace::remove, call),
         Some("metadata") => metadata_command(&args[1..], call),
+        Some("learn") => learn::learn_command(&args[1..], call),
+        Some("help") => help_command(&args[1..], call),
+        Some("info") => help::show(None, true, args.first().map(String::as_str), call),
         Some(CODE_GENERATOR) => code_generator_command(call),
         Some(other) => workspace_command(other, &args[1..], call, expanding),
         None => Err("spore needs a command, such as `run` or `build`".to_string()),
@@ -271,6 +279,17 @@ fn check_command(args: &[String], call: &Call, base: Option<&Path>) -> Result<u8
     }
 }
 
+fn help_command(args: &[String], call: &Call) -> Result<u8, String> {
+    match args {
+        [] => help::show(None, false, None, call),
+        [info] if info == "--info" => help::show(None, true, None, call),
+        [info, term] if info == "--info" => help::show(None, true, Some(term), call),
+        [term] if term.starts_with("--") => Err(format!("`spore help` does not take `{term}`")),
+        [command] => help::show(Some(command), false, None, call),
+        _ => Err("`spore help` takes one command, or `--info` and a term".to_string()),
+    }
+}
+
 fn clean_command(args: &[String], call: &Call) -> Result<u8, String> {
     if args.len() > 1 {
         return Err("`spore clean` takes one directory, package or crate".to_string());
@@ -413,6 +432,9 @@ pub(crate) fn plain_compiler(call: &Call) -> Result<Compiler, String> {
 }
 
 fn workspace_command(command: &str, args: &[String], call: &Call, expanding: &mut Vec<String>) -> Result<u8, String> {
+    if let Some(status) = learn::run(command, args, call)? {
+        return Ok(status);
+    }
     let home = spore_home()?;
     let call = &as_cargo::standing_in(call, &home)?;
     match aliases::found(command, args, call, &home)? {

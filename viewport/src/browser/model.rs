@@ -7,6 +7,8 @@ use super::preview::{highlight_preview, PreviewLine};
 
 const SUPPORTED_EXTS: &[&str] = &["md", "txt", "markdown", "mdown"];
 const PREVIEW_LINES: usize = 16;
+const PROBE_LIMIT: usize = 65536;
+const PREVIEW_LINE_LIMIT: usize = 220;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BrowserItemKind {
@@ -24,24 +26,19 @@ pub struct BrowserItem {
     pub preview_lines: Vec<PreviewLine>,
 }
 
-/// sorts folders above files, both in date-modified descending order.
-pub fn scan_directory(dir: &Path, known: &[BrowserItem]) -> Vec<BrowserItem> {
+pub fn list_directory(dir: &Path, known: &[BrowserItem]) -> Vec<BrowserItem> {
     let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
     let unchanged = |path: &Path, modified: SystemTime| {
         known.iter().find(|item| item.kind == BrowserItemKind::File && item.path == path && item.modified == modified)
     };
-
     let mut folders: Vec<BrowserItem> = Vec::new();
     let mut files: Vec<BrowserItem> = Vec::new();
-
     for entry in entries.flatten() {
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().to_string();
         if name.starts_with('.') { continue; }
-
         let Ok(meta) = entry.metadata() else { continue };
         let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-
         if meta.is_dir() {
             folders.push(BrowserItem {
                 path: path.clone(),
@@ -52,27 +49,13 @@ pub fn scan_directory(dir: &Path, known: &[BrowserItem]) -> Vec<BrowserItem> {
                 preview_lines: Vec::new(),
             });
         } else {
-            let ext = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(str::to_ascii_lowercase)
-                .unwrap_or_default();
+            let ext = path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).unwrap_or_default();
             if !SUPPORTED_EXTS.iter().any(|e| *e == ext) { continue; }
-
-            if let Some(item) = unchanged(&path, modified) {
-                files.push(item.clone());
-                continue;
-            }
-
-            let display = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .map(str::to_string)
-                .unwrap_or(name);
-
-            let preview = file_preview(&path);
-            let preview_lines = highlight_preview(&preview);
-
+            let display = path.file_stem().and_then(|s| s.to_str()).map(str::to_string).unwrap_or(name);
+            let (preview, preview_lines) = match unchanged(&path, modified) {
+                Some(item) => (item.preview.clone(), item.preview_lines.clone()),
+                None => (String::new(), Vec::new()),
+            };
             files.push(BrowserItem {
                 path: path.clone(),
                 name: display,
@@ -83,22 +66,59 @@ pub fn scan_directory(dir: &Path, known: &[BrowserItem]) -> Vec<BrowserItem> {
             });
         }
     }
-
     folders.sort_by_key(|f| std::cmp::Reverse(f.modified));
     files.sort_by_key(|f| std::cmp::Reverse(f.modified));
     folders.extend(files);
     folders
 }
 
+pub fn fill_previews(items: &[BrowserItem], _known: &[BrowserItem]) -> Vec<BrowserItem> {
+    items
+        .iter()
+        .map(|item| {
+            if item.kind == BrowserItemKind::File && item.preview.is_empty() {
+                let preview = file_preview(&item.path);
+                let preview_lines = highlight_preview(&preview);
+                BrowserItem { preview, preview_lines, ..item.clone() }
+            } else {
+                item.clone()
+            }
+        })
+        .collect()
+}
+
+pub fn scan_directory(dir: &Path, known: &[BrowserItem]) -> Vec<BrowserItem> {
+    fill_previews(&list_directory(dir, known), known)
+}
+
 pub fn file_preview(path: &Path) -> String {
-    let Ok(bytes) = std::fs::read(path) else { return String::new() };
-    let (text_bytes, _) = crate::sidecar::extract_from_md(&bytes);
+    use std::io::Read;
+    let Ok(mut file) = std::fs::File::open(path) else { return String::new() };
+    let mut probe = vec![0u8; PROBE_LIMIT];
+    let read = file.read(&mut probe).unwrap_or(0);
+    probe.truncate(read);
+    let (text_bytes, _) = crate::sidecar::extract_from_md(&probe);
     let text = String::from_utf8_lossy(&text_bytes);
     let body = strip_sidecar_archive(&text);
     if body_looks_blank(body) {
         return "(empty note)".to_string();
     }
-    body.lines().take(PREVIEW_LINES).collect::<Vec<_>>().join("\n")
+    body.lines()
+        .take(PREVIEW_LINES)
+        .map(|line| truncate_line(line, PREVIEW_LINE_LIMIT))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn truncate_line(line: &str, limit: usize) -> String {
+    if line.len() <= limit {
+        return line.to_string();
+    }
+    let mut end = limit;
+    while !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    line[..end].to_string()
 }
 
 pub fn folder_summary(dir: &Path) -> String {
@@ -187,10 +207,17 @@ fn from_cached(c: &CachedItem) -> BrowserItem {
     let preview_lines = c
         .lines
         .iter()
-        .map(|l| PreviewLine {
-            text: l.text.clone(),
-            spans: l.spans.iter().map(|(s, e, k)| (*s..*e, *k)).collect(),
-            heading: l.heading,
+        .map(|l| {
+            let text = truncate_line(&l.text, PREVIEW_LINE_LIMIT);
+            let spans = l
+                .spans
+                .iter()
+                .filter_map(|(s, e, k)| {
+                    let end = (*e).min(text.len());
+                    (*s < end).then_some((*s..end, *k))
+                })
+                .collect();
+            PreviewLine { text, spans, heading: l.heading }
         })
         .collect();
     BrowserItem {

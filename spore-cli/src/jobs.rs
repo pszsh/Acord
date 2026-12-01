@@ -1,4 +1,5 @@
-use std::collections::{HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Instant;
@@ -87,7 +88,14 @@ pub fn execute(plan: &Plan, report: Report) -> Result<Executed, String> {
             dependents[dep].push(at);
         }
     }
-    let mut ready: Vec<usize> = (0..count).filter(|&at| waiting[at] == 0).collect();
+    let mut critical: Vec<usize> = vec![1; count];
+    for at in (0..count).rev() {
+        for &dep in &deps[at] {
+            critical[dep] = critical[dep].max(critical[at] + 1);
+        }
+    }
+    let mut ready: BinaryHeap<Reverse<(usize, usize)>> =
+        (0..count).filter(|&at| waiting[at] == 0).map(|at| Reverse((critical[at], at))).collect();
     let mut executed = Executed {
         compiles: Vec::new(),
         fingerprints: vec![String::new(); count],
@@ -101,12 +109,12 @@ pub fn execute(plan: &Plan, report: Report) -> Result<Executed, String> {
     let (sender, receiver) = mpsc::channel::<Done>();
     loop {
         while failure.is_none() && running < plan.jobs {
-            let Some(at) = ready.pop() else { break };
+            let Some(Reverse((_, at))) = ready.pop() else { break };
             match start(plan, at, &deps[at], &executed)? {
                 Start::Fresh(record) => {
                     settle_fresh(plan, at, record, &mut executed)?;
                     finished += 1;
-                    release(at, &dependents, &mut waiting, &mut ready);
+                    release(at, &dependents, &mut waiting, &mut ready, &critical);
                 }
                 Start::Dirty(invocation, command) => {
                     let package = units[at].package;
@@ -141,7 +149,7 @@ pub fn execute(plan: &Plan, report: Report) -> Result<Executed, String> {
         match settle_ran(plan, &done, &mut executed, &mut status) {
             Ok(()) => {
                 finished += 1;
-                release(done.at, &dependents, &mut waiting, &mut ready);
+                release(done.at, &dependents, &mut waiting, &mut ready, &critical);
             }
             Err(why) => {
                 failure.get_or_insert(why);
@@ -166,11 +174,17 @@ pub fn execute(plan: &Plan, report: Report) -> Result<Executed, String> {
     Ok(executed)
 }
 
-fn release(at: usize, dependents: &[Vec<usize>], waiting: &mut [usize], ready: &mut Vec<usize>) {
+fn release(
+    at: usize,
+    dependents: &[Vec<usize>],
+    waiting: &mut [usize],
+    ready: &mut BinaryHeap<Reverse<(usize, usize)>>,
+    critical: &[usize],
+) {
     for &dependent in &dependents[at] {
         waiting[dependent] -= 1;
         if waiting[dependent] == 0 {
-            ready.push(dependent);
+            ready.push(Reverse((critical[dependent], dependent)));
         }
     }
 }

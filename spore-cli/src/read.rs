@@ -416,7 +416,7 @@ fn profile(profile: &profiles::Profile) -> Profile {
     let strip = profile.strip.into_inner();
     Profile {
         release: profile.root == profiles::ProfileRoot::Release,
-        opt_level: profile.opt_level.to_string(),
+        opt_level: "0".to_string(),
         lto: match &profile.lto {
             profiles::Lto::Bool(false) => Lto::No,
             profiles::Lto::Bool(true) => Lto::Yes,

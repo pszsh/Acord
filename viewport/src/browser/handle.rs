@@ -177,8 +177,7 @@ fn render(handle: &mut BrowserHandle) {
         .push(Event::Window(window::Event::RedrawRequested(iced_wgpu::core::time::Instant::now())));
     let events = std::mem::take(&mut handle.events);
     let gpu = &mut handle.gpu;
-    interact(&mut handle.state, &mut gpu.renderer, &mut handle.cache, &events, handle.cursor, size);
-
+    update(&mut handle.state, &mut gpu.renderer, &mut handle.cache, &events, handle.cursor, size);
     let cache = std::mem::take(&mut handle.cache);
     let mut ui = UserInterface::build(ui::view(&handle.state), size, cache, &mut gpu.renderer);
     ui.draw(&mut gpu.renderer, &Theme::Dark, &Style { text_color: Color::WHITE }, handle.cursor);
@@ -196,7 +195,7 @@ fn render(handle: &mut BrowserHandle) {
     handle.needs_redraw = false;
 }
 
-pub fn interact(
+fn update(
     state: &mut BrowserState,
     renderer: &mut iced_wgpu::Renderer,
     cache: &mut user_interface::Cache,

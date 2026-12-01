@@ -1,0 +1,94 @@
+# Spore CLI
+
+## Spore key:
+- *italicised*: Indicates that an argument is optional.
+
+- ***bold+italicised***: Indicates the base `token`. Can either refer to the command's root term or any root term within `rust` or `cordial`.
+- `ticked`: Indicates a term you can inquire about with "spore info"
+- "quoted": An exact base command. Does not imply that it is also a complete base command.
+
+Hint: There are several ways to discover all of the available info.
+- Inquire inside of any `acord-viewport`implementing program using the `eval` token "/= ***item***" where you can then navigate through all of that workspaces' user defined documentation as well as all of the base `cordial` language documentation.
+- Run "spore info" without a term to list every term it can tell you about.
+
+Usage: spore run [*input*]
+    - input: Filepath or workspace path. The Cord to run, or the directory, package or crate that holds it. Without one, runs the workspace you are in.
+Examples:
+    - "spore run": Compiles and runs the workspace you are in.
+    - "spore run primes.cord": Compiles and runs one Cord.
+`spore` ***run***: \\ The program is fully compiled and then ran, as it is with cargo. \\
+
+Usage: spore build [*--llvm package*] [*--units*] [*input*]
+    - input: The directory, package or crate to build.
+    - --llvm package: Compiles that one package with LLVM.
+    - --units: Keeps every crate's compiled units and prints the files that belong to this build.
+Examples:
+    - "spore build": Builds the entire workspace.
+    - "spore build ./geometry": Builds only the package in ./geometry.
+`spore` ***build***: \\ Just builds. When not pointed at a directory, package or crate, builds the entire workspace, if in one.  \\
+
+Usage: spore check [*input*]
+    - input: The directory, package or crate to check.
+Examples:
+    - "spore check": Checks the entire workspace.
+    - "spore check ./geometry": Checks only the package in ./geometry.
+`spore` ***check***: \\ Checks without building. \\
+
+Usage: spore clean [*input*]
+    - input: The directory, package or crate to clean.
+Examples:
+    - "spore clean": Removes everything spore built for the workspace.
+    - "spore clean geometry": Removes only what spore built for geometry.
+`spore` ***clean***: \\ Removes what spore built, and leaves what cargo built. \\
+
+Usage: spore metadata [*options*]
+    - options: The ones build scripts ask cargo for: --format-version, --no-deps, --features, --all-features, --no-default-features, --filter-platform, --manifest-path, --locked, --offline and --frozen.
+Examples:
+    - "spore metadata --format-version 1 --no-deps": Prints the workspace's packages as JSON.
+`spore` ***metadata***: \\ Answers a build script that runs "$CARGO metadata", as cargo would. \\
+
+Usage: spore code-generator
+Examples:
+    - "spore code-generator": Prints the code generator's path, then its standard library's.
+`spore` ***code-generator***: \\ Builds the code generator spore carries if it has not been built, and says where it is. \\
+
+Usage: spore add *crate*...
+    - crate: A crate on crates.io, optionally with a version, as "glam" or "glam@0.29".
+Examples:
+    - "spore add glam": Adds the newest glam to the package you are in.
+`spore` ***add***: \\ Adds a crate to the package you are in, at the newest version it allows. \\
+
+Usage: spore remove *crate*...
+    - crate: A crate the package depends on.
+Examples:
+    - "spore remove glam": Takes glam out of the package you are in.
+`spore` ***remove***: \\ Takes a crate out of the package you are in. \\
+
+Usage: spore learn [*-t template*] [*--config*] [*-g*]
+    - template: The trained template to write, or to set, named with `-t`. Without one, the template named `Global` is used.
+    - --config: Sets the template without learning. With `-g` it sets it in `~/.spore/config.json`; without `-g` it sets it in the workspace's `.spore/config.json`.
+    - -g: Global. Without it the setting is for this directory only.
+Examples:
+    - "spore learn": Learns this workspace's build and stores it in the `Global` template.
+    - "spore learn -t octo": Learns this workspace's build into a template named `octo`.
+    - "spore learn --config -g -t octo": Uses the `octo` template everywhere, without learning anything.
+`spore` ***learn***: \\ Learns a workspace's build from its help text, in a copy of the workspace, and stores it as a trained template spore runs directly. \\
+
+Usage: spore help [*command*]
+       spore help --info [*term*]
+    - command: Any command on this page. Shows that command's entry alone.
+    - term: The same as for "spore info".
+Examples:
+    - "spore help": Shows this page.
+    - "spore help build": Shows the entry for ***build***.
+    - "spore help --info regex": Reads the page for `regex`.
+    - "spore --help": Shows this page, like "spore help".
+`spore` ***help***: \\ If every time you read this, you called this command, that would be a great example of `recursion`. \\
+
+Usage: spore info [*term*]
+    - term: Any `ticked` term, or anything "/= ***item***" answers in a `viewport`. Without one, lists every term.
+Examples:
+    - "spore info sapling": Reads the page for `sapling`.
+    - "spore info for": Reads the page for the `cordial` token ***for***.
+    - "spore info": Lists every term.
+`spore` ***info***: \\ Shortcut to "spore help --info". \\
