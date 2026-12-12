@@ -4,6 +4,7 @@ mod disk;
 mod editor;
 mod files;
 mod prompt;
+mod recent;
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 mod setup;
 
@@ -23,6 +24,9 @@ pub enum Action {
     NewWindow,
     NewNote,
     Open,
+    OpenFolder,
+    OpenRecent(usize),
+    ClearRecent,
     Save,
     SaveAs,
     Print,

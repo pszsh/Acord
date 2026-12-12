@@ -115,7 +115,6 @@ pub struct Roles<T> {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Profile {
     pub release: bool,
-    pub opt_level: String,
     pub lto: Lto,
     pub codegen_units: Option<u32>,
     pub debuginfo: Option<String>,
@@ -416,7 +415,6 @@ fn profile(profile: &profiles::Profile) -> Profile {
     let strip = profile.strip.into_inner();
     Profile {
         release: profile.root == profiles::ProfileRoot::Release,
-        opt_level: "0".to_string(),
         lto: match &profile.lto {
             profiles::Lto::Bool(false) => Lto::No,
             profiles::Lto::Bool(true) => Lto::Yes,

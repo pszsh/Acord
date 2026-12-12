@@ -83,6 +83,16 @@ impl Config {
         self.get("autoPairFlags", "63").parse().unwrap_or(63)
     }
 
+    pub fn recent(&self) -> Vec<PathBuf> {
+        let kept: Vec<String> = serde_json::from_str(self.get("recent", "[]")).unwrap_or_default();
+        kept.into_iter().map(PathBuf::from).collect()
+    }
+
+    pub fn set_recent(&mut self, recent: &[PathBuf]) {
+        let kept: Vec<&str> = recent.iter().filter_map(|path| path.to_str()).collect();
+        self.set("recent", &serde_json::to_string(&kept).expect("a list of strings is JSON"));
+    }
+
     pub fn notes_dir(&self) -> PathBuf {
         acord_setup::record::notes_dir_from(self.data.get(acord_setup::record::NOTES_SETTING).map(String::as_str))
     }

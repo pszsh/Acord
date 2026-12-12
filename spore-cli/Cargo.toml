@@ -22,10 +22,17 @@ cargo-util = "0.2.32"
 cargo-util-terminal = "0.1.2"
 clif-module = { path = "../clif-module" }
 flate2 = "1.1.9"
+jobserver = "0.1"
 libz-sys = { version = "1.1.29", features = ["static"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tar = "0.4.46"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_SystemInformation"] }
 
 [build-dependencies]
 flate2 = "1.1.9"

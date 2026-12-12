@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use clif_optimize::{inline_bottom_up, Body, Overlaps, Unit, CALLEE_LIMIT};
+use clif_optimize::{inline_bottom_up, Body, Constants, Hold, Overlaps, Unit, CALLEE_LIMIT};
 use count_ir::{check_function, Callee, Callees};
 use cranelift_codegen::ir::{ExternalName, FuncRef, Function};
 use cranelift_codegen::isa::OwnedTargetIsa;
@@ -104,7 +104,7 @@ impl Batch {
         if let Some(label) = label {
             self.labels.insert(id.as_u32(), label);
         }
-        self.units.push(Unit { id: id.as_u32(), func, limit: CALLEE_LIMIT, overlaps: Overlaps::default() });
+        self.units.push(Unit { id: id.as_u32(), func, limit: CALLEE_LIMIT, overlaps: Overlaps::default(), no_alias: Vec::new(), shareable: false });
         Ok(())
     }
 
@@ -130,9 +130,9 @@ impl Batch {
                     let name = declarations.get_function_decl(FuncId::from_u32(id)).linkage_name(FuncId::from_u32(id));
                     passes.changed(&name, id, pass, func);
                 };
-                inline_bottom_up(&mut units, &**isa, bodies, &mut watch);
+                inline_bottom_up(&mut units, &**isa, bodies, Hold::Always, &Constants::default(), None, &mut watch);
             }
-            None => inline_bottom_up(&mut units, &**isa, bodies, &mut |_, _, _| {}),
+            None => inline_bottom_up(&mut units, &**isa, bodies, Hold::Always, &Constants::default(), None, &mut |_, _, _| {}),
         }
         for unit in units {
             let shown = disasm.zip(labels.get(&unit.id));

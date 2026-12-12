@@ -6,6 +6,7 @@ pub mod connecting;
 pub mod hook;
 pub mod growing;
 pub mod ignore;
+pub mod machine;
 pub mod manifest;
 pub mod marks;
 pub mod native;
@@ -66,20 +67,10 @@ fn publishable_at(dir: &Path) -> Option<bool> {
 }
 
 pub fn plot_members(root: &Path) -> Result<Option<Vec<PathBuf>>, String> {
-    let manifest = root.join("Cargo.toml");
-    if !manifest.is_file() {
+    if !root.join("Cargo.toml").is_file() {
         return Ok(None);
     }
-    let ran = std::process::Command::new("cargo")
-        .args(["metadata", "--no-deps", "--format-version", "1", "--manifest-path"])
-        .arg(&manifest)
-        .output()
-        .map_err(|e| format!("cargo metadata could not start: {e}"))?;
-    if !ran.status.success() {
-        return Err(format!("cargo metadata refused {}: {}", manifest.display(), String::from_utf8_lossy(&ran.stderr).trim()));
-    }
-    let metadata: serde_json::Value =
-        serde_json::from_slice(&ran.stdout).map_err(|e| format!("cargo metadata printed something that is not JSON: {e}"))?;
+    let metadata = crate::paths::metadata(root)?;
     let members: Vec<&str> = metadata["workspace_members"].as_array().into_iter().flatten().filter_map(|m| m.as_str()).collect();
     let dirs = metadata["packages"]
         .as_array()

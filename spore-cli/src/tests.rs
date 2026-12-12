@@ -327,7 +327,10 @@ fn pages_held(backend: &str, dir: &Path) -> String {
     let built = Command::new("rustc")
         .arg(format!("+{}", toolchain::TOOLCHAIN))
         .arg(format!("-Zcodegen-backend={backend}"))
-        .args(["--edition=2024", "-Copt-level=3", "-o"])
+        .arg("--edition=2024")
+        .arg(format!("-Copt-level={}", crate::OPT_LEVEL))
+        .arg(crate::RUSTC_UNOPTIMIZED)
+        .arg("-o")
         .arg(dir.join("pages"))
         .arg(dir.join("main.rs"))
         .output()
@@ -749,6 +752,53 @@ mod from_a_workspace_is_read_as_cargo_resolves_it {
         wanted.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
         is(edges, wanted, "what each unit depends on")
             .expect("app links its four libraries under the names it uses and runs its build script first, and the build script links the host's helper");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn only_a_unit_whose_functions_are_loaded_is_asked_to_keep_them() {
+        let dir = read_workspace("kept-by-role");
+        let call = terminal();
+        let plain = plain_compiler(&call).expect("spore provides its toolchain");
+        let keep = format!("-Cllvm-args={}", clif_module::FLAG);
+        let keeping = Compiler { rustflags: vec![keep.clone()], ..plain_compiler(&call).expect("spore provides its toolchain") };
+        let settings = spore_settings(&dir);
+        let read = read::read(&Scope::Directory(dir.clone()), &plain, &settings).expect("spore reads the scratch workspace");
+        let units = crate::units::units(&read, workspace::Task::Build).expect("spore plans the scratch workspace");
+        let plan = crate::command::Plan::new(&read, &units, &keeping, &call, 1);
+        let asked = |keeping: bool| {
+            let mut asked: Vec<Described> =
+                (0..units.units.len()).filter(|&at| plan.rustflags(&units.units[at]).contains(&keep) == keeping).map(|at| described(&read, &units, at)).collect();
+            asked.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+            asked
+        };
+        let present = if cfg!(unix) { "near" } else { "far" };
+        let sorted = |mut list: Vec<Described>| {
+            list.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+            list
+        };
+        is(
+            asked(true),
+            sorted(vec![
+                unit_of("app", "app", false, Role::Normal, &[]),
+                unit_of("helper", "helper", false, Role::Normal, &["fast"]),
+                unit_of("other", "other", false, Role::Normal, &[]),
+                unit_of(present, present, false, Role::Normal, &[]),
+            ]),
+            "the units asked to keep their functions",
+        )
+        .expect("every library and binary built for the target keeps its functions");
+        is(
+            asked(false),
+            sorted(vec![
+                unit_of("app", "build-script-build", true, Role::Script, &[]),
+                unit_of("app", "build-script-build", false, Role::Script, &[]),
+                unit_of("helper", "helper", false, Role::Host, &[]),
+                unit_of("macros", "macros", false, Role::Host, &[]),
+            ]),
+            "the units not asked",
+        )
+        .expect("the build script, the proc macro and helper built for the host keep nothing, since nothing loads them");
         std::fs::remove_dir_all(&dir).ok();
     }
 

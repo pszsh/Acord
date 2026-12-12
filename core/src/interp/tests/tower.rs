@@ -128,11 +128,8 @@ use crate::interp::*;
             "[6+10i, 8+12i]"
         );
         assert_eq!(i.eval("sqrt([9,16];;[0,0])").unwrap().display(), "[3, 4]");
-        assert_eq!(i.eval("([9,7,6];;[5,4,3]).re").unwrap().display(), "[9, 7, 6]");
-        assert_eq!(i.eval("([9,7,6];;[5,4,3]).im").unwrap().display(), "[5, 4, 3]");
         assert_eq!(i.eval("([9,7,6];;[5,4,3])[0]").unwrap().display(), "9+5i");
-        assert_eq!(i.eval("(3;;4).re").unwrap().display(), "3");
-        assert_eq!(i.eval("(3;;4).im").unwrap().display(), "4");
+        assert_eq!(i.eval("(3;;4)[0]").unwrap().display(), "[3, 4]");
     }
 
     #[test]
@@ -141,7 +138,7 @@ use crate::interp::*;
         assert_eq!(i.exec("let z: complex = 3 + 4i\nz").unwrap().unwrap().display(), "3+4i");
         assert!(i.exec("let w = 3 + 4i\nw").is_err());
         assert_eq!(i.exec("let n: big = 5\nn is bigint").unwrap().unwrap().display(), "true");
-        assert_eq!(i.exec("let c: complex = [1, 2, 3]\nc.im").unwrap().unwrap().display(), "[0, 0, 0]");
+        assert_eq!(i.exec("let c: complex = [1, 2, 3]\nc[2][0]").unwrap().unwrap().display(), "[3, 0]");
     }
 
     #[test]

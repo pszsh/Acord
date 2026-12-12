@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use cranelift_codegen::cursor::{Cursor, FuncCursor};
 use cranelift_codegen::dominator_tree::DominatorTree;
@@ -100,12 +100,50 @@ struct Solver<'f> {
     place: HashMap<Block, usize>,
     results: HashMap<Value, Interval>,
     params: HashMap<Value, Interval>,
-    visited: std::collections::HashSet<Block>,
+    visited: HashSet<Block>,
     entered: HashMap<Block, Vec<(Value, Interval)>>,
     refined: HashMap<Value, Vec<Block>>,
+    thresholds: Vec<i128>,
+}
+
+fn compared_constants(func: &Function) -> Vec<i128> {
+    let mut found = Vec::new();
+    for block in func.layout.blocks() {
+        for inst in func.layout.block_insts(block) {
+            let args = match func.dfg.insts[inst] {
+                InstructionData::IntCompare { args, .. } | InstructionData::Binary { opcode: Opcode::Isub, args } => args,
+                _ => continue,
+            };
+            for arg in args {
+                let ValueDef::Result(def, _) = func.dfg.value_def(func.dfg.resolve_aliases(arg)) else { continue };
+                if let InstructionData::UnaryImm { opcode: Opcode::Iconst, imm } = func.dfg.insts[def] {
+                    found.push(signed(imm.bits(), func.dfg.value_type(arg)));
+                }
+            }
+        }
+    }
+    found.sort_unstable();
+    found.dedup();
+    found
 }
 
 impl Solver<'_> {
+    fn widened(&self, old: Interval, found: Interval, ty: Type, first: bool) -> Interval {
+        let whole = Interval::of_type(ty);
+        let up = |v: i128| match first {
+            true => self.thresholds.get(self.thresholds.partition_point(|&t| t < v)).copied().filter(|&t| t <= whole.hi).unwrap_or(whole.hi),
+            false => whole.hi,
+        };
+        let down = |v: i128| match first {
+            true => self.thresholds[..self.thresholds.partition_point(|&t| t <= v)].last().copied().filter(|&t| t >= whole.lo).unwrap_or(whole.lo),
+            false => whole.lo,
+        };
+        Interval {
+            lo: if found.lo < old.lo { down(found.lo) } else { old.lo },
+            hi: if found.hi > old.hi { up(found.hi) } else { old.hi },
+        }
+    }
+
     fn base(&self, v: Value) -> Interval {
         let ty = self.func.dfg.value_type(v);
         let found = match self.func.dfg.value_def(v) {
@@ -442,6 +480,10 @@ impl Solver<'_> {
                 let cc = if holds { cc } else { cc.complement() };
                 self.compare_refined(block, cc, a, b, &mut direct);
             }
+            InstructionData::Binary { opcode: Opcode::Isub | Opcode::Bxor, args: [a, b] } => {
+                let cc = if holds { IntCC::NotEqual } else { IntCC::Equal };
+                self.compare_refined(block, cc, a, b, &mut direct);
+            }
             InstructionData::Binary { opcode: Opcode::Band, args } if holds => {
                 direct.extend(self.refined_by(block, args[0], true));
                 direct.extend(self.refined_by(block, args[1], true));
@@ -544,13 +586,10 @@ impl Solver<'_> {
             }
             let found = found.unwrap_or_else(|| Interval::of_type(ty));
             let old = self.params.get(&param).copied();
-            let widening = raised.get(&param).copied().unwrap_or(0) >= WIDEN_AFTER;
+            let rises = raised.get(&param).copied().unwrap_or(0);
             let new = match old {
                 Some(_) if narrow => found,
-                Some(old) if widening && old != found => Interval {
-                    lo: if found.lo < old.lo { Interval::of_type(ty).lo } else { old.lo },
-                    hi: if found.hi > old.hi { Interval::of_type(ty).hi } else { old.hi },
-                },
+                Some(old) if rises >= WIDEN_AFTER && old != found => self.widened(old, found, ty, rises == WIDEN_AFTER),
                 Some(old) => old.join(found),
                 None => found,
             };
@@ -585,7 +624,7 @@ impl Solver<'_> {
 
     fn links(&self) -> Links {
         let placed = |block: Block| self.place.get(&block).copied();
-        let mut defined_in: HashMap<Value, usize> = HashMap::new();
+        let mut defined_in: HashMap<Value, usize> = HashMap::default();
         for (at, &block) in self.order.iter().enumerate() {
             for &param in self.func.dfg.block_params(block) {
                 defined_in.insert(param, at);
@@ -597,7 +636,7 @@ impl Solver<'_> {
             }
         }
         let mut downstream: Vec<std::collections::BTreeSet<usize>> = vec![Default::default(); self.order.len()];
-        let mut readers: HashMap<Value, std::collections::BTreeSet<usize>> = HashMap::new();
+        let mut readers: HashMap<Value, std::collections::BTreeSet<usize>> = HashMap::default();
         let mut successors = Vec::with_capacity(self.order.len());
         for (at, &block) in self.order.iter().enumerate() {
             let next: Vec<usize> = self.cfg.succ_iter(block).filter_map(placed).collect();
@@ -622,7 +661,8 @@ impl Solver<'_> {
 
     fn solve(&mut self) -> bool {
         let Links { downstream, readers, successors } = self.links();
-        let mut raised = HashMap::new();
+        let has_loop = successors.iter().enumerate().any(|(at, next)| next.iter().any(|&to| to <= at));
+        let mut raised = HashMap::default();
         let mut pending: std::collections::BTreeSet<usize> = (0..self.order.len()).collect();
         let mut visits = 0;
         let most = VISITS_PER_BLOCK * self.order.len();
@@ -645,6 +685,9 @@ impl Solver<'_> {
                         }
                     }
                 }
+            }
+            if !has_loop {
+                return true;
             }
             if !self.sweep(&mut raised, false) {
                 break;
@@ -857,29 +900,33 @@ fn loops_kept_together(func: &Function, cfg: &ControlFlowGraph, domtree: &Domina
     finished
 }
 
-pub fn prove_ranges(func: &mut Function) -> usize {
+fn solved<R>(func: &Function, read: impl FnOnce(&Solver<'_>) -> R) -> Option<R> {
     let cfg = ControlFlowGraph::with_function(func);
     let domtree = DominatorTree::with_function(func, &cfg);
     let order = loops_kept_together(func, &cfg, &domtree);
-    let proofs = {
-        let place = order.iter().enumerate().map(|(at, &block)| (block, at)).collect();
-        let mut solver = Solver {
-            func,
-            cfg: &cfg,
-            domtree: &domtree,
-            order,
-            place,
-            results: HashMap::new(),
-            params: HashMap::new(),
-            visited: Default::default(),
-            entered: HashMap::new(),
-            refined: HashMap::new(),
-        };
-        match solver.solve() {
-            true => proved(&solver),
-            false => Vec::new(),
-        }
+    let place = order.iter().enumerate().map(|(at, &block)| (block, at)).collect();
+    let mut solver = Solver {
+        func,
+        cfg: &cfg,
+        domtree: &domtree,
+        order,
+        place,
+        results: HashMap::default(),
+        params: HashMap::default(),
+        visited: Default::default(),
+        entered: HashMap::default(),
+        refined: HashMap::default(),
+        thresholds: compared_constants(func),
     };
+    solver.solve().then(|| read(&solver))
+}
+
+pub(crate) fn never_negative(func: &Function, values: &[(Block, Value)]) -> bool {
+    solved(func, |solver| values.iter().all(|&(block, value)| solver.at(block, value).lo >= 0)).unwrap_or(false)
+}
+
+pub fn prove_ranges(func: &mut Function) -> usize {
+    let proofs = solved(func, proved).unwrap_or_default();
     let count = proofs.len();
     for proof in proofs {
         rewrite(func, proof);

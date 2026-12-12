@@ -227,7 +227,7 @@ use super::helpers::*;
         i.exec("enable spice").unwrap();
         i.exec("fn ry(c: F, l: H) -> ohm { return l * c }").unwrap();
         let v = i.eval("ry(2, 3)").unwrap();
-        assert_eq!(v.display(), "6ohm");
+        assert_eq!(v.display(), "6Ω");
     }
 
     #[test]

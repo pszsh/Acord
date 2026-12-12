@@ -1,12 +1,14 @@
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
+use acord_core::encoding::{self, Layout};
 use acord_core::merge;
 
 #[derive(Debug, Clone, PartialEq)]
 struct DiskCopy {
     modified: f64,
     text: String,
+    layout: Layout,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,20 +22,20 @@ pub struct DiskWatch {
     baseline: Option<DiskCopy>,
 }
 
-fn read(path: &Path, in_library: bool) -> Option<DiskCopy> {
+fn read(path: &Path, in_library: bool, layout: Layout) -> Option<DiskCopy> {
     let bytes = std::fs::read(path).ok()?;
     let modified = std::fs::metadata(path).ok()?.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_secs_f64();
     let text = match in_library {
         true => crate::sidecar::extract_from_md(&bytes).0,
         false => bytes,
     };
-    let text = String::from_utf8_lossy(&text).into_owned();
+    let text = encoding::shown(&text, layout);
     let csv = path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("csv"));
-    let text = match csv {
+    let text = match csv && matches!(layout, Layout::Text(_)) {
         true => csv_to_table(&text),
         false => text,
     };
-    Some(DiskCopy { modified, text })
+    Some(DiskCopy { modified, text, layout })
 }
 
 pub fn csv_to_table(csv: &str) -> String {
@@ -111,8 +113,8 @@ fn csv_field(field: &str) -> String {
 }
 
 impl DiskWatch {
-    pub fn record(&mut self, path: &Path, in_library: bool) {
-        self.baseline = read(path, in_library);
+    pub fn record(&mut self, path: &Path, in_library: bool, layout: Layout) {
+        self.baseline = read(path, in_library, layout);
     }
 
     pub fn forget(&mut self) {
@@ -121,14 +123,10 @@ impl DiskWatch {
 
     pub fn conflict(&self, path: &Path, in_library: bool, open: &str) -> Option<Conflict> {
         let base = self.baseline.as_ref()?;
-        let disk = read(path, in_library)?;
+        let disk = read(path, in_library, base.layout)?;
         merge::needs_merge(base.modified, &base.text, disk.modified, &disk.text, open)
             .then(|| Conflict { base: base.text.clone(), disk: disk.text })
     }
-}
-
-pub fn readable_text(bytes: Vec<u8>) -> Option<String> {
-    String::from_utf8(bytes).ok().filter(|text| !text.contains('\0'))
 }
 
 pub fn keep_both(path: &Path) -> Result<PathBuf, String> {
@@ -163,21 +161,12 @@ mod tests {
     }
 
     #[test]
-    fn a_file_opens_as_its_text_only_when_it_is_utf8_with_no_nul() {
-        let utf16: Vec<u8> = "plan".encode_utf16().flat_map(u16::to_le_bytes).collect();
-        let latin1 = vec![b'c', b'a', b'f', 0xE9];
-        let opened = [b"plan".to_vec(), utf16, latin1].map(readable_text);
-        is(opened, [Some("plan".to_string()), None, None], "UTF-8 text, then UTF-16 text, then Latin-1 text")
-            .expect("only UTF-8 with no NUL opens, so a write back never replaces bytes Acord could not read");
-    }
-
-    #[test]
     fn a_file_written_elsewhere_after_it_was_read_is_a_conflict() {
         let dir = scratch("watch");
         let file = dir.join("plan.md");
         std::fs::write(&file, "opened").expect("the file is written");
         let mut watch = DiskWatch::default();
-        watch.record(&file, false);
+        watch.record(&file, false, Layout::default());
         is(watch.conflict(&file, false, "edited in acord"), None, "nothing has touched the file since it was read")
             .expect("the file still holds what Acord read, so Acord's copy can be written");
 

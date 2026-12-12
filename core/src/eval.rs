@@ -990,8 +990,8 @@ mod unit_spacing {
 
     #[test]
     fn complex_impedance_reads_as_a_quantity() {
-        assert_eq!(value("enable spice\nenable complex\nlet z: ohm = 3;;4\n/= z"), "3+4i ohm");
-        assert_eq!(value("enable spice\nenable complex\nlet z: ohm = 3;;4\n/= z + z"), "6+8i ohm");
+        assert_eq!(value("enable spice\nenable complex\nlet z: ohm = 3;;4\n/= z"), "3+4i Ω");
+        assert_eq!(value("enable spice\nenable complex\nlet z: ohm = 3;;4\n/= z + z"), "6+8i Ω");
     }
 
     #[test]
@@ -1022,7 +1022,7 @@ mod complex_quantities {
 
     #[test]
     fn multiplying_impedances_squares_the_unit() {
-        assert_eq!(value("let z: ohm = 3;;4\n/= z * z"), "-7+24i ohm²");
+        assert_eq!(value("let z: ohm = 3;;4\n/= z * z"), "-7+24i Ω²");
     }
 
     #[test]
@@ -1032,29 +1032,29 @@ mod complex_quantities {
 
     #[test]
     fn scaling_keeps_the_unit() {
-        assert_eq!(value("let z: ohm = 3;;4\n/= z * 2"), "6+8i ohm");
+        assert_eq!(value("let z: ohm = 3;;4\n/= z * 2"), "6+8i Ω");
     }
 
     #[test]
     fn ohms_law_composes_the_units() {
         let doc = "let i: A = 2;;0\nlet z: ohm = 3;;4\n/= i * z";
-        assert_eq!(value(doc), "6+8i A·ohm");
+        assert_eq!(value(doc), "6+8i A·Ω");
     }
 
     #[test]
     fn subtracting_to_zero_keeps_the_unit() {
-        assert_eq!(value("let z: ohm = 3;;4\n/= z - z"), "0 ohm");
+        assert_eq!(value("let z: ohm = 3;;4\n/= z - z"), "0 Ω");
     }
 
     #[test]
     fn the_parts_of_a_quantity_carry_its_unit() {
-        assert_eq!(value("let z: ohm = 3;;4\n/= z.re"), "3ohm");
-        assert_eq!(value("let z: ohm = 3;;4\n/= z.im"), "4ohm");
+        assert_eq!(value("let z: ohm = 3;;4\n/= z[0][0]"), "3Ω");
+        assert_eq!(value("let z: ohm = 3;;4\n/= z[0][1]"), "4Ω");
     }
 
     #[test]
     fn an_unqualified_complex_still_splits() {
-        assert_eq!(value("/= (3;;4).re"), "3");
-        assert_eq!(value("/= (3;;4).im"), "4");
+        assert_eq!(value("/= (3;;4)[0][0]"), "3");
+        assert_eq!(value("/= (3;;4)[0][1]"), "4");
     }
 }

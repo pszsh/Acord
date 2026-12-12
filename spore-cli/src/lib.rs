@@ -14,6 +14,7 @@ pub mod fresh;
 pub mod help;
 pub mod jobs;
 pub mod learn;
+pub mod memory;
 pub mod read;
 pub mod script;
 pub mod style;
@@ -381,6 +382,10 @@ pub fn spore_compiler(call: &Call) -> Result<Compiler, String> {
 
 pub const RUSTC_UNOPTIMIZED: &str = "-Zmir-opt-level=0";
 
+pub const OPT_LEVEL: &str = "0";
+
+pub const LLVM_OPT_LEVEL: &str = "3";
+
 pub fn through_cranelift(backend: &str) -> Vec<String> {
     vec![format!("-Zcodegen-backend={backend}"), RUSTC_UNOPTIMIZED.to_string()]
 }
@@ -395,7 +400,10 @@ fn code_generator(call: &Call) -> Result<(String, PathBuf), String> {
         rustflags: through_cranelift(&backend),
         llvm_for: None,
     };
-    let sysroot = sysroot::provide(Path::new(&backend), &fork, &home, call)?;
+    let staged = Path::new(&backend);
+    let sysroot = sysroot::provide(staged, &fork, &home, call)?;
+    let keep = sysroot.file_name().ok_or_else(|| format!("{} names no sysroot", sysroot.display()))?;
+    sysroot::prune(&home, keep, call)?;
     Ok((backend, sysroot))
 }
 
@@ -404,7 +412,11 @@ fn asked_for_code_generator(call: &Call, spore: &Path) -> Result<(String, PathBu
     let said = String::from_utf8_lossy(&asked.stdout).into_owned();
     let lines: Vec<&str> = said.lines().collect();
     match (asked.status.success(), lines.as_slice()) {
-        (true, [backend, sysroot]) => Ok((backend.to_string(), PathBuf::from(sysroot))),
+        (true, [backend, sysroot]) => {
+            let _lock = read::locked(&backend::home(&spore_home()?), call)?;
+            sysroot::hold(Path::new(backend))?;
+            Ok((backend.to_string(), PathBuf::from(sysroot)))
+        }
         _ => Err(format!("{} gave no code generator: {}", spore.display(), String::from_utf8_lossy(&asked.stderr).trim_end())),
     }
 }

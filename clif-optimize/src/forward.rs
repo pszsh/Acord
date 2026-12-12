@@ -1,4 +1,5 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::BTreeSet;
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use cranelift_codegen::cursor::{Cursor, FuncCursor};
 use cranelift_codegen::dominator_tree::DominatorTree;
@@ -6,6 +7,10 @@ use cranelift_codegen::flowgraph::ControlFlowGraph;
 use cranelift_codegen::ir::{
     Block, Function, Inst, InstBuilder, InstructionData, Opcode, StackSlot, Type, Value, types,
 };
+
+fn tested_first(func: &Function, inst: Inst) -> usize {
+    usize::from(matches!(func.dfg.insts[inst], InstructionData::Brif { .. } | InstructionData::CondTrap { .. }))
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 struct Shape {
@@ -64,7 +69,7 @@ fn read_back(opcode: Opcode) -> Option<(Type, Opcode)> {
     }
 }
 
-fn access_bytes(func: &Function, inst: Inst) -> Option<i64> {
+pub(crate) fn access_bytes(func: &Function, inst: Inst) -> Option<i64> {
     match func.dfg.insts[inst] {
         InstructionData::Store { opcode: Opcode::Store, args: [value, _], .. } => Some(i64::from(func.dfg.value_type(value).bytes())),
         InstructionData::Store { opcode, .. } => narrowed_bytes(opcode),
@@ -76,7 +81,7 @@ fn access_bytes(func: &Function, inst: Inst) -> Option<i64> {
     }
 }
 
-fn address_of(func: &Function, inst: Inst) -> Option<Value> {
+pub(crate) fn address_of(func: &Function, inst: Inst) -> Option<Value> {
     match func.dfg.insts[inst] {
         InstructionData::Store { args: [_, address], .. } => Some(address),
         InstructionData::Load { arg, .. } => Some(arg),
@@ -84,7 +89,7 @@ fn address_of(func: &Function, inst: Inst) -> Option<Value> {
     }
 }
 
-fn immediate_offset(func: &Function, inst: Inst) -> i64 {
+pub(crate) fn immediate_offset(func: &Function, inst: Inst) -> i64 {
     match func.dfg.insts[inst] {
         InstructionData::Store { offset, .. } | InstructionData::Load { offset, .. } => i64::from(i32::from(offset)),
         _ => 0,
@@ -106,9 +111,9 @@ fn constant_of(func: &Function, value: Value) -> Option<i64> {
 }
 
 fn surveyed(func: &Function, order: &[Block]) -> Slots {
-    let mut constant: HashMap<Value, i64> = HashMap::new();
-    let mut place: HashMap<Value, Place> = HashMap::new();
-    let mut escaped: HashSet<StackSlot> = HashSet::new();
+    let mut constant: HashMap<Value, i64> = HashMap::default();
+    let mut place: HashMap<Value, Place> = HashMap::default();
+    let mut escaped: HashSet<StackSlot> = HashSet::default();
     for &block in order {
         for inst in func.layout.block_insts(block) {
             match func.dfg.insts[inst] {
@@ -138,7 +143,7 @@ fn surveyed(func: &Function, order: &[Block]) -> Slots {
                 }
                 InstructionData::IntCompare { opcode: Opcode::Icmp, .. } => {}
                 _ => {
-                    for value in func.dfg.inst_values(inst) {
+                    for value in func.dfg.inst_values(inst).skip(tested_first(func, inst)) {
                         if let Some(leaked) = place.get(&value) {
                             escaped.insert(leaked.slot);
                         }
@@ -147,7 +152,7 @@ fn surveyed(func: &Function, order: &[Block]) -> Slots {
             }
         }
     }
-    let mut slots = Slots { place, escaped, boundaries: HashMap::new() };
+    let mut slots = Slots { place, escaped, boundaries: HashMap::default() };
     for &block in order {
         for inst in func.layout.block_insts(block) {
             let (Some(Place { slot, offset: Some(offset) }), Some(bytes)) = (accessed(&slots, func, inst), access_bytes(func, inst)) else { continue };
@@ -303,7 +308,7 @@ pub(crate) fn forward_slot_values(func: &mut Function) -> usize {
     let order: Vec<Block> = domtree.cfg_rpo().copied().collect();
     let slots = surveyed(func, &order);
     let mut forwards: Vec<Forward> = Vec::new();
-    let mut outs: HashMap<Block, State> = HashMap::new();
+    let mut outs: HashMap<Block, State> = HashMap::default();
     for &block in &order {
         let preds: Vec<Block> = cfg.pred_iter(block).map(|pred| pred.block).filter(|&pred| domtree.is_reachable(pred)).collect();
         let joinable = preds.iter().all(|pred| outs.contains_key(pred));

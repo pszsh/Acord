@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use acord_viewport::browser::handle::interact;
+use acord_viewport::browser::handle::update;
 use acord_viewport::browser::{ui, BrowserMessage, BrowserState};
 use iced_graphics::Shell;
 use iced_runtime::user_interface::{Cache, UserInterface};
@@ -64,7 +64,7 @@ impl Session {
     }
 
     fn frame(&mut self, events: Vec<Event>) {
-        interact(&mut self.state, &mut self.renderer, &mut self.cache, &events, self.cursor, SIZE);
+        update(&mut self.state, &mut self.renderer, &mut self.cache, &events, self.cursor, SIZE);
     }
 
     fn send(&mut self, message: BrowserMessage) {

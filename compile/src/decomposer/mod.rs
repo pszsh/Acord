@@ -36,4 +36,4 @@ mod widert;
 pub use engine::{check_facts, Decomposer, LoadedShim, WITHIN_PAGE_REACH};
 pub use document_layer::DocumentLayer;
 pub use program::run_cord;
-pub use foreign_hook::{CrateLayer, ForeignHook, Symbols};
+pub use foreign_hook::{CrateLayer, ForeignHook, HookAbi, Symbols};

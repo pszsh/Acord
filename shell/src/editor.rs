@@ -2,6 +2,7 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use acord_core::encoding::Layout;
 use acord_core::persist;
 use acord_viewport::disk::{Conflict, DiskWatch};
 use acord_viewport::editor::{Choice, SettingsView};
@@ -10,7 +11,7 @@ use winit::window::Window;
 
 use crate::config::Config;
 use crate::disk::{Check, Checked};
-use crate::files::{self, Unread};
+use crate::files;
 
 pub enum Saved {
     Written,
@@ -29,6 +30,7 @@ pub struct Editor {
     disk: DiskWatch,
     doc_id: String,
     clean: Option<String>,
+    clean_layout: Layout,
     autosaved: Option<u64>,
     checking: bool,
     #[cfg(target_os = "macos")]
@@ -53,6 +55,7 @@ impl Editor {
             disk: DiskWatch::default(),
             doc_id: persist::new_document_id(),
             clean: None,
+            clean_layout: Layout::default(),
             autosaved: None,
             checking: false,
             #[cfg(target_os = "macos")]
@@ -91,13 +94,16 @@ impl Editor {
     fn blank(&mut self) {
         self.viewport.update(Message::SetRenderMode(RenderMode::Editor));
         let state = self.viewport.edit();
+        state.file_layout = Layout::default();
         state.set_lang_from_ext("");
         state.set_doc_dir(None);
         state.load_doc("# ");
+        state.forget_history();
         self.file = None;
         self.disk.forget();
         self.doc_id = persist::new_document_id();
         self.clean = None;
+        self.clean_layout = Layout::default();
         self.autosaved = None;
         self.show_title();
     }
@@ -117,22 +123,25 @@ impl Editor {
         self.viewport.text()
     }
 
-    pub fn load(&mut self, path: &Path, notes_dir: &Path) -> Result<(), Unread> {
+    pub fn load(&mut self, path: &Path, notes_dir: &Path) -> std::io::Result<()> {
         let loaded = files::read(path, notes_dir)?;
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
         let state = self.viewport.edit();
+        state.file_layout = loaded.layout;
         state.set_lang_from_ext(ext);
         state.set_doc_dir(path.parent().map(Path::to_path_buf));
         state.load_doc(&loaded.text);
         if let Some(archive) = &loaded.archive {
             state.apply_sidecar_bytes(archive);
         }
+        state.forget_history();
         self.file = Some(path.to_path_buf());
-        self.disk.record(path, files::is_note(path, notes_dir));
+        self.disk.record(path, files::is_note(path, notes_dir), loaded.layout);
         self.doc_id = persist::new_document_id();
         let text = self.text();
         self.autosaved = Some(hash(&text));
         self.clean = Some(text);
+        self.clean_layout = loaded.layout;
         self.show_title();
         self.window.focus_window();
         Ok(())
@@ -169,22 +178,33 @@ impl Editor {
 
     fn write_to(&mut self, path: &Path, text: String, notes_dir: &Path) -> Saved {
         let archive = self.viewport.archive();
-        if let Err(refused) = files::write(path, &text, archive.as_deref(), notes_dir) {
+        let layout = self.layout();
+        if let Err(refused) = files::write(path, &text, layout, archive.as_deref(), notes_dir) {
             return Saved::Refused(refused);
         }
         self.viewport.edit().set_doc_dir(path.parent().map(Path::to_path_buf));
         self.file = Some(path.to_path_buf());
-        self.disk.record(path, files::is_note(path, notes_dir));
+        self.disk.record(path, files::is_note(path, notes_dir), layout);
         let _ = persist::record_save(&self.doc_id, &text);
         self.autosaved = Some(hash(&text));
         self.clean = Some(text);
+        self.clean_layout = layout;
         self.show_title();
         Saved::Written
     }
 
     pub fn has_unsaved(&mut self, notes_dir: &Path) -> bool {
         let text = self.text();
-        counts_as_unsaved(self.file.as_deref(), &text, self.clean.as_deref(), notes_dir)
+        let relaid = self.file.is_some() && self.layout() != self.clean_layout;
+        relaid || counts_as_unsaved(self.file.as_deref(), &text, self.clean.as_deref(), notes_dir)
+    }
+
+    pub fn is_edited(&self) -> bool {
+        self.viewport.state().has_edits()
+    }
+
+    fn layout(&self) -> Layout {
+        self.viewport.state().file_layout
     }
 
     pub fn save_on_close(&mut self, notes_dir: &Path) -> Saved {
@@ -209,7 +229,7 @@ impl Editor {
         let in_library = files::is_note(&path, notes_dir);
         let refused = match choice {
             Choice::Merge | Choice::KeepDisk => {
-                self.disk.record(&path, in_library);
+                self.disk.record(&path, in_library, self.layout());
                 match (choice, conflicted) {
                     (Choice::Merge, true) => {
                         self.close_after_resolving = false;
@@ -285,7 +305,7 @@ impl Editor {
         {
             self.viewport.edit().load_doc(&adopted);
         }
-        self.disk.record(&followed, files::is_note(&followed, notes_dir));
+        self.disk.record(&followed, files::is_note(&followed, notes_dir), self.layout());
         self.file = Some(followed);
         self.show_title();
     }

@@ -343,7 +343,7 @@ pub const TERMINAL_GLYPH: &str = ">_";
 pub const FILES_GLYPH: &str = "\u{1F4C1}";
 
 pub fn status_toggle<'a, M: 'a + Clone>(glyph: &'static str, open: bool, on_press: M) -> Element<'a, M, Theme, iced_wgpu::Renderer> {
-    let size = crate::editor::STATUS_TEXT;
+    let size = crate::editor::STATUS_TOGGLE;
     let white = crate::oklab::lighten_for_size(iced_wgpu::core::Color::WHITE, size);
     let shown = match open {
         true => white,

@@ -2,7 +2,7 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{define_class, msg_send, sel, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSBezelStyle, NSButton, NSColor, NSControl, NSEvent, NSFont, NSFontDescriptor, NSLayoutAttribute, NSLayoutConstraint, NSLineBreakMode, NSPopUpButton, NSTextAlignment,
+    NSBezelStyle, NSButton, NSColor, NSControl, NSEvent, NSFont, NSFontDescriptor, NSLayoutAttribute, NSLayoutConstraint, NSLayoutConstraintOrientation, NSLayoutPriorityDefaultLow, NSLineBreakMode, NSPopUpButton, NSTextAlignment,
     NSTextField, NSTitlebarAccessoryViewController, NSView,
 };
 use objc2_core_foundation::CFRetained;
@@ -80,6 +80,7 @@ impl TitleBar {
         label.setFont(Some(&font(acord_viewport::fonts::HEADING, 13.0, 600)));
         label.setAlignment(NSTextAlignment::Center);
         label.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+        label.setContentCompressionResistancePriority_forOrientation(NSLayoutPriorityDefaultLow, NSLayoutConstraintOrientation::Horizontal);
         label.setDrawsBackground(false);
         label.setBezeled(false);
         label.setEditable(false);

@@ -74,16 +74,24 @@ impl super::EditorState {
         self.free_placements.clear();
         self.object_modes.clear();
         self.parked_objects.clear();
-        let loaded = sidecar::extract_archive(text);
+        self.resolve_lang(text);
+        let loaded = match self.lang.is_some() {
+            true => sidecar::LoadedDoc { markdown: text.to_string(), sidecar: None },
+            false => sidecar::extract_archive(text),
+        };
         // restores the saved window mode before the load path branches on it
         if let Some(sc) = &loaded.sidecar
             && let Some(m) = sc.render_mode.as_deref().and_then(render_from_str)
         {
             self.render_mode = m;
         }
-        let clean = strip_result_lines(&loaded.markdown);
+        let clean = match self.lang.is_some() {
+            true => loaded.markdown.clone(),
+            false => strip_result_lines(&loaded.markdown),
+        };
         if self.render_mode == RenderMode::Editor {
             self.set_text(&clean);
+            self.follow_the_bytes();
             // parks placements while editor mode has no block layout
             self.parked_objects = loaded
                 .sidecar
@@ -93,6 +101,7 @@ impl super::EditorState {
             return;
         }
         self.set_text(&clean);
+        self.follow_the_bytes();
         self.eval_results.clear();
         self.computed_tables.clear();
         self.computed_trees.clear();

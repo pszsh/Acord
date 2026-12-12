@@ -56,7 +56,7 @@ pub fn install(proxy: EventLoopProxy<Wake>) {
 }
 
 pub fn launched(config: &Config) {
-    menu::install(config.auto_pair_flags());
+    menu::install(config.auto_pair_flags(), &config.recent());
     window::appearance(config.theme_mode());
 }
 

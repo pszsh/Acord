@@ -1,15 +1,12 @@
 use std::path::{Path, PathBuf};
 
+use acord_core::encoding::{self, Layout};
 use acord_viewport::{disk, sidecar};
 
 pub struct Loaded {
     pub text: String,
+    pub layout: Layout,
     pub archive: Option<Vec<u8>>,
-}
-
-pub enum Unread {
-    NotText,
-    NotRead,
 }
 
 pub fn is_note(path: &Path, notes_dir: &Path) -> bool {
@@ -36,29 +33,34 @@ fn external_archive(path: &Path, notes_dir: &Path) -> PathBuf {
     notes_dir.join(".external").join(format!("{flattened}.acord"))
 }
 
-pub fn read(path: &Path, notes_dir: &Path) -> Result<Loaded, Unread> {
-    let bytes = std::fs::read(path).map_err(|_| Unread::NotRead)?;
-    let (text, archive) = match is_note(path, notes_dir) {
+fn as_table(path: &Path, layout: Layout) -> bool {
+    is_csv(path) && matches!(layout, Layout::Text(_))
+}
+
+pub fn read(path: &Path, notes_dir: &Path) -> std::io::Result<Loaded> {
+    let bytes = std::fs::read(path)?;
+    let (body, archive) = match is_note(path, notes_dir) {
         true => sidecar::extract_from_md(&bytes),
         false => (bytes, std::fs::read(external_archive(path, notes_dir)).ok()),
     };
-    let text = disk::readable_text(text).ok_or(Unread::NotText)?;
-    let text = match is_csv(path) {
+    let (text, layout) = encoding::open(&body);
+    let text = match as_table(path, layout) {
         true => disk::csv_to_table(&text),
         false => text,
     };
-    Ok(Loaded { text, archive: archive.filter(|a| !a.is_empty()) })
+    Ok(Loaded { text, layout, archive: archive.filter(|a| !a.is_empty()) })
 }
 
-pub fn write(path: &Path, text: &str, archive: Option<&[u8]>, notes_dir: &Path) -> Result<(), String> {
+pub fn write(path: &Path, text: &str, layout: Layout, archive: Option<&[u8]>, notes_dir: &Path) -> Result<(), String> {
     let in_library = is_note(path, notes_dir);
-    let body = match is_csv(path) {
+    let body = match as_table(path, layout) {
         true => disk::table_to_csv(text),
         false => text.to_string(),
     };
+    let body = layout.encode(&body)?;
     let bytes = match (archive, in_library) {
-        (Some(archive), true) => sidecar::embed_in_md(body.as_bytes(), archive),
-        _ => body.into_bytes(),
+        (Some(archive), true) => sidecar::embed_in_md(&body, archive),
+        _ => body,
     };
     acord_core::persist::write_document(path, &bytes).map_err(|refused| refused.to_string())?;
     if !in_library {

@@ -516,6 +516,7 @@ impl super::EditorState {
     pub fn update(&mut self, message: Message) {
         self.dispatch(message);
         self.follow_the_searches();
+        self.follow_the_bytes();
     }
 
     fn dispatch(&mut self, message: Message) {

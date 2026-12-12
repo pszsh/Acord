@@ -372,6 +372,9 @@ fn grammar_named(label: &str) -> Option<&'static Grammar> {
 
 pub fn resolve(label: &str) -> Option<&'static str> {
     let label = label.trim().to_ascii_lowercase();
+    if label == crate::encoding::BYTES_LANG {
+        return Some(crate::encoding::BYTES_LANG);
+    }
     if let Some(grammar) = grammar_named(&label) {
         return Some(grammar.name);
     }
@@ -445,11 +448,45 @@ pub fn highlight_source(source: &str, lang_id: &str) -> Vec<HighlightSpan> {
 pub fn highlight(source: &str, lang: &str, pick: &dyn Fn(usize) -> Choice) -> Highlighted {
     let mut found = Highlighted::default();
     let Some(name) = resolve(lang) else { return found };
+    if name == crate::encoding::BYTES_LANG {
+        found.spans = number_runs(source);
+        return found;
+    }
     let mut layers = Layers { highlighter: Highlighter::new(), pick, found: &mut found };
     let spans = layers.layer(source, 0, source.len(), name, None);
     found.spans = spans;
     found.sections.sort_by_key(|s| s.start);
     found
+}
+
+fn kind_named(name: &str) -> u8 {
+    HIGHLIGHT_NAMES.iter().position(|n| *n == name).expect("a highlight name Acord draws") as u8
+}
+
+pub fn number_runs(source: &str) -> Vec<HighlightSpan> {
+    let (open, close) = (crate::encoding::OPEN, crate::encoding::CLOSE);
+    let bracket = kind_named("punctuation.bracket");
+    let number = kind_named("number");
+    let mut spans = Vec::new();
+    let mut from = None;
+    for (at, ch) in source.char_indices() {
+        match (ch, from) {
+            (c, None) if c == open => {
+                spans.push(HighlightSpan { start: at, end: at + c.len_utf8(), kind: bracket });
+                from = Some(at + c.len_utf8());
+            }
+            (c, Some(start)) if c == close => {
+                spans.push(HighlightSpan { start, end: at, kind: number });
+                spans.push(HighlightSpan { start: at, end: at + c.len_utf8(), kind: bracket });
+                from = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(start) = from {
+        spans.push(HighlightSpan { start, end: source.len(), kind: number });
+    }
+    spans
 }
 
 struct Injection {

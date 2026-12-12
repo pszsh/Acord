@@ -48,13 +48,17 @@ fn absolute_paths(doc: &mut DocumentMut, table: &str, was_at: &Path) {
 }
 
 
-pub fn a_library_of_its_tests(manifest: &str, was_at: &Path, crate_types: &[&str]) -> Result<String, String> {
+pub fn a_library_of_its_tests(manifest: &str, was_at: &Path, crate_types: &[&str], binary: bool) -> Result<String, String> {
     let mut doc: DocumentMut = manifest.parse().map_err(|e| format!("{}: {e}", was_at.display()))?;
     if doc.get("lib").is_none() {
         doc["lib"] = Item::Table(Table::new());
     }
     let lib = doc["lib"].as_table_mut().ok_or_else(|| format!("{}: `lib` is not a table", was_at.display()))?;
     lib["crate-type"] = toml_edit::value(crate_types.iter().copied().collect::<toml_edit::Array>());
+    if binary {
+        lib["path"] = toml_edit::value("src/main.rs");
+        doc["package"]["autobins"] = toml_edit::value(false);
+    }
     let testing: Vec<(String, Item)> = match doc.get("dev-dependencies").and_then(|d| d.as_table_like()) {
         Some(table) => table.iter().map(|(name, item)| (name.to_string(), item.clone())).collect(),
         None => Vec::new(),

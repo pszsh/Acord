@@ -264,6 +264,46 @@ pub(super) fn codegen_aarch64_llvm_intrinsic_call<'tcx>(
             simd_reduce(fx, v, None, ret, &|fx, _ty, a, b| fx.bcx.ins().fadd(a, b));
         }
 
+        _ if intrinsic.starts_with("llvm.aarch64.neon.fmaxv.") => {
+            intrinsic_args!(fx, args => (v); intrinsic);
+
+            simd_reduce(fx, v, None, ret, &|fx, _ty, a, b| fx.bcx.ins().fmax(a, b));
+        }
+
+        _ if intrinsic.starts_with("llvm.aarch64.neon.fminv.") => {
+            intrinsic_args!(fx, args => (v); intrinsic);
+
+            simd_reduce(fx, v, None, ret, &|fx, _ty, a, b| fx.bcx.ins().fmin(a, b));
+        }
+
+        _ if intrinsic.starts_with("llvm.aarch64.neon.fmaxnmv.") => {
+            intrinsic_args!(fx, args => (v); intrinsic);
+
+            simd_reduce(fx, v, None, ret, &|fx, _ty, a, b| past_nan(fx, Extreme::Max, a, b));
+        }
+
+        _ if intrinsic.starts_with("llvm.aarch64.neon.fminnmv.") => {
+            intrinsic_args!(fx, args => (v); intrinsic);
+
+            simd_reduce(fx, v, None, ret, &|fx, _ty, a, b| past_nan(fx, Extreme::Min, a, b));
+        }
+
+        _ if intrinsic.starts_with("llvm.aarch64.neon.fmaxnmp.v") => {
+            intrinsic_args!(fx, args => (x, y); intrinsic);
+
+            simd_horizontal_pair_for_each_lane(fx, x, y, ret, &|fx, _lane_ty, _res_lane_ty, a, b| {
+                past_nan(fx, Extreme::Max, a, b)
+            });
+        }
+
+        _ if intrinsic.starts_with("llvm.aarch64.neon.fminnmp.v") => {
+            intrinsic_args!(fx, args => (x, y); intrinsic);
+
+            simd_horizontal_pair_for_each_lane(fx, x, y, ret, &|fx, _lane_ty, _res_lane_ty, a, b| {
+                past_nan(fx, Extreme::Min, a, b)
+            });
+        }
+
         _ if intrinsic.starts_with("llvm.aarch64.neon.smaxv.i") => {
             intrinsic_args!(fx, args => (v); intrinsic);
 
@@ -1238,4 +1278,21 @@ pub(super) fn codegen_aarch64_llvm_intrinsic_call<'tcx>(
     let dest = target.expect("all llvm intrinsics used by stdlib should return");
     let ret_block = fx.get_block(dest);
     fx.bcx.ins().jump(ret_block, &[]);
+}
+
+#[derive(Clone, Copy)]
+enum Extreme {
+    Max,
+    Min,
+}
+
+fn past_nan(fx: &mut FunctionCx<'_, '_, '_>, extreme: Extreme, a: Value, b: Value) -> Value {
+    let a_nan = fx.bcx.ins().fcmp(FloatCC::Unordered, a, a);
+    let b_nan = fx.bcx.ins().fcmp(FloatCC::Unordered, b, b);
+    let chosen = match extreme {
+        Extreme::Max => fx.bcx.ins().fmax(a, b),
+        Extreme::Min => fx.bcx.ins().fmin(a, b),
+    };
+    let keep_a = fx.bcx.ins().select(b_nan, a, chosen);
+    fx.bcx.ins().select(a_nan, b, keep_a)
 }

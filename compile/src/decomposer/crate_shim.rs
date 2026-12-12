@@ -116,6 +116,20 @@ impl<T: FromAbi> FromAbi for Vec<T> {
         acord_seq_parts(a).iter().map(T::from_abi).collect()
     }
 }
+impl<T: IntoAbi, const N: usize> IntoAbi for [T; N] {
+    #[inline]
+    fn into_abi(self) -> Abi {
+        acord_seq_abi(self.into_iter().map(IntoAbi::into_abi).collect())
+    }
+}
+impl<T: FromAbi, const N: usize> FromAbi for [T; N] {
+    #[inline]
+    fn from_abi(a: &Abi) -> [T; N] {
+        let parts = acord_seq_parts(a);
+        assert!(parts.len() == N, "an array of {} items was passed where {N} are taken", parts.len());
+        std::array::from_fn(|at| T::from_abi(&parts[at]))
+    }
+}
 impl<T: IntoAbi + Clone> IntoAbi for &[T] {
     #[inline]
     fn into_abi(self) -> Abi {
@@ -235,7 +249,7 @@ impl Abi {
 }
 
 thread_local! {
-    static OBJECTS: std::cell::RefCell<Vec<Option<(std::rc::Rc<dyn std::any::Any>, &'static str)>>> =
+    static OBJECTS: std::cell::RefCell<Vec<Option<(AcordHeld, &'static str, Option<AcordShower>, Option<AcordFields>)>>> =
         const { std::cell::RefCell::new(Vec::new()) };
     static SEQBUF: std::cell::RefCell<Vec<Vec<Abi>>> = const { std::cell::RefCell::new(Vec::new()) };
     static FLOATBUF: std::cell::RefCell<Vec<Vec<f64>>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -258,24 +272,138 @@ pub extern "C" fn acord__strbuf_reset() {
     STRBUF.with(|s| s.borrow_mut().clear());
 }
 
+pub type AcordHeld = std::rc::Rc<std::cell::RefCell<Box<dyn std::any::Any>>>;
+
+pub type AcordShower = fn(&dyn std::any::Any) -> String;
+
+pub type AcordFields = fn(&dyn std::any::Any, &str) -> Option<Abi>;
+
+pub fn acord_debug_probe_of<T>(_: &T) -> AcordDebugProbe<T> {
+    AcordDebugProbe(std::marker::PhantomData)
+}
+
+pub trait AcordFieldsOf {
+    fn field(&self, name: &str) -> Option<Abi>;
+}
+
+pub struct AcordFieldsProbe<T>(pub std::marker::PhantomData<T>);
+
+pub fn acord_fields_probe_of<T>(_: &T) -> AcordFieldsProbe<T> {
+    AcordFieldsProbe(std::marker::PhantomData)
+}
+
+pub struct AcordCloneProbe<'a, T>(pub &'a T);
+
+pub trait AcordCloned {
+    type Copied;
+    fn cloned(&self) -> Option<Self::Copied>;
+}
+
+impl<T: Clone> AcordCloned for AcordCloneProbe<'_, T> {
+    type Copied = T;
+    fn cloned(&self) -> Option<T> {
+        Some(self.0.clone())
+    }
+}
+
+pub trait AcordUncloned {
+    type Copied;
+    fn cloned(&self) -> Option<Self::Copied>;
+}
+
+impl<T> AcordUncloned for &AcordCloneProbe<'_, T> {
+    type Copied = T;
+    fn cloned(&self) -> Option<T> {
+        None
+    }
+}
+
+pub trait AcordHasFields {
+    fn fields(&self) -> Option<AcordFields>;
+}
+
+impl<T: AcordFieldsOf + 'static> AcordHasFields for AcordFieldsProbe<T> {
+    fn fields(&self) -> Option<AcordFields> {
+        Some(|any, name| any.downcast_ref::<T>()?.field(name))
+    }
+}
+
+pub trait AcordNoFields {
+    fn fields(&self) -> Option<AcordFields>;
+}
+
+impl<T> AcordNoFields for &AcordFieldsProbe<T> {
+    fn fields(&self) -> Option<AcordFields> {
+        None
+    }
+}
+
+pub struct AcordDebugProbe<T>(pub std::marker::PhantomData<T>);
+
+pub trait AcordShown {
+    fn shower(&self) -> Option<AcordShower>;
+}
+
+impl<T: std::any::Any + std::fmt::Debug> AcordShown for AcordDebugProbe<T> {
+    fn shower(&self) -> Option<AcordShower> {
+        Some(|any| format!("{:?}", any.downcast_ref::<T>().expect("a shown object keeps its type")))
+    }
+}
+
+pub trait AcordUnshown {
+    fn shower(&self) -> Option<AcordShower>;
+}
+
+impl<T> AcordUnshown for &AcordDebugProbe<T> {
+    fn shower(&self) -> Option<AcordShower> {
+        None
+    }
+}
+
+pub struct AcordDisplayProbe<'a, T>(pub &'a T);
+
+pub trait AcordTold {
+    fn told(&self) -> String;
+}
+
+impl<T: std::fmt::Display> AcordTold for AcordDisplayProbe<'_, T> {
+    fn told(&self) -> String {
+        self.0.to_string()
+    }
+}
+
+pub trait AcordDebugTold {
+    fn told(&self) -> String;
+}
+
+impl<T: std::fmt::Debug> AcordDebugTold for &AcordDisplayProbe<'_, T> {
+    fn told(&self) -> String {
+        format!("{:?}", self.0)
+    }
+}
+
 fn acord_obj_store(o: Box<dyn std::any::Any>, ty: &'static str) -> u64 {
+    acord_obj_store_shown(o, ty, None, None)
+}
+
+fn acord_obj_store_shown(o: Box<dyn std::any::Any>, ty: &'static str, shower: Option<AcordShower>, fields: Option<AcordFields>) -> u64 {
     OBJECTS.with(|t| {
         let mut t = t.borrow_mut();
-        t.push(Some((std::rc::Rc::from(o), ty)));
+        t.push(Some((std::rc::Rc::new(std::cell::RefCell::new(o)), ty, shower, fields)));
         (t.len() - 1) as u64
     })
 }
 
-fn acord_obj_held(a: &Abi) -> std::rc::Rc<dyn std::any::Any> {
+fn acord_obj_held(a: &Abi) -> AcordHeld {
     if a.tag != 4 {
         panic!("a crate function was given something that is not one of its objects");
     }
     acord_obj_at(a.handle)
 }
 
-fn acord_obj_at(handle: u64) -> std::rc::Rc<dyn std::any::Any> {
+fn acord_obj_at(handle: u64) -> AcordHeld {
     OBJECTS
-        .with(|t| t.borrow().get(handle as usize).and_then(|held| held.as_ref()).map(|(o, _)| o.clone()))
+        .with(|t| t.borrow().get(handle as usize).and_then(|held| held.as_ref()).map(|(o, _, _, _)| o.clone()))
         .expect("this crate object is no longer held")
 }
 
@@ -289,12 +417,50 @@ fn acord_flat_handle(a: Abi, err: *mut Abi) -> i64 {
     }
 }
 
-fn acord_obj_ref<T: std::any::Any>(o: &std::rc::Rc<dyn std::any::Any>) -> &T {
-    o.downcast_ref::<T>().expect("this crate object is not of the type the function takes")
+fn acord_obj_lent(held: &AcordHeld) -> std::cell::Ref<'_, Box<dyn std::any::Any>> {
+    held.try_borrow().expect("this crate object is already lent out to change")
 }
 
+fn acord_obj_lent_mut(held: &AcordHeld) -> std::cell::RefMut<'_, Box<dyn std::any::Any>> {
+    held.try_borrow_mut().expect("this crate object is already lent out")
+}
+
+fn acord_obj_ref<'a, T: std::any::Any>(o: &'a std::cell::Ref<'_, Box<dyn std::any::Any>>) -> &'a T {
+    let any: &dyn std::any::Any = &***o;
+    any.downcast_ref::<T>().expect("this crate object is not of the type the function takes")
+}
+
+fn acord_obj_mut<'a, T: std::any::Any>(o: &'a mut std::cell::RefMut<'_, Box<dyn std::any::Any>>) -> &'a mut T {
+    let any: &mut dyn std::any::Any = &mut ***o;
+    any.downcast_mut::<T>().expect("this crate object is not of the type the function takes")
+}
+
+fn acord_obj_take<T: std::any::Any>(held: &AcordHeld) -> Result<T, String> {
+    let mut lent = held.try_borrow_mut().map_err(|_| "this crate object is lent out, so it cannot be moved".to_string())?;
+    let taken = std::mem::replace(&mut *lent, Box::new(AcordMoved));
+    match taken.downcast::<T>() {
+        Ok(object) => Ok(*object),
+        Err(other) => {
+            let moved = other.is::<AcordMoved>();
+            *lent = other;
+            Err(match moved {
+                true => "this crate object was moved into an earlier call".to_string(),
+                false => "this crate object is not of the type the function takes".to_string(),
+            })
+        }
+    }
+}
+
+fn acord_obj_restore<T: std::any::Any>(held: &AcordHeld, object: T) {
+    if let Ok(mut lent) = held.try_borrow_mut() {
+        *lent = Box::new(object);
+    }
+}
+
+pub struct AcordMoved;
+
 fn acord_obj_cloned<T: std::any::Any + Clone>(a: &Abi) -> T {
-    acord_obj_ref::<T>(&acord_obj_held(a)).clone()
+    acord_obj_ref::<T>(&acord_obj_lent(&acord_obj_held(a))).clone()
 }
 
 #[no_mangle]
@@ -303,11 +469,48 @@ pub extern "C" fn acord__obj_typename(h: u64, out: *mut Abi) {
         t.borrow()
             .get(h as usize)
             .and_then(|o| o.as_ref())
-            .map(|(_, ty)| (ty.as_ptr(), ty.len()))
+            .map(|(_, ty, _, _)| (ty.as_ptr(), ty.len()))
             .unwrap_or((std::ptr::null(), 0))
     });
     unsafe {
         std::ptr::write(out, Abi { tag: 3, num: f64::NAN, ptr, len, handle: 0 });
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn acord__obj_debug(h: u64, out: *mut Abi) {
+    let shown = OBJECTS.with(|t| {
+        let t = t.borrow();
+        let (held, _, shower, _) = t.get(h as usize).and_then(|o| o.as_ref())?;
+        let shower = (*shower)?;
+        let lent = held.try_borrow().ok()?;
+        Some(shower(&**lent))
+    });
+    let (ptr, len) = match shown {
+        Some(text) => STRBUF.with(|b| {
+            let mut b = b.borrow_mut();
+            b.push(text);
+            let held = b.last().expect("the text was just pushed");
+            (held.as_ptr(), held.len())
+        }),
+        None => (std::ptr::null(), 0),
+    };
+    unsafe {
+        std::ptr::write(out, Abi { tag: 3, num: f64::NAN, ptr, len, handle: 0 });
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn acord__obj_field(h: u64, ptr: *const u8, len: usize, out: *mut Abi) {
+    let name = std::str::from_utf8(unsafe { std::slice::from_raw_parts(ptr, len) }).unwrap_or("");
+    let found = OBJECTS.with(|t| {
+        let (held, _, _, fields) = t.borrow().get(h as usize).and_then(|o| o.clone())?;
+        let fields = fields?;
+        let lent = held.try_borrow().ok()?;
+        fields(&**lent, name)
+    });
+    unsafe {
+        std::ptr::write(out, found.unwrap_or_else(Abi::void));
     }
 }
 
@@ -343,6 +546,7 @@ impl AbiTag for str { const TAG: u16 = 3; }
 impl<T: AbiTag + ?Sized> AbiTag for &T { const TAG: u16 = T::TAG | 0x8000; }
 impl<T: AbiTag> AbiTag for Vec<T> { const TAG: u16 = 7 | ((T::TAG & 0xff) << 8); }
 impl<T: AbiTag> AbiTag for [T] { const TAG: u16 = 7 | ((T::TAG & 0xff) << 8); }
+impl<T: AbiTag, const N: usize> AbiTag for [T; N] { const TAG: u16 = 7 | ((T::TAG & 0xff) << 8) | 0x2000; }
 impl<T: AbiTag> AbiTag for Option<T> { const TAG: u16 = 7 | ((T::TAG & 0xff) << 8); }
 impl<T: AbiTag, E> AbiTag for Result<T, E> { const TAG: u16 = T::TAG | 0x4000; }
 macro_rules! acord_int_tag {
@@ -391,9 +595,11 @@ pub const TAG_REF: u16 = 0x8000;
 pub const TAG_FALLIBLE: u16 = 0x4000;
 pub const TAG_SEQ: u16 = 7;
 pub const TAG_ERR: u16 = 8;
+pub const TAG_FIXED: u16 = 0x2000;
+pub const TAG_OBJECT: u16 = 4;
 
 pub fn tag_base(tag: u16) -> u16 { tag & 0xff }
-pub fn tag_elem(tag: u16) -> u16 { (tag >> 8) & 0x3f }
+pub fn tag_elem(tag: u16) -> u16 { (tag >> 8) & 0x1f }
 pub fn tag_is_ref(tag: u16) -> bool { tag & TAG_REF != 0 }
 
 pub fn staging_type(tag: u16) -> Option<String> {
@@ -401,6 +607,7 @@ pub fn staging_type(tag: u16) -> Option<String> {
         1 => Some("f64".to_string()),
         2 => Some("bool".to_string()),
         3 => Some("String".to_string()),
+        TAG_SEQ if tag & TAG_FIXED != 0 => staging_type(tag_elem(tag)).map(|e| format!("[{e}; _]")),
         TAG_SEQ => staging_type(tag_elem(tag)).map(|e| format!("Vec<{e}>")),
         _ => None,
     }
@@ -982,10 +1189,10 @@ fn emit_stage_bindings(c: &CrateCall, skip_receiver: bool) -> (String, Vec<Strin
                 passed.push(format!("__a{i}"));
             }
             ArgKind::HandleRef => {
-                pre.push_str(&format!("        let __h{i} = acord_obj_held(&s[{i}]);\n"));
+                pre.push_str(&format!("        let __h{i} = acord_obj_held(&s[{i}]);\n        let __g{i} = acord_obj_lent(&__h{i});\n"));
                 passed.push(match skip_receiver && i == 0 {
                     true => String::new(),
-                    false => format!("acord_obj_ref(&__h{i})"),
+                    false => format!("acord_obj_ref(&__g{i})"),
                 });
             }
         }
@@ -1022,7 +1229,7 @@ fn emit_wrapper_byref(c: &CrateCall) -> String {
     let pre =
         format!("        let s = unsafe {{ std::slice::from_raw_parts(args, n) }};\n{staged}");
     let call_args: Vec<String> = passed.into_iter().skip(1).collect();
-    let recv = format!("acord_obj_ref::<{ty}>(&__h0).clone()", ty = recv_type(&c.rust_path));
+    let recv = format!("acord_obj_ref::<{ty}>(&__g0).clone()", ty = recv_type(&c.rust_path));
     let target = match c.member {
         Member::Field => format!("({recv}).{member}", member = member_name(&c.rust_path)),
         _ => format!(
@@ -1247,7 +1454,7 @@ mod tests {
             member: Member::Method,
         };
         let shim = emit_shim(std::slice::from_ref(&length));
-        assert!(shim.contains("acord_obj_ref::<glam::Vec3>(&__h0)"), "receiver needs an explicit type: {shim}");
+        assert!(shim.contains("acord_obj_ref::<glam::Vec3>(&__g0)"), "receiver needs an explicit type: {shim}");
         assert!(shim.contains(".clone()).length()"), "method must be called on the receiver: {shim}");
         assert!(
             !shim.contains("glam::Vec3::length("),
@@ -1361,7 +1568,7 @@ mod tests {
         };
         let shim = emit_shim(std::slice::from_ref(&m));
         assert!(shim.contains("let __h0 = acord_obj_held(&s[0]);"), "{shim}");
-        assert!(shim.contains("acord_obj_ref::<Mesh>(&__h0)"), "{shim}");
+        assert!(shim.contains("acord_obj_ref::<Mesh>(&__g0)"), "{shim}");
         assert!(!shim.contains("acord_obj_cloned(&s[0])"), "a by-ref receiver must not be copied out whole: {shim}");
     }
 

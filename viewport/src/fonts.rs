@@ -30,17 +30,7 @@ pub fn of_attrs(attrs: &cosmic_text::Attrs) -> Font {
         cosmic_text::Family::Fantasy => Family::Fantasy,
         cosmic_text::Family::Monospace => Family::Monospace,
     };
-    let weight = match attrs.weight.0 {
-        0..=149 => Weight::Thin,
-        150..=249 => Weight::ExtraLight,
-        250..=349 => Weight::Light,
-        350..=449 => Weight::Normal,
-        450..=549 => Weight::Medium,
-        550..=649 => Weight::Semibold,
-        650..=749 => Weight::Bold,
-        750..=849 => Weight::ExtraBold,
-        _ => Weight::Black,
-    };
+    let weight = Weight(attrs.weight.0);
     let stretch = match attrs.stretch {
         cosmic_text::Stretch::UltraCondensed => Stretch::UltraCondensed,
         cosmic_text::Stretch::ExtraCondensed => Stretch::ExtraCondensed,

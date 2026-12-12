@@ -4,13 +4,12 @@ use std::path::{Path, PathBuf};
 use flate2::Compression;
 use flate2::write::GzEncoder;
 
-const CARRIED: [&str; 10] = [
+const CARRIED: [&str; 9] = [
     "vendor/rustc_codegen_cranelift",
     "vendor/cranelift-codegen",
     "vendor/cranelift-codegen-meta",
     "vendor/cranelift-assembler-x64",
     "vendor/cranelift-assembler-x64-meta",
-    "vendor/cranelift-reader",
     "vendor/regalloc2",
     "clif-optimize",
     "clif-module",

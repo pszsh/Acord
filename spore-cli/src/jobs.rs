@@ -1,6 +1,8 @@
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
 use std::sync::mpsc;
 use std::time::Instant;
 
@@ -19,13 +21,53 @@ pub struct Executed {
 
 enum Start {
     Fresh(Record),
-    Dirty(Invocation, String),
+    Dirty(Invocation),
 }
 
 struct Done {
     at: usize,
-    command: String,
-    result: std::io::Result<std::process::Output>,
+    invocation: Invocation,
+    result: std::io::Result<Output>,
+}
+
+enum Event {
+    Metadata(usize),
+    Exited(Done),
+}
+
+struct Edges {
+    on_metadata: Vec<Vec<usize>>,
+    on_settled: Vec<Vec<usize>>,
+}
+
+struct Progress {
+    waiting: Vec<usize>,
+    metadata_released: Vec<bool>,
+    settled: Vec<bool>,
+    ready: BinaryHeap<(usize, Reverse<usize>)>,
+}
+
+impl Progress {
+    fn free(&mut self, dependents: &[usize], chains: &[usize]) {
+        for &dependent in dependents {
+            self.waiting[dependent] -= 1;
+            if self.waiting[dependent] == 0 {
+                self.ready.push((chains[dependent], Reverse(dependent)));
+            }
+        }
+    }
+
+    fn release_metadata(&mut self, at: usize, edges: &Edges, chains: &[usize]) {
+        if !std::mem::replace(&mut self.metadata_released[at], true) {
+            self.free(&edges.on_metadata[at], chains);
+        }
+    }
+
+    fn settle(&mut self, at: usize, edges: &Edges, chains: &[usize]) {
+        self.settled[at] = true;
+        self.release_metadata(at, edges, chains);
+        self.free(&edges.on_settled[at], chains);
+    }
 }
 
 pub struct Report<'a> {
@@ -81,21 +123,22 @@ pub fn execute(plan: &Plan, report: Report) -> Result<Executed, String> {
             list
         })
         .collect();
-    let mut waiting: Vec<usize> = deps.iter().map(Vec::len).collect();
-    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); count];
+    let mut edges = Edges { on_metadata: vec![Vec::new(); count], on_settled: vec![Vec::new(); count] };
     for (at, list) in deps.iter().enumerate() {
         for &dep in list {
-            dependents[dep].push(at);
+            match plan.pipelined(at, dep) {
+                true => edges.on_metadata[dep].push(at),
+                false => edges.on_settled[dep].push(at),
+            }
         }
     }
-    let mut critical: Vec<usize> = vec![1; count];
-    for at in (0..count).rev() {
-        for &dep in &deps[at] {
-            critical[dep] = critical[dep].max(critical[at] + 1);
-        }
-    }
-    let mut ready: BinaryHeap<Reverse<(usize, usize)>> =
-        (0..count).filter(|&at| waiting[at] == 0).map(|at| Reverse((critical[at], at))).collect();
+    let chains = chain_lengths(&deps)?;
+    let mut progress = Progress {
+        waiting: deps.iter().map(Vec::len).collect(),
+        metadata_released: vec![false; count],
+        settled: vec![false; count],
+        ready: (0..count).filter(|&at| deps[at].is_empty()).map(|at| (chains[at], Reverse(at))).collect(),
+    };
     let mut executed = Executed {
         compiles: Vec::new(),
         fingerprints: vec![String::new(); count],
@@ -105,18 +148,21 @@ pub fn execute(plan: &Plan, report: Report) -> Result<Executed, String> {
     let mut announced: HashSet<usize> = HashSet::new();
     let mut finished = 0;
     let mut running = 0;
+    let mut exited: Vec<Done> = Vec::new();
     let mut failure: Option<String> = None;
-    let (sender, receiver) = mpsc::channel::<Done>();
+    let tokens = jobserver::Client::new(plan.jobs).map_err(|e| format!("spore could not make its jobserver: {e}"))?;
+    let (sender, receiver) = mpsc::channel::<Event>();
     loop {
-        while failure.is_none() && running < plan.jobs {
-            let Some(Reverse((_, at))) = ready.pop() else { break };
-            match start(plan, at, &deps[at], &executed)? {
+        while failure.is_none() && running < plan.jobs && (running == 0 || crate::memory::room_for_another()) {
+            let Some((_, Reverse(at))) = progress.ready.pop() else { break };
+            let deps_settled = deps[at].iter().all(|&dep| progress.settled[dep]);
+            match start(plan, at, &deps[at], deps_settled, &executed)? {
                 Start::Fresh(record) => {
                     settle_fresh(plan, at, record, &mut executed)?;
                     finished += 1;
-                    release(at, &dependents, &mut waiting, &mut ready, &critical);
+                    progress.settle(at, &edges, &chains);
                 }
-                Start::Dirty(invocation, command) => {
+                Start::Dirty(invocation) => {
                     let package = units[at].package;
                     let p = &plan.read.packages[package];
                     if !quiet && announced.is_empty()
@@ -132,9 +178,13 @@ pub fn execute(plan: &Plan, report: Report) -> Result<Executed, String> {
                     executed.compiles.push(invocation.line());
                     let sender = sender.clone();
                     let mut process = invocation.command();
+                    tokens.configure(&mut process);
+                    let token = tokens.acquire().map_err(|e| format!("spore could not take a jobserver token: {e}"))?;
+                    let reports_artifacts = !units[at].run;
                     std::thread::spawn(move || {
-                        let result = process.output();
-                        sender.send(Done { at, command, result }).ok();
+                        let result = ran(process, at, reports_artifacts, &sender);
+                        drop(token);
+                        sender.send(Event::Exited(Done { at, invocation, result })).ok();
                     });
                     running += 1;
                 }
@@ -143,16 +193,32 @@ pub fn execute(plan: &Plan, report: Report) -> Result<Executed, String> {
         if running == 0 {
             break;
         }
-        let done = receiver.recv().map_err(|e| format!("a job stopped without reporting: {e}"))?;
+        let done = match receiver.recv().map_err(|e| format!("a job stopped without reporting: {e}"))? {
+            Event::Metadata(at) => {
+                progress.release_metadata(at, &edges, &chains);
+                continue;
+            }
+            Event::Exited(done) => done,
+        };
         running -= 1;
         running_names.retain(|(at, _)| *at != done.at);
-        match settle_ran(plan, &done, &mut executed, &mut status) {
-            Ok(()) => {
-                finished += 1;
-                release(done.at, &dependents, &mut waiting, &mut ready, &critical);
-            }
+        match succeeded(plan, &done, &mut status) {
+            Ok(()) => exited.push(done),
             Err(why) => {
                 failure.get_or_insert(why);
+            }
+        }
+        while let Some(next) = exited.iter().position(|done| deps[done.at].iter().all(|&dep| progress.settled[dep])) {
+            let done = exited.swap_remove(next);
+            let command = static_part(&done.invocation, &deps[done.at], &executed);
+            match settle_ran(plan, &done, command, &mut executed, &mut status) {
+                Ok(()) => {
+                    finished += 1;
+                    progress.settle(done.at, &edges, &chains);
+                }
+                Err(why) => {
+                    failure.get_or_insert(why);
+                }
             }
         }
         status.show(finished, count, &running_names.iter().map(|(_, name)| *name).collect::<Vec<_>>());
@@ -174,21 +240,73 @@ pub fn execute(plan: &Plan, report: Report) -> Result<Executed, String> {
     Ok(executed)
 }
 
-fn release(
-    at: usize,
-    dependents: &[Vec<usize>],
-    waiting: &mut [usize],
-    ready: &mut BinaryHeap<Reverse<(usize, usize)>>,
-    critical: &[usize],
-) {
-    for &dependent in &dependents[at] {
-        waiting[dependent] -= 1;
-        if waiting[dependent] == 0 {
-            ready.push(Reverse((critical[dependent], dependent)));
+fn chain_lengths(deps: &[Vec<usize>]) -> Result<Vec<usize>, String> {
+    let count = deps.len();
+    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); count];
+    for (at, list) in deps.iter().enumerate() {
+        for &dep in list {
+            dependents[dep].push(at);
         }
+    }
+    let mut unplaced: Vec<usize> = dependents.iter().map(Vec::len).collect();
+    let mut open: Vec<usize> = (0..count).filter(|&at| unplaced[at] == 0).collect();
+    let mut chains = vec![0; count];
+    let mut placed = 0;
+    while let Some(at) = open.pop() {
+        placed += 1;
+        chains[at] = 1 + dependents[at].iter().map(|&dependent| chains[dependent]).max().unwrap_or(0);
+        for &dep in &deps[at] {
+            unplaced[dep] -= 1;
+            if unplaced[dep] == 0 {
+                open.push(dep);
+            }
+        }
+    }
+    match placed == count {
+        true => Ok(chains),
+        false => Err(format!("{} of the build's {count} steps depend on themselves", count - placed)),
     }
 }
 
+fn ran(mut process: Command, at: usize, reports_artifacts: bool, sender: &mpsc::Sender<Event>) -> std::io::Result<Output> {
+    process.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = process.spawn()?;
+    let mut stdout = child.stdout.take().expect("a spawned job's stdout is piped");
+    let reading = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stdout.read_to_end(&mut bytes).map(|_| bytes)
+    });
+    let mut said = Vec::new();
+    for line in BufReader::new(child.stderr.take().expect("a spawned job's stderr is piped")).split(b'\n') {
+        let line = line?;
+        match reports_artifacts {
+            true => told(&line, at, sender, &mut said),
+            false => said_plainly(&line, &mut said),
+        }
+    }
+    let status = child.wait()?;
+    let stdout = reading.join().expect("reading a job's stdout does not panic")?;
+    Ok(Output { status, stdout, stderr: said })
+}
+
+fn said_plainly(line: &[u8], said: &mut Vec<u8>) {
+    said.extend_from_slice(line);
+    said.push(b'\n');
+}
+
+fn told(line: &[u8], at: usize, sender: &mpsc::Sender<Event>, said: &mut Vec<u8>) {
+    let Ok(message) = serde_json::from_slice::<serde_json::Value>(line) else { return said_plainly(line, said) };
+    let field = |name: &str| message.get(name).and_then(serde_json::Value::as_str);
+    match field("$message_type") {
+        Some("artifact") => {
+            if field("emit") == Some("metadata") {
+                sender.send(Event::Metadata(at)).ok();
+            }
+        }
+        Some("diagnostic") => said.extend_from_slice(field("rendered").unwrap_or_default().as_bytes()),
+        _ => said_plainly(line, said),
+    }
+}
 
 fn env_now(plan: &Plan, name: &str) -> Option<String> {
     plan.call.var(name).and_then(|value| value.into_string().ok())
@@ -221,20 +339,20 @@ fn script_stdout(plan: &Plan, run: usize) -> PathBuf {
     plan.out_dir(run).join("output")
 }
 
-fn start(plan: &Plan, at: usize, deps: &[usize], executed: &Executed) -> Result<Start, String> {
+fn start(plan: &Plan, at: usize, deps: &[usize], deps_settled: bool, executed: &Executed) -> Result<Start, String> {
     let unit = &plan.units.units[at];
     let invocation = match unit.run {
         true => plan.run_script(at, &executed.outputs)?,
         false => plan.compile(at, &executed.outputs)?,
     };
-    let command = static_part(&invocation, deps, executed);
     let present = match unit.run {
         true => script_stdout(plan, at).is_file(),
         false => plan.produced(at).iter().all(|p| p.path.is_file()),
     };
-    if present
+    if deps_settled
+        && present
         && let Some(record) = fresh::load(&record_path(plan, at))
-        && fresh::holds(&record, &command, &|name| env_now(plan, name))
+        && fresh::holds(&record, &static_part(&invocation, deps, executed), &|name| env_now(plan, name))
     {
         return Ok(Start::Fresh(record));
     }
@@ -244,7 +362,7 @@ fn start(plan: &Plan, at: usize, deps: &[usize], executed: &Executed) -> Result<
         let dir = plan.out_dir(at);
         std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
-    Ok(Start::Dirty(invocation, command))
+    Ok(Start::Dirty(invocation))
 }
 
 fn settle_fresh(plan: &Plan, at: usize, record: Record, executed: &mut Executed) -> Result<(), String> {
@@ -264,20 +382,40 @@ fn parsed(plan: &Plan, run: usize, stdout: &str) -> Result<script::Output, Strin
     script::parse(stdout, &package.name, &bins, &plan.script_out_dir(run))
 }
 
-fn settle_ran(plan: &Plan, done: &Done, executed: &mut Executed, status: &mut Status) -> Result<(), String> {
+fn label(plan: &Plan, at: usize) -> String {
+    let package = &plan.read.packages[plan.units.units[at].package];
+    format!("{} v{}", package.name, package.version.text)
+}
+
+fn succeeded(plan: &Plan, done: &Done, status: &mut Status) -> Result<(), String> {
+    let at = done.at;
+    let out = match &done.result {
+        Ok(out) => out,
+        Err(e) => return Err(format!("spore could not start the build of {}: {e}", label(plan, at))),
+    };
+    if plan.units.units[at].run {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if !stderr.is_empty() {
+        status.say(&stderr);
+    }
+    match out.status.success() {
+        true => Ok(()),
+        false => Err(format!("error: {} did not compile ({})", label(plan, at), out.status)),
+    }
+}
+
+fn settle_ran(plan: &Plan, done: &Done, command: String, executed: &mut Executed, status: &mut Status) -> Result<(), String> {
     let at = done.at;
     let unit = &plan.units.units[at];
     let package = &plan.read.packages[unit.package];
-    let label = format!("{} v{}", package.name, package.version.text);
-    let out = match &done.result {
-        Ok(out) => out,
-        Err(e) => return Err(format!("spore could not start the build of {label}: {e}")),
-    };
-    let stderr = String::from_utf8_lossy(&out.stderr);
+    let out = done.result.as_ref().expect("only a job that started is settled");
     if unit.run {
         let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&out.stderr);
         if !out.status.success() {
-            return Err(format!("error: the build script of {label} failed\n{stdout}{stderr}"));
+            return Err(format!("error: the build script of {} failed\n{stdout}{stderr}", label(plan, at)));
         }
         let output = parsed(plan, at, &stdout)?;
         if package.local {
@@ -293,20 +431,14 @@ fn settle_ran(plan: &Plan, done: &Done, executed: &mut Executed, status: &mut St
         if output.rerun_if_changed.is_empty() && output.rerun_if_env_changed.is_empty() && package.local {
             inputs = fresh::files_under(&package.root);
         }
-        let record = fresh::recorded(done.command.clone(), inputs, &output.rerun_if_env_changed, &|name| env_now(plan, name));
+        let record = fresh::recorded(command, inputs, &output.rerun_if_env_changed, &|name| env_now(plan, name));
         fresh::save(&record_path(plan, at), &record)?;
         executed.fingerprints[at] = record.fingerprint;
         executed.outputs.insert(at, output);
     } else {
-        if !stderr.is_empty() {
-            status.say(&stderr);
-        }
-        if !out.status.success() {
-            return Err(format!("error: {label} did not compile"));
-        }
         let invocation_cwd = compile_cwd(plan, at);
         let (files, env) = fresh::dep_info(&plan.dep_info(at), &invocation_cwd)?;
-        let record = fresh::recorded(done.command.clone(), files, &env, &|name| env_now(plan, name));
+        let record = fresh::recorded(command, files, &env, &|name| env_now(plan, name));
         fresh::save(&record_path(plan, at), &record)?;
         executed.fingerprints[at] = record.fingerprint;
         uplift(plan, at)?;

@@ -293,6 +293,18 @@ pub(crate) fn write_ir_file(
     }
 }
 
+const LONGEST_FILE_STEM: usize = 200;
+
+pub(crate) fn file_stem(symbol_name: &str) -> String {
+    if symbol_name.len() <= LONGEST_FILE_STEM {
+        return symbol_name.to_owned();
+    }
+    let mut hasher = std::hash::DefaultHasher::new();
+    std::hash::Hash::hash(symbol_name, &mut hasher);
+    let cut = symbol_name.floor_char_boundary(LONGEST_FILE_STEM - 17);
+    format!("{}-{:016x}", &symbol_name[..cut], std::hash::Hasher::finish(&hasher))
+}
+
 pub(crate) fn write_clif_file(
     output_filenames: &OutputFilenames,
     symbol_name: &str,
@@ -301,8 +313,7 @@ pub(crate) fn write_clif_file(
     func: &cranelift_codegen::ir::Function,
     mut clif_comments: &CommentWriter,
 ) {
-    // FIXME work around filename too long errors
-    write_ir_file(output_filenames, &format!("{}.{}.clif", symbol_name, postfix), |file| {
+    write_ir_file(output_filenames, &format!("{}.{}.clif", file_stem(symbol_name), postfix), |file| {
         let mut clif = format_clif_ir_header(isa, symbol_name);
         cranelift_codegen::write::decorate_function(&mut clif_comments, &mut clif, func).unwrap();
 

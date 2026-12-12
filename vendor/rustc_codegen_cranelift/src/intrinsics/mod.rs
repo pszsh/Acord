@@ -33,6 +33,22 @@ use crate::codegen_f16_f128;
 use crate::debuginfo::EXCEPTION_HANDLER_CATCH;
 use crate::prelude::*;
 
+fn hidden(fx: &mut FunctionCx<'_, '_, '_>, value: Value) -> Value {
+    let ty = fx.bcx.func.dfg.value_type(value);
+    let bits = match ty {
+        types::F16 => types::I16,
+        types::F32 => types::I32,
+        types::F64 => types::I64,
+        ty if ty.is_int() && ty.bits() <= 64 => ty,
+        _ => return value,
+    };
+    let raw = if bits == ty { value } else { fx.bcx.ins().bitcast(bits, MemFlagsData::new(), value) };
+    let place = fx.create_stack_slot(8, 8).get_addr(fx);
+    fx.bcx.ins().atomic_store(MemFlagsData::trusted(), raw, place);
+    let back = fx.bcx.ins().atomic_load(bits, MemFlagsData::trusted(), place);
+    if bits == ty { back } else { fx.bcx.ins().bitcast(ty, MemFlagsData::new(), back) }
+}
+
 fn bug_on_incorrect_arg_count(intrinsic: impl std::fmt::Display) -> ! {
     bug!("wrong number of args for intrinsic {}", intrinsic);
 }
@@ -1528,10 +1544,7 @@ fn codegen_regular_intrinsic_call<'tcx>(
                 // size is too large or it's not a power-of-two.
                 let signed_bytes = i64::try_from(size.bytes()).unwrap();
                 let bytes_val = fx.bcx.ins().iconst(fx.pointer_type, signed_bytes);
-                let params = vec![AbiParam::new(fx.pointer_type); 3];
-                let returns = vec![AbiParam::new(types::I32)];
-                let args = &[lhs_ref, rhs_ref, bytes_val];
-                let cmp = fx.lib_call("memcmp", params, returns, args)[0];
+                let cmp = fx.bcx.call_memcmp(fx.target_config, lhs_ref, rhs_ref, bytes_val);
                 fx.bcx.ins().icmp_imm_u(IntCC::Equal, cmp, 0)
             };
             ret.write_cvalue(fx, CValue::by_val(is_eq_value, ret.layout()));
@@ -1543,19 +1556,27 @@ fn codegen_regular_intrinsic_call<'tcx>(
             let rhs_ptr = rhs_ptr.load_scalar(fx);
             let bytes_val = bytes_val.load_scalar(fx);
 
-            let params = vec![AbiParam::new(fx.pointer_type); 3];
-            let returns = vec![AbiParam::new(types::I32)];
-            let args = &[lhs_ptr, rhs_ptr, bytes_val];
             // Here we assume that the `memcmp` provided by the target is a NOP for size 0.
-            let cmp = fx.lib_call("memcmp", params, returns, args)[0];
+            let cmp = fx.bcx.call_memcmp(fx.target_config, lhs_ptr, rhs_ptr, bytes_val);
             ret.write_cvalue(fx, CValue::by_val(cmp, ret.layout()));
         }
 
         sym::black_box => {
             intrinsic_args!(fx, args => (a); intrinsic);
-
-            // FIXME implement black_box semantics
-            ret.write_cvalue(fx, a);
+            let layout = a.layout();
+            let opaque = match layout.backend_repr {
+                BackendRepr::Scalar(_) => {
+                    let value = a.load_scalar(fx);
+                    CValue::by_val(hidden(fx, value), layout)
+                }
+                BackendRepr::ScalarPair { .. } => {
+                    let (first, second) = a.load_scalar_pair(fx);
+                    let (first, second) = (hidden(fx, first), hidden(fx, second));
+                    CValue::by_val_pair(first, second, layout)
+                }
+                _ => a,
+            };
+            ret.write_cvalue(fx, opaque);
         }
 
         // FIXME implement variadics in cranelift

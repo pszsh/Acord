@@ -1,11 +1,28 @@
-use cranelift_codegen::Context;
+use cranelift_codegen::CompiledCode;
 use cranelift_codegen::isa::TargetIsa;
 use cranelift_codegen::isa::unwind::{UnwindInfo, systemv};
 use cranelift_module::FuncId;
 use gimli::LittleEndian;
 use gimli::write::{Address, EhFrame, EndianVec, FrameTable};
+use serde::{Deserialize, Serialize};
 
 use crate::except_table::exception_table;
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Frame {
+    unwind: systemv::UnwindInfo,
+    except_table: Vec<u8>,
+}
+
+impl Frame {
+    pub fn of(code: &CompiledCode, isa: &dyn TargetIsa) -> Result<Option<Frame>, String> {
+        match code.create_unwind_info(isa).map_err(|e| e.to_string())? {
+            Some(UnwindInfo::SystemV(unwind)) => Ok(Some(Frame { unwind, except_table: exception_table(code, isa.pointer_bytes()) })),
+            Some(other) => Err(format!("{other:?} is not a frame the system unwinder reads here")),
+            None => Ok(None),
+        }
+    }
+}
 
 #[derive(Default)]
 pub struct Frames {
@@ -13,16 +30,8 @@ pub struct Frames {
 }
 
 impl Frames {
-    pub fn add(&mut self, id: FuncId, context: &Context, isa: &dyn TargetIsa) -> Result<(), String> {
-        let code = context.compiled_code().ok_or("a function is compiled before its frame is read")?;
-        match code.create_unwind_info(isa).map_err(|e| e.to_string())? {
-            Some(UnwindInfo::SystemV(info)) => {
-                self.functions.push((id, info, exception_table(code, isa.pointer_bytes())));
-                Ok(())
-            }
-            Some(other) => Err(format!("{other:?} is not a frame the system unwinder reads here")),
-            None => Ok(()),
-        }
+    pub fn add(&mut self, id: FuncId, frame: Frame) {
+        self.functions.push((id, frame.unwind, frame.except_table));
     }
 
     #[allow(clippy::missing_safety_doc)]

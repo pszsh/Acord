@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use rustc_hash::FxHashMap as HashMap;
 
 use super::inline::{Unit, referenced_ids};
 
@@ -38,7 +38,7 @@ mod tests {
             .into_iter()
             .map(|func| {
                 let UserFuncName::User(name) = &func.name else { panic!("a user-named test function") };
-                Unit { id: name.index, func, limit: 0, overlaps: crate::Overlaps::default() }
+                Unit { id: name.index, func, limit: 0, overlaps: crate::Overlaps::default(), no_alias: Vec::new(), shareable: false }
             })
             .collect()
     }
@@ -113,7 +113,7 @@ block0(v0: i64):
             unit.limit = limit;
         }
         let isa = cranelift_native::builder().expect("a host ISA").finish(cranelift_codegen::settings::Flags::new(cranelift_codegen::settings::builder())).expect("the host ISA builds");
-        crate::inline_bottom_up(&mut units, &*isa, &mut std::collections::HashMap::new(), &mut |_, _, _| {});
+        crate::inline_bottom_up(&mut units, &*isa, &mut std::collections::HashMap::new(), crate::Hold::WhileNeeded, &Default::default(), None, &mut |_, _, _| {});
         dead(&units, &[true, false])
     }
 

@@ -1,5 +1,6 @@
 use crate::interp::ast::Expr;
-use crate::interp::value::Value;
+use crate::interp::value::{Mag, Num, Value};
+use crate::interp::value_tower::complex_len;
 use crate::interp::Interpreter;
 
 /// container builtins.
@@ -24,7 +25,10 @@ fn call_len(interp: &mut Interpreter, args: &[Expr], depth: u32) -> Result<Value
     match interp.evaluated(&args[0], depth)?.as_ref() {
         Value::Str(s) => Ok(Value::Number(s.chars().count() as f64)),
         Value::Array(a) => Ok(Value::Number(a.len() as f64)),
-        _ => Err("len() expects a string or array".into()),
+        Value::Big(Num::Complex(re, im)) | Value::Spice(Mag::Exact(Num::Complex(re, im)), _) => {
+            Ok(Value::Number(complex_len(re, im).unwrap_or(1) as f64))
+        }
+        _ => Err("len() expects a string, array, or complex number".into()),
     }
 }
 

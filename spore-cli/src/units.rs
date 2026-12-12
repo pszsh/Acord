@@ -63,6 +63,7 @@ struct Key {
     package: usize,
     target: usize,
     run: bool,
+    role: Role,
     features: Vec<String>,
     profile: Profile,
 }
@@ -183,7 +184,7 @@ impl Graph<'_> {
     }
 
     fn unit(&mut self, package: usize, target: usize, run: bool, role: Role, features: Vec<String>, profile: Profile) -> usize {
-        let key = Key { package, target, run, features: features.clone(), profile: profile.clone() };
+        let key = Key { package, target, run, role, features: features.clone(), profile: profile.clone() };
         if let Some(&at) = self.index.get(&key) {
             return at;
         }

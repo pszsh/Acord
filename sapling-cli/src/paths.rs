@@ -14,6 +14,7 @@ pub fn project_root(from: &Path) -> Result<PathBuf, String> {
             }
             if declares_workspace(&text) {
                 workspace = Some(dir.to_path_buf());
+                break;
             }
         }
         at = dir.parent();
@@ -55,11 +56,39 @@ pub fn stage_dir(from: &Path) -> Result<PathBuf, String> {
 }
 
 pub fn cache_dir(from: &Path) -> Result<PathBuf, String> {
-    let target = match std::env::var("CARGO_TARGET_DIR") {
-        Ok(dir) if !dir.trim().is_empty() => PathBuf::from(dir.trim()),
-        _ => project_root(from)?.join("target"),
-    };
-    Ok(target.join(STAGE))
+    Ok(target_dir(&project_root(from)?)?.join(STAGE))
+}
+
+pub fn target_dir(root: &Path) -> Result<PathBuf, String> {
+    match std::env::var("CARGO_TARGET_DIR") {
+        Ok(dir) if !dir.trim().is_empty() => Ok(PathBuf::from(dir.trim())),
+        _ => configured_target(root).map(PathBuf::from),
+    }
+}
+
+pub fn configured_target(root: &Path) -> Result<String, String> {
+    let metadata = metadata(root)?;
+    metadata["target_directory"]
+        .as_str()
+        .map(str::to_string)
+        .ok_or_else(|| format!("cargo metadata names no target directory for {}", root.display()))
+}
+
+pub fn metadata(root: &Path) -> Result<serde_json::Value, String> {
+    let root = std::path::absolute(root).map_err(|e| format!("{} has no absolute path: {e}", root.display()))?;
+    let manifest = root.join("Cargo.toml");
+    let ran = std::process::Command::new("cargo")
+        .args(["metadata", "--no-deps", "--format-version", "1", "--manifest-path"])
+        .arg(&manifest)
+        .current_dir(&root)
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("CARGO_BUILD_TARGET_DIR")
+        .output()
+        .map_err(|e| format!("cargo metadata could not start: {e}"))?;
+    if !ran.status.success() {
+        return Err(format!("cargo metadata refused {}: {}", manifest.display(), String::from_utf8_lossy(&ran.stderr).trim()));
+    }
+    serde_json::from_slice(&ran.stdout).map_err(|e| format!("cargo metadata printed something that is not JSON: {e}"))
 }
 
 pub const CONFIG: &str = "config.toml";

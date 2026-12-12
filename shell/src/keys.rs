@@ -15,6 +15,7 @@ pub fn shortcut(modifiers: ModifiersState, key: &Key) -> Option<Action> {
         (false, 'n') => Some(Action::NewWindow),
         (true, 'n') => Some(Action::NewNote),
         (false, 'o') => Some(Action::Open),
+        (true, 'o') => Some(Action::OpenFolder),
         (false, 's') => Some(Action::Save),
         (true, 's') => Some(Action::SaveAs),
         (false, 'p') => Some(Action::Print),

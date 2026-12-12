@@ -152,7 +152,7 @@ use super::helpers::*;
         };
         let read = ["1M", "1m", "1MHz", "1mHz", "2kohm", "2kΩ", "1fF"].map(&mut parts);
         let fixed = |n: f64, unit: &str| (n, unit.to_string());
-        assert_eq!(read, [fixed(1e6, ""), fixed(1e-3, ""), fixed(1e6, "Hz"), fixed(1e-3, "Hz"), fixed(2e3, "ohm"), fixed(2e3, "Ω"), fixed(1e-15, "F")]);
+        assert_eq!(read, [fixed(1e6, ""), fixed(1e-3, ""), fixed(1e6, "Hz"), fixed(1e-3, "Hz"), fixed(2e3, "ohm"), fixed(2e3, "ohm"), fixed(1e-15, "F")]);
         let refused = ["1mhz", "1MHZ", "2kOHM", "1ff"].map(|src| i.eval(src).map(|v| v.display()).map_err(|e| e.to_string()));
         let undefined = |name: &str| Err(format!("undefined variable '{name}'"));
         assert_eq!(refused, [undefined("mhz"), undefined("MHZ"), undefined("kOHM"), undefined("ff")]);
@@ -308,7 +308,7 @@ use super::helpers::*;
     #[test]
     fn spice_display_upscales_large_magnitudes() {
         assert_eq!(Value::Spice(Mag::Float(2000.0), "m".into()).display(), "2km");
-        assert_eq!(Value::Spice(Mag::Float(4.7e6), "ohm".into()).display(), "4.7Mohm");
+        assert_eq!(Value::Spice(Mag::Float(4.7e6), "ohm".into()).display(), "4.7MΩ");
     }
 
     #[test]
@@ -320,8 +320,8 @@ use super::helpers::*;
 
     #[test]
     fn spice_milliohm_and_megaohm_are_distinguishable() {
-        assert_eq!(Value::Spice(Mag::Float(5e-3), "ohm".into()).display(), "5mohm");
-        assert_eq!(Value::Spice(Mag::Float(5e6), "ohm".into()).display(), "5Mohm");
+        assert_eq!(Value::Spice(Mag::Float(5e-3), "ohm".into()).display(), "5mΩ");
+        assert_eq!(Value::Spice(Mag::Float(5e6), "ohm".into()).display(), "5MΩ");
     }
 
     #[test]

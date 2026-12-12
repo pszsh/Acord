@@ -14,7 +14,8 @@ pub fn provide(backend: &Path, fork: &Compiler, home: &Path, call: &Call) -> Res
     let root = home.join("sysroot").join(staged);
     let ready = root.join("ready");
     let _lock = read::locked(&root, call)?;
-    if ready.is_file() && units_of_the_standard_library(&root).is_dir() {
+    let built_with = format!("opt-level={} {}", crate::OPT_LEVEL, fork.rustflags.join(" "));
+    if std::fs::read_to_string(&ready).is_ok_and(|was| was == built_with) && units_of_the_standard_library(&root).is_dir() {
         return Ok(root);
     }
     call.line(&call.style().line("Building", "the standard library through its code generator"));
@@ -39,7 +40,7 @@ pub fn provide(backend: &Path, fork: &Compiler, home: &Path, call: &Call) -> Res
         }
     }
     let units = units::units(&read, Task::Build)?;
-    let jobs = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let jobs = crate::memory::jobs();
     let keeping = Compiler {
         rustc: fork.rustc.clone(),
         libraries: fork.libraries.clone(),
@@ -67,7 +68,7 @@ pub fn provide(backend: &Path, fork: &Compiler, home: &Path, call: &Call) -> Res
     }
     let kept = units_of_the_standard_library(&root);
     std::fs::create_dir_all(&kept).map_err(|e| format!("{}: {e}", kept.display()))?;
-    for module in crate::workspace::kept_units(&read, &units, &plan, true) {
+    for module in crate::workspace::kept_units(&units, &plan, true) {
         let name = module.file_name().ok_or_else(|| format!("{} names no file", module.display()))?;
         std::fs::copy(&module, kept.join(name)).map_err(|e| format!("{}: {e}", module.display()))?;
     }
@@ -76,8 +77,70 @@ pub fn provide(backend: &Path, fork: &Compiler, home: &Path, call: &Call) -> Res
     if !linked.exists() {
         symlink(&tools, &linked)?;
     }
-    std::fs::write(&ready, "").map_err(|e| format!("{}: {e}", ready.display()))?;
+    std::fs::write(&ready, &built_with).map_err(|e| format!("{}: {e}", ready.display()))?;
     Ok(root)
+}
+
+static HELD: std::sync::Mutex<Vec<std::fs::File>> = std::sync::Mutex::new(Vec::new());
+
+fn in_use(staged_home: &Path) -> PathBuf {
+    staged_home.join("in-use")
+}
+
+pub fn hold(backend: &Path) -> Result<(), String> {
+    if !backend.is_file() {
+        return Err(format!("{} was removed before spore could hold it", backend.display()));
+    }
+    let staged_home = backend.parent().ok_or_else(|| format!("{} is not a staged code generator", backend.display()))?;
+    let path = in_use(staged_home);
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    file.lock_shared().map_err(|e| format!("{}: {e}", path.display()))?;
+    HELD.lock().expect("no thread panics while holding the list of code generators in use").push(file);
+    Ok(())
+}
+
+pub fn prune(home: &Path, keep: &std::ffi::OsStr, call: &Call) -> Result<(), String> {
+    let backend_home = crate::backend::home(home);
+    let _lock = read::locked(&backend_home, call)?;
+    let staged = backend_home.join("build").join("clif");
+    let sysroots = home.join("sysroot");
+    let mut names: Vec<std::ffi::OsString> = Vec::new();
+    for dir in [&staged, &sysroots] {
+        let Ok(entries) = std::fs::read_dir(dir) else { continue };
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("{}: {e}", dir.display()))?;
+            let is_dir = entry.file_type().map_err(|e| format!("{}: {e}", entry.path().display()))?.is_dir();
+            let name = entry.file_name();
+            if is_dir && name != keep && !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    for name in names {
+        let staged_home = staged.join(&name);
+        let lock = in_use(&staged_home);
+        let held = match std::fs::OpenOptions::new().write(true).open(&lock) {
+            Ok(file) => match file.try_lock() {
+                Ok(()) => Some(file),
+                Err(std::fs::TryLockError::WouldBlock) => continue,
+                Err(std::fs::TryLockError::Error(e)) => return Err(format!("{}: {e}", lock.display())),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(format!("{}: {e}", lock.display())),
+        };
+        for dir in [staged_home, sysroots.join(&name)] {
+            if dir.exists() {
+                std::fs::remove_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            }
+        }
+        drop(held);
+    }
+    Ok(())
 }
 
 pub fn units_of_the_standard_library(sysroot: &Path) -> PathBuf {

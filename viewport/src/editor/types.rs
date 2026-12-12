@@ -528,6 +528,7 @@ pub(super) struct UndoSnapshot {
     pub(super) cursor_col: usize,
     pub(super) free_placements: HashMap<FreeNodeId, FreePlacement>,
     pub(super) frozen_doc_size: Option<(f32, f32)>,
+    pub(super) file_layout: acord_core::encoding::Layout,
 }
 
 #[derive(PartialEq, Eq, Clone, Copy)]

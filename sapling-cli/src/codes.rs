@@ -7,6 +7,9 @@ pub enum Code {
     StagedBuild,
     NotPrepared,
     UnconnectedBranch,
+    DefinedHere,
+    SeedNotCalled,
+    SameCase,
 }
 
 pub const ALL: &[Code] = &[
@@ -17,6 +20,9 @@ pub const ALL: &[Code] = &[
     Code::StagedBuild,
     Code::NotPrepared,
     Code::UnconnectedBranch,
+    Code::DefinedHere,
+    Code::SeedNotCalled,
+    Code::SameCase,
 ];
 
 impl Code {
@@ -29,6 +35,9 @@ impl Code {
             Code::StagedBuild => "E::Staged_Build",
             Code::NotPrepared => "E::Not_Prepared",
             Code::UnconnectedBranch => "E::Unconnected_Branch",
+            Code::DefinedHere => "E::Defined_Here",
+            Code::SeedNotCalled => "E::Seed_Not_Called",
+            Code::SameCase => "E::Same_Case",
         }
     }
 
@@ -41,6 +50,9 @@ impl Code {
             Code::StagedBuild => "the tests did not build",
             Code::NotPrepared => "running .sapling/prepare failed",
             Code::UnconnectedBranch => "a branch goes through where its roots meet",
+            Code::DefinedHere => "a test file defines nothing",
+            Code::SeedNotCalled => "a check calls its seed's function",
+            Code::SameCase => "a breaking case runs something its claim does not",
         }
     }
 
@@ -53,6 +65,9 @@ impl Code {
             Code::StagedBuild => EXPLAIN_STAGED_BUILD,
             Code::NotPrepared => EXPLAIN_NOT_PREPARED,
             Code::UnconnectedBranch => EXPLAIN_UNCONNECTED_BRANCH,
+            Code::DefinedHere => EXPLAIN_DEFINED_HERE,
+            Code::SeedNotCalled => EXPLAIN_SEED_NOT_CALLED,
+            Code::SameCase => EXPLAIN_SAME_CASE,
         }
     }
 
@@ -229,4 +244,59 @@ connect.
 Summary: Remember, a branch is a claim about where two functions of the program meet, and it has to
 go there to make it. Call the function they both feed into, from the claim and from every breaking
 case. It is therefore a minimum requirement.
+";
+
+const EXPLAIN_DEFINED_HERE: &str = "\
+A test file defines nothing. A function written in the test is a second program standing beside
+the first, and a claim made through it is a claim about the stand-in.
+
+Rather, really, it is the stand-in that gets tested. A helper that builds the arguments, calls
+something, and turns the answer into text decides what reaches the program and what comes back from
+it, and nothing checks the helper. When it is wrong, both halves of the pair are wrong together, and
+they still disagree with each other, so the test passes. It looks like a claim about the program and
+it is a claim about code that exists only in the test file.
+
+So a `.b` file holds seeds, branches, checks and the `let` lines that derive their inputs, and
+nothing else: no code block, and no `fn`, `impl`, `trait`, `struct`, `enum`, `type`, `mod` or
+`macro_rules!`. Inputs are made by calling the program
+and Cordial's builtins, the same way the program's own callers make them.
+
+Summary: Remember, a test calls the program as it is. If a check cannot reach the function without
+help written for it, the function is out of the test's reach, and that is what to fix. It is
+therefore a minimum requirement.
+";
+
+const EXPLAIN_SEED_NOT_CALLED: &str = "\
+A check calls its seed's function. A seed names the function it is a test of, and a check that never
+calls that function has only borrowed the name.
+
+Rather, really, the name is the claim. `seed parse` says that what follows is true or false because
+of `parse`, and a check that calls something else can come out either way for reasons that have
+nothing to do with it. Every structure grown on that seed then leans on a root that was never asked.
+
+Sapling reads each `make` and `break` and finds the seed's alias called in it, as a function or as a
+method. Lines before a check may call anything to build its inputs; the check itself calls the
+function. In a branch, each breaking case calls the function its alias names, and the claim calls
+where they meet.
+
+Summary: Remember, a check is the seed's function being called, with the answer compared. If the
+function is not in the check, the check is about something else. It is therefore a minimum
+requirement.
+";
+
+const EXPLAIN_SAME_CASE: &str = "\
+A breaking case runs something its claim does not. Running the same call twice and expecting two
+different answers shows nothing, because the second can only fail by the expectation being changed.
+
+Rather, really, that pair has a single case in it. A breaking case is the neighbouring input under
+which the program gives a different answer, and it is the program that has to do the disagreeing.
+When the call is the same and only the `when` moved, the break comes out false whatever the program
+does, so it can never catch anything, and it stands beside its claim as a theorem with no boundary.
+
+So the `break` runs an expression different from its `make`, or the lines between them change what
+the expression sees.
+
+Summary: Remember, a breaking case changes the input and keeps the claim. Changing the claim and
+keeping the input is the same test with a guaranteed failure stapled to it. It is therefore a
+minimum requirement.
 ";

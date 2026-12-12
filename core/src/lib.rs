@@ -1,5 +1,6 @@
 pub mod doc;
 pub mod docgen;
+pub mod encoding;
 pub mod eval;
 pub mod highlight;
 pub mod interp;

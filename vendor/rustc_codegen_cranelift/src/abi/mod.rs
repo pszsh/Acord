@@ -21,7 +21,7 @@ use rustc_middle::ty::print::with_no_trimmed_paths;
 use rustc_middle::ty::{ShimKind, TypeVisitableExt};
 use rustc_session::Session;
 use rustc_span::Spanned;
-use rustc_target::callconv::{FnAbi, PassMode};
+use rustc_target::callconv::{ArgAttribute, ArgAttributes, FnAbi, PassMode};
 use rustc_target::spec::Arch;
 use smallvec::{SmallVec, smallvec};
 
@@ -50,6 +50,44 @@ fn clif_sig_from_fn_abi<'tcx>(
     let params: Vec<_> = return_ptr.into_iter().chain(inputs).collect();
 
     Signature { params, returns, call_conv }
+}
+
+fn pointer_params<'tcx>(tcx: TyCtxt<'tcx>, fn_abi: &FnAbi<'tcx, Ty<'tcx>>) -> Vec<(usize, ArgAttributes)> {
+    let mut found = Vec::new();
+    let mut param = 0;
+    if fn_abi.ret.get_abi_return(tcx).0.is_some() {
+        found.extend(pointer_attrs(&fn_abi.ret.mode).map(|attrs| (param, attrs)));
+        param += 1;
+    }
+    for arg in fn_abi.args.iter() {
+        let count = arg.get_abi_param(tcx).len();
+        if count > 0 {
+            found.extend(pointer_attrs(&arg.mode).map(|attrs| (param, attrs)));
+        }
+        param += count;
+    }
+    found
+}
+
+pub(crate) fn no_alias_params<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    fn_abi: &FnAbi<'tcx, Ty<'tcx>>,
+) -> Vec<clif_optimize::NoAlias> {
+    pointer_params(tcx, fn_abi)
+        .into_iter()
+        .filter(|(_, attrs)| attrs.regular.contains(ArgAttribute::NoAlias))
+        .map(|(param, attrs)| clif_optimize::NoAlias {
+            param,
+            read_only: attrs.regular.contains(ArgAttribute::ReadOnly),
+        })
+        .collect()
+}
+
+fn pointer_attrs(mode: &PassMode) -> Option<ArgAttributes> {
+    match *mode {
+        PassMode::Direct(attrs) | PassMode::Pair(attrs, _) | PassMode::Indirect { attrs, .. } => Some(attrs),
+        PassMode::Ignore | PassMode::Cast { .. } => None,
+    }
 }
 
 pub(crate) fn conv_to_call_conv(

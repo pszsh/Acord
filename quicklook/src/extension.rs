@@ -47,8 +47,7 @@ fn reply(request: &QLFilePreviewRequest) -> Result<Retained<QLPreviewReply>, Str
     let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
     let extension = path.extension().map(|extension| extension.to_string_lossy().into_owned()).unwrap_or_default();
     let bytes = std::fs::read(path).map_err(|why| format!("{name}: {why}"))?;
-    let text = String::from_utf8(bytes).map_err(|_| format!("{name} is not UTF-8 text"))?;
-    let html = NSData::with_bytes(page(&name, &text, &extension).as_bytes());
+    let html = NSData::with_bytes(page(&name, &bytes, &extension).as_bytes());
     let html_type = UTType::typeWithIdentifier(&NSString::from_str("public.html")).expect("public.html is a system content type");
     let creation = RcBlock::new(move |_reply: NonNull<QLPreviewReply>, _error: *mut *mut NSError| -> *mut NSData {
         Retained::autorelease_return(html.clone())

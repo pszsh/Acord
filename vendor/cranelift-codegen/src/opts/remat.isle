@@ -30,3 +30,5 @@
       (remat x))
 (rule (simplify x @ (f64const _ _))
       (remat x))
+(rule (simplify x @ (stack_addr _ _ _))
+      (remat x))

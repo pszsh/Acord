@@ -492,7 +492,7 @@ impl ViewportHandle {
     }
 
     pub fn open_docked(&mut self, path: &std::path::Path, text: &str, line: usize) {
-        let mut state = EditorState::new();
+        let mut state = EditorState::new().with_ids("docked/");
         let ext = path.extension().map(|ext| ext.to_string_lossy().into_owned()).unwrap_or_default();
         state.set_lang_from_ext(&ext);
         state.load_doc(text);
@@ -1234,18 +1234,23 @@ fn render(handle: &mut ViewportHandle) {
         handle.apply(message);
     }
 
+    let mut settling = Vec::new();
+    let mut pending_focus = None;
+    let mut frames = Vec::new();
     if let Some(docked) = handle.panels.document() {
         flush_clipboard(&mut docked.state);
         docked.state.tick();
+        pending_focus = docked.state.take_pending_focus();
+        frames.extend(docked.state.take_pending_frames());
+        settling.push((docked.state.outline(), docked.state.take_viewing()));
     }
     let state = &mut handle.state;
     flush_clipboard(state);
 
     state.tick();
-    let pending_focus = state.take_pending_focus();
-    let frames = state.take_pending_frames();
-    let outline = state.outline();
-    let mut viewing = state.take_viewing();
+    pending_focus = state.take_pending_focus().or(pending_focus);
+    frames.extend(state.take_pending_frames());
+    settling.push((state.outline(), state.take_viewing()));
 
     let theme = Theme::Dark;
     let style = Style {
@@ -1277,7 +1282,11 @@ fn render(handle: &mut ViewportHandle) {
         ui.operate(&handle.gpu.renderer, &mut op);
     }
 
-    if viewing.settle(&outline, &mut ui, &handle.gpu.renderer) {
+    let mut moved = false;
+    for (outline, viewing) in &mut settling {
+        moved |= viewing.settle(outline, &mut ui, &handle.gpu.renderer);
+    }
+    if moved {
         ui = ui.relayout(size, &mut handle.gpu.renderer);
     }
 
@@ -1287,7 +1296,11 @@ fn render(handle: &mut ViewportHandle) {
 
     ui.draw(&mut handle.gpu.renderer, &theme, &style, handle.cursor);
     handle.cache = ui.into_cache();
+    let (_, viewing) = settling.pop().expect("the document's viewing is always settled");
     handle.state.put_viewing(viewing);
+    if let (Some((_, viewing)), Some(docked)) = (settling.pop(), handle.panels.document()) {
+        docked.state.put_viewing(viewing);
+    }
 
     let gpu = &mut handle.gpu;
     gpu.renderer.present(Some(palette::current().base), gpu.format, &view, &gpu.viewport);

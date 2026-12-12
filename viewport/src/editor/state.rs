@@ -43,6 +43,9 @@ pub struct EditorState {
     pub lang: Option<String>,
     pub(super) lang_ext: Option<String>,
     pub source_file: bool,
+    pub(super) ext: String,
+    pub file_layout: acord_core::encoding::Layout,
+    pub(super) inspected: Option<Result<(usize, Vec<u8>), String>>,
     pub ids: crate::editor::types::EditorIds,
     pub(super) eval_dirty: bool,
     pub(super) last_edit: Instant,
@@ -203,6 +206,9 @@ impl EditorState {
             lang: None,
             lang_ext: None,
             source_file: false,
+            ext: String::new(),
+            file_layout: Default::default(),
+            inspected: None,
             ids: crate::editor::types::EditorIds::prefixed(""),
             eval_dirty: false,
             last_edit: Instant::now(),
@@ -439,8 +445,10 @@ impl EditorState {
     }
 
     pub fn set_lang_from_ext(&mut self, ext: &str) {
-        self.lang_ext = super::lang_from_extension(ext);
-        self.source_file = super::is_source_extension(ext);
+        self.ext = ext.to_string();
+        let shown = self.file_layout.lang().unwrap_or(ext);
+        self.lang_ext = super::lang_from_extension(shown);
+        self.source_file = super::is_source_extension(shown);
         let text = self.get_clean_text();
         self.resolve_lang(&text);
     }

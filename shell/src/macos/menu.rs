@@ -1,4 +1,5 @@
 use std::cell::{Cell, OnceCell};
+use std::path::PathBuf;
 
 use acord_viewport::editor::LayoutMode;
 use acord_viewport::keymap::{self, Chord};
@@ -22,6 +23,7 @@ const PAIRS: [(&str, u8); 6] = [
 ];
 
 const AUTO_PAIR_TAG: isize = 1000;
+const RECENT_TAG: isize = 2000;
 
 #[derive(Clone, Copy)]
 struct Shown {
@@ -34,12 +36,15 @@ struct Shown {
 thread_local! {
     static TARGET: OnceCell<Retained<Target>> = const { OnceCell::new() };
     static SHOWN: Cell<Option<Shown>> = const { Cell::new(None) };
+    static RECENT: OnceCell<Retained<NSMenu>> = const { OnceCell::new() };
 }
 
-const ACTIONS: [Action; 25] = [
+const ACTIONS: [Action; 27] = [
     Action::NewWindow,
     Action::NewNote,
     Action::Open,
+    Action::OpenFolder,
+    Action::ClearRecent,
     Action::Save,
     Action::SaveAs,
     Action::Print,
@@ -67,14 +72,16 @@ const ACTIONS: [Action; 25] = [
 fn tag(action: Action) -> isize {
     match action {
         Action::AutoPair(bit) => AUTO_PAIR_TAG + bit as isize,
+        Action::OpenRecent(index) => RECENT_TAG + index as isize,
         other => ACTIONS.iter().position(|a| *a == other).expect("every menu action is listed") as isize + 1,
     }
 }
 
 fn action(tag: isize) -> Option<Action> {
-    match tag >= AUTO_PAIR_TAG {
-        true => Some(Action::AutoPair((tag - AUTO_PAIR_TAG) as u8)),
-        false => ACTIONS.get((tag - 1) as usize).copied(),
+    match tag {
+        RECENT_TAG.. => Some(Action::OpenRecent((tag - RECENT_TAG) as usize)),
+        AUTO_PAIR_TAG.. => Some(Action::AutoPair((tag - AUTO_PAIR_TAG) as u8)),
+        _ => ACTIONS.get((tag - 1) as usize).copied(),
     }
 }
 
@@ -202,10 +209,31 @@ impl Builder {
     }
 }
 
-pub fn install(pairs: u8) {
+pub fn show_recent(recent: &[PathBuf]) {
     let mtm = main_thread();
     let target = TARGET.with(|cell| cell.get_or_init(|| Target::new(mtm)).clone());
     let b = Builder { mtm, target };
+    let Some(menu) = RECENT.with(|cell| cell.get().cloned()) else { return };
+    menu.removeAllItems();
+    for (index, path) in recent.iter().enumerate() {
+        let name = path.file_name().map_or_else(|| path.display().to_string(), |name| name.to_string_lossy().into_owned());
+        let item = b.ours(&name, Action::OpenRecent(index), "");
+        item.setToolTip(Some(&NSString::from_str(&path.display().to_string())));
+        menu.addItem(&item);
+    }
+    if !recent.is_empty() {
+        menu.addItem(&b.separator());
+    }
+    menu.addItem(&b.ours("Clear Menu", Action::ClearRecent, ""));
+}
+
+pub fn install(pairs: u8, recent: &[PathBuf]) {
+    let mtm = main_thread();
+    let target = TARGET.with(|cell| cell.get_or_init(|| Target::new(mtm)).clone());
+    let b = Builder { mtm, target };
+    let (open_recent, recent_menu) = b.menu("Open Recent", Vec::new());
+    open_recent.setTitle(&NSString::from_str("Open Recent"));
+    RECENT.with(|cell| cell.set(recent_menu).expect("the menu bar is installed once"));
 
     let (app, _) = b.menu("Acord", vec![
         b.item("About Acord", sel!(orderFrontStandardAboutPanel:), ""),
@@ -219,6 +247,8 @@ pub fn install(pairs: u8) {
         b.bound("New Window", Action::NewWindow, "New Window"),
         b.bound("New Note", Action::NewNote, "New Note"),
         b.bound("Open...", Action::Open, "Open"),
+        b.bound("Open Folder...", Action::OpenFolder, "Open Folder"),
+        open_recent,
         b.separator(),
         b.bound("Save", Action::Save, "Save"),
         b.bound("Save As...", Action::SaveAs, "Save As"),
@@ -293,4 +323,5 @@ pub fn install(pairs: u8) {
     let app = NSApplication::sharedApplication(mtm);
     app.setMainMenu(Some(&main));
     app.setWindowsMenu(Some(&window_menu));
+    show_recent(recent);
 }

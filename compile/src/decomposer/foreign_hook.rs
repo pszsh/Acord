@@ -4,12 +4,12 @@ use std::sync::Arc;
 use acord_core::interp::{ExternHandle, Interpreter, InterpreterHook, Value};
 
 #[repr(C)]
-pub(crate) struct HookAbi {
-    pub(crate) tag: u8,
-    pub(crate) num: f64,
-    pub(crate) ptr: *const u8,
-    pub(crate) len: usize,
-    pub(crate) handle: u64,
+pub struct HookAbi {
+    pub tag: u8,
+    pub num: f64,
+    pub ptr: *const u8,
+    pub len: usize,
+    pub handle: u64,
 }
 
 const _: () = {
@@ -128,6 +128,16 @@ impl ForeignHook {
             8 => return Some(Err(Self::text(out))),
             _ => return None,
         }))
+    }
+
+    pub fn field(&self, id: u64, name: &str) -> Option<Result<Value, String>> {
+        let f = self.function::<unsafe extern "C" fn(u64, *const u8, usize, *mut HookAbi)>("acord__obj_field")?;
+        let mut out = HookAbi::empty();
+        unsafe { f(id, name.as_ptr(), name.len(), &mut out) };
+        match out.tag {
+            0 => None,
+            _ => self.decode(&out),
+        }
     }
 
     pub fn call(&self, symbol: &str, args: &[Value]) -> Option<Result<Value, String>> {

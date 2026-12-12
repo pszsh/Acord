@@ -159,7 +159,7 @@ fn binaries(plot: &Path, at: Option<&Point>) -> Result<Vec<Binary>, String> {
     let built = Command::new("cargo")
         .arg("test")
         .args(&reach)
-        .args(["--no-run", "--lib", "--bins", "--tests", "--message-format", "json"])
+        .args(["--no-run", "--tests", "--message-format", "json"])
         .current_dir(plot)
         .output()
         .map_err(|e| format!("cargo would not start: {e}"))?;

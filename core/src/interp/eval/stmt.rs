@@ -4,7 +4,8 @@ use std::rc::Rc;
 use crate::interp::ast::{path_links, path_root, Expr, PathLink, Stmt};
 use crate::interp::hooks::InterpreterHook;
 use crate::interp::builtins::collection::pushed;
-use crate::interp::value::{type_name, Value};
+use crate::interp::value::{type_name, Mag, Num, Value};
+use crate::interp::value_tower::{check_complex, complex_at, complex_len, complex_set};
 use crate::interp::{FnDef, Interpreter, TableWrite};
 
 pub fn iteration_items(iterable: &Value) -> Result<&[Value], String> {
@@ -44,6 +45,8 @@ pub fn write_path(target: &mut Value, steps: &[Step], value: Value, hooks: &[Rc<
             let at = super::expr::element_at(*i, items.len()).ok_or_else(|| crate::interp::errors::index_out_of_bounds(*i, items.len()))?;
             write_path(&mut items[at], rest, value, hooks)
         }
+        (Step::Index(i), Value::Big(Num::Complex(re, im))) => write_complex(re, im, *i, rest, value, hooks),
+        (Step::Index(i), Value::Spice(Mag::Exact(Num::Complex(re, im)), unit)) => write_complex(re, im, *i, rest, in_unit(value, unit)?, hooks),
         (Step::Index(_), other) => Err(format!("cannot index into {}", type_name(other))),
         (Step::Field(name), Value::Struct(fields)) => {
             let fields = Rc::make_mut(fields);
@@ -76,6 +79,47 @@ pub fn write_path(target: &mut Value, steps: &[Step], value: Value, hooks: &[Rc<
         }
         (Step::Field(name), other) => Err(format!("cannot assign field '{}' on {}", name, type_name(other))),
     }
+}
+
+fn write_complex(re: &mut Value, im: &mut Value, i: i64, rest: &[Step], value: Value, hooks: &[Rc<dyn InterpreterHook>]) -> Result<(), String> {
+    match complex_len(re, im) {
+        Some(len) => {
+            let at = super::expr::element_at(i, len).ok_or_else(|| crate::interp::errors::index_out_of_bounds(i, len))?;
+            let mut element = complex_at(re, im, at);
+            write_path(&mut element, rest, value, hooks)?;
+            complex_set(re, im, len, at, &element)
+        }
+        None => {
+            super::expr::element_at(i, 1).ok_or_else(|| crate::interp::errors::index_out_of_bounds(i, 1))?;
+            let mut pair = Value::Array(vec![re.clone(), im.clone()]);
+            write_path(&mut pair, rest, value, hooks)?;
+            let (new_re, new_im) = complex_pair(pair)?;
+            check_complex(&new_re, &new_im)?;
+            *re = new_re;
+            *im = new_im;
+            Ok(())
+        }
+    }
+}
+
+fn in_unit(value: Value, unit: &str) -> Result<Value, String> {
+    match value {
+        Value::Spice(n, written) if written == unit => Ok(n.value()),
+        Value::Spice(_, written) => Err(format!("cannot write a part in {written} into a complex number in {unit}")),
+        Value::Array(items) => Ok(Value::Array(items.into_iter().map(|item| in_unit(item, unit)).collect::<Result<_, _>>()?)),
+        plain => Ok(plain),
+    }
+}
+
+fn complex_pair(pair: Value) -> Result<(Value, Value), String> {
+    match pair {
+        Value::Array(parts) => <[Value; 2]>::try_from(parts).map(|[re, im]| (re, im)).map_err(|_| complex_pair_error()),
+        _ => Err(complex_pair_error()),
+    }
+}
+
+fn complex_pair_error() -> String {
+    "a complex number is a 2-element array [re, im]".into()
 }
 
 pub fn reference(target: Value) -> Result<Value, String> {

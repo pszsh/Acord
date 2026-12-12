@@ -25,11 +25,20 @@ impl App {
     pub(super) fn open_workspace(&mut self, event_loop: &ActiveEventLoop, folder: &Path, main: bool) {
         self.spawn(event_loop, None, main);
         let Some(id) = self.front else { return };
+        self.open_workspace_in(id, folder);
+    }
+
+    pub(super) fn holds_workspace(&self, id: WindowId) -> bool {
+        self.workspaces.iter().any(|opened| opened.window == id)
+    }
+
+    pub(super) fn open_workspace_in(&mut self, id: WindowId, folder: &Path) {
         let workspace = match Workspace::open(folder, &stores()) {
             Ok(workspace) => workspace,
             Err(why) => return self.notice(id, Ask::notice("The workspace did not open", Some(&why.to_string()))),
         };
         let root = workspace.root().to_path_buf();
+        self.note_recent(&root);
         let Some(editor) = self.editor(id) else { return };
         editor.viewport.edit().set_doc_dir(Some(root.clone()));
         if let Err(why) = editor.viewport.open_files_at(root) {

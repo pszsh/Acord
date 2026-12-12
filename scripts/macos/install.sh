@@ -21,6 +21,11 @@ sleep 0.5
 echo "Installing to $DEST..."
 rm -rf "$DEST"
 cp -R "$ROOT/build/bin/Acord.app" "$DEST"
-/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$DEST"
+LSREGISTER=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
+"$LSREGISTER" -f "$DEST"
+pluginkit -a "$DEST/Contents/PlugIns/AcordPreview.appex"
+pluginkit -e use -i org.else-if.acord.preview
+qlmanage -r >/dev/null
+qlmanage -r cache >/dev/null
 
 echo "Installed: $DEST"

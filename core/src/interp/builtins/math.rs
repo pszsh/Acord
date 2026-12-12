@@ -1,9 +1,9 @@
 use crate::interp::ast::{Expr, Op};
 use crate::interp::spice::{retag_spice, unwrap_spice};
-use crate::interp::value::{type_name, Value};
+use crate::interp::value::{type_name, Num, Value};
 use crate::interp::value_tower::{
-    self, num_abs, num_cbrt, num_ceil, num_floor, num_ln, num_round, num_sqrt, num_trig,
-    value_to_num,
+    self, num_abs, num_atan2, num_cbrt, num_ceil, num_floor, num_hypot, num_ln, num_round,
+    num_sqrt, num_trig, value_to_num,
 };
 use crate::interp::Interpreter;
 
@@ -39,7 +39,7 @@ fn call_transcendental(
         return match name {
             "sqrt" => Ok(Value::Big(num_sqrt(n))),
             "cbrt" => Ok(Value::Big(num_cbrt(n))),
-            "abs" => Ok(Value::Big(num_abs(n)?)),
+            "abs" => Ok(retag_spice(num_abs(n)?, unit)),
             "ln" => Ok(Value::Big(num_ln(n)?)),
             "sin" | "cos" | "tan" | "asin" | "acos" | "atan" => Ok(Value::Big(num_trig(name, n)?)),
             _ => Err(format!("{}() does not support {} values yet", name, type_name(&raw))),
@@ -76,19 +76,13 @@ fn call_transcendental(
     Ok(retag_spice(Value::Number(result), unit))
 }
 
-/// two-argument math builtins. atan2/hypot require both arguments; pow/log/copysign/fmod
-/// take an optional second argument that falls back to a per-function default.
 fn call_binary(
     interp: &mut Interpreter,
     name: &str,
     args: &[Expr],
     depth: u32,
 ) -> Result<Value, String> {
-    let two_required = matches!(name, "atan2" | "hypot");
-    if two_required && args.len() != 2 {
-        return Err(format!("{}() expects 2 arguments", name));
-    }
-    if !two_required && (args.is_empty() || args.len() > 2) {
+    if args.is_empty() || args.len() > 2 {
         return Err(format!("{}() expects 1 or 2 arguments", name));
     }
     let v = interp.eval_expr(&args[0], depth)?;
@@ -98,19 +92,33 @@ fn call_binary(
     } else {
         None
     };
-    if matches!(&raw, Value::Big(_)) || matches!(&second, Some(Value::Big(_))) {
+    if matches!(name, "atan2" | "hypot") && second.is_none() {
+        let Value::Big(Num::Complex(re, im)) = &raw else {
+            return Err(format!("{}() expects 2 arguments (or 1 complex number)", name));
+        };
         return match name {
-            "pow" => {
-                let exp = second.unwrap_or(Value::Number(2.0));
+            "atan2" => value_tower::complex_angle(re, im),
+            _ => Ok(retag_spice(value_tower::complex_magnitude(re, im)?, unit)),
+        };
+    }
+    if matches!(&raw, Value::Big(_)) || matches!(&second, Some(Value::Big(_))) {
+        return match (name, second) {
+            ("pow", exp) => {
+                let exp = exp.unwrap_or(Value::Number(2.0));
                 interp.within_number_limit(Op::Pow, &raw, &exp)?;
                 value_tower::eval_binop_tower(Op::Pow, &raw, &exp)
             }
-            "log" => {
-                let base = second.unwrap_or(Value::Number(10.0));
+            ("log", base) => {
+                let base = base.unwrap_or(Value::Number(10.0));
                 let x_ln = Value::Big(num_ln(&value_to_num(&raw)?)?);
                 let base_ln = Value::Big(num_ln(&value_to_num(&base)?)?);
                 value_tower::eval_binop_tower(Op::Div, &x_ln, &base_ln)
             }
+            ("atan2", Some(x)) => Ok(Value::Big(num_atan2(&value_to_num(&raw)?, &value_to_num(&x)?)?)),
+            ("hypot", Some(b)) => Ok(retag_spice(
+                Value::Big(num_hypot(&value_to_num(&raw)?, &value_to_num(&b)?)?),
+                unit,
+            )),
             _ => Err(format!("{}() does not support {} values yet", name, type_name(&raw))),
         };
     }

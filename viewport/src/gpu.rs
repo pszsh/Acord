@@ -99,8 +99,9 @@ impl Gpu {
     }
 
     pub(crate) fn resize(&mut self, width: f32, height: f32, scale: f32) {
-        let phys_w = (width * scale) as u32;
-        let phys_h = (height * scale) as u32;
+        let largest = self.device.limits().max_texture_dimension_2d;
+        let phys_w = ((width * scale) as u32).min(largest);
+        let phys_h = ((height * scale) as u32).min(largest);
         if phys_w == 0 || phys_h == 0 {
             return;
         }

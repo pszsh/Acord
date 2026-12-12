@@ -41,6 +41,7 @@ pub const BINDINGS: &[Binding] = &[
     bind("New Window", command("N")),
     bind("New Note", command_shift("N")),
     bind("Open", command("O")),
+    bind("Open Folder", command_shift("O")),
     #[cfg(target_os = "macos")]
     bind("Document Browser", control("B")),
     #[cfg(not(target_os = "macos"))]

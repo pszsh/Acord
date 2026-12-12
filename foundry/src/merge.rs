@@ -4,7 +4,6 @@ use crate::geometry::{pt, Point};
 use crate::outline::{Contour, Path, Vertex};
 
 const GRID: f64 = 64.0;
-const SIDE: f64 = 1.0 / 1024.0;
 const BAND: i64 = 512;
 const STRAIGHT_ON: f64 = 0.01;
 const FAITHFUL: f64 = 0.5;
@@ -152,7 +151,7 @@ fn rerouted(segments: &[Segment], hot: &[Grid]) -> HashMap<(Grid, Grid), i32> {
 
 struct Winding {
     bottom: i64,
-    bands: Vec<Vec<(Point, Point, i32)>>,
+    bands: Vec<Vec<(Grid, Grid, i32)>>,
 }
 
 impl Winding {
@@ -163,22 +162,33 @@ impl Winding {
         for (&(u, v), &n) in net {
             let (low, high) = (u.1.min(v.1), u.1.max(v.1));
             for band in &mut bands[((low - bottom) / BAND) as usize..=((high - bottom) / BAND) as usize] {
-                band.push((point(u), point(v), n));
+                band.push((u, v, n));
             }
         }
         Winding { bottom, bands }
     }
 
-    fn at(&self, p: Point) -> i32 {
-        let band = ((p.y * GRID).floor() as i64 - self.bottom).div_euclid(BAND);
+    fn beside(&self, u: Grid, v: Grid, toward: Grid) -> i32 {
+        let middle = (u.0 + v.0, u.1 + v.1);
+        let band = (middle.1.div_euclid(2) - self.bottom).div_euclid(BAND);
         let Some(edges) = usize::try_from(band).ok().and_then(|b| self.bands.get(b)) else {
             return 0;
         };
+        let above = |y: i64| match middle.1.cmp(&y) {
+            std::cmp::Ordering::Greater => true,
+            std::cmp::Ordering::Less => false,
+            std::cmp::Ordering::Equal => toward.1 >= 0,
+        };
+        let side = |a: Grid, b: Grid| match orient(a, b, middle).signum() {
+            0 => (((b.0 - a.0) as i128) * (toward.1 as i128) - ((b.1 - a.1) as i128) * (toward.0 as i128)).signum(),
+            sign => sign,
+        };
         let mut winding = 0;
         for &(a, b, n) in edges {
-            if a.y <= p.y && b.y > p.y && (b - a).cross(p - a) > 0.0 {
+            let (a, b) = ((2 * a.0, 2 * a.1), (2 * b.0, 2 * b.1));
+            if above(a.1) && !above(b.1) && side(a, b) > 0 {
                 winding += n;
-            } else if b.y <= p.y && a.y > p.y && (b - a).cross(p - a) < 0.0 {
+            } else if above(b.1) && !above(a.1) && side(a, b) < 0 {
                 winding -= n;
             }
         }
@@ -190,10 +200,8 @@ fn boundary(net: &HashMap<(Grid, Grid), i32>) -> Vec<(Grid, Grid)> {
     let winding = Winding::new(net);
     let mut kept = Vec::new();
     for &(u, v) in net.keys() {
-        let (a, b) = (point(u), point(v));
-        let middle = a.lerp(b, 0.5);
-        let left = (b - a).unit().left() * SIDE;
-        match (winding.at(middle + left) != 0, winding.at(middle - left) != 0) {
+        let left = (u.1 - v.1, v.0 - u.0);
+        match (winding.beside(u, v, left) != 0, winding.beside(u, v, (-left.0, -left.1)) != 0) {
             (false, true) => kept.push((u, v)),
             (true, false) => kept.push((v, u)),
             _ => {}

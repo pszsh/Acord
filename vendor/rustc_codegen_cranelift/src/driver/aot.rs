@@ -39,6 +39,7 @@ pub(crate) struct AotModule {
     debug_context: Option<DebugContext>,
     codegened_functions: Vec<CodegenedFunction>,
     global_asm: String,
+    shares: bool,
 }
 
 fn make_module(tcx: TyCtxt<'_>, cgu_name: &str) -> AotModule {
@@ -82,6 +83,7 @@ fn make_module(tcx: TyCtxt<'_>, cgu_name: &str) -> AotModule {
         debug_context,
         codegened_functions,
         global_asm,
+        shares: tcx.collect_and_partition_mono_items(()).codegen_units.len() > 1,
     }
 }
 
@@ -221,16 +223,12 @@ fn compile_cgu(
             prof.clone(),
         )));
 
-        let optimizing = aot_module.module.isa().flags().opt_level()
-            != cranelift_codegen::settings::OptLevel::None;
-        if optimizing {
-            crate::optimize::optimize_unit(
-                &mut aot_module.codegened_functions,
-                &aot_module.module,
-                &aot_module.global_asm,
-                aot_module.debug_context.is_none(),
-            );
-        }
+        crate::optimize::optimize_unit(
+            &mut aot_module.codegened_functions,
+            &aot_module.module,
+            &aot_module.global_asm,
+            aot_module.shares,
+        );
 
         let mut cached_context = Context::new();
         for codegened_func in aot_module.codegened_functions {

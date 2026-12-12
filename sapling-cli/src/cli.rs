@@ -178,6 +178,7 @@ fn test(args: &[&str]) -> Result<(), String> {
         }
         _ => None,
     };
+    std::env::set_current_dir(&stage.root).map_err(|e| format!("{}: {e}", stage.root.display()))?;
     let grown = crate::growing::run(&stage.root, &stage.dir, &files, within.as_deref())?;
     if let Some(grown) = &grown {
         print!("{}", grown.report);

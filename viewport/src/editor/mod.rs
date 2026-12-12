@@ -32,6 +32,7 @@ pub use conflict::Choice;
 pub use review::{Review, ReviewStep};
 
 pub(crate) const STATUS_TEXT: f32 = 11.0;
+pub(crate) const STATUS_TOGGLE: f32 = 16.0;
 
 #[cfg(not(target_os = "macos"))]
 pub(super) const TITLE_BAR_H: f32 = 0.0;
@@ -86,6 +87,40 @@ fn note_message(event: text_widget::NoteEvent) -> Message {
         text_widget::NoteEvent::Hover(over) => Message::HoverPreview(over),
         text_widget::NoteEvent::Press(entry, at) => Message::OpenPreview { entry, at: Some(at), depth: 0 },
     }
+}
+
+fn coloured_spans<'a, Link>(line: &str, kinds: Vec<(std::ops::Range<usize>, u8)>, base: Font) -> Vec<iced_wgpu::core::text::Span<'a, Link>> {
+    let plain = palette::current().text;
+    let mut rich = Vec::new();
+    let mut cursor = 0usize;
+    for (range, kind) in kinds {
+        if range.start > cursor {
+            rich.push(iced_widget::span(line[cursor..range.start].to_string()).color(plain).font(base));
+        }
+        let font = syntax::highlight_font(kind, base).unwrap_or(base);
+        rich.push(iced_widget::span(line[range.start..range.end].to_string()).color(syntax::highlight_color(kind)).font(font));
+        cursor = range.end;
+    }
+    if cursor < line.len() {
+        rich.push(iced_widget::span(line[cursor..].to_string()).color(plain).font(base));
+    }
+    rich
+}
+
+fn seed_label<'a>(mark: &crate::seeds::SeedMark) -> Vec<iced_wgpu::core::text::Span<'a, usize>> {
+    use crate::seeds::Standing;
+    let p = palette::current();
+    let font = crate::fonts::TEXT_FONT;
+    let told = |standing: Standing, passes: &'static str, fails: &'static str, missing: &'static str| match standing {
+        Standing::Passing => iced_widget::span(passes).color(p.green).font(font),
+        Standing::NotPassing => iced_widget::span(fails).color(p.red).font(font),
+        Standing::Absent => iced_widget::span(missing).color(p.overlay1).font(font),
+    };
+    vec![
+        told(mark.seed, "seed passes", "seed does not pass", "no seed"),
+        iced_widget::span("   ").font(font),
+        told(mark.breaking, "breaking case passes", "breaking case does not pass", "no breaking case yet"),
+    ]
 }
 
 fn clamp_overlay(pos: f32, size: f32, viewport: f32) -> f32 {
@@ -197,13 +232,17 @@ impl EditorState {
         let col = cursor.position.column + 1;
 
         let (render_mode, inserting) = (self.render_mode, self.inserting);
+        let layout = match self.file_layout.is_plain() {
+            true => String::new(),
+            false => format!("   {}", self.file_layout.name()),
+        };
         let status_text = match (line, &self.refused_act, self.eval_results.iter().any(|r| r.is_error())) {
             (Some(line), _, _) => line,
-            (None, Some(refused), _) => format!("{mode_label}  Ln {line_no}, Col {col}   {refused}"),
+            (None, Some(refused), _) => format!("{mode_label}  Ln {line_no}, Col {col}{layout}   {refused}"),
             (None, None, true) => format!(
-                "{mode_label}  Ln {line_no}, Col {col}   Hint: double click on an error to see full explanation"
+                "{mode_label}  Ln {line_no}, Col {col}{layout}   Hint: double click on an error to see full explanation"
             ),
-            (None, None, false) => format!("{mode_label}  Ln {line_no}, Col {col}"),
+            (None, None, false) => format!("{mode_label}  Ln {line_no}, Col {col}{layout}"),
         };
         let text: Element<'a, M, Theme, iced_wgpu::Renderer> = iced_widget::text(status_text)
             .font(crate::fonts::TEXT_FONT)
@@ -231,7 +270,43 @@ impl EditorState {
                 snap: false,
             }
         });
-        status_bar.into()
+        match self.inspector() {
+            Some(inspector) => iced_widget::column![inspector, status_bar].width(Length::Fill).into(),
+            None => status_bar.into(),
+        }
+    }
+
+    fn inspector<'a, M: 'a>(&self) -> Option<Element<'a, M, Theme, iced_wgpu::Renderer>> {
+        use acord_core::encoding::{readings, Order};
+        let rows: Vec<String> = match self.inspected.as_ref()? {
+            Err(refused) => vec![refused.clone()],
+            Ok((offset, following)) => {
+                let shown = |values: Vec<(&str, String)>| {
+                    values.into_iter().map(|(name, value)| format!("{name} {value}")).collect::<Vec<_>>().join("   ")
+                };
+                let byte = shown(readings(following.get(..1).unwrap_or_default(), Order::Little));
+                let wider = |order| shown(readings(following, order).into_iter().skip(2).collect());
+                vec![
+                    format!("Offset {offset:#X} ({offset})   {byte}"),
+                    format!("Little-endian   {}", wider(Order::Little)),
+                    format!("Big-endian   {}", wider(Order::Big)),
+                ]
+            }
+        };
+        let p = palette::current();
+        let lines = rows.into_iter().map(|row| {
+            iced_widget::text(row).font(crate::fonts::CODE_FONT).size(STATUS_TEXT).color(p.text).into()
+        });
+        Some(
+            iced_widget::container(iced_widget::column(lines).spacing(2.0))
+                .width(Length::Fill)
+                .padding(Padding { top: 4.0, right: 10.0, bottom: 4.0, left: 10.0 })
+                .style(move |_theme: &Theme| container::Style {
+                    background: Some(Background::Color(p.mantle)),
+                    ..container::Style::default()
+                })
+                .into(),
+        )
     }
 
     fn view_blocks(&self) -> Element<'_, Message, Theme, iced_wgpu::Renderer> {
@@ -306,7 +381,7 @@ impl EditorState {
                         .cursor_line(if is_focused { Some(cursor_line) } else { None })
                         .link_line(self.link_line)
                         .changed_lines(self.changed_lines.clone())
-                        .seed_marks(self.seed_marks.clone())
+                        .seed_leads(self.seed_leads_in(0, tb.content.line_count()))
                         .on_seed(Message::OpenTest)
                         .line_indicator(self.line_indicator)
                         .gutter_rainbow(self.gutter_rainbow)
@@ -658,25 +733,7 @@ impl EditorState {
     }
 
     fn code_spans<'a>(&self, line: &str, base: Font) -> Vec<iced_wgpu::core::text::Span<'a, ()>> {
-        let plain = palette::current().text;
-        let spans = syntax::highlight_code_spans(line, &self.cached_user_idents, &self.syntax_rules);
-        let mut rich: Vec<iced_wgpu::core::text::Span<'a, ()>> = Vec::new();
-        let mut cursor = 0usize;
-        for (range, kind) in &spans {
-            if range.start > cursor {
-                rich.push(iced_widget::span(line[cursor..range.start].to_string()).color(plain).font(base));
-            }
-            let mut s = iced_widget::span(line[range.start..range.end].to_string()).color(syntax::highlight_color(*kind)).font(base);
-            if let Some(f) = syntax::highlight_font(*kind, base) {
-                s = s.font(f);
-            }
-            rich.push(s);
-            cursor = range.end;
-        }
-        if cursor < line.len() {
-            rich.push(iced_widget::span(line[cursor..].to_string()).color(plain).font(base));
-        }
-        rich
+        coloured_spans(line, syntax::highlight_code_spans(line, &self.cached_user_idents, &self.syntax_rules), base)
     }
 
     fn doc_page<'a>(&self, parts: &[PageSpan]) -> iced_widget::Container<'a, Message, Theme, iced_wgpu::Renderer> {
@@ -729,7 +786,6 @@ impl EditorState {
         let mut anchored = self.section_labels(block_id);
         anchored.reserve(items.len() + 1);
         anchored.extend(self.notes_lists(block_id));
-        anchored.extend(self.inline_tests_under(block_id));
 
         for (after_line, item) in &items {
             match item {
@@ -957,7 +1013,7 @@ impl EditorState {
             .gutter_offset(this_global_line)
             .focused(is_focused)
             .cursor_line(if is_focused { Some(cursor_line) } else { None })
-            .seed_marks(self.seed_marks_in(this_global_line, tb.content.line_count()))
+            .seed_leads(self.seed_leads_in(this_global_line, tb.content.line_count()))
             .on_seed(Message::OpenTest)
             .line_indicator(self.line_indicator)
             .gutter_rainbow(self.gutter_rainbow)
@@ -1113,27 +1169,21 @@ impl EditorState {
         .into()
     }
 
-    fn inline_tests_under<'a>(&'a self, block_id: crate::selection::BlockId) -> Vec<AnchoredItem<'a, Message>> {
-        if !self.tests_inline || self.layout.first() != Some(&block_id) || self.layout.len() != 1 {
-            return Vec::new();
-        }
-        let lh = self.line_height();
-        self.inline_tests
-            .iter()
-            .map(|(line, text)| AnchoredItem {
-                after_line: *line,
-                height: text.lines().count() as f32 * lh,
-                element: iced_widget::column(text.lines().map(|row| self.highlighted_code(row))).into(),
-                placement: text_widget::Placement::Below,
-            })
-            .collect()
-    }
-
-    fn seed_marks_in(&self, first: usize, count: usize) -> Vec<crate::seeds::SeedMark> {
+    fn seed_leads_in<'a>(&self, first: usize, count: usize) -> Vec<text_widget::SeedLead<'a>> {
+        let tests = syntax::SyntaxRules::cordial();
         self.seed_marks
             .iter()
-            .filter(|mark| mark.line >= first && mark.line < first + count)
-            .map(|mark| crate::seeds::SeedMark { line: mark.line - first, ..mark.clone() })
+            .filter(|mark| mark.seed != crate::seeds::Standing::Absent && mark.line >= first && mark.line < first + count)
+            .map(|mark| {
+                let mut rows = vec![seed_label(mark)];
+                if self.tests_inline
+                    && let Some((_, text)) = self.inline_tests.iter().find(|(line, _)| *line == mark.line)
+                {
+                    let idents = std::collections::HashMap::new();
+                    rows.extend(text.lines().map(|row| coloured_spans(row, syntax::highlight_code_spans(row, &idents, &tests), crate::fonts::CODE_FONT)));
+                }
+                text_widget::SeedLead { mark: crate::seeds::SeedMark { line: mark.line - first, ..mark.clone() }, rows }
+            })
             .collect()
     }
 

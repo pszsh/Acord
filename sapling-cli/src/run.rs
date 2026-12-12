@@ -73,7 +73,7 @@ fn hush_expected_panics() {
     INSTALLED.call_once(|| {
         let previous = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            if EXPECTING.with(Cell::get) {
+            if cfg!(panic = "unwind") && EXPECTING.with(Cell::get) {
                 return;
             }
             previous(info);

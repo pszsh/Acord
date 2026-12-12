@@ -1,0 +1,13 @@
+[package]
+name = "app"
+version = "0.1.0"
+edition = "2024"
+build = "build.rs"
+
+[dependencies]
+middle = { path = "../middle" }
+shared = { path = "../shared" }
+
+[build-dependencies]
+middle = { path = "../middle" }
+shared = { path = "../shared", features = ["wide"] }

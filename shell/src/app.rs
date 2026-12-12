@@ -15,7 +15,6 @@ use winit::window::{Theme, Window, WindowAttributes, WindowId};
 
 use crate::config::Config;
 use crate::editor::{Editor, Saved};
-use crate::files::Unread;
 use crate::prompt::{self, Ask, Prompt};
 use crate::{Action, Wake};
 
@@ -158,11 +157,47 @@ impl App {
         let notes = self.notes_dir();
         self.remember(path);
         let Some(editor) = self.editor(id) else { return };
-        if let Err(Unread::NotText) = editor.load(path, &notes) {
+        if let Err(unread) = editor.load(path, &notes) {
             let name = crate::files::display_name(path);
-            return self.notice(id, Ask::notice(&format!("{name} is not UTF-8 text, so Acord did not open it."), None));
+            return self.notice(id, Ask::notice(&format!("Acord could not read {name}: {unread}."), None));
         }
+        self.note_recent(path);
         self.refresh_seeds(id);
+    }
+
+    fn note_recent(&mut self, opened: &Path) {
+        let Ok(opened) = opened.canonicalize() else { return };
+        let recent = crate::recent::noted(&self.config.recent(), &opened);
+        self.show_recent(recent);
+    }
+
+    fn show_recent(&mut self, recent: Vec<PathBuf>) {
+        self.config.set_recent(&recent);
+        #[cfg(target_os = "macos")]
+        crate::macos::menu::show_recent(&recent);
+    }
+
+    fn open_recent(&mut self, event_loop: &ActiveEventLoop, index: usize) {
+        let recent = self.config.recent();
+        let Some(path) = recent.get(index) else { return };
+        if path.is_dir() {
+            let front = self.front_editor().map(|editor| editor.window.id());
+            return match self.reusable(front).filter(|id| !self.holds_workspace(*id)) {
+                Some(id) => {
+                    self.show(id);
+                    self.open_workspace_in(id, path);
+                }
+                None => self.open_workspace(event_loop, path, false),
+            };
+        }
+        if path.exists() {
+            return self.open_in_front(event_loop, path);
+        }
+        let name = crate::files::display_name(path);
+        self.show_recent(crate::recent::without(&recent, path));
+        if let Some(id) = self.front_editor().map(|editor| editor.window.id()) {
+            self.notice(id, Ask::notice(&format!("{name} is no longer there."), Some(&path.display().to_string())));
+        }
     }
 
     fn open_path(&mut self, event_loop: &ActiveEventLoop, path: &Path, main: bool) {
@@ -177,9 +212,12 @@ impl App {
         self.open_in(event_loop, front, path);
     }
 
+    fn reusable(&mut self, id: Option<WindowId>) -> Option<WindowId> {
+        id.filter(|id| self.editor(*id).is_some_and(|editor| !editor.is_edited()))
+    }
+
     fn open_in(&mut self, event_loop: &ActiveEventLoop, id: Option<WindowId>, path: &Path) {
-        let notes = self.notes_dir();
-        match id.filter(|id| self.editor(*id).is_some_and(|editor| !editor.has_unsaved(&notes))) {
+        match self.reusable(id) {
             Some(id) => {
                 self.show(id);
                 self.load(id, path);
@@ -605,6 +643,9 @@ impl App {
             Action::Save if let Some(id) = self.diff_focused() => self.hand_over(event_loop, id, true),
             Action::OpenStorage => opener::reveal(&notes),
             Action::Open => self.ask_open(),
+            Action::OpenFolder => self.ask_open_folder(),
+            Action::OpenRecent(index) => self.open_recent(event_loop, index),
+            Action::ClearRecent => self.show_recent(Vec::new()),
             Action::AutoPair(bit) => {
                 let flags = self.config.auto_pair_flags() ^ bit;
                 self.config.set("autoPairFlags", &flags.to_string());
@@ -864,13 +905,19 @@ impl App {
     }
 
     fn ask_open(&mut self) {
-        let mut dialog = rfd::AsyncFileDialog::new()
-            .add_filter("Markdown", &["md", "markdown", "mdown"])
-            .add_filter("All Files", &["*"]);
+        let mut dialog = rfd::AsyncFileDialog::new();
         if let Some(parent) = self.parent() {
             dialog = dialog.set_parent(&*parent);
         }
         self.dialogs.ask(Asked::Open, dialog.pick_file());
+    }
+
+    fn ask_open_folder(&mut self) {
+        let mut dialog = rfd::AsyncFileDialog::new();
+        if let Some(parent) = self.parent() {
+            dialog = dialog.set_parent(&*parent);
+        }
+        self.dialogs.ask(Asked::OpenFolder, dialog.pick_folder());
     }
 
     fn ask_save_as(&mut self, id: WindowId) {
@@ -878,8 +925,6 @@ impl App {
         let Some(editor) = self.editor(id) else { return };
         let directory = editor.file.as_deref().and_then(Path::parent).map(Path::to_path_buf).unwrap_or(notes);
         let dialog = rfd::AsyncFileDialog::new()
-            .add_filter("Markdown", &["md", "markdown", "mdown"])
-            .add_filter("All Files", &["*"])
             .set_directory(directory)
             .set_file_name(editor.suggested_name())
             .set_parent(&*editor.window);
@@ -912,12 +957,15 @@ impl App {
             let Some(path) = path else { continue };
             match asked {
                 Asked::Open => self.spawn(event_loop, Some(&path), false),
+                Asked::OpenFolder => self.open_workspace(event_loop, &path, false),
                 Asked::SaveAs(id) => {
                     self.remember(&path);
                     let notes = self.notes_dir();
                     let Some(editor) = self.editor(id) else { continue };
                     let saved = editor.save_as(&path, &notes);
-                    self.settle(id, saved);
+                    if self.settle(id, saved) {
+                        self.note_recent(&path);
+                    }
                 }
                 Asked::Print(id, pdf) => match std::fs::write(&path, pdf.as_slice()) {
                     Ok(()) => opener::open(&path),
@@ -957,6 +1005,8 @@ impl App {
     }
 
     fn ask_auto_save_dir(&mut self, _id: WindowId) {}
+
+    fn ask_open_folder(&mut self) {}
 
     fn picked(&mut self, _event_loop: &ActiveEventLoop) {}
 }

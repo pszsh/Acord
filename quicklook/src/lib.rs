@@ -3,14 +3,15 @@ use std::fmt::Write as _;
 use std::ops::Range;
 
 use acord_viewport::blocks::{classify_spans, split_lines, SpanKind};
+use acord_viewport::encoding::{self, Layout};
 use acord_viewport::editor::{is_source_extension, lang_from_extension, lang_from_text};
 use acord_viewport::fonts::{BUNDLED, BUNDLED_FILES, CODE, HEADING, TEXT, TEXT_FONT};
 use acord_viewport::heading_block::HeadingLevel;
 use acord_viewport::palette::{self, Palette, KICAD, LATTE};
-use acord_viewport::sidecar::extract_archive;
+use acord_viewport::sidecar::{extract_archive, extract_from_md};
 use acord_viewport::syntax::{highlight_color, highlight_font, scan_user_idents_in, shown_lines, LineDecor, ShownLine};
 use base64::Engine as _;
-use iced_core::font::{Family, Style, Weight};
+use iced_core::font::{Family, Style};
 
 pub const MAX_LINES: usize = 5000;
 pub const MAX_BYTES: usize = 512 * 1024;
@@ -160,8 +161,14 @@ fn body(text: &str, extension: &str) -> Page {
     page
 }
 
-pub fn page(name: &str, source: &str, extension: &str) -> String {
-    let document = extract_archive(source).markdown;
+pub fn page(name: &str, bytes: &[u8], extension: &str) -> String {
+    let (text, _archive) = extract_from_md(bytes);
+    let (source, read_as) = encoding::open(&text);
+    let extension = match read_as {
+        Layout::Text(_) => extension,
+        Layout::Bytes(_) => encoding::BYTES_LANG,
+    };
+    let document = extract_archive(&source).markdown;
     let capped = capped(&document);
     let mut page = body(capped.text, extension);
     if let Some(note) = capped.note() {
@@ -254,20 +261,6 @@ fn colors(kinds: &BTreeSet<u8>) -> String {
     )
 }
 
-fn weight_number(weight: Weight) -> u16 {
-    match weight {
-        Weight::Thin => 100,
-        Weight::ExtraLight => 200,
-        Weight::Light => 300,
-        Weight::Normal => 400,
-        Weight::Medium => 500,
-        Weight::Semibold => 600,
-        Weight::Bold => 700,
-        Weight::ExtraBold => 800,
-        Weight::Black => 900,
-    }
-}
-
 fn fonts(kinds: &BTreeSet<u8>) -> String {
     let mut css = String::new();
     for kind in kinds {
@@ -281,7 +274,7 @@ fn fonts(kinds: &BTreeSet<u8>) -> String {
             Style::Italic => "italic",
             Style::Oblique => "oblique",
         };
-        write!(css, ".k{kind}{{{family}font-weight:{};font-style:{style};}}", weight_number(font.weight)).expect("writing to a string");
+        write!(css, ".k{kind}{{{family}font-weight:{};font-style:{style};}}", font.weight.0).expect("writing to a string");
     }
     css
 }
@@ -306,7 +299,7 @@ fn layout() -> String {
         write!(
             css,
             "h{n}{{font-family:\"{HEADING}\";font-weight:{};font-size:{}em;margin:0.4em 0 0.2em;}}",
-            weight_number(level.weight()),
+            level.weight().0,
             level.scale(),
         )
         .expect("writing to a string");

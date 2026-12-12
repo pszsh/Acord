@@ -13,7 +13,17 @@ impl super::EditorState {
             cursor_col: cursor.position.column,
             free_placements: self.free_placements.clone(),
             frozen_doc_size: self.frozen_doc_size,
+            file_layout: self.file_layout,
         }
+    }
+
+    pub fn has_edits(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    pub fn forget_history(&mut self) {
+        self.undo_stack.clear();
+        self.redo_stack.clear();
     }
 
     pub(super) fn push_undo_snapshot(&mut self) {
@@ -56,6 +66,11 @@ impl super::EditorState {
     }
 
     pub(super) fn restore_snapshot(&mut self, snap: &UndoSnapshot) {
+        if self.file_layout != snap.file_layout {
+            self.file_layout = snap.file_layout;
+            let ext = self.ext.clone();
+            self.set_lang_from_ext(&ext);
+        }
         self.replace_text_no_undo(&snap.text);
         self.run_eval();
         self.safe_move_to(Cursor {

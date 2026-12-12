@@ -81,17 +81,57 @@ fn validate_complex_part(v: &Value) -> Result<(), String> {
     }
 }
 
-pub fn make_complex(re: Value, im: Value) -> Result<Value, String> {
-    validate_complex_part(&re)?;
-    validate_complex_part(&im)?;
-    if let (Value::Array(rs), Value::Array(is)) = (&re, &im) && rs.len() != is.len() {
+pub(crate) fn check_complex(re: &Value, im: &Value) -> Result<(), String> {
+    validate_complex_part(re)?;
+    validate_complex_part(im)?;
+    if let (Value::Array(rs), Value::Array(is)) = (re, im) && rs.len() != is.len() {
         return Err(format!(
             "complex needs equal-length real and imaginary arrays (got {} and {})",
             rs.len(),
             is.len()
         ));
     }
+    Ok(())
+}
+
+pub fn make_complex(re: Value, im: Value) -> Result<Value, String> {
+    check_complex(&re, &im)?;
     Ok(Value::Big(Num::Complex(Box::new(re), Box::new(im))))
+}
+
+pub(crate) fn complex_len(re: &Value, im: &Value) -> Option<usize> {
+    match (re, im) {
+        (Value::Array(items), _) | (_, Value::Array(items)) => Some(items.len()),
+        _ => None,
+    }
+}
+
+fn part_at(part: &Value, at: usize) -> Value {
+    match part {
+        Value::Array(items) => items[at].clone(),
+        scalar => scalar.clone(),
+    }
+}
+
+pub(crate) fn complex_at(re: &Value, im: &Value, at: usize) -> Value {
+    Value::Big(Num::Complex(Box::new(part_at(re, at)), Box::new(part_at(im, at))))
+}
+
+fn part_set(part: &mut Value, len: usize, at: usize, element: Value) {
+    if !matches!(part, Value::Array(_)) {
+        *part = Value::Array(vec![part.clone(); len]);
+    }
+    if let Value::Array(items) = part {
+        items[at] = element;
+    }
+}
+
+pub(crate) fn complex_set(re: &mut Value, im: &mut Value, len: usize, at: usize, element: &Value) -> Result<(), String> {
+    let (new_re, new_im) = complex_parts(element);
+    check_complex(&new_re, &new_im)?;
+    part_set(re, len, at, new_re);
+    part_set(im, len, at, new_im);
+    Ok(())
 }
 
 fn value_is_zero(v: &Value) -> bool {
@@ -274,6 +314,43 @@ pub(crate) fn num_neg(n: Num) -> Num {
         Num::Real(a) => Num::Real(-a),
         Num::Complex(re, im) => Num::Complex(Box::new(value_neg(&re)), Box::new(value_neg(&im))),
     }
+}
+
+fn hypot_dbig(a: &DBig, b: &DBig) -> DBig {
+    at_prec((a * a + b * b).sqrt())
+}
+
+pub(crate) fn num_atan2(y: &Num, x: &Num) -> Result<Num, String> {
+    if matches!(y, Num::Complex(_, _)) || matches!(x, Num::Complex(_, _)) {
+        return Err("atan2(y, x) expects real coordinates (or pass 1 complex number: atan2(z))".into());
+    }
+    Ok(Num::Real(num_to_dbig(y).atan2(&num_to_dbig(x))))
+}
+
+pub(crate) fn num_hypot(a: &Num, b: &Num) -> Result<Num, String> {
+    if matches!(a, Num::Complex(_, _)) || matches!(b, Num::Complex(_, _)) {
+        return Err("hypot(a, b) expects real coordinates (or pass 1 complex number: hypot(z))".into());
+    }
+    Ok(Num::Real(hypot_dbig(&num_to_dbig(a), &num_to_dbig(b))))
+}
+
+fn complex_each(re: &Value, im: &Value, f: fn(&DBig, &DBig) -> DBig) -> Result<Value, String> {
+    let one = |at: usize| -> Result<Value, String> {
+        let (r, i) = (value_to_dbig(&part_at(re, at))?, value_to_dbig(&part_at(im, at))?);
+        Ok(Value::Big(Num::Real(f(&r, &i))))
+    };
+    match complex_len(re, im) {
+        Some(len) => (0..len).map(one).collect::<Result<Vec<_>, _>>().map(Value::Array),
+        None => one(0),
+    }
+}
+
+pub(crate) fn complex_magnitude(re: &Value, im: &Value) -> Result<Value, String> {
+    complex_each(re, im, hypot_dbig)
+}
+
+pub(crate) fn complex_angle(re: &Value, im: &Value) -> Result<Value, String> {
+    complex_each(re, im, |r, i| i.atan2(r))
 }
 
 fn is_complex(v: &Value) -> bool {
@@ -740,13 +817,13 @@ pub(crate) fn num_trig(name: &str, n: &Num) -> Result<Num, String> {
     Ok(Num::Real(r))
 }
 
-pub(crate) fn num_abs(n: &Num) -> Result<Num, String> {
-    Ok(match n {
+pub(crate) fn num_abs(n: &Num) -> Result<Value, String> {
+    Ok(Value::Big(match n {
         Num::Int(i) => Num::Int(if i < &IBig::ZERO { -i.clone() } else { i.clone() }),
         Num::Ratio(r) => Num::Ratio(if r < &RBig::ZERO { -r.clone() } else { r.clone() }),
         Num::Real(f) => Num::Real(if f < &DBig::ZERO { -f.clone() } else { f.clone() }),
-        Num::Complex(_, _) => return Err("abs() of a complex number is not supported yet".into()),
-    })
+        Num::Complex(re, im) => return complex_magnitude(re, im),
+    }))
 }
 
 pub(crate) fn num_floor(n: &Num) -> Result<Num, String> {

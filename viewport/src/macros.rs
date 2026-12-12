@@ -3,6 +3,8 @@ use std::time::{Duration, Instant};
 use iced_wgpu::core::keyboard::{self, key::Named, Key, Modifiers};
 use iced_wgpu::core::Event;
 
+use acord_core::encoding::{Base, Change, Encoding, Reading};
+
 use crate::dock::Place;
 
 const TAP_HELD: Duration = Duration::from_millis(300);
@@ -32,6 +34,7 @@ pub enum Macro {
     CutLine,
     CopyLine,
     PutLine,
+    Layout(Change),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,7 +80,26 @@ fn line(number: &str) -> Result<Macro, String> {
     }
 }
 
-pub const MACROS: [Entry; 20] = [
+fn read_as(name: &str) -> Result<Macro, String> {
+    Encoding::named(name).map(|encoding| Macro::Layout(Change::ReadAs(encoding)))
+}
+
+fn write_as(name: &str) -> Result<Macro, String> {
+    Encoding::named(name).map(|encoding| Macro::Layout(Change::WriteAs(encoding)))
+}
+
+fn bytes(reading: &str) -> Result<Macro, String> {
+    match reading.trim() {
+        "" => Ok(Macro::Layout(Change::Bytes(None))),
+        named => Reading::named(named).map(|reading| Macro::Layout(Change::Bytes(Some(reading)))),
+    }
+}
+
+fn base(name: &str) -> Result<Macro, String> {
+    Base::named(name).map(|base| Macro::Layout(Change::Base(base)))
+}
+
+pub const MACROS: [Entry; 24] = [
     now("t", "Terminal in the bottom pane", || Macro::Terminal(Place::Bottom)),
     now("T", "Terminal in the side pane", || Macro::Terminal(Place::Side)),
     now("f", "File tree", || Macro::Files),
@@ -98,6 +120,10 @@ pub const MACROS: [Entry; 20] = [
     now("dd", "Cut the line", || Macro::CutLine),
     now("yy", "Copy the line", || Macro::CopyLine),
     now("p", "Put the line below", || Macro::PutLine),
+    text(":enc ", ":enc name", "Read the bytes as another encoding", read_as),
+    text(":fenc ", ":fenc name", "Save the text in another encoding", write_as),
+    text(":bytes", ":bytes utf-8|utf-16le|utf-16be|latin-1", "Bytes view", bytes),
+    text(":base ", ":base hex|dec|oct|bin", "Numbers in the bytes view", base),
 ];
 
 impl Entry {

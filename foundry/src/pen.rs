@@ -215,7 +215,10 @@ pub enum End {
     Round,
     Square,
     Cut(f64),
+    Terminal,
 }
+
+const AXIS_LEAN: f64 = 0.9;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Stroke {
@@ -315,6 +318,14 @@ impl Stroke {
             }
             End::Square => cut(sample, sample.direction.left(), left, right),
             End::Cut(angle) => cut(sample, Point::at_angle(angle), left, right),
+            End::Terminal => {
+                let travel = sample.direction;
+                match (travel.x.abs() >= AXIS_LEAN, travel.y.abs() >= AXIS_LEAN) {
+                    (true, _) => cut(sample, pt(0.0, 1.0), left, right),
+                    (_, true) => cut(sample, pt(1.0, 0.0), left, right),
+                    _ => cut(sample, travel.left(), left, right),
+                }
+            }
         }
     }
 }
@@ -352,16 +363,19 @@ fn cut(sample: Sample, line: Point, left: &mut Vec<Contact>, right: &mut Vec<Con
     if beyond.dot(sample.direction) < 0.0 {
         beyond = -beyond;
     }
+    let nearest = |side: &Vec<Contact>| side.iter().map(|c| (c.at - sample.at).dot(beyond)).fold(f64::INFINITY, f64::min);
+    let back = nearest(left).max(nearest(right)).max(0.0);
+    let through = sample.at + beyond * back;
     let reach = |side: &mut Vec<Contact>| {
-        let distance = |c: &Contact| (c.at - sample.at).dot(beyond);
+        let distance = |c: &Contact| (c.at - through).dot(beyond);
         let last = *side.last().expect("a side has contacts");
         if distance(&last) <= 0.0 {
             let toward = last.travel.dot(beyond);
-            assert!(toward > 1e-9, "a stroke's side cannot reach its cut at {:?}", sample.at);
+            assert!(toward > 1e-9, "a stroke's side cannot reach its cut at {:?}", through);
             side.push(Contact { at: last.at + last.travel * (-distance(&last) / toward), ..last });
             return;
         }
-        let inside = side.iter().rposition(|c| distance(c) <= 0.0).expect("a side starts behind its own cut");
+        let inside = side.iter().rposition(|c| distance(c) <= 0.0).expect("the cut sits where both sides reach it");
         let (a, b) = (side[inside], side[inside + 1]);
         let t = distance(&a) / (distance(&a) - distance(&b));
         side.truncate(inside + 1);

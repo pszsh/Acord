@@ -15,6 +15,8 @@ dashu = { version = "0.6", features = ["num-order"] }
 diffy = "0.5"
 imbl = "7"
 same-file = "1"
+encoding_rs = "0.8"
+chardetng = "0.1"
 
 tree-sitter = ">=0.25, <0.27"
 tree-sitter-highlight = ">=0.25, <0.27"

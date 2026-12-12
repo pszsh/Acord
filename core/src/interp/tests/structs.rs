@@ -136,7 +136,7 @@ use crate::interp::tests::expectation::session;
         i.exec("Struct Rail {\n    ac: v,\n    dc: v,\n    z: Ω\n}").unwrap();
         i.exec("let r: Rail = {ac: 5, dc: 12, z: 50}").unwrap();
         assert_eq!(i.eval("r.ac").unwrap().display(), "5v");
-        assert_eq!(i.eval("r.z").unwrap().display(), "50 Ω");
+        assert_eq!(i.eval("r.z").unwrap().display(), "50Ω");
     }
 
     #[test]

@@ -382,3 +382,91 @@ fn an_invariant_plus_a_constant_stays_above_the_loop_while_a_constant_is_copied_
     assert_eq!(plus_129, ["block0", "block2"], "the sum is copied below the loop and never into it");
     assert_eq!(three_hundred, ["block0", "block1"], "the constant is copied into the loop");
 }
+
+fn halves_packed_at(shift: u32) -> String {
+    format!(
+        "
+function u0:0(i32, i32) -> i32 {{
+block0(v0: i32, v1: i32):
+    v2 = uextend.i64 v0
+    v3 = uextend.i64 v1
+    v4 = iconst.i64 {shift}
+    v5 = ishl v3, v4
+    v6 = bor v2, v5
+    v7 = ireduce.i32 v6
+    v8 = ushr v6, v4
+    v9 = ireduce.i32 v8
+    v10 = imul v7, v9
+    return v10
+}}
+"
+    )
+}
+
+fn packing(code: &str) -> usize {
+    code.lines().filter(|line| ["= ishl", "= ushr", "= bor"].iter().any(|op| line.contains(op))).count()
+}
+
+#[test]
+fn two_halves_packed_into_one_word_and_read_back_are_the_halves_unless_they_overlap() {
+    assert_eq!(packing(&optimized(&halves_packed_at(32))), 0, "a high half shifted past the low one");
+    assert_eq!(packing(&optimized(&halves_packed_at(31))), 4, "a high half shifted over the low one's top bit");
+}
+
+fn placed_twice_then_passed_on(second_use: &str) -> String {
+    format!(
+        "
+function u0:0(i64, i64) -> i64 {{
+block0(v0: i64, v1: i64):
+    brif v0, block1, block2
+
+block1:
+    v5 = iconst.i64 7
+    v6 = iadd v0, v1
+    v7 = imul v5, v6
+    v9 = icmp ugt v7, v6
+    brif v9, block3, block4
+
+block2:
+    v2 = iconst.i64 7
+    v3 = iadd v0, v1
+    v4 = imul v2, v3
+    return v4
+
+block3:
+    jump block5({second_use})
+
+block4:
+    jump block5(v7)
+
+block5(v8: i64):
+    return v8
+}}
+"
+    )
+}
+
+fn passed_from_its_own_block(text: &str) -> bool {
+    use cranelift_codegen::ir::Block;
+    let func = cranelift_reader::parse_functions(text).expect("the test's CLIF parses").remove(0);
+    let mut flags = settings::builder();
+    flags.set("opt_level", "speed").expect("opt_level is a Cranelift setting");
+    let isa = cranelift_codegen::isa::lookup_by_name(ARM)
+        .expect("the target's backend is built")
+        .finish(settings::Flags::new(flags))
+        .expect("the target's ISA builds");
+    let mut ctx = Context::for_function(func);
+    ctx.optimize(&*isa, &mut ControlPlane::default()).expect("the function optimizes");
+    let func = &ctx.func;
+    let block3 = Block::from_u32(3);
+    let jump = func.layout.last_inst(block3).expect("block3 ends in a jump");
+    let passed = func.dfg.inst_values(jump).next().expect("the jump passes a value");
+    let defined = func.dfg.value_def(passed).inst().and_then(|inst| func.layout.inst_block(inst));
+    defined == Some(block3)
+}
+
+#[test]
+fn a_constant_placed_in_two_sibling_blocks_is_made_again_where_a_block_below_the_second_passes_it_and_a_sum_is_not() {
+    assert!(passed_from_its_own_block(&placed_twice_then_passed_on("v5")), "the constant is made again in the block that passes it");
+    assert!(!passed_from_its_own_block(&placed_twice_then_passed_on("v6")), "a sum of two parameters is computed once and passed down");
+}

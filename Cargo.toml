@@ -14,6 +14,9 @@ cranelift-codegen = { path = "vendor/cranelift-codegen" }
 cranelift-codegen-meta = { path = "vendor/cranelift-codegen-meta" }
 cranelift-reader = { path = "vendor/cranelift-reader" }
 cryoglyph = { path = "vendor/cryoglyph" }
+iced_core = { path = "vendor/iced_core" }
+iced_graphics = { path = "vendor/iced_graphics" }
+iced_wgpu = { path = "vendor/iced_wgpu" }
 pathfinder_simd = { git = "https://github.com/servo/pathfinder", rev = "cf7c9987729ebeaa3f9fa5f84dd3c9d824befb24" }
 regalloc2 = { path = "vendor/regalloc2" }
 skrifa = { path = "vendor/skrifa" }

@@ -1,5 +1,6 @@
 use std::collections::{BTreeSet, HashMap};
-use std::path::Path;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 
 use cranelift_codegen::cursor::{Cursor, FuncCursor};
 use cranelift_codegen::ir::{
@@ -13,7 +14,7 @@ pub mod assembled;
 pub mod except_table;
 mod frames;
 
-pub use frames::{Frames, Registered};
+pub use frames::{Frame, Frames, Registered};
 
 pub const FLAG: &str = "clif-module";
 pub const EXTENSION: &str = "clif-module";
@@ -36,13 +37,85 @@ pub struct CompiledFunction {
     pub name: Option<String>,
     pub linkage: Linkage,
     pub signature: Signature,
-    pub body: Option<Body>,
+    pub body: Option<Stored>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Stored {
+    at: u64,
+    length: u64,
+    uses: Vec<(u32, u32)>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Body {
     pub func: Function,
     pub limit: usize,
+}
+
+#[derive(Serialize)]
+struct BodyOf<'f> {
+    func: &'f Function,
+    limit: usize,
+}
+
+#[derive(Default)]
+pub struct Keeping {
+    bytes: Vec<u8>,
+    stored: HashMap<FuncId, Stored>,
+}
+
+impl Keeping {
+    pub fn keep(&mut self, id: FuncId, func: &Function, limit: usize) {
+        let at = self.bytes.len() as u64;
+        let uses = used_names(func).into_iter().map(|name| (name.namespace, name.index)).collect();
+        self.bytes = postcard::to_extend(&BodyOf { func, limit }, std::mem::take(&mut self.bytes)).expect("a Cranelift function serializes");
+        self.stored.insert(id, Stored { at, length: self.bytes.len() as u64 - at, uses });
+    }
+
+    pub fn stored(&mut self, id: FuncId) -> Option<Stored> {
+        self.stored.remove(&id)
+    }
+
+    /// writes the header length, the header, and every kept body
+    pub fn write(self, header: &Compiled, path: &Path) -> Result<(), String> {
+        let failed = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
+        let head = postcard::to_stdvec(header).map_err(|e| failed(&e))?;
+        let mut file = std::io::BufWriter::new(std::fs::File::create(path).map_err(|e| failed(&e))?);
+        file.write_all(&(head.len() as u64).to_le_bytes()).map_err(|e| failed(&e))?;
+        file.write_all(&head).map_err(|e| failed(&e))?;
+        file.write_all(&self.bytes).map_err(|e| failed(&e))?;
+        file.flush().map_err(|e| failed(&e))
+    }
+}
+
+pub struct Kept {
+    pub compiled: Compiled,
+    path: PathBuf,
+    file: std::fs::File,
+    bodies_at: u64,
+}
+
+impl Kept {
+    pub fn read(path: &Path) -> Result<Kept, String> {
+        let failed = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
+        let mut file = std::fs::File::open(path).map_err(|e| failed(&e))?;
+        let mut length = [0u8; 8];
+        file.read_exact(&mut length).map_err(|e| failed(&e))?;
+        let length = u64::from_le_bytes(length);
+        let mut head = vec![0u8; length as usize];
+        file.read_exact(&mut head).map_err(|e| failed(&e))?;
+        let compiled = postcard::from_bytes(&head).map_err(|e| failed(&e))?;
+        Ok(Kept { compiled, path: path.to_path_buf(), file, bodies_at: 8 + length })
+    }
+
+    pub fn body(&mut self, stored: &Stored) -> Result<Body, String> {
+        let failed = |e: &dyn std::fmt::Display| format!("{}: {e}", self.path.display());
+        self.file.seek(SeekFrom::Start(self.bodies_at + stored.at)).map_err(|e| failed(&e))?;
+        let mut bytes = vec![0u8; stored.length as usize];
+        self.file.read_exact(&mut bytes).map_err(|e| failed(&e))?;
+        postcard::from_bytes(&bytes).map_err(|e| failed(&e))
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -62,28 +135,16 @@ pub struct Adopted {
     pub imported: Vec<String>,
 }
 
-pub fn read_kept(paths: &[std::path::PathBuf]) -> Result<(Vec<Compiled>, Vec<assembled::Assembled>), String> {
+pub fn read_kept(paths: &[PathBuf]) -> Result<(Vec<Kept>, Vec<assembled::Assembled>), String> {
     let mut units = Vec::new();
     let mut objects = Vec::new();
     for path in paths.iter().filter(|path| !path.extension().is_some_and(|e| e == NATIVE_EXTENSION)) {
         match path.extension().is_some_and(|e| e == ASM_EXTENSION) {
             true => objects.push(assembled::Assembled::read(path)?),
-            false => units.push(Compiled::read(path)?),
+            false => units.push(Kept::read(path)?),
         }
     }
     Ok((units, objects))
-}
-
-impl Compiled {
-    pub fn write(&self, path: &Path) -> Result<(), String> {
-        let bytes = postcard::to_stdvec(self).map_err(|e| format!("{}: {e}", path.display()))?;
-        std::fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
-    }
-
-    pub fn read(path: &Path) -> Result<Compiled, String> {
-        let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        postcard::from_bytes(&bytes).map_err(|e| format!("{}: {e}", path.display()))
-    }
 }
 
 fn item(target: &ModuleRelocTarget) -> Option<FuncOrDataId> {
@@ -135,7 +196,16 @@ enum Origin<'u> {
 }
 
 fn rust_mangled(name: &str) -> bool {
-    name.starts_with("_R") || name.starts_with("_ZN") || name.contains(INLINE_ASSEMBLY)
+    name.starts_with("_R") || legacy_rust(name) || name.contains(INLINE_ASSEMBLY)
+}
+
+const LEGACY_HASH_DIGITS: usize = 16;
+
+fn legacy_rust(name: &str) -> bool {
+    let Some(path) = name.strip_prefix("_ZN").and_then(|rest| rest.strip_suffix('E')) else { return false };
+    let Some(at) = path.len().checked_sub(LEGACY_HASH_DIGITS + 3) else { return false };
+    let (_, hash) = path.split_at_checked(at).unwrap_or(("", ""));
+    hash.strip_prefix("17h").is_some_and(|digits| digits.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 const INLINE_ASSEMBLY: &str = "__inline_asm_";
@@ -158,7 +228,8 @@ enum Unresolved {
 }
 
 impl<'u> Index<'u> {
-    fn of(units: &'u [Compiled], objects: &'u [assembled::Assembled]) -> Index<'u> {
+    fn of(kept: &'u [Kept], objects: &'u [assembled::Assembled]) -> Index<'u> {
+        let units: Vec<&Compiled> = kept.iter().map(|unit| &unit.compiled).collect();
         let functions: Vec<HashMap<FuncId, &CompiledFunction>> = units.iter().map(|unit| unit.functions.iter().map(|f| (f.id, f)).collect()).collect();
         let data: Vec<HashMap<DataId, &CompiledData>> = units.iter().map(|unit| unit.data.iter().map(|d| (d.id, d)).collect()).collect();
         let assembled: Vec<&assembled::AssembledFunction> = objects.iter().flat_map(|object| &object.functions).collect();
@@ -220,8 +291,8 @@ impl<'u> Index<'u> {
             FuncOrDataId::Func(f) => self.functions[at][&f]
                 .body
                 .iter()
-                .flat_map(|body| used_names(&body.func))
-                .filter_map(|name| item(&ModuleRelocTarget::User { namespace: name.namespace, index: name.index }))
+                .flat_map(|stored| &stored.uses)
+                .filter_map(|&(namespace, index)| item(&ModuleRelocTarget::User { namespace, index }))
                 .collect(),
             FuncOrDataId::Data(d) => self.data[at][&d]
                 .contents
@@ -307,7 +378,7 @@ fn reached<'u>(index: &Index<'u>, roots: &[&str]) -> Result<Reached<'u>, String>
 
 const GLOBAL_ALLOCATOR: &str = "___rg_alloc";
 
-pub fn adopt<M: Module + ?Sized>(units: Vec<Compiled>, objects: &[assembled::Assembled], roots: &[&str], module: &mut M) -> Result<Adopted, String> {
+pub fn adopt<M: Module + ?Sized>(units: Vec<Kept>, objects: &[assembled::Assembled], roots: &[&str], module: &mut M) -> Result<Adopted, String> {
     let index = Index::of(&units, objects);
     if let Some(&name) = index.shared.keys().find(|name| name.ends_with(GLOBAL_ALLOCATOR)) {
         return Err(format!(
@@ -405,15 +476,16 @@ pub fn adopt<M: Module + ?Sized>(units: Vec<Compiled>, objects: &[assembled::Ass
     let kept = reach.kept;
     drop(index);
     let mut bodies = Vec::new();
-    for (at, (unit, renumbering)) in units.into_iter().zip(&renumberings).enumerate() {
-        for data in unit.data.into_iter().filter(|data| kept.contains(&(at, FuncOrDataId::Data(data.id)))) {
+    for (at, (mut unit, renumbering)) in units.into_iter().zip(&renumberings).enumerate() {
+        for data in std::mem::take(&mut unit.compiled.data).into_iter().filter(|data| kept.contains(&(at, FuncOrDataId::Data(data.id)))) {
             if let Some(mut contents) = data.contents {
                 renumbering.contents(&mut contents);
                 module.define_data(renumbering.data(data.id), &contents).map_err(|e| e.to_string())?;
             }
         }
-        for function in unit.functions.into_iter().filter(|function| kept.contains(&(at, FuncOrDataId::Func(function.id)))) {
-            if let Some(mut body) = function.body {
+        for function in std::mem::take(&mut unit.compiled.functions).into_iter().filter(|function| kept.contains(&(at, FuncOrDataId::Func(function.id)))) {
+            if let Some(stored) = function.body {
+                let mut body = unit.body(&stored)?;
                 let id = renumbering.function(function.id);
                 renumbering.code(&mut body.func, id, &imports);
                 if let Some(thread_locals) = &thread_locals {
@@ -594,5 +666,82 @@ impl Renumbering {
         for target in contents.function_decls.values_mut().chain(contents.data_decls.values_mut()) {
             *target = self.target(target);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use cranelift_module::{FuncId, Linkage};
+
+    use super::{Compiled, CompiledFunction, Keeping, Kept, adopt};
+
+    const THREE: &str = "
+function u0:0() -> i64 {
+    fn0 = colocated u0:1() -> i64
+
+block0:
+    v0 = call fn0()
+    return v0
+}
+
+function u0:1() -> i64 {
+block0:
+    v0 = iconst.i64 7
+    return v0
+}
+
+function u0:2() -> i64 {
+block0:
+    v0 = iconst.i64 9
+    return v0
+}
+";
+
+    fn adopted_with_spoiled(spoiled: &str) -> Result<usize, String> {
+        let dir = std::env::temp_dir().join("clif-module-tests").join(spoiled);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("the scratch directory is made");
+        let path = dir.join("three.clif-module");
+        let mut keeping = Keeping::default();
+        let funcs = cranelift_reader::parse_functions(THREE).expect("the test's CLIF parses");
+        let names = ["reached", "called", "spare"];
+        for (at, func) in funcs.iter().enumerate() {
+            keeping.keep(FuncId::from_u32(at as u32), func, 0);
+        }
+        let functions: Vec<CompiledFunction> = funcs
+            .iter()
+            .enumerate()
+            .map(|(at, func)| CompiledFunction {
+                id: FuncId::from_u32(at as u32),
+                name: Some(names[at].to_string()),
+                linkage: Linkage::Export,
+                signature: func.signature.clone(),
+                body: keeping.stored(FuncId::from_u32(at as u32)),
+            })
+            .collect();
+        let at = names.iter().position(|&name| name == spoiled).expect("the spoiled function is one of the three");
+        let stored = functions[at].body.clone().expect("every function has a body");
+        let header = Compiled { functions, data: Vec::new() };
+        keeping.write(&header, &path).expect("the kept file is written");
+        let mut bytes = std::fs::read(&path).expect("the kept file reads");
+        let head = u64::from_le_bytes(bytes[..8].try_into().expect("eight bytes of length")) as usize;
+        let body = 8 + head + stored.at as usize;
+        bytes[body..body + stored.length as usize].fill(0xff);
+        std::fs::write(&path, bytes).expect("the spoiled file is written");
+        let kept = Kept::read(&path).expect("the header reads");
+        let isa = cranelift_native::builder().expect("a host ISA").finish(cranelift_codegen::settings::Flags::new(cranelift_codegen::settings::builder())).expect("the host ISA builds");
+        let mut module = cranelift_jit::JITModule::new(cranelift_jit::JITBuilder::with_isa(isa, cranelift_module::default_libcall_names()));
+        adopt(vec![kept], &[], &["reached"], &mut module).map(|adopted| adopted.bodies.len()).map_err(|why| why.replace(&path.display().to_string(), "FILE"))
+    }
+
+    #[test]
+    fn adoption_reads_only_the_bodies_its_roots_reach() {
+        let is = |got: Result<usize, String>, wanted: Result<usize, String>, what: &str| match got == wanted {
+            true => Ok(()),
+            false => Err(format!("{what}: got {got:?}, wanted {wanted:?}")),
+        };
+        is(adopted_with_spoiled("spare"), Ok(2), "adopting with the unreached body spoiled").expect("a body nothing reaches is never read");
+        is(adopted_with_spoiled("called"), Err("FILE: Found a varint that didn't terminate. Is the usize too big for this platform?".to_string()), "adopting with a reached body spoiled")
+            .expect("a reached body is read, so spoiling it fails the adoption");
     }
 }

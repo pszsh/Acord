@@ -171,6 +171,13 @@ extern "C" fn index(ctx: *mut CallState, a: i64, i: i64) -> i64 {
 
 extern "C" fn field(ctx: *mut CallState, t: i64, ptr: i64, len: i64) -> i64 {
     let (interp, _) = session(ctx);
+    let jit = unsafe { (*ctx).jit };
+    if let Value::Extern(handle) = held(t)
+        && !jit.is_null()
+        && let Some(answer) = unsafe { &*jit }.crate_field(handle, text(ptr, len))
+    {
+        return settle(ctx, answer);
+    }
     settle(ctx, interp.field_value(held(t).clone(), text(ptr, len)))
 }
 

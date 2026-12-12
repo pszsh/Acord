@@ -382,6 +382,7 @@ fn inline_one(
     // cannot have tags).
     let call_debug_tags = func.debug_tags.get(call_inst).to_vec();
     func.debug_tags.set(call_inst, []);
+    let call_srcloc = func.srcloc(call_inst);
 
     // Translate each instruction from the callee into the caller,
     // appending them to their associated block in the caller.
@@ -416,6 +417,7 @@ fn inline_one(
             }
             let inlined_inst = func.dfg.make_inst(inlined_inst_data);
             func.layout.append_inst(inlined_inst, inlined_block);
+            func.set_srcloc(inlined_inst, call_srcloc);
 
             // Copy over debug tags, translating referenced entities
             // as appropriate.
@@ -1276,6 +1278,7 @@ struct EntityMap {
     // `EntityMap`, and for which we do actually take the demand-based approach:
     // values and value lists being the notable ones.
     block_offset: Option<u32>,
+    blocks: Vec<Option<ir::Block>>,
     global_value_offset: Option<u32>,
     sig_ref_offset: Option<u32>,
     func_ref_offset: Option<u32>,
@@ -1292,10 +1295,8 @@ impl EntityMap {
     }
 
     fn inlined_block(&self, callee_block: ir::Block) -> ir::Block {
-        let offset = self
-            .block_offset
-            .expect("must create inlined `ir::Block`s before calling `EntityMap::inlined_block`");
-        ir::Block::from_u32(offset + callee_block.as_u32())
+        self.blocks[callee_block.index()]
+            .expect("a block the callee's code names is in the callee's layout, so it was inlined")
     }
 
     fn iter_inlined_blocks(&self, func: &ir::Function) -> impl Iterator<Item = ir::Block> + use<> {
@@ -1372,7 +1373,9 @@ fn create_entities(
 ) -> CodegenResult<EntityMap> {
     let mut entity_map = EntityMap::default();
 
-    entity_map.block_offset = Some(create_blocks(allocs, func, callee));
+    let (block_offset, blocks) = create_blocks(allocs, func, callee);
+    entity_map.block_offset = Some(block_offset);
+    entity_map.blocks = blocks;
     create_user_external_name_refs(allocs, func, callee);
     entity_map.global_value_offset = Some(create_global_values(allocs, func, callee)?);
     entity_map.memory_types = create_memory_types(func, callee);
@@ -1397,13 +1400,14 @@ fn create_blocks(
     allocs: &mut InliningAllocs,
     func: &mut ir::Function,
     callee: &ir::Function,
-) -> u32 {
+) -> (u32, Vec<Option<ir::Block>>) {
     let offset = func.dfg.blocks.len();
     let offset = u32::try_from(offset).unwrap();
 
-    func.dfg.blocks.reserve(callee.dfg.blocks.len());
-    for callee_block in callee.dfg.blocks.iter() {
+    let mut blocks = vec![None; callee.dfg.blocks.len()];
+    for callee_block in callee.layout.blocks() {
         let caller_block = func.dfg.blocks.add();
+        blocks[callee_block.index()] = Some(caller_block);
         trace!("Callee {callee_block:?} = inlined {caller_block:?}");
 
         if callee.layout.is_cold(callee_block) {
@@ -1423,7 +1427,7 @@ fn create_blocks(
         }
     }
 
-    offset
+    (offset, blocks)
 }
 
 fn create_memory_types(func: &mut ir::Function, callee: &ir::Function) -> Vec<ir::MemoryType> {

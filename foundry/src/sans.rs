@@ -19,7 +19,7 @@ const fn style(family: &'static str, style: &'static str, file: &'static str, we
 }
 
 const ITALIC: f64 = 0.17;
-const TERMINAL: End = CUT_ACROSS;
+const TERMINAL: End = End::Terminal;
 const JOIN: f64 = 0.86;
 const DOT_OVER_STEM: f64 = 1.07;
 const DOT_CLEARANCE: f64 = 115.0;
@@ -99,15 +99,15 @@ impl Sans<'_> {
         let half = self.d.weight.stem / 2.0;
         let heavier = self.d.weight.stem - self.s.p.regular;
         let body = body * self.s.wide + if body > 0.0 { heavier * 0.4 } else { 0.0 };
-        let tighter = heavier * 0.2;
-        let l = side(a) + half - tighter;
+        let looser = heavier * 0.12;
+        let l = side(a) + half + looser;
         let r = l + body;
-        self.d.width = r + half + side(b) - tighter;
+        self.d.width = r + half + side(b) + looser;
         (l, r)
     }
 
     fn fixed(&mut self, advance: f64) -> (f64, f64) {
-        let advance = advance * self.s.wide + (self.d.weight.stem - self.s.p.regular) * 0.8;
+        let advance = advance * self.s.wide + (self.d.weight.stem - self.s.p.regular) * 1.3;
         self.d.width = advance;
         let inset = advance * 0.1 + self.d.weight.stem / 2.0;
         (inset, advance - inset)
@@ -161,11 +161,13 @@ impl Sans<'_> {
         let full = d.p.full;
         let bo = d.base_over();
         let (w, m) = (r - l, (l + r) / 2.0);
-        let spine = Spine::from(pt(r, height * upper))
-            .curve(pt(r - w * 0.18, height * (upper + 1.0) / 2.0 + 6.0), pt(r - w * 0.3, over), pt(m, over))
+        let bar = d.weight.bar;
+        let (upper, lower) = ((height * upper).min(over - bar), (height * lower).max(bo + bar));
+        let spine = Spine::from(pt(r, upper))
+            .curve(pt(r - w * 0.06, upper + (over - upper) * 0.6), pt(r - w * 0.3, over), pt(m, over))
             .round(pt(l, over), pt(l, height / 2.0), full)
             .round(pt(l, bo), pt(m, bo), full)
-            .curve(pt(r - w * 0.3, bo), pt(r - w * 0.17, bo + (height * lower - bo) * 0.3), pt(r, height * lower));
+            .curve(pt(r - w * 0.3, bo), pt(r - w * 0.06, bo + (lower - bo) * 0.35), pt(r, lower));
         let nib = d.nib.clone();
         let t = TERMINAL;
         d.with(nib, spine, (t, t));
@@ -180,16 +182,31 @@ impl Sans<'_> {
         let um = (ul + ur) / 2.0;
         let y = |t: f64| height * t;
         let SShape { waist, top, bottom, reach } = shape;
-        let spine = Spine::from(pt(ur, y(top)))
-            .curve(pt(ur - w * reach, y(top + 0.1)), pt(um + w * 0.2, over), pt(um, over))
+        let bar = d.weight.bar;
+        let (top, bottom) = (y(top).min(over - bar), y(bottom).max(bo + bar));
+        let spine = Spine::from(pt(ur, top))
+            .curve(pt(ur - w * reach, top + (over - top) * 0.6), pt(um + w * 0.2, over), pt(um, over))
             .round(pt(ul, over), pt(ul, y(0.745)), full)
-            .curve(pt(ul, y(0.62)), pt(m - w * (0.2 + waist), y(0.565)), pt(m, y(0.5)))
-            .curve(pt(m + w * (0.22 + waist), y(0.435)), pt(r, y(0.38)), pt(r, y(0.255)))
+            .curve(pt(ul, y(0.62)), pt(m - w * (0.17 + waist), y(0.578)), pt(m, y(0.5)))
+            .curve(pt(m + w * (0.19 + waist), y(0.422)), pt(r, y(0.38)), pt(r, y(0.255)))
             .round(pt(r, bo), pt(m, bo), full)
-            .curve(pt(m - w * 0.22, bo), pt(l + w * (reach + 0.01), bo + (y(bottom) - bo) * 0.3), pt(l, y(bottom)));
+            .curve(pt(m - w * 0.22, bo), pt(l + w * reach, bo + (bottom - bo) * 0.3), pt(l, bottom));
         let t = TERMINAL;
-        let nib = d.nib.clone();
+        let heavier = ((d.weight.stem - d.p.regular) / d.p.regular).clamp(0.0, 1.0);
+        let nib = Nib::oval(d.weight.stem * (1.0 - 0.12 * heavier), d.weight.bar * (1.0 - 0.24 * heavier), 0.0);
         d.with(nib, spine, (t, t));
+    }
+
+    fn half_across(&self, from: Point, to: Point) -> f64 {
+        let (stem, bar) = (self.d.weight.stem / 2.0, self.d.weight.bar / 2.0);
+        let angle = (from.y - to.y).abs().atan2((from.x - to.x).abs());
+        (stem * stem * angle.sin().powi(2) + bar * bar * angle.cos().powi(2)).sqrt() / angle.sin()
+    }
+
+    fn flush_diagonal(&mut self, right_edge: f64, top: f64, bottom: Point, foot: End) -> f64 {
+        let start = (0..4).fold(right_edge, |start, _| right_edge - self.half_across(pt(start, top), bottom));
+        self.d.add(Spine::from(pt(start, top)).line(bottom), (CUT_DOWN, foot));
+        start
     }
 
     fn zed(&mut self, l: f64, r: f64, top: f64, bottom: f64) {
@@ -226,8 +243,10 @@ fn letter(c: char, g: &mut Sans) -> bool {
         'a' => {
             let (l, r) = g.frame(350.0, Side::Round, Side::Straight);
             let (w, m) = (r - l, (l + r) / 2.0);
-            g.d.add(Spine::from(pt(r, 0.0)).line(pt(r, x * 0.64)).curve(pt(r, x * 0.9), pt(r - w * 0.25, xo), pt(m, xo)).curve(pt(m - w * 0.26, xo), pt(l + w * 0.12, x * 0.92), pt(l + w * 0.04, x * 0.82)), (CUT_DOWN, terminal));
-            g.d.add(Spine::from(pt(r, x * 0.54)).curve(pt(r - w * 0.35, x * 0.55), pt(l, x * 0.52), pt(l, x * 0.27)).round(pt(l, bo), pt(m - w * 0.08, bo), full).curve(pt(m + w * 0.2, bo), pt(r - w * 0.06, x * 0.06), pt(r, x * 0.15)), (End::Round, End::Round));
+            let shoulder = xo - x * 0.2;
+            g.d.add(Spine::from(pt(r, 0.0)).line(pt(r, shoulder)).curve(pt(r, xo - x * 0.06), pt(r - w * 0.25, xo), pt(m, xo)).curve(pt(m - w * 0.34, xo), pt(l + w * 0.04, xo - x * 0.04), pt(l + w * 0.04, xo - x * 0.24)), (CUT_DOWN, terminal));
+            let top = x * 0.56;
+            g.d.add(Spine::from(pt(r, top)).curve(pt(r - w * 0.35, top + 2.0), pt(l, top - 4.0), pt(l, top * 0.5)).round(pt(l, bo), pt(m - w * 0.08, bo), full).curve(pt(m + w * 0.14, bo), pt(r - w * 0.18, x * 0.08), pt(r, x * 0.26)), (End::Round, End::Round));
         }
         'b' | 'p' => {
             let (l, r) = g.frame(370.0, Side::Straight, Side::Round);
@@ -246,8 +265,8 @@ fn letter(c: char, g: &mut Sans) -> bool {
         'e' => {
             let (l, r) = g.frame(370.0, Side::Round, Side::Round);
             let (w, m) = (r - l, (l + r) / 2.0);
-            let bar = g.centre();
-            let thick = g.d.weight.stem;
+            let thick = g.d.weight.bar * 0.85;
+            let bar = g.centre() - thick * 0.15;
             g.d.with(Nib::round(thick), Spine::from(pt(l, bar)).line(pt(r, bar)), (CUT_ACROSS, CUT_ACROSS));
             g.d.add(
                 Spine::from(pt(r, bar - thick / 2.0))
@@ -255,7 +274,7 @@ fn letter(c: char, g: &mut Sans) -> bool {
                     .curve(pt(r, x * 0.8), pt(r - w * 0.22, xo), pt(m, xo))
                     .round(pt(l, xo), pt(l, bar), full)
                     .round(pt(l, bo), pt(m + w * 0.02, bo), full)
-                    .curve(pt(m + w * 0.22, bo), pt(r - w * 0.15, bo + (x * 0.18 - bo) * 0.25), pt(r + 4.0, x * 0.18)),
+                    .curve(pt(m + w * 0.25, bo), pt(r - w * 0.2, x * 0.11), pt(r + 4.0, x * 0.15)),
                 (CUT_DOWN, terminal),
             );
         }
@@ -263,7 +282,7 @@ fn letter(c: char, g: &mut Sans) -> bool {
             let (l, r) = g.frame(190.0, Side::Straight, Side::Slant);
             let top = ascent + p.over - g.d.h;
             let s = l + 25.0;
-            g.d.add(Spine::from(pt(s, 0.0)).line(pt(s, ascent - 160.0)).curve(pt(s, ascent - 50.0), pt(s + 60.0, top), pt(s + 120.0, top)).curve(pt(r - 40.0, top), pt(r - 20.0, top - 3.0), pt(r - 8.0, top - 12.0)), (CUT_DOWN, terminal));
+            g.d.add(Spine::from(pt(s, 0.0)).line(pt(s, ascent - 160.0)).curve(pt(s, ascent - 50.0), pt(s + 60.0, top), pt(s + 120.0, top)).curve(pt(r - 40.0, top), pt(r - 24.0, top - 1.0), pt(r - 8.0, top - 6.0)), (CUT_DOWN, terminal));
             g.d.bar(l - 60.0, r - 10.0, xt);
         }
         'g' => {
@@ -271,7 +290,7 @@ fn letter(c: char, g: &mut Sans) -> bool {
             let (w, m) = (r - l, (l + r) / 2.0);
             g.bowl(r, l, xo);
             let tail = g.d.tail();
-            g.d.add(Spine::from(pt(r, x)).line(pt(r, 0.0)).curve(pt(r, descent * 0.65), pt(r - w * 0.3, tail), pt(m, tail)).curve(pt(l + w * 0.24, tail), pt(l + w * 0.12, tail + (descent * 0.56 - tail) * 0.3), pt(l - 4.0, descent * 0.56)), (CUT_DOWN, terminal));
+            g.d.add(Spine::from(pt(r, x)).line(pt(r, 0.0)).curve(pt(r, descent * 0.65), pt(r - w * 0.3, tail), pt(m, tail)).curve(pt(l + w * 0.24, tail), pt(l + w * 0.02, tail + (descent * 0.56 - tail) * 0.35), pt(l - 4.0, descent * 0.56)), (CUT_DOWN, terminal));
         }
         'h' | 'n' => {
             let (l, r) = g.frame(325.0, Side::Straight, Side::Straight);
@@ -329,16 +348,16 @@ fn letter(c: char, g: &mut Sans) -> bool {
             g.d.stem(l, 0.0, x);
             let nib = g.springing();
             let w = r - l;
-            g.d.with(nib, Spine::from(pt(l, x * 0.6)).curve(pt(l + w * 0.1, x * 0.84), pt(l + w * 0.3, xo), pt(l + w * 0.56, xo)).curve(pt(l + w * 0.76, xo), pt(r - 16.0, xo - 3.0), pt(r, xo - 18.0)), (End::Round, terminal));
+            g.d.with(nib, Spine::from(pt(l, x * 0.6)).curve(pt(l + w * 0.1, x * 0.84), pt(l + w * 0.3, xo), pt(l + w * 0.56, xo)).curve(pt(l + w * 0.76, xo), pt(r - 30.0, xo), pt(r, xo - 6.0)), (End::Round, terminal));
         }
         's' => {
             let (l, r) = g.frame(335.0, Side::Round, Side::Round);
-            g.s_curve(l, r, x, xo, SShape { waist: 0.08, top: 0.83, bottom: 0.17, reach: 0.2 });
+            g.s_curve(l, r, x, xo, SShape { waist: 0.08, top: 0.83, bottom: 0.17, reach: 0.05 });
         }
         't' => {
             let (l, r) = g.frame(215.0, Side::Slant, Side::Slant);
             let s = l + 55.0;
-            g.d.add(Spine::from(pt(s, ascent)).line(pt(s, 130.0)).curve(pt(s, 40.0), pt(s + 40.0, bo), pt(s + 95.0, bo)).curve(pt(r - 30.0, bo), pt(r - 16.0, bo + 3.0), pt(r, bo + 14.0)), (CUT_DOWN, terminal));
+            g.d.add(Spine::from(pt(s, ascent)).line(pt(s, 130.0)).curve(pt(s, 40.0), pt(s + 40.0, bo), pt(s + 95.0, bo)).curve(pt(r - 30.0, bo), pt(r - 30.0, bo), pt(r, bo + 6.0)), (CUT_DOWN, terminal));
             g.d.bar(l - 15.0, r - 30.0, xt);
         }
         'v' => {
@@ -415,7 +434,7 @@ fn letter(c: char, g: &mut Sans) -> bool {
             let (w, m) = (r - l, (l + r) / 2.0);
             let join = cap * 0.46;
             g.d.add(
-                Spine::from(pt(r, cap * 0.73)).curve(pt(r - w * 0.18, cap * 0.87 + 6.0), pt(r - w * 0.3, co), pt(m, co)).round(pt(l, co), pt(l, cap / 2.0), full).round(pt(l, bo), pt(m, bo), full).round(pt(r, bo), pt(r, cap * 0.36), full).line(pt(r, join)),
+                Spine::from(pt(r, cap * 0.73)).curve(pt(r - w * 0.06, cap * 0.87 + 6.0), pt(r - w * 0.3, co), pt(m, co)).round(pt(l, co), pt(l, cap / 2.0), full).round(pt(l, bo), pt(m, bo), full).round(pt(r, bo), pt(r, cap * 0.36), full).line(pt(r, join)),
                 (terminal, CUT_DOWN),
             );
             let h = g.d.h;
@@ -487,7 +506,7 @@ fn letter(c: char, g: &mut Sans) -> bool {
         }
         'S' => {
             let (l, r) = g.frame(440.0, Side::Round, Side::Round);
-            g.s_curve(l, r, cap, co, SShape { waist: 0.0, top: 0.8, bottom: 0.19, reach: 0.14 });
+            g.s_curve(l, r, cap, co, SShape { waist: 0.0, top: 0.8, bottom: 0.19, reach: 0.05 });
         }
         'T' => {
             let (l, r) = g.frame(500.0, Side::Slant, Side::Slant);
@@ -538,8 +557,106 @@ fn letter(c: char, g: &mut Sans) -> bool {
         '1' => {
             let (l, r) = g.fixed(580.0);
             let stem = (l + r) / 2.0 + 30.0;
+            let half = g.d.weight.stem / 2.0;
             g.d.stem(stem, 0.0, cap);
-            g.d.diagonal(pt(stem, cap), pt(l + 10.0, cap * 0.78));
+            g.flush_diagonal(stem + half, cap, pt(l + 10.0, cap * 0.76), terminal);
+        }
+        '2' => {
+            let (l, r) = g.fixed(580.0);
+            let (w, m) = (r - l, (l + r) / 2.0);
+            let start = (cap * 0.72).min(co - g.d.weight.bar);
+            let foot = l + g.half_across(pt(r, cap * 0.5), pt(l, b));
+            g.d.add(
+                Spine::from(pt(l, start))
+                    .curve(pt(l + w * 0.04, start + (co - start) * 0.6), pt(l + w * 0.24, co), pt(m, co))
+                    .round(pt(r, co), pt(r, cap * 0.68), full)
+                    .curve(pt(r, cap * 0.5), pt(l + w * 0.35, cap * 0.32), pt(foot, b)),
+                (terminal, CUT_DOWN),
+            );
+            g.d.bar(l, r, b);
+        }
+        '3' => {
+            let (l, r) = g.fixed(580.0);
+            let (w, m) = (r - l, (l + r) / 2.0);
+            let bar = g.d.weight.bar;
+            let mid = cap * 0.54;
+            let (upper, lower) = ((cap * 0.74).min(co - bar), (cap * 0.24).max(bo + bar));
+            let inner = r - w * 0.06;
+            g.d.add(
+                Spine::from(pt(l, upper))
+                    .curve(pt(l + w * 0.04, upper + (co - upper) * 0.6), pt(l + w * 0.24, co), pt(m - w * 0.02, co))
+                    .round(pt(inner, co), pt(inner, (co + mid) / 2.0), full)
+                    .round(pt(inner, mid), pt(m - w * 0.12, mid), full),
+                (terminal, CUT_ACROSS),
+            );
+            g.d.add(
+                Spine::from(pt(m - w * 0.12, mid))
+                    .line(pt(m - w * 0.02, mid))
+                    .round(pt(r, mid), pt(r, (mid + bo) / 2.0), full)
+                    .round(pt(r, bo), pt(m, bo), full)
+                    .curve(pt(l + w * 0.24, bo), pt(l + w * 0.04, bo + (lower - bo) * 0.4), pt(l, lower)),
+                (CUT_ACROSS, terminal),
+            );
+        }
+        '4' => {
+            let (l, r) = g.fixed(580.0);
+            let w = r - l;
+            let stem = r - w * 0.12;
+            let crossing = cap * 0.3;
+            g.d.stem(stem, 0.0, cap);
+            g.d.bar(l, r, crossing);
+            let foot = l + g.half_across(pt(stem, cap), pt(l, crossing));
+            g.flush_diagonal(stem, cap, pt(foot, crossing), CUT_DOWN);
+        }
+        '5' => {
+            let (l, r) = g.fixed(580.0);
+            let (w, m) = (r - l, (l + r) / 2.0);
+            let bar = g.d.weight.bar;
+            let post = l + w * 0.08;
+            let join = cap * 0.47;
+            let shoulder = cap * 0.6;
+            let lower = (cap * 0.24).max(bo + bar);
+            g.d.bar(post, r - w * 0.02, ct);
+            g.d.stem(post, join, cap);
+            g.d.add(
+                Spine::from(pt(post, join))
+                    .curve(pt(post, shoulder), pt(m - w * 0.16, shoulder), pt(m, shoulder))
+                    .round(pt(r, shoulder), pt(r, (shoulder + bo) / 2.0), full)
+                    .round(pt(r, bo), pt(m, bo), full)
+                    .curve(pt(l + w * 0.24, bo), pt(l + w * 0.04, bo + (lower - bo) * 0.4), pt(l, lower)),
+                (CUT_DOWN, terminal),
+            );
+        }
+        '6' | '9' => {
+            let from = g.d.mark();
+            let (l, r) = g.fixed(580.0);
+            let (w, m) = (r - l, (l + r) / 2.0);
+            let bowl = cap * 0.6;
+            let upper = (cap * 0.78).min(co - g.d.weight.bar);
+            g.oval(l, r, bo, bowl);
+            g.d.add(
+                Spine::from(pt(r - w * 0.04, upper))
+                    .curve(pt(r - w * 0.08, upper + (co - upper) * 0.6), pt(m + w * 0.24, co), pt(m + w * 0.02, co))
+                    .round(pt(l, co), pt(l, cap * 0.5), full)
+                    .line(pt(l, cap * 0.3)),
+                (terminal, CUT_DOWN),
+            );
+            if c == '9' {
+                g.turned(from, cap);
+            }
+        }
+        '7' => {
+            let (l, r) = g.fixed(580.0);
+            let w = r - l;
+            let start = g.flush_diagonal(r, cap, pt(l + w * 0.3, 0.0), CUT_DOWN);
+            g.d.bar(l, start, ct);
+        }
+        '8' => {
+            let (l, r) = g.fixed(580.0);
+            let w = r - l;
+            let mid = cap * 0.54;
+            g.oval(l + w * 0.06, r - w * 0.06, mid, co);
+            g.oval(l, r, bo, mid);
         }
         'Æ' => {
             let (l, r) = g.frame(720.0, Side::Slant, Side::Slant);
@@ -636,7 +753,6 @@ fn borrowing(c: char) -> (f64, f64) {
         '※' => (700.0, 1.1),
         '⁇' | '⁈' | '⁉' => (640.0, 1.05),
         'Δ' | '∆' | 'Σ' | 'Φ' | '\u{3A9}' | '\u{2126}' => (650.0, 1.08),
-        '2'..='9' => (580.0, 1.12),
         _ => (580.0, 0.97),
     }
 }

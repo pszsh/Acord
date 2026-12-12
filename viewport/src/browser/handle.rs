@@ -195,7 +195,7 @@ fn render(handle: &mut BrowserHandle) {
     handle.needs_redraw = false;
 }
 
-fn update(
+pub fn update(
     state: &mut BrowserState,
     renderer: &mut iced_wgpu::Renderer,
     cache: &mut user_interface::Cache,

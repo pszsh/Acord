@@ -55,17 +55,18 @@ impl Mag {
     }
 
     pub fn display_with(&self, unit: &str, notation: Notation) -> String {
+        let shown = crate::interp::spice::shown_unit(unit);
         match self {
             Mag::Float(n) if notation == Notation::Scientific => {
-                format!("{}{}{}", format_scientific(*n), crate::interp::spice::unit_separator(unit), unit)
+                format!("{}{}{}", format_scientific(*n), crate::interp::spice::unit_separator(&shown), shown)
             }
             Mag::Float(n) => format_spice(*n, unit),
             Mag::Exact(n) => {
                 let body = n.display();
                 let glue = matches!(n, Num::Int(_))
-                    && crate::interp::spice::unit_separator(unit).is_empty();
+                    && crate::interp::spice::unit_separator(&shown).is_empty();
                 let sep = if glue { "" } else { " " };
-                format!("{}{}{}", body, sep, unit)
+                format!("{}{}{}", body, sep, shown)
             }
         }
     }

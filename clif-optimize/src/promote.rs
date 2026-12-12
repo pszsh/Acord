@@ -1,12 +1,16 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use cranelift_codegen::cursor::{Cursor, FuncCursor};
 use cranelift_codegen::dominator_tree::DominatorTree;
 use cranelift_codegen::flowgraph::ControlFlowGraph;
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{
-    Block, Function, Inst, InstBuilder, InstructionData, MemFlagsData, Opcode, StackSlot, Type, Value, types,
+    Block, BlockCall, Function, Inst, InstBuilder, InstructionData, MemFlagsData, Opcode, StackSlot, Type, Value, types,
 };
+
+use crate::assumed::{assumed, assumed_trap};
+use crate::ranges::never_negative;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
 struct Fragment {
@@ -56,10 +60,29 @@ impl Use {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct Variable {
+    inst: Inst,
+    lowest: i64,
+    term: Value,
+}
+
 #[derive(Default)]
 struct SlotUses {
     accesses: Vec<Use>,
     addresses: Vec<Inst>,
+    variable: Vec<Variable>,
+}
+
+impl SlotUses {
+    fn floor(&self) -> Option<i64> {
+        self.variable.iter().map(|variable| variable.lowest).min()
+    }
+}
+
+struct Promotion {
+    accesses: Vec<Use>,
+    whole: bool,
 }
 
 enum Frame {
@@ -67,45 +90,86 @@ enum Frame {
     Exit(Vec<Fragment>),
 }
 
+type Graphs = (ControlFlowGraph, DominatorTree);
+
 pub(crate) fn promote_stack_slots(func: &mut Function) -> usize {
     let mut promoted = 0;
+    let mut refused = HashSet::default();
+    let mut graphs = None;
     loop {
-        match promote_round(func) {
+        match promote_round(func, &mut refused, &mut graphs) {
             0 => return promoted,
             round => promoted += round,
         }
     }
 }
 
-fn promote_round(func: &mut Function) -> usize {
+fn promote_round(func: &mut Function, refused: &mut HashSet<StackSlot>, graphs: &mut Option<Graphs>) -> usize {
     if shares_branch_tables(func) {
         return 0;
     }
     func.dfg.resolve_all_aliases();
-    drop_unreached(func);
-    let cfg = ControlFlowGraph::with_function(func);
-    let domtree = DominatorTree::with_function(func, &cfg);
-    let Survey { uses, escaped, decided } = survey(func, &domtree);
-    let settled = decided.len();
+    let (cfg, domtree) = graphs.take().unwrap_or_else(|| without_unreached(func));
+    let Survey { uses, escaped, decided, taken, passed } = survey(func, &domtree);
+    let settled = decided.len() + taken.len() + passed.len();
+    let edges_kept = taken.is_empty();
     for (inst, holds) in decided {
         func.stencil.replace(inst).iconst(types::I8, i64::from(holds));
     }
-    let fragments = fragments(func, &uses, &escaped);
-    if fragments.is_empty() {
+    for (inst, destination) in taken {
+        func.dfg.insts[inst] = InstructionData::Jump { opcode: Opcode::Jump, destination };
+    }
+    for inst in passed {
+        func.layout.remove_inst(inst);
+    }
+    let promotions = promotions(func, &uses, &escaped, refused);
+    if promotions.is_empty() {
+        if edges_kept {
+            *graphs = Some((cfg, domtree));
+        }
         return settled;
     }
-    let promoted: BTreeSet<StackSlot> = fragments.keys().map(|fragment| fragment.slot).collect();
-    rewrite(func, &cfg, &domtree, &uses, &fragments, &promoted);
-    for &slot in &promoted {
+    let fragments = fragments(&promotions);
+    let partial: Vec<StackSlot> = promotions.iter().filter(|(_, promotion)| !promotion.whole).map(|(&slot, _)| slot).collect();
+    let before = (!partial.is_empty()).then(|| func.clone());
+    rewrite(func, &cfg, &domtree, &uses, &fragments, &promotions);
+    if let Some(before) = before
+        && !variable_accesses_stay_above_their_floor(func, &partial, &uses)
+    {
+        *func = before;
+        refused.extend(partial);
+        if edges_kept {
+            *graphs = Some((cfg, domtree));
+        }
+        return settled + promote_round(func, refused, graphs);
+    }
+    for (&slot, _) in promotions.iter().filter(|(_, promotion)| promotion.whole) {
         func.sized_stack_slots[slot].size = 0;
     }
-    promoted.len() + settled
+    if edges_kept {
+        *graphs = Some((cfg, domtree));
+    }
+    promotions.len() + settled
+}
+
+fn variable_accesses_stay_above_their_floor(func: &Function, partial: &[StackSlot], uses: &BTreeMap<StackSlot, SlotUses>) -> bool {
+    let terms: Vec<(Block, Value)> = partial
+        .iter()
+        .flat_map(|slot| &uses[slot].variable)
+        .map(|variable| {
+            let block = func.layout.inst_block(variable.inst).expect("a variable access stays in its block");
+            (block, func.dfg.resolve_aliases(variable.term))
+        })
+        .collect();
+    never_negative(func, &terms)
 }
 
 struct Survey {
     uses: BTreeMap<StackSlot, SlotUses>,
     escaped: HashSet<StackSlot>,
     decided: Vec<(Inst, bool)>,
+    taken: Vec<(Inst, BlockCall)>,
+    passed: Vec<Inst>,
 }
 
 fn same_place(func: &Function, a: Option<&(StackSlot, i64)>, b: Option<&(StackSlot, i64)>, b_constant: Option<&i64>) -> Option<bool> {
@@ -127,21 +191,27 @@ fn settled_compare(func: &Function, cond: IntCC, a: (Option<&(StackSlot, i64)>, 
     }
 }
 
-fn drop_unreached(func: &mut Function) {
+fn without_unreached(func: &mut Function) -> (ControlFlowGraph, DominatorTree) {
     let cfg = ControlFlowGraph::with_function(func);
     let domtree = DominatorTree::with_function(func, &cfg);
     let unreached: Vec<Block> = func.layout.blocks().filter(|&block| !domtree.is_reachable(block)).collect();
+    if unreached.is_empty() {
+        return (cfg, domtree);
+    }
     for block in unreached {
         while let Some(inst) = func.layout.first_inst(block) {
             func.layout.remove_inst(inst);
         }
         func.layout.remove_block(block);
     }
+    let cfg = ControlFlowGraph::with_function(func);
+    let domtree = DominatorTree::with_function(func, &cfg);
+    (cfg, domtree)
 }
 
-fn shares_branch_tables(func: &Function) -> bool {
-    let mut jump_tables = HashSet::new();
-    let mut exception_tables = HashSet::new();
+pub(crate) fn shares_branch_tables(func: &Function) -> bool {
+    let mut jump_tables = HashSet::default();
+    let mut exception_tables = HashSet::default();
     for block in func.layout.blocks() {
         for inst in func.layout.block_insts(block) {
             match func.dfg.insts[inst] {
@@ -159,11 +229,14 @@ fn shares_branch_tables(func: &Function) -> bool {
 }
 
 fn survey(func: &Function, domtree: &DominatorTree) -> Survey {
-    let mut address: HashMap<Value, (StackSlot, i64)> = HashMap::new();
-    let mut constant: HashMap<Value, i64> = HashMap::new();
+    let mut address: HashMap<Value, (StackSlot, i64)> = HashMap::default();
+    let mut reach: HashMap<Value, (StackSlot, i64, Value)> = HashMap::default();
+    let mut constant: HashMap<Value, i64> = HashMap::default();
     let mut uses: BTreeMap<StackSlot, SlotUses> = BTreeMap::new();
-    let mut escaped: HashSet<StackSlot> = HashSet::new();
+    let mut escaped: HashSet<StackSlot> = HashSet::default();
     let mut decided: Vec<(Inst, bool)> = Vec::new();
+    let mut taken: Vec<(Inst, BlockCall)> = Vec::new();
+    let mut passed: Vec<Inst> = Vec::new();
     let reachable: Vec<Block> = domtree.cfg_rpo().copied().collect();
     for &block in &reachable {
         for inst in func.layout.block_insts(block) {
@@ -187,10 +260,44 @@ fn survey(func: &Function, domtree: &DominatorTree) -> Survey {
                             address.insert(func.dfg.first_result(inst), (slot, offset + step));
                             uses.entry(slot).or_default().addresses.push(inst);
                         }
+                        None if !reach.contains_key(&other) => {
+                            reach.insert(func.dfg.first_result(inst), (slot, offset, other));
+                            uses.entry(slot).or_default().addresses.push(inst);
+                        }
                         None => {
                             escaped.insert(slot);
                         }
                     }
+                }
+                InstructionData::Binary { opcode: Opcode::Iadd, args: [a, b] }
+                    if reach.contains_key(&a) != reach.contains_key(&b) && !address.contains_key(&a) && !address.contains_key(&b) =>
+                {
+                    let (base, other) = if reach.contains_key(&a) { (a, b) } else { (b, a) };
+                    let (slot, offset, term) = reach[&base];
+                    match constant.get(&other) {
+                        Some(&step) => {
+                            reach.insert(func.dfg.first_result(inst), (slot, offset + step, term));
+                            uses.entry(slot).or_default().addresses.push(inst);
+                        }
+                        None => {
+                            escaped.insert(slot);
+                        }
+                    }
+                }
+                InstructionData::Load { opcode, arg, offset, .. }
+                    if reach.contains_key(&arg) && (opcode == Opcode::Load || extending_load(opcode).is_some()) =>
+                {
+                    let (slot, base, term) = reach[&arg];
+                    uses.entry(slot).or_default().variable.push(Variable { inst, lowest: base + i64::from(offset), term });
+                }
+                InstructionData::Store { opcode, args: [value, addr], offset, .. }
+                    if reach.contains_key(&addr) && (opcode == Opcode::Store || narrow_store(opcode).is_some()) =>
+                {
+                    let (slot, base, term) = reach[&addr];
+                    for stored in [address.get(&value).map(|&(slot, _)| slot), reach.get(&value).map(|&(slot, ..)| slot)].into_iter().flatten() {
+                        escaped.insert(stored);
+                    }
+                    uses.entry(slot).or_default().variable.push(Variable { inst, lowest: base + i64::from(offset), term });
                 }
                 InstructionData::IntCompare { opcode: Opcode::Icmp, args: [a, b], cond }
                     if address.contains_key(&a) || address.contains_key(&b) =>
@@ -201,6 +308,27 @@ fn survey(func: &Function, domtree: &DominatorTree) -> Survey {
                         Some(holds) => decided.push((inst, holds)),
                         None => escaped.extend([a_is.0, b_is.0].into_iter().flatten().map(|&(slot, _)| slot)),
                     }
+                }
+                InstructionData::Brif { arg, blocks: [nonzero, _], .. }
+                    if same_place(func, address.get(&arg), None, Some(&0)) == Some(false) =>
+                {
+                    taken.push((inst, nonzero));
+                }
+                InstructionData::CondTrap { opcode: Opcode::Trapz, arg, .. }
+                    if same_place(func, address.get(&arg), None, Some(&0)) == Some(false) =>
+                {
+                    passed.push(inst);
+                }
+                InstructionData::CondTrap { arg, .. }
+                    if assumed_trap(func, inst) && (address.contains_key(&arg) || reach.contains_key(&arg)) =>
+                {
+                    passed.push(inst);
+                }
+                InstructionData::Brif { arg, .. }
+                    if let Some(destination) = assumed(func, inst)
+                        && (address.contains_key(&arg) || reach.contains_key(&arg)) =>
+                {
+                    taken.push((inst, destination));
                 }
                 InstructionData::Load { opcode, arg, flags, offset }
                     if address.contains_key(&arg) && (opcode == Opcode::Load || extending_load(opcode).is_some()) =>
@@ -229,6 +357,9 @@ fn survey(func: &Function, domtree: &DominatorTree) -> Survey {
                     if let Some(&(stored, _)) = address.get(&value) {
                         escaped.insert(stored);
                     }
+                    if let Some(&(stored, ..)) = reach.get(&value) {
+                        escaped.insert(stored);
+                    }
                     if func.dfg.mem_flags[flags].explicit_endianness().is_some() {
                         escaped.insert(slot);
                         continue;
@@ -243,6 +374,9 @@ fn survey(func: &Function, domtree: &DominatorTree) -> Survey {
                 _ => {
                     for value in func.dfg.inst_values(inst) {
                         if let Some(&(slot, _)) = address.get(&value) {
+                            escaped.insert(slot);
+                        }
+                        if let Some(&(slot, ..)) = reach.get(&value) {
                             escaped.insert(slot);
                         }
                     }
@@ -263,7 +397,7 @@ fn survey(func: &Function, domtree: &DominatorTree) -> Survey {
             }
         }
     }
-    Survey { uses, escaped, decided }
+    Survey { uses, escaped, decided, taken, passed }
 }
 
 fn supported(ty: Type) -> bool {
@@ -280,21 +414,39 @@ fn container(width: i64) -> Type {
     }
 }
 
-fn fragments(
+fn promotions(
     func: &Function,
     uses: &BTreeMap<StackSlot, SlotUses>,
     escaped: &HashSet<StackSlot>,
-) -> BTreeMap<Fragment, Type> {
-    let mut fragments = BTreeMap::new();
+    refused: &HashSet<StackSlot>,
+) -> BTreeMap<StackSlot, Promotion> {
+    let mut promotions = BTreeMap::new();
     for (&slot, slot_uses) in uses {
         let accesses = &slot_uses.accesses;
-        if escaped.contains(&slot) || accesses.is_empty() {
+        if escaped.contains(&slot) || refused.contains(&slot) || accesses.is_empty() {
             continue;
         }
         let size = i64::from(func.sized_stack_slots[slot].size);
         if accesses.iter().any(|access| !supported(access.ty) || access.offset < 0 || access.offset >= size) {
             continue;
         }
+        let promoted: Vec<Use> = match slot_uses.floor() {
+            None => accesses.clone(),
+            Some(floor) if accesses.iter().any(|access| access.offset < floor && floor < access.end()) => continue,
+            Some(floor) => accesses.iter().filter(|access| access.end() <= floor).copied().collect(),
+        };
+        if promoted.is_empty() {
+            continue;
+        }
+        promotions.insert(slot, Promotion { accesses: promoted, whole: slot_uses.variable.is_empty() });
+    }
+    promotions
+}
+
+fn fragments(promotions: &BTreeMap<StackSlot, Promotion>) -> BTreeMap<Fragment, Type> {
+    let mut fragments = BTreeMap::new();
+    for (&slot, promotion) in promotions {
+        let accesses = &promotion.accesses;
         let bounds: BTreeSet<i64> = accesses.iter().flat_map(|access| [access.offset, access.end()]).collect();
         let bounds: Vec<i64> = bounds.into_iter().collect();
         for pair in bounds.windows(2) {
@@ -313,7 +465,7 @@ fn fragments(
 }
 
 fn dominance_frontier(cfg: &ControlFlowGraph, domtree: &DominatorTree) -> HashMap<Block, HashSet<Block>> {
-    let mut frontier: HashMap<Block, HashSet<Block>> = HashMap::new();
+    let mut frontier: HashMap<Block, HashSet<Block>> = HashMap::default();
     for &block in domtree.cfg_rpo() {
         let preds: HashSet<Block> =
             cfg.pred_iter(block).map(|pred| pred.block).filter(|pred| domtree.is_reachable(*pred)).collect();
@@ -338,7 +490,7 @@ fn dominance_frontier(cfg: &ControlFlowGraph, domtree: &DominatorTree) -> HashMa
 fn zeros(func: &mut Function, fragments: &BTreeMap<Fragment, Type>) -> HashMap<Type, Value> {
     let entry = func.layout.entry_block().expect("a function with a stack slot access has an entry block");
     let mut cursor = FuncCursor::new(func).at_first_insertion_point(entry);
-    let mut zeros = HashMap::new();
+    let mut zeros = HashMap::default();
     for &ty in fragments.values() {
         if zeros.contains_key(&ty) {
             continue;
@@ -434,12 +586,12 @@ fn rewrite(
     domtree: &DominatorTree,
     uses: &BTreeMap<StackSlot, SlotUses>,
     fragments: &BTreeMap<Fragment, Type>,
-    promoted: &BTreeSet<StackSlot>,
+    promotions: &BTreeMap<StackSlot, Promotion>,
 ) {
-    let mut access_of: HashMap<Inst, Use> = HashMap::new();
-    let mut covers: HashMap<Inst, Vec<(Fragment, Type)>> = HashMap::new();
-    for &slot in promoted {
-        for access in &uses[&slot].accesses {
+    let mut access_of: HashMap<Inst, Use> = HashMap::default();
+    let mut covers: HashMap<Inst, Vec<(Fragment, Type)>> = HashMap::default();
+    for (&slot, promotion) in promotions {
+        for access in &promotion.accesses {
             access_of.insert(access.inst, *access);
             let start = Fragment { slot, offset: access.offset, width: 0 };
             let end = Fragment { slot, offset: access.end(), width: 0 };
@@ -447,10 +599,10 @@ fn rewrite(
         }
     }
 
-    let mut stores_in: HashMap<Fragment, HashSet<Block>> = HashMap::new();
-    let mut exposed: HashMap<Fragment, HashSet<Block>> = HashMap::new();
+    let mut stores_in: HashMap<Fragment, HashSet<Block>> = HashMap::default();
+    let mut exposed: HashMap<Fragment, HashSet<Block>> = HashMap::default();
     for &block in domtree.cfg_rpo() {
-        let mut stored: HashSet<Fragment> = HashSet::new();
+        let mut stored: HashSet<Fragment> = HashSet::default();
         for inst in func.layout.block_insts(block) {
             let Some(access) = access_of.get(&inst) else { continue };
             for &(fragment, _) in &covers[&inst] {
@@ -468,7 +620,7 @@ fn rewrite(
         }
     }
 
-    let mut live_in: HashMap<Fragment, HashSet<Block>> = HashMap::new();
+    let mut live_in: HashMap<Fragment, HashSet<Block>> = HashMap::default();
     for (&fragment, blocks) in &exposed {
         let live = live_in.entry(fragment).or_default();
         let mut work: Vec<Block> = blocks.iter().copied().collect();
@@ -492,7 +644,7 @@ fn rewrite(
     for &fragment in fragments.keys() {
         let Some(defs) = stores_in.get(&fragment) else { continue };
         let Some(live) = live_in.get(&fragment) else { continue };
-        let mut placed: HashSet<Block> = HashSet::new();
+        let mut placed: HashSet<Block> = HashSet::default();
         let mut work: Vec<Block> = defs.iter().copied().collect();
         while let Some(block) = work.pop() {
             let Some(targets) = frontier.get(&block) else { continue };
@@ -511,7 +663,7 @@ fn rewrite(
     }
 
     let zeros = zeros(func, fragments);
-    let mut phi_values: HashMap<(Block, Fragment), Value> = HashMap::new();
+    let mut phi_values: HashMap<(Block, Fragment), Value> = HashMap::default();
     for (&block, block_fragments) in &phis {
         for &fragment in block_fragments {
             let param = func.dfg.append_block_param(block, fragments[&fragment]);
@@ -519,14 +671,14 @@ fn rewrite(
         }
     }
 
-    let mut children: HashMap<Block, Vec<Block>> = HashMap::new();
+    let mut children: HashMap<Block, Vec<Block>> = HashMap::default();
     for &block in domtree.cfg_rpo() {
         if let Some(idom) = domtree.idom(block) {
             children.entry(idom).or_default().push(block);
         }
     }
 
-    let mut stacks: HashMap<Fragment, Vec<Value>> = HashMap::new();
+    let mut stacks: HashMap<Fragment, Vec<Value>> = HashMap::default();
     let current = |stacks: &HashMap<Fragment, Vec<Value>>, fragment: &Fragment| -> Value {
         stacks.get(fragment).and_then(|stack| stack.last().copied()).unwrap_or(zeros[&fragments[fragment]])
     };
@@ -600,7 +752,7 @@ fn rewrite(
     for inst in removed {
         func.layout.remove_inst(inst);
     }
-    for slot in promoted {
+    for (slot, _) in promotions.iter().filter(|(_, promotion)| promotion.whole) {
         for &inst in uses[slot].addresses.iter().rev() {
             func.layout.remove_inst(inst);
         }
@@ -670,6 +822,83 @@ mod tests {
         cranelift_codegen::verify_function(func, &settings::Flags::new(settings::builder()))
             .expect("the promoted function passes the verifier");
         count
+    }
+
+    const REACHED: &str = "
+function %unused_reach(i64, i64) -> i64 {
+    ss0 = explicit_slot 16
+
+block0(v0: i64, v1: i64):
+    v2 = stack_addr.i64 ss0
+    store notrap v0, v2
+    v3 = iadd v2, v1
+    v4 = load.i64 notrap v2
+    return v4
+}
+
+function %read_through_reach(i64, i64) -> i64 {
+    ss0 = explicit_slot 16
+
+block0(v0: i64, v1: i64):
+    v2 = stack_addr.i64 ss0
+    store notrap v0, v2
+    v3 = iadd v2, v1
+    v4 = load.i64 notrap v3
+    return v4
+}
+";
+
+    #[test]
+    fn an_address_moved_by_a_variable_and_never_used_goes_with_the_slot_and_one_read_through_keeps_it() {
+        let mut functions = parsed(REACHED);
+        let slots = promoted(&mut functions, "%unused_reach");
+        let unused = named(&functions, "%unused_reach");
+        is(
+            (slots, memory_ops(unused), slot_bytes(unused), run(&functions, "%unused_reach", &[7, 3])),
+            (1, 0, 0, vec![7]),
+            "a slot with an unused address a variable distance in",
+        )
+        .expect("the slot becomes a value and the unused address goes with its base, so the verifier passes");
+
+        let slots = promoted(&mut functions, "%read_through_reach");
+        let read = named(&functions, "%read_through_reach");
+        is(
+            (slots, memory_ops(read), slot_bytes(read), run(&functions, "%read_through_reach", &[7, 0])),
+            (0, 3, 16, vec![7]),
+            "a slot read a variable distance in",
+        )
+        .expect("a slot read through the moved address stays in memory with its sixteen bytes");
+    }
+
+    fn checked_reach(code: &str) -> String {
+        format!(
+            "
+function %checked_reach(i64, i64) -> i64 {{
+    ss0 = explicit_slot 16
+
+block0(v0: i64, v1: i64):
+    v2 = stack_addr.i64 ss0
+    store notrap v0, v2
+    v3 = iadd v2, v1
+    trapz v3, {code}
+    v4 = load.i64 notrap v2
+    return v4
+}}
+"
+        )
+    }
+
+    fn promoted_past(code: &str) -> (usize, usize, u32, Vec<i64>) {
+        let mut functions = parsed(&checked_reach(code));
+        let slots = promoted(&mut functions, "%checked_reach");
+        let func = named(&functions, "%checked_reach");
+        (slots, memory_ops(func), slot_bytes(func), run(&functions, "%checked_reach", &[7, 3]))
+    }
+
+    #[test]
+    fn a_moved_address_rust_assumes_nonzero_goes_with_its_slot_and_one_a_real_trap_checks_keeps_it() {
+        assert_eq!(promoted_past("user1"), (2, 0, 0, vec![7]), "the slot and its assumption both settle");
+        assert_eq!(promoted_past("user2"), (0, 3, 16, vec![7]), "the trap reads the address");
     }
 
     const UNREACHED: &str = "

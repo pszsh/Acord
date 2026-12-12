@@ -90,6 +90,13 @@
       (if-let ty_small (shift_amt_to_type (u64_wrapping_sub (ty_bits ty) shift_u64)))
       (uextend ty (ireduce ty_small x)))
 
+(rule (simplify (ushr (ty_int wide) (bor wide x y) k @ (iconst _ _)))
+      (bor wide (ushr wide x k) (ushr wide y k)))
+(rule (simplify (ushr (ty_int wide) (uextend wide (value_type narrow)) (iconst_u _ shift)))
+      (if-let true (u64_lt_eq (ty_bits_u64 narrow) shift))
+      (if-let true (u64_lt shift (ty_bits_u64 wide)))
+      (iconst_u wide 0))
+
 (decl pure partial shift_amt_to_type (u64) Type)
 (rule (shift_amt_to_type 8) $I8)
 (rule (shift_amt_to_type 16) $I16)

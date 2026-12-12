@@ -64,6 +64,7 @@ pub fn plant(root: &Path, files: &[crate::SourceFile], within: Option<&Path>) ->
 
 pub struct Loaded {
     pub libraries: BTreeMap<PathBuf, Arc<dyn acord_compile::Symbols>>,
+    pub held: std::fs::File,
 }
 
 pub fn staged_at(root: &Path) -> Result<PathBuf, String> {
@@ -76,6 +77,7 @@ pub fn built_at(root: &Path) -> Result<PathBuf, String> {
 
 pub fn build(root: &Path, stage: &Path, planted: &[Planted]) -> Result<Loaded, String> {
     let into = staged_at(root)?;
+    let held = crate::sandbox::held(&into)?;
     let fresh = into.with_extension("next");
     crate::sandbox::copied(root, &fresh)?;
     let staged = |path: &Path| -> Result<PathBuf, String> {
@@ -86,17 +88,31 @@ pub fn build(root: &Path, stage: &Path, planted: &[Planted]) -> Result<Loaded, S
     let crates: BTreeSet<PathBuf> = planted.iter().map(|p| p.place.crate_root.clone()).collect();
     let says = crate::building::declared(stage)?;
     for planted in planted {
-        append(&staged(&planted.reached.source)?, &planted.reached.module)?;
+        for (beside, module) in &planted.reached.modules {
+            append(&staged(beside)?, module)?;
+        }
     }
     for crate_root in &crates {
-        let lib = crate_root.join("src").join("lib.rs");
-        if !lib.is_file() {
-            return Err(format!("{} has no src/lib.rs, so its tests have nothing to load", crate_root.display()));
+        let lib = ["lib.rs", "main.rs"]
+            .iter()
+            .map(|file| crate_root.join("src").join(file))
+            .find(|file| file.is_file())
+            .ok_or_else(|| format!("{} has no src/lib.rs or src/main.rs, so its tests have nothing to load", crate_root.display()))?;
+        let binary = lib.ends_with("main.rs");
+        let fields: BTreeSet<String> = planted
+            .iter()
+            .filter(|p| &p.place.crate_root == crate_root)
+            .flat_map(|p| crate::reach::cordial_texts(&p.test))
+            .flat_map(|text| crate::reach::fields_read(&text))
+            .collect();
+        let dependencies = crate::reach::dependency_field_readers(crate_root, root, &fields)?;
+        append(&staged(&lib)?, &crate::reach::abi_module(&crate_name_of(planted, crate_root)?, &dependencies))?;
+        for (source, readers) in crate::reach::field_readers(crate_root, &fields)? {
+            append(&staged(&source)?, &readers)?;
         }
-        append(&staged(&lib)?, &crate::reach::abi_module(&crate_name_of(planted, crate_root)?))?;
         let manifest = staged(&crate_root.join("Cargo.toml"))?;
         let text = std::fs::read_to_string(&manifest).map_err(|e| format!("{}: {e}", manifest.display()))?;
-        let made = crate::manifest::a_library_of_its_tests(&text, &manifest, &["rlib"])?;
+        let made = crate::manifest::a_library_of_its_tests(&text, &manifest, &["rlib"], binary)?;
         std::fs::write(&manifest, made).map_err(|e| format!("{}: {e}", manifest.display()))?;
     }
     crate::sandbox::settled(&fresh, &into)?;
@@ -110,6 +126,9 @@ pub fn build(root: &Path, stage: &Path, planted: &[Planted]) -> Result<Loaded, S
     };
     let sysroot = crate::building::sysroot()?;
     let target = crate::building::for_this_code_generator(&built_at(root)?, &sysroot)?;
+    let isa = crate::adoption::isa()?;
+    let machine_at = into.with_extension("machine");
+    let mut machine = crate::adoption::machine_code(&*isa, &machine_at)?;
     let mut libraries: BTreeMap<PathBuf, Arc<dyn acord_compile::Symbols>> = BTreeMap::new();
     for crate_root in crates {
         let package = crate::sandbox::package_name(&crate_root)?;
@@ -120,10 +139,11 @@ pub fn build(root: &Path, stage: &Path, planted: &[Planted]) -> Result<Loaded, S
         let crate_name = crate_name_of(planted, &crate_root)?;
         let standard = spore_cli::sysroot::units_of_the_standard_library(&sysroot);
         let library: Arc<dyn acord_compile::Symbols> =
-            Arc::new(crate::adoption::adopted(&built.units, &built.native, &target, &standard, &wrappers, &crate_name)?);
+            Arc::new(crate::adoption::adopted(&built.units, &built.native, &target, &standard, &wrappers, &crate_name, isa.clone(), &mut machine)?);
         libraries.insert(crate_root, library);
     }
-    Ok(Loaded { libraries })
+    machine.write(&machine_at)?;
+    Ok(Loaded { libraries, held })
 }
 
 fn crate_name_of(planted: &[Planted], crate_root: &Path) -> Result<String, String> {
@@ -145,6 +165,7 @@ struct Runner {
     library: Arc<dyn acord_compile::Symbols>,
     wrappers: Arc<[String]>,
     paths: BTreeMap<String, Vec<String>>,
+    values: BTreeSet<String>,
     preamble: Vec<Numbered>,
 }
 
@@ -173,11 +194,35 @@ impl CompiledDispatch for Served {
 
 type Compiled = (Interpreter, Rc<std::cell::Cell<u32>>, Rc<acord_compile::Decomposer>);
 
+struct Adopted(Rc<acord_compile::Decomposer>);
+
+impl acord_core::interp::InterpreterHook for Adopted {
+    fn name(&self) -> &str {
+        "adopted"
+    }
+
+    fn takes_call(&self, _name: &str) -> bool {
+        false
+    }
+
+    fn extern_field_get(&self, handle: &acord_core::interp::ExternHandle, field: &str) -> Option<Value> {
+        Some(self.0.crate_field(handle, field)?.unwrap_or_else(Value::Error))
+    }
+
+    fn call_path(&self, _interp: &mut Interpreter, segments: &[&str], args: &[Value], _depth: u32) -> Option<Result<Value, String>> {
+        if segments.first() != Some(&"crate") {
+            return None;
+        }
+        let owned: Vec<String> = segments.iter().map(|segment| segment.to_string()).collect();
+        self.0.crate_call(&owned, args)
+    }
+}
+
 const COMPILED_PREFIX: &str = "__sapling_";
 const CHECKED: &str = "__sapling_check";
 const WANTED: &str = "__sapling_wanted";
 
-fn through_crate(text: &str, paths: &BTreeMap<String, Vec<String>>) -> String {
+fn through_crate(text: &str, paths: &BTreeMap<String, Vec<String>>, values: &BTreeSet<String>) -> String {
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::new();
     let mut at = 0;
@@ -196,9 +241,17 @@ fn through_crate(text: &str, paths: &BTreeMap<String, Vec<String>>) -> String {
             && (at == 0 || !(chars[at - 1].is_alphanumeric() || chars[at - 1] == '_' || chars[at - 1] == '.' || chars[at - 1] == ':'));
         if starts_word {
             let rest: String = chars[at..].iter().collect();
-            let found = paths.iter().filter(|(name, _)| rest.starts_with(&format!("{name}("))).max_by_key(|(name, _)| name.len());
+            let ends_path = |name: &str| !rest[name.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '_' || c == ':' || c == '(');
+            let found = paths
+                .iter()
+                .filter(|(name, _)| match values.contains(*name) {
+                    true => rest.starts_with(name.as_str()) && ends_path(name),
+                    false => rest.starts_with(&format!("{name}(")),
+                })
+                .max_by_key(|(name, _)| name.len());
             if let Some((name, path)) = found {
-                out.push_str(&format!("crate::{}", path.join("::")));
+                let called = if values.contains(name) { "()" } else { "" };
+                out.push_str(&format!("crate::{}{called}", path.join("::")));
                 at += name.chars().count();
                 continue;
             }
@@ -216,22 +269,21 @@ impl Runner {
 
     fn judge(&self, context: &[Numbered], check: &crate::test_file::Check) -> Result<(), String> {
         let outcome = self.judged(context, check);
-        if let Some(reset) = self.library.address("acord__obj_reset") {
-            let reset: unsafe extern "C" fn() = unsafe { std::mem::transmute(reset) };
-            unsafe { reset() };
+        for export in ["acord__obj_reset", "acord__strbuf_reset"] {
+            if let Some(reset) = self.library.address(export) {
+                let reset: unsafe extern "C" fn() = unsafe { std::mem::transmute(reset) };
+                unsafe { reset() };
+            }
         }
         outcome
     }
 
     fn compiled(&self, context: &[Numbered], check: &crate::test_file::Check, wanted: Option<&str>) -> Result<Compiled, String> {
-        let mut source = String::new();
-        for line in self.preamble.iter().chain(context) {
-            source.push_str(&through_crate(&line.text, &self.paths));
-            source.push('\n');
-        }
-        source.push_str(&format!("fn {CHECKED}() {{\n    return {}\n}}\n", through_crate(&check.expr, &self.paths)));
+        let rewritten = |text: &str| through_crate(text, &self.paths, &self.values);
+        let lines: String = self.preamble.iter().chain(context).map(|line| format!("    {}\n", rewritten(&line.text))).collect();
+        let mut source = format!("fn {CHECKED}() {{\n{lines}    return {}\n}}\n", rewritten(&check.expr));
         if let Some(wanted) = wanted {
-            source.push_str(&format!("fn {WANTED}() {{\n    return {}\n}}\n", through_crate(wanted, &self.paths)));
+            source.push_str(&format!("fn {WANTED}() {{\n{lines}    return {}\n}}\n", rewritten(wanted)));
         }
         let stmts = acord_core::interp::parse_program(&source).map_err(|d| self.at(check.line, &d.message))?;
         let compiled = Rc::new(
@@ -241,6 +293,7 @@ impl Runner {
         let mut interp = Interpreter::new();
         let served = Rc::new(std::cell::Cell::new(0));
         interp.set_compiled_dispatch(Rc::new(Served { compiled: compiled.clone(), served: served.clone() }));
+        interp.register_hook(Rc::new(Adopted(compiled.clone()))).map_err(|why| self.at(check.line, &why))?;
         interp.exec(&source).map_err(|d| self.at(check.line, &d.message))?;
         Ok((interp, served, compiled))
     }
@@ -257,11 +310,29 @@ impl Runner {
         }
     }
 
+    fn shown(&self, v: Value) -> Value {
+        use acord_compile::HookAbi;
+        let handle = match v {
+            Value::Array(items) => return Value::Array(items.into_iter().map(|item| self.shown(item)).collect()),
+            Value::Extern(handle) => handle,
+            other => return other,
+        };
+        let Some(address) = self.library.address("acord__obj_debug") else { return Value::Extern(handle) };
+        let debug: unsafe extern "C" fn(u64, *mut HookAbi) = unsafe { std::mem::transmute(address) };
+        let mut out = HookAbi { tag: 0, num: 0.0, ptr: std::ptr::null(), len: 0, handle: 0 };
+        unsafe { debug(handle.id, &mut out) };
+        if out.ptr.is_null() {
+            return Value::Extern(handle);
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(out.ptr, out.len) };
+        Value::Str(String::from_utf8_lossy(bytes).into_owned())
+    }
+
     fn judged(&self, context: &[Numbered], check: &crate::test_file::Check) -> Result<(), String> {
         let failing = check.when.as_deref().and_then(|w| w.strip_prefix("Err(").and_then(|w| w.strip_suffix(')')));
         let wanted_text = failing.or(check.when.as_deref());
         let (mut interp, served, compiled) = self.compiled(context, check, wanted_text)?;
-        let got = self.ran(&mut interp, &served, &compiled, CHECKED, check.line, &check.expr)?;
+        let got = self.ran(&mut interp, &served, &compiled, CHECKED, check.line, &check.expr)?.map(|v| self.shown(v));
         let Some(wanted_text) = wanted_text else {
             return match got {
                 Ok(Value::Bool(true) | Value::Void) => Ok(()),
@@ -269,7 +340,7 @@ impl Runner {
                 Err(why) => Err(self.at(check.line, &why)),
             };
         };
-        let wanted = self.ran(&mut interp, &served, &compiled, WANTED, check.line, wanted_text)?.map_err(|why| self.at(check.line, &why))?;
+        let wanted = self.ran(&mut interp, &served, &compiled, WANTED, check.line, wanted_text)?.map(|v| self.shown(v)).map_err(|why| self.at(check.line, &why))?;
         if failing.is_some() {
             let wanted = wanted.display();
             return match got {
@@ -353,6 +424,7 @@ pub fn grow(root: &Path, planted: &[Planted], loaded: &Loaded) -> Result<(Tests,
             library,
             wrappers: one.reached.symbols.values().cloned().collect(),
             paths: one.reached.paths.clone(),
+            values: one.reached.values.clone(),
             preamble: one.test.preamble.clone(),
         });
         let module = one.place.module.join("::");

@@ -34,6 +34,7 @@ pub(crate) struct CodegenedFunction {
     pub(crate) inline_asm: String,
     pub(crate) inline_limit: usize,
     pub(crate) overlaps: clif_optimize::Overlaps,
+    pub(crate) no_alias: Vec<clif_optimize::NoAlias>,
 }
 
 pub(crate) fn codegen_fn<'tcx>(
@@ -125,6 +126,7 @@ pub(crate) fn codegen_fn<'tcx>(
 
     tcx.prof.generic_activity("codegen clif ir").run(|| codegen_fn_body(&mut fx, start_block));
     let overlaps = crate::storage::overlaps(&fx);
+    let no_alias = crate::abi::no_alias_params(fx.tcx, fx.fn_abi);
     fx.bcx.seal_all_blocks();
     fx.bcx.finalize(fx.module.target_config());
 
@@ -169,6 +171,7 @@ pub(crate) fn codegen_fn<'tcx>(
         inline_asm,
         inline_limit,
         overlaps,
+        no_alias,
     }
 }
 
@@ -266,7 +269,7 @@ pub(crate) fn compile_fn(
         if let Some(disasm) = &context.compiled_code().unwrap().vcode {
             crate::pretty_clif::write_ir_file(
                 output_filenames,
-                &format!("{}.vcode", codegened_func.symbol_name),
+                &format!("{}.vcode", crate::pretty_clif::file_stem(&codegened_func.symbol_name)),
                 |file| file.write_all(disasm.as_bytes()),
             )
         }
@@ -522,13 +525,22 @@ fn codegen_fn_body(fx: &mut FunctionCx<'_, '_, '_>, start_block: Block) {
                         }
                     }
                 } else {
-                    let mut switch = ::cranelift_frontend::Switch::new();
-                    for (value, block) in targets.iter() {
-                        let block = fx.get_block(block);
-                        switch.set_entry(value, block);
-                    }
+                    let entries: Vec<(u128, Block)> =
+                        targets.iter().map(|(value, block)| (value, fx.get_block(block))).collect();
                     let otherwise_block = fx.get_block(targets.otherwise());
-                    switch.emit(&mut fx.bcx, discr, otherwise_block);
+                    let otherwise_unreachable =
+                        fx.mir.basic_blocks[targets.otherwise()].is_empty_unreachable();
+                    if entries.len() < FEWEST_FOR_A_TABLE
+                        && fx.bcx.func.dfg.value_type(discr).bits() <= 64
+                    {
+                        branch_on_each(fx, discr, &entries, otherwise_block, otherwise_unreachable);
+                    } else {
+                        let mut switch = ::cranelift_frontend::Switch::new();
+                        for &(value, block) in &entries {
+                            switch.set_entry(value, block);
+                        }
+                        switch.emit(&mut fx.bcx, discr, otherwise_block);
+                    }
                 }
             }
             TerminatorKind::Call {
@@ -631,6 +643,30 @@ fn codegen_fn_body(fx: &mut FunctionCx<'_, '_, '_>, start_block: Block) {
     }
 }
 
+const FEWEST_FOR_A_TABLE: usize = 4;
+
+fn branch_on_each(
+    fx: &mut FunctionCx<'_, '_, '_>,
+    discr: Value,
+    entries: &[(u128, Block)],
+    otherwise: Block,
+    otherwise_unreachable: bool,
+) {
+    let (tested, last) = match otherwise_unreachable {
+        true => entries.split_at(entries.len().saturating_sub(1)),
+        false => (entries, &[][..]),
+    };
+    for &(value, block) in tested {
+        let next = fx.bcx.create_block();
+        let is_value = fx.bcx.ins().icmp_imm(IntCC::Equal, discr, value as u64 as i64);
+        fx.bcx.ins().brif(is_value, block, &[], next, &[]);
+        fx.bcx.seal_block(next);
+        fx.bcx.switch_to_block(next);
+    }
+    let fallthrough = last.first().map_or(otherwise, |&(_, block)| block);
+    fx.bcx.ins().jump(fallthrough, &[]);
+}
+
 fn codegen_stmt<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, cur_block: Block, stmt: &Statement<'tcx>) {
     let _print_guard = crate::PrintOnPanic(|| format!("stmt {:?}", stmt));
 
@@ -657,6 +693,7 @@ fn codegen_stmt<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, cur_block: Block, stmt:
             let lval = codegen_place(fx, to_place_and_rval.0);
             let dest_layout = lval.layout();
             match to_place_and_rval.1 {
+                Rvalue::Use(ref operand, _) if crate::constant::is_uninit(fx, operand) => {}
                 Rvalue::Use(ref operand, _) => {
                     let val = codegen_operand(fx, operand);
                     lval.write_cvalue(fx, val);
@@ -864,6 +901,7 @@ fn codegen_stmt<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, cur_block: Block, stmt:
                     let value = place.to_cvalue(fx);
                     crate::discriminant::codegen_get_discriminant(fx, lval, value, dest_layout);
                 }
+                Rvalue::Repeat(ref operand, _) if crate::constant::repeats_uninit(fx, operand) => {}
                 Rvalue::Repeat(ref operand, times) => {
                     let operand = codegen_operand(fx, operand);
                     let times = fx
@@ -962,8 +1000,10 @@ fn codegen_stmt<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, cur_block: Block, stmt:
 
         StatementKind::Coverage { .. } => unreachable!(),
         StatementKind::Intrinsic(intrinsic) => match &**intrinsic {
-            // We ignore `assume` intrinsics, they are only useful for optimizations
-            NonDivergingIntrinsic::Assume(_) => {}
+            NonDivergingIntrinsic::Assume(holds) => {
+                let holds = codegen_operand(fx, holds).load_scalar(fx);
+                codegen_assume(fx, holds);
+            }
             NonDivergingIntrinsic::CopyNonOverlapping(mir::CopyNonOverlapping {
                 src,
                 dst,
@@ -1080,6 +1120,17 @@ pub(crate) fn codegen_place<'tcx>(
     }
 
     cplace
+}
+
+pub(crate) fn codegen_assume(fx: &mut FunctionCx<'_, '_, '_>, holds: Value) {
+    let never = fx.bcx.create_block();
+    let next = fx.bcx.create_block();
+    fx.bcx.set_cold_block(never);
+    fx.bcx.ins().brif(holds, next, &[], never, &[]);
+    fx.bcx.switch_to_block(never);
+    fx.bcx.ins().trap(TrapCode::user(1).unwrap());
+    fx.bcx.switch_to_block(next);
+    fx.bcx.ins().nop();
 }
 
 pub(crate) fn codegen_operand<'tcx>(

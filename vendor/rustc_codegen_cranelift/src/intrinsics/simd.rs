@@ -8,6 +8,45 @@ use rustc_middle::ty::consts::ConstExt;
 use super::*;
 use crate::prelude::*;
 
+fn native_vector<'tcx>(fx: &FunctionCx<'_, '_, 'tcx>, layout: TyAndLayout<'tcx>) -> Option<Type> {
+    if fx.tcx.sess.target.arch != rustc_target::spec::Arch::AArch64 {
+        return None;
+    }
+    let BackendRepr::SimdVector { element, .. } = layout.backend_repr else { return None };
+    if !matches!(element.primitive(), rustc_abi::Primitive::Int(..)) || !matches!(layout.size.bits(), 64 | 128) {
+        return None;
+    }
+    Some(clif_vector_type(fx.tcx, layout))
+}
+
+fn native_compare(intrinsic: Symbol, signed: bool) -> IntCC {
+    match (intrinsic, signed) {
+        (sym::simd_eq, _) => IntCC::Equal,
+        (sym::simd_ne, _) => IntCC::NotEqual,
+        (sym::simd_lt, false) => IntCC::UnsignedLessThan,
+        (sym::simd_le, false) => IntCC::UnsignedLessThanOrEqual,
+        (sym::simd_gt, false) => IntCC::UnsignedGreaterThan,
+        (sym::simd_ge, false) => IntCC::UnsignedGreaterThanOrEqual,
+        (sym::simd_lt, true) => IntCC::SignedLessThan,
+        (sym::simd_le, true) => IntCC::SignedLessThanOrEqual,
+        (sym::simd_gt, true) => IntCC::SignedGreaterThan,
+        (sym::simd_ge, true) => IntCC::SignedGreaterThanOrEqual,
+        _ => unreachable!("{intrinsic} is a comparison"),
+    }
+}
+
+fn float_compare(intrinsic: Symbol) -> FloatCC {
+    match intrinsic {
+        sym::simd_eq => FloatCC::Equal,
+        sym::simd_ne => FloatCC::NotEqual,
+        sym::simd_lt => FloatCC::LessThan,
+        sym::simd_le => FloatCC::LessThanOrEqual,
+        sym::simd_gt => FloatCC::GreaterThan,
+        sym::simd_ge => FloatCC::GreaterThanOrEqual,
+        _ => unreachable!("{intrinsic} is a comparison"),
+    }
+}
+
 fn report_simd_type_validation_error(
     fx: &mut FunctionCx<'_, '_, '_>,
     intrinsic: Symbol,
@@ -55,73 +94,28 @@ pub(super) fn codegen_simd_intrinsic_call<'tcx>(
                 return;
             }
 
-            // FIXME use vector instructions when possible
-            simd_pair_for_each_lane(fx, x, y, ret, &|fx, lane_ty, res_lane_ty, x_lane, y_lane| {
-                let res_lane = match (lane_ty.kind(), intrinsic) {
-                    (ty::Uint(_), sym::simd_eq) => fx.bcx.ins().icmp(IntCC::Equal, x_lane, y_lane),
-                    (ty::Uint(_), sym::simd_ne) => {
-                        fx.bcx.ins().icmp(IntCC::NotEqual, x_lane, y_lane)
-                    }
-                    (ty::Uint(_), sym::simd_lt) => {
-                        fx.bcx.ins().icmp(IntCC::UnsignedLessThan, x_lane, y_lane)
-                    }
-                    (ty::Uint(_), sym::simd_le) => {
-                        fx.bcx.ins().icmp(IntCC::UnsignedLessThanOrEqual, x_lane, y_lane)
-                    }
-                    (ty::Uint(_), sym::simd_gt) => {
-                        fx.bcx.ins().icmp(IntCC::UnsignedGreaterThan, x_lane, y_lane)
-                    }
-                    (ty::Uint(_), sym::simd_ge) => {
-                        fx.bcx.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, x_lane, y_lane)
-                    }
-
-                    (ty::Int(_), sym::simd_eq) => fx.bcx.ins().icmp(IntCC::Equal, x_lane, y_lane),
-                    (ty::Int(_), sym::simd_ne) => {
-                        fx.bcx.ins().icmp(IntCC::NotEqual, x_lane, y_lane)
-                    }
-                    (ty::Int(_), sym::simd_lt) => {
-                        fx.bcx.ins().icmp(IntCC::SignedLessThan, x_lane, y_lane)
-                    }
-                    (ty::Int(_), sym::simd_le) => {
-                        fx.bcx.ins().icmp(IntCC::SignedLessThanOrEqual, x_lane, y_lane)
-                    }
-                    (ty::Int(_), sym::simd_gt) => {
-                        fx.bcx.ins().icmp(IntCC::SignedGreaterThan, x_lane, y_lane)
-                    }
-                    (ty::Int(_), sym::simd_ge) => {
-                        fx.bcx.ins().icmp(IntCC::SignedGreaterThanOrEqual, x_lane, y_lane)
-                    }
-
-                    // FIXME(bytecodealliance/wasmtime#8312): Replace with Cranelift
-                    // `fcmp` once `f16`/`f128` backend lowerings have been added to
-                    // Cranelift.
-                    (ty::Float(_), sym::simd_eq) => {
-                        codegen_f16_f128::fcmp(fx, FloatCC::Equal, x_lane, y_lane)
-                    }
-                    (ty::Float(_), sym::simd_ne) => {
-                        codegen_f16_f128::fcmp(fx, FloatCC::NotEqual, x_lane, y_lane)
-                    }
-                    (ty::Float(_), sym::simd_lt) => {
-                        codegen_f16_f128::fcmp(fx, FloatCC::LessThan, x_lane, y_lane)
-                    }
-                    (ty::Float(_), sym::simd_le) => {
-                        codegen_f16_f128::fcmp(fx, FloatCC::LessThanOrEqual, x_lane, y_lane)
-                    }
-                    (ty::Float(_), sym::simd_gt) => {
-                        codegen_f16_f128::fcmp(fx, FloatCC::GreaterThan, x_lane, y_lane)
-                    }
-                    (ty::Float(_), sym::simd_ge) => {
-                        codegen_f16_f128::fcmp(fx, FloatCC::GreaterThanOrEqual, x_lane, y_lane)
-                    }
-
-                    _ => unreachable!(),
-                };
-
-                bool_to_zero_or_max_uint(fx, res_lane_ty, res_lane)
-            });
+            if let Some(vector) = native_vector(fx, x.layout())
+                && native_vector(fx, ret.layout()) == Some(vector)
+            {
+                let (_, lane_ty) = x.layout().ty.simd_size_and_type(fx.tcx);
+                let compare = native_compare(intrinsic, matches!(lane_ty.kind(), ty::Int(_)));
+                let x = x.load_scalar(fx);
+                let y = y.load_scalar(fx);
+                let lanes = fx.bcx.ins().icmp(compare, x, y);
+                ret.write_cvalue(fx, CValue::by_val(lanes, ret.layout()));
+            } else {
+                simd_pair_for_each_lane(fx, x, y, ret, &|fx, lane_ty, res_lane_ty, x_lane, y_lane| {
+                    let res_lane = match lane_ty.kind() {
+                        ty::Uint(_) => fx.bcx.ins().icmp(native_compare(intrinsic, false), x_lane, y_lane),
+                        ty::Int(_) => fx.bcx.ins().icmp(native_compare(intrinsic, true), x_lane, y_lane),
+                        ty::Float(_) => codegen_f16_f128::fcmp(fx, float_compare(intrinsic), x_lane, y_lane),
+                        _ => unreachable!(),
+                    };
+                    bool_to_zero_or_max_uint(fx, res_lane_ty, res_lane)
+                });
+            }
         }
 
-        // simd_shuffle_const_generic<T, U, const I: &[u32]>(x: T, y: T) -> U
         sym::simd_shuffle_const_generic => {
             let [x, y] = args else {
                 bug!("wrong number of args for intrinsic {intrinsic}");
@@ -371,9 +365,15 @@ pub(super) fn codegen_simd_intrinsic_call<'tcx>(
                 );
             }
 
-            for i in 0..lane_count {
-                let ret_lane = ret.place_lane(fx, i);
-                ret_lane.write_cvalue(fx, value);
+            if let Some(vector) = native_vector(fx, ret.layout()) {
+                let value = value.load_scalar(fx);
+                let lanes = fx.bcx.ins().splat(vector, value);
+                ret.write_cvalue(fx, CValue::by_val(lanes, ret.layout()));
+            } else {
+                for i in 0..lane_count {
+                    let ret_lane = ret.place_lane(fx, i);
+                    ret_lane.write_cvalue(fx, value);
+                }
             }
         }
 

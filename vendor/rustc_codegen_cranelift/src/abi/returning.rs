@@ -1,6 +1,6 @@
 //! Return value handling
 
-use rustc_target::callconv::{ArgAbi, PassMode};
+use rustc_target::callconv::{ArgAbi, ArgAttribute, PassMode};
 use smallvec::{SmallVec, smallvec};
 
 use crate::prelude::*;
@@ -71,11 +71,17 @@ pub(super) fn codegen_with_call_return_arg<'tcx>(
 
     match ret_arg_abi.mode {
         PassMode::Ignore => {}
-        PassMode::Direct(_) => {
+        PassMode::Direct(attrs) => {
             let ret_val = results[0];
+            if attrs.regular.contains(ArgAttribute::NonNull) {
+                crate::base::codegen_assume(fx, ret_val);
+            }
             ret_place.write_cvalue(fx, CValue::by_val(ret_val, ret_arg_abi.layout));
         }
-        PassMode::Pair(_, _) => {
+        PassMode::Pair(attrs, _) => {
+            if attrs.regular.contains(ArgAttribute::NonNull) {
+                crate::base::codegen_assume(fx, results[0]);
+            }
             let ret_val_a = results[0];
             let ret_val_b = results[1];
             ret_place

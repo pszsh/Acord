@@ -7,7 +7,7 @@ use rustc_const_eval::interpret::CTFE_ALLOC_SALT;
 use rustc_data_structures::fx::FxHashSet;
 use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
 use rustc_middle::mir::interpret::{
-    AllocId, GlobalAlloc, PointerArithmetic, Scalar, read_target_uint,
+    AllocId, GlobalAlloc, PointerArithmetic, Scalar, alloc_range, read_target_uint,
 };
 use rustc_middle::ty::{ExistentialTraitRef, ScalarInt};
 
@@ -84,6 +84,61 @@ pub(crate) fn eval_mir_constant<'tcx>(
         .eval(fx.tcx, ty::TypingEnv::fully_monomorphized(), constant.span)
         .expect("erroneous constant missed by mono item collection");
     (val, cv.ty())
+}
+
+fn calls_maybe_uninit<'tcx>(fx: &FunctionCx<'_, '_, 'tcx>, func: &Operand<'tcx>) -> bool {
+    let Operand::Constant(constant) = func else { return false };
+    let ty::FnDef(def_id, _) = *constant.const_.ty().kind() else { return false };
+    fx.tcx.is_diagnostic_item(rustc_span::Symbol::intern("maybe_uninit_uninit"), def_id)
+}
+
+fn only_maybe_uninit<'tcx>(fx: &FunctionCx<'_, '_, 'tcx>, local: Local) -> bool {
+    if local.as_usize() <= fx.mir.arg_count {
+        return false;
+    }
+    let mut defined = 0;
+    for block in fx.mir.basic_blocks.iter() {
+        for statement in &block.statements {
+            if let StatementKind::Assign(assign) = &statement.kind {
+                if assign.0.local == local {
+                    return false;
+                }
+                if let Rvalue::Ref(_, _, place) | Rvalue::RawPtr(_, place) | Rvalue::Reborrow(_, _, place) = assign.1
+                    && place.local == local
+                {
+                    return false;
+                }
+            }
+        }
+        if let TerminatorKind::Call { func, destination, .. } = &block.terminator().kind
+            && destination.local == local
+        {
+            if !destination.projection.is_empty() || !calls_maybe_uninit(fx, func) {
+                return false;
+            }
+            defined += 1;
+        }
+    }
+    defined == 1
+}
+
+pub(crate) fn repeats_uninit<'tcx>(fx: &FunctionCx<'_, '_, 'tcx>, operand: &Operand<'tcx>) -> bool {
+    match operand {
+        Operand::Copy(place) | Operand::Move(place) => place.as_local().is_some_and(|local| only_maybe_uninit(fx, local)),
+        Operand::Constant(_) => is_uninit(fx, operand),
+        _ => false,
+    }
+}
+
+pub(crate) fn is_uninit<'tcx>(fx: &FunctionCx<'_, '_, 'tcx>, operand: &Operand<'tcx>) -> bool {
+    let Operand::Constant(constant) = operand else { return false };
+    let (ConstValue::Indirect { alloc_id, offset }, ty) = eval_mir_constant(fx, constant) else { return false };
+    let size = fx.layout_of(ty).size;
+    if size.bytes() == 0 {
+        return false;
+    }
+    let alloc = fx.tcx.global_alloc(alloc_id).unwrap_memory();
+    alloc.inner().init_mask().range_as_init_chunks(alloc_range(offset, size)).all(|chunk| !chunk.is_init())
 }
 
 pub(crate) fn codegen_constant_operand<'tcx>(

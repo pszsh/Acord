@@ -35,6 +35,7 @@ pub fn provide(call: &Call, spore_home: &Path) -> Result<String, String> {
     workspace::build(Task::Build, &Scope::Directory(fork), &compiler, &settings)
         .map_err(|why| format!("spore could not build its code generator: {why}"))?;
     let staged = staged(&dir, &built)?;
+    crate::sysroot::hold(&staged)?;
     staged.into_os_string().into_string().map_err(|path| format!("{} is not UTF-8", Path::new(&path).display()))
 }
 

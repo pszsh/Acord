@@ -28,12 +28,24 @@ pub(crate) fn integer_index(v: &Value) -> Option<i64> {
 }
 
 pub(crate) fn fractional_index(v: &Value) -> Option<String> {
-    matches!(v, Value::Number(_)).then(|| crate::interp::errors::index_not_whole(&v.display()))
+    (matches!(v, Value::Number(_)) && integer_index(v).is_none()).then(|| crate::interp::errors::index_not_whole(&v.display()))
 }
 
 pub(crate) fn element_at(index: i64, len: usize) -> Option<usize> {
     let at = if index < 0 { len as i64 + index } else { index };
     (0..len as i64).contains(&at).then_some(at as usize)
+}
+
+fn index_complex(re: &Value, im: &Value, index: i64, unit: Option<String>) -> Result<Value, String> {
+    let tag = |part: Value| crate::interp::spice::retag_spice(part, unit.clone());
+    match crate::interp::value_tower::complex_len(re, im) {
+        Some(len) => element_at(index, len)
+            .map(|at| tag(crate::interp::value_tower::complex_at(re, im, at)))
+            .ok_or_else(|| crate::interp::errors::index_out_of_bounds(index, len)),
+        None => element_at(index, 1)
+            .map(|_| Value::Array(vec![tag(re.clone()), tag(im.clone())]))
+            .ok_or_else(|| crate::interp::errors::index_out_of_bounds(index, 1)),
+    }
 }
 
 fn counter_value(n: i64, exact: bool) -> Value {
@@ -352,16 +364,9 @@ impl Interpreter {
                     .map(|at| Value::Str(chars[at].to_string()))
                     .ok_or_else(|| crate::interp::errors::index_out_of_bounds(i, chars.len()))
             }
-            (Value::Big(crate::interp::value::Num::Complex(re, im)), Some(i)) => {
-                match (&**re, &**im) {
-                    (Value::Array(rs), Value::Array(is)) => {
-                        match element_at(i, rs.len()).and_then(|at| Some((rs.get(at)?, is.get(at)?))) {
-                            Some((r, m)) => crate::interp::value_tower::make_complex(r.clone(), m.clone()),
-                            None => Err(crate::interp::errors::index_out_of_bounds(i, rs.len())),
-                        }
-                    }
-                    _ => Err("cannot index a scalar complex number".into()),
-                }
+            (Value::Big(crate::interp::value::Num::Complex(re, im)), Some(i)) => index_complex(re, im, i, None),
+            (Value::Spice(crate::interp::value::Mag::Exact(crate::interp::value::Num::Complex(re, im)), unit), Some(i)) => {
+                index_complex(re, im, i, Some(unit.clone()))
             }
             _ => Err(fractional_index(index_val)
                 .unwrap_or_else(|| crate::interp::errors::cannot_index(type_name(target_val), type_name(index_val)))),
@@ -371,11 +376,6 @@ impl Interpreter {
     pub fn field_value(&mut self, target_val: Value, name: &str) -> Result<Value, String> {
         let (target_val, unit) = crate::interp::spice::unwrap_spice(&target_val);
         match target_val {
-            Value::Big(crate::interp::value::Num::Complex(re, im)) => match name {
-                "re" | "real" => Ok(crate::interp::spice::retag_spice(*re, unit)),
-                "im" | "imag" | "imaginary" => Ok(crate::interp::spice::retag_spice(*im, unit)),
-                _ => Err(format!("a complex number has no field '{}'", name)),
-            },
             Value::Big(crate::interp::value::Num::Ratio(r)) => {
                 let (numerator, denominator) = r.into_parts();
                 fraction_part(name, crate::interp::value_tower::whole_big(numerator), denominator.into(), unit)

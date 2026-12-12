@@ -2,8 +2,8 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Command;
 
-use clif_module::{Adopted, Compiled, adopt};
-use clif_optimize::{CALLEE_LIMIT, Overlaps, Unit, inline_bottom_up};
+use clif_module::{Adopted, Kept, adopt};
+use clif_optimize::{CALLEE_LIMIT, Hold, Overlaps, Unit, inline_bottom_up};
 use cranelift_codegen::Context;
 use cranelift_codegen::ir::{AbiParam, ExternalName, Function, InstBuilder, InstructionData, UserExternalName, UserFuncName, types};
 use cranelift_codegen::isa::OwnedTargetIsa;
@@ -24,7 +24,7 @@ fn scratch(name: &str) -> PathBuf {
     dir
 }
 
-fn compiled(name: &str, source: &str) -> Vec<Compiled> {
+fn compiled(name: &str, source: &str) -> Vec<Kept> {
     let dir = scratch(name);
     let file = dir.join("lib.rs");
     std::fs::write(&file, source).expect("the crate's source is written");
@@ -52,9 +52,7 @@ fn compiled(name: &str, source: &str) -> Vec<Compiled> {
         .filter(|path| path.extension().is_some_and(|extension| extension == clif_module::EXTENSION))
         .collect();
     kept.sort();
-    let units = kept.iter().map(|path| Compiled::read(path).expect("the kept module reads back")).collect();
-    std::fs::remove_dir_all(&dir).ok();
-    units
+    kept.iter().map(|path| Kept::read(path).expect("the kept module reads back")).collect()
 }
 
 fn isa(opt_level: &str) -> OwnedTargetIsa {
@@ -80,7 +78,7 @@ fn jit() -> JITModule {
 }
 
 fn units(adopted: Adopted) -> Vec<Unit> {
-    adopted.bodies.into_iter().map(|(id, body)| Unit { id: id.as_u32(), func: body.func, limit: body.limit, overlaps: Overlaps::default() }).collect()
+    adopted.bodies.into_iter().map(|(id, body)| Unit { id: id.as_u32(), func: body.func, limit: body.limit, overlaps: Overlaps::default(), no_alias: Vec::new(), shareable: false }).collect()
 }
 
 fn exported(adopted: &Adopted, name: &str) -> FuncId {
@@ -164,8 +162,8 @@ fn called_through_the_unit_pass(name: &str, attribute: &str) -> (usize, i64) {
     let weighted = exported(&adopted, "weighted");
     let (caller, func) = caller(&mut module, weighted);
     let mut units = units(adopted);
-    units.push(Unit { id: caller.as_u32(), func, limit: CALLEE_LIMIT, overlaps: Overlaps::default() });
-    inline_bottom_up(&mut units, &*isa("speed"), &mut HashMap::new(), &mut |_, _, _| {});
+    units.push(Unit { id: caller.as_u32(), func, limit: CALLEE_LIMIT, overlaps: Overlaps::default(), no_alias: Vec::new(), shareable: false });
+    inline_bottom_up(&mut units, &*isa("speed"), &mut HashMap::new(), Hold::WhileNeeded, &Default::default(), None, &mut |_, _, _| {});
     let left = calls_to(&units.last().expect("the caller is a unit").func, weighted);
     (left, ran(module, units, caller, 2))
 }

@@ -1,5 +1,6 @@
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
+use cranelift_codegen::entity::PrimaryMap;
 use cranelift_codegen::ir::{Function, InstructionData, StackSlot};
 
 #[derive(Clone, Default)]
@@ -12,12 +13,7 @@ pub(crate) struct Inlined<'a> {
     pub first: u32,
     pub slots: u32,
     pub overlaps: &'a Overlaps,
-}
-
-#[derive(Clone, Copy)]
-enum Origin {
-    Own(usize),
-    Inlined(usize, Option<usize>),
+    pub within_inlined_code: bool,
 }
 
 impl Overlaps {
@@ -39,28 +35,84 @@ impl Overlaps {
     }
 
     pub(crate) fn with_inlined(&self, copies: &[Inlined<'_>]) -> Overlaps {
-        let mut slots: Vec<StackSlot> = Vec::new();
-        let mut origins: Vec<Origin> = Vec::new();
-        let mut own: Vec<(StackSlot, usize)> = self.at.iter().map(|(&slot, &row)| (slot, row)).collect();
-        own.sort_unstable_by_key(|&(slot, _)| slot);
-        for (slot, row) in own {
-            slots.push(slot);
-            origins.push(Origin::Own(row));
+        let own = self.rows.len();
+        let total = own + copies.iter().map(|copy| copy.slots as usize).sum::<usize>();
+        let words = total.div_ceil(64);
+        let mut rows = Vec::with_capacity(total);
+        for row in &self.rows {
+            let mut wide = vec![0u64; words];
+            wide[..row.len()].copy_from_slice(row);
+            fill(&mut wide, own, total);
+            rows.push(wide);
         }
-        for (copy, inlined) in copies.iter().enumerate() {
-            for index in 0..inlined.slots {
-                let slot = StackSlot::from_u32(inlined.first + index);
-                slots.push(slot);
-                origins.push(Origin::Inlined(copy, inlined.overlaps.at.get(&StackSlot::from_u32(index)).copied()));
+        let mut at = self.at.clone();
+        let mut start = own;
+        for copy in copies {
+            let origins: Vec<Option<usize>> =
+                (0..copy.slots).map(|index| copy.overlaps.at.get(&StackSlot::from_u32(index)).copied()).collect();
+            for (index, &origin) in origins.iter().enumerate() {
+                let mut wide = vec![0u64; words];
+                fill(&mut wide, 0, own);
+                for (other, &with) in origins.iter().enumerate() {
+                    let overlap = match (origin, with) {
+                        (Some(a), Some(b)) => copy.overlaps.rows[a][b / 64] & (1 << (b % 64)) != 0,
+                        _ => true,
+                    };
+                    if overlap {
+                        let bit = start + other;
+                        wide[bit / 64] |= 1 << (bit % 64);
+                    }
+                }
+                rows.push(wide);
+                at.insert(StackSlot::from_u32(copy.first + index as u32), start + index);
+            }
+            start += origins.len();
+        }
+        let ranges: Vec<(usize, usize, bool)> = copies
+            .iter()
+            .scan(own, |start, copy| {
+                let range = (*start, *start + copy.slots as usize, copy.within_inlined_code);
+                *start = range.1;
+                Some(range)
+            })
+            .collect();
+        let mut within_inlined_code = vec![0u64; words];
+        for &(first, end, within) in &ranges {
+            if within {
+                fill(&mut within_inlined_code, first, end);
             }
         }
-        Overlaps::new(&slots, |a, b| match (origins[a], origins[b]) {
-            (Origin::Own(a), Origin::Own(b)) => self.rows[a][b / 64] & (1 << (b % 64)) != 0,
-            (Origin::Inlined(one, a), Origin::Inlined(other, b)) if one == other => match (a, b) {
-                (Some(a), Some(b)) => copies[one].overlaps.rows[a][b / 64] & (1 << (b % 64)) != 0,
-                _ => true,
-            },
-            (Origin::Inlined(..), Origin::Inlined(..)) => false,
+        for &(first, end, within) in &ranges {
+            for row in &mut rows[first..end] {
+                match within {
+                    true => {
+                        fill(row, own, first);
+                        fill(row, end, total);
+                    }
+                    false => {
+                        for (word, bits) in row.iter_mut().zip(&within_inlined_code) {
+                            *word |= bits;
+                        }
+                    }
+                }
+            }
+        }
+        Overlaps { at, rows }
+    }
+
+    pub(crate) fn fingerprint(&self, state: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        let mut at: Vec<(u32, usize)> = self.at.iter().map(|(slot, &row)| (slot.as_u32(), row)).collect();
+        at.sort_unstable();
+        at.hash(state);
+        self.rows.hash(state);
+    }
+
+    fn renumbered(&self, kept: &[StackSlot]) -> Overlaps {
+        let rows: Vec<Option<usize>> = kept.iter().map(|slot| self.at.get(slot).copied()).collect();
+        let slots: Vec<StackSlot> = (0..kept.len() as u32).map(StackSlot::from_u32).collect();
+        Overlaps::new(&slots, |a, b| match (rows[a], rows[b]) {
+            (Some(x), Some(y)) => self.rows[x][y / 64] & (1 << (y % 64)) != 0,
             _ => true,
         })
     }
@@ -85,6 +137,46 @@ impl Overlaps {
             }
         }
     }
+}
+
+fn fill(row: &mut [u64], from: usize, to: usize) {
+    for bit in from..to.min(from.next_multiple_of(64)) {
+        row[bit / 64] |= 1 << (bit % 64);
+    }
+    let first_whole = from.next_multiple_of(64);
+    if first_whole >= to {
+        return;
+    }
+    for word in &mut row[first_whole / 64..to / 64] {
+        *word = u64::MAX;
+    }
+    for bit in (to / 64 * 64).max(first_whole)..to {
+        row[bit / 64] |= 1 << (bit % 64);
+    }
+}
+
+pub(crate) fn without_dead_slots(func: &Function, overlaps: &Overlaps) -> (Function, Overlaps) {
+    assert!(func.debug_tags.is_empty(), "a body kept for inlining carries no debug tags, which could name the slots it renumbers");
+    let mut func = func.clone();
+    let insts: Vec<_> = func.layout.blocks().flat_map(|block| func.layout.block_insts(block)).collect();
+    let mut kept: Vec<StackSlot> = insts
+        .iter()
+        .filter_map(|&inst| match func.dfg.insts[inst] {
+            InstructionData::StackAddr { stack_slot, .. } => Some(stack_slot),
+            _ => None,
+        })
+        .collect();
+    kept.sort();
+    kept.dedup();
+    let mut slots = PrimaryMap::new();
+    let renumbered: HashMap<StackSlot, StackSlot> = kept.iter().map(|&old| (old, slots.push(func.sized_stack_slots[old].clone()))).collect();
+    func.sized_stack_slots = slots;
+    for inst in insts {
+        if let InstructionData::StackAddr { stack_slot, .. } = &mut func.dfg.insts[inst] {
+            *stack_slot = renumbered[stack_slot];
+        }
+    }
+    (func, overlaps.renumbered(&kept))
 }
 
 pub(crate) fn share_stack_slots(func: &mut Function, overlaps: &mut Overlaps) -> usize {
@@ -112,7 +204,7 @@ pub(crate) fn share_stack_slots(func: &mut Function, overlaps: &mut Overlaps) ->
         }
     }
 
-    let mut moved: HashMap<StackSlot, StackSlot> = HashMap::new();
+    let mut moved: HashMap<StackSlot, StackSlot> = HashMap::default();
     for group in groups.iter().filter(|group| group.len() > 1) {
         let place = group[0];
         let align_shift = group.iter().map(|&member| func.sized_stack_slots[member].align_shift).max();

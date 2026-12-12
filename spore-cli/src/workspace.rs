@@ -159,12 +159,11 @@ pub(crate) fn opened<'g>(scope: &Scope, gctx: &'g GlobalContext, settings: &Sett
     Ok(ws)
 }
 
-pub(crate) fn kept_units(read: &read::Read, units: &units::Units, plan: &Plan, with_allocator: bool) -> Vec<PathBuf> {
+pub(crate) fn kept_units(units: &units::Units, plan: &Plan, with_allocator: bool) -> Vec<PathBuf> {
     let mut prefixes = Vec::new();
     let mut dirs = std::collections::BTreeSet::new();
     for (at, unit) in units.units.iter().enumerate() {
-        let target = &read.packages[unit.package].targets[unit.target];
-        if unit.run || unit.role != units::Role::Normal || units::for_host(target) {
+        if !plan.keeps(unit) {
             continue;
         }
         for produced in plan.produced(at).into_iter().filter(|p| p.flavor != crate::command::Flavor::Metadata) {
@@ -183,7 +182,7 @@ pub(crate) fn kept_units(read: &read::Read, units: &units::Units, plan: &Plan, w
 pub fn build(task: Task, scope: &Scope, compiler: &Compiler, settings: &Settings) -> Result<Built, String> {
     let read = read::read(scope, compiler, settings)?;
     let units = units::units(&read, task)?;
-    let jobs = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let jobs = crate::memory::jobs();
     let plan = Plan::new(&read, &units, compiler, &settings.call, jobs);
     let executed = jobs::execute(&plan, jobs::Report { quiet: settings.quiet, announced: settings.announced })?;
     let mut binaries = Vec::new();
@@ -209,7 +208,7 @@ pub fn build(task: Task, scope: &Scope, compiler: &Compiler, settings: &Settings
             Some(plan.program(root, &executed.outputs)?)
         }
     };
-    let kept = kept_units(&read, &units, &plan, false);
+    let kept = kept_units(&units, &plan, false);
     let mut native = Native::default();
     for (&run, output) in &executed.outputs {
         if units.units[run].role != units::Role::Script {

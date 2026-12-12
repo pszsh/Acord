@@ -640,6 +640,7 @@ mod staging {
         fn the_stage_sits_beside_the_manifest_while_the_cache_rides_with_the_build_output() {
             let project = tree("split", &[("", Some("[package]\nname = \"split\"\n")), ("src", None)],);
             let inside = project.join("src");
+            std::fs::write(inside.join("lib.rs"), "").expect("the temp source is ours to write");
 
             is(
                 stage_dir(&inside).map(|p| p.display().to_string()),

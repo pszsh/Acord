@@ -12,6 +12,7 @@ use crate::Wake;
 #[derive(Debug, Clone)]
 pub enum Asked {
     Open,
+    OpenFolder,
     SaveAs(WindowId),
     Print(WindowId, Arc<Vec<u8>>),
     AutoSaveDir,

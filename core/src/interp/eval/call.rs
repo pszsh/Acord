@@ -265,84 +265,138 @@ impl Interpreter {
                 ))
             })
             .collect::<Result<_, _>>()?;
-        let result = self.numerical_solve(&def, target, &fixed, depth)?;
+        let result = self.numerical_solve(&Inversion { def: &def, target, fixed: &fixed, depth })?;
         Ok(Value::Number(result))
     }
 
-    /// damped Newton's method with secant-approximated derivative.
-    fn numerical_solve(
-        &mut self,
-        def: &SolvedFnDef,
-        target: f64,
-        fixed: &[f64],
-        depth: u32,
-    ) -> Result<f64, String> {
+    fn numerical_solve(&mut self, inv: &Inversion) -> Result<f64, String> {
         const MAX_ITERS: u32 = 10_000;
-        const EPSILON: f64 = 1e-10;
-        const DERIV_EPSILON: f64 = 1e-14;
-        const MIN_DAMP: f64 = 1e-10;
+        let close = |r: f64| r.abs() <= 8.0 * f64::EPSILON * inv.target.abs();
+        let settled = |dx: f64, x: f64| dx.abs() <= 8.0 * f64::EPSILON * x.abs();
 
-        let mut x: f64 = 1.0;
-        for iter in 0..MAX_ITERS {
-            let fx = match self.eval_source_at(def, x, fixed, depth) {
-                Ok(v) if v.is_finite() => v - target,
-                Ok(_) => {
+        let (mut bracket, (mut x, mut r)) = match self.probe_outward(inv, close) {
+            Probed::Root(x) => return Ok(x),
+            Probed::Bracketed(b) => (Some(b), b.best()),
+            Probed::Unbracketed(Some(best)) => (None, best),
+            Probed::Unbracketed(None) => (None, (1.0, self.residual_at(inv, 1.0, 0)?)),
+        };
+
+        for iter in 1..=MAX_ITERS {
+            if close(r) {
+                return Ok(x);
+            }
+            if let Some(b) = &mut bracket {
+                b.narrow(x, r);
+                if settled(b.width(), x) {
+                    return b.closed(&inv.def.source_fn);
+                }
+            }
+            let step = self.newton_step(inv, x, r);
+            if let Some(step) = step && settled(step, x) {
+                return Ok(x - step);
+            }
+            let next = step.and_then(|step| self.damped_step(inv, x, step, bracket));
+            (x, r) = match (next, bracket) {
+                (Some(found), _) => found,
+                (None, Some(b)) => (b.mid(), self.residual_at(inv, b.mid(), iter)?),
+                (None, None) if step.is_none() => {
                     return Err(format!(
-                        "solve: '{}' produced a non-finite value at iteration {}",
-                        def.source_fn, iter
+                        "solve: '{}' has a flat derivative near x={} — nothing to invert",
+                        inv.def.source_fn, x
                     ));
                 }
-                Err(e) => {
+                (None, None) => {
                     return Err(format!(
-                        "solve: '{}' at iteration {}: {}",
-                        def.source_fn, iter, e
+                        "solve: '{}' — cannot find a finite step from x={}",
+                        inv.def.source_fn, x
                     ));
                 }
             };
-            if fx.abs() < EPSILON {
-                return Ok(x);
-            }
-            let h = (x.abs() * 1e-6).max(1e-9);
-            let fx_h = self.probe_finite(def, x + h, fixed, depth)
-                .or_else(|_| self.probe_finite(def, x - h, fixed, depth).map(|v| {
-                    2.0 * fx - v
-                }))
-                .map_err(|_| format!(
-                    "solve: could not probe derivative of '{}' near x={}",
-                    def.source_fn, x
-                ))? - target;
-            let dfx = (fx_h - fx) / h;
-            if dfx.abs() < DERIV_EPSILON {
-                return Err(format!(
-                    "solve: '{}' has a flat derivative near x={} — nothing to invert",
-                    def.source_fn, x
-                ));
-            }
-            let step = fx / dfx;
-            let mut alpha: f64 = 1.0;
-            loop {
-                let candidate = x - alpha * step;
-                match self.eval_source_at(def, candidate, fixed, depth) {
-                    Ok(v) if v.is_finite() => {
-                        x = candidate;
-                        break;
-                    }
-                    _ => {
-                        alpha *= 0.5;
-                        if alpha < MIN_DAMP {
-                            return Err(format!(
-                                "solve: '{}' — cannot find a finite step from x={}",
-                                def.source_fn, x
-                            ));
-                        }
-                    }
-                }
-            }
         }
         Err(format!(
             "solve: did not converge in {} iterations (source '{}')",
-            MAX_ITERS, def.source_fn
+            MAX_ITERS, inv.def.source_fn
         ))
+    }
+
+    fn residual(&mut self, inv: &Inversion, x: f64) -> Result<f64, String> {
+        self.probe_finite(inv.def, x, inv.fixed, inv.depth).map(|v| v - inv.target)
+    }
+
+    fn residual_at(&mut self, inv: &Inversion, x: f64, iter: u32) -> Result<f64, String> {
+        match self.eval_source_at(inv.def, x, inv.fixed, inv.depth) {
+            Ok(v) if v.is_finite() => Ok(v - inv.target),
+            Ok(_) => Err(format!(
+                "solve: '{}' produced a non-finite value at iteration {}",
+                inv.def.source_fn, iter
+            )),
+            Err(e) => Err(format!("solve: '{}' at iteration {}: {}", inv.def.source_fn, iter, e)),
+        }
+    }
+
+    fn probe_outward(&mut self, inv: &Inversion, close: impl Fn(f64) -> bool) -> Probed {
+        let mut xs: Vec<f64> = (-15..=15)
+            .flat_map(|k| {
+                let magnitude = 10f64.powi(k);
+                [-magnitude, magnitude]
+            })
+            .collect();
+        xs.push(0.0);
+        xs.sort_by(|a, b| (a - 1.0).abs().total_cmp(&(b - 1.0).abs()));
+        let mut ends: Option<(Probe, Probe)> = None;
+        let mut best: Option<(f64, f64)> = None;
+        for x in xs {
+            let r = self
+                .eval_source_at(inv.def, x, inv.fixed, inv.depth)
+                .ok()
+                .filter(|v| !v.is_nan())
+                .map(|v| v - inv.target);
+            if let Some(r) = r {
+                if close(r) {
+                    return Probed::Root(x);
+                }
+                if r.is_finite() && best.is_none_or(|(_, held)| r.abs() < held.abs()) {
+                    best = Some((x, r));
+                }
+            }
+            let probe = (x, r);
+            let (pair, widened) = match ends {
+                None => (None, (probe, probe)),
+                Some((low, high)) if x < low.0 => (Some((probe, low)), (probe, high)),
+                Some((low, high)) => (Some((high, probe)), (low, probe)),
+            };
+            ends = Some(widened);
+            if let Some(bracket) = pair.and_then(|(lo, hi)| Bracket::between(lo, hi)) {
+                return Probed::Bracketed(bracket);
+            }
+        }
+        Probed::Unbracketed(best)
+    }
+
+    fn newton_step(&mut self, inv: &Inversion, x: f64, r: f64) -> Option<f64> {
+        let h = (x.abs() * 1e-6).max(1e-18);
+        let slope = self
+            .residual(inv, x + h)
+            .map(|ahead| (ahead - r) / h)
+            .or_else(|_| self.residual(inv, x - h).map(|behind| (r - behind) / h))
+            .ok()?;
+        let step = r / slope;
+        step.is_finite().then_some(step)
+    }
+
+    fn damped_step(&mut self, inv: &Inversion, x: f64, step: f64, bracket: Option<Bracket>) -> Option<(f64, f64)> {
+        const MIN_DAMP: f64 = 1e-12;
+        let mut alpha: f64 = 1.0;
+        while alpha >= MIN_DAMP {
+            let candidate = x - alpha * step;
+            if bracket.is_none_or(|b| b.holds(candidate))
+                && let Ok(r) = self.residual(inv, candidate)
+            {
+                return Some((candidate, r));
+            }
+            alpha *= 0.5;
+        }
+        None
     }
 
     fn probe_finite(
@@ -381,6 +435,72 @@ impl Interpreter {
             "solve: '{}' must return a number, got {}",
             def.source_fn, raw.display()
         ))
+    }
+}
+
+struct Inversion<'a> {
+    def: &'a SolvedFnDef,
+    target: f64,
+    fixed: &'a [f64],
+    depth: u32,
+}
+
+type Probe = (f64, Option<f64>);
+
+enum Probed {
+    Root(f64),
+    Bracketed(Bracket),
+    Unbracketed(Option<(f64, f64)>),
+}
+
+#[derive(Clone, Copy)]
+struct Bracket {
+    lo: f64,
+    r_lo: f64,
+    hi: f64,
+    r_hi: f64,
+    entry: f64,
+}
+
+impl Bracket {
+    fn between((lo, r_lo): Probe, (hi, r_hi): Probe) -> Option<Bracket> {
+        let (r_lo, r_hi) = (r_lo?, r_hi?);
+        let entry = r_lo.abs().min(r_hi.abs());
+        ((r_lo < 0.0) != (r_hi < 0.0) && entry.is_finite()).then_some(Bracket { lo, r_lo, hi, r_hi, entry })
+    }
+
+    fn best(&self) -> (f64, f64) {
+        match self.r_lo.abs() < self.r_hi.abs() {
+            true => (self.lo, self.r_lo),
+            false => (self.hi, self.r_hi),
+        }
+    }
+
+    fn narrow(&mut self, x: f64, r: f64) {
+        match (r < 0.0) == (self.r_lo < 0.0) {
+            true => (self.lo, self.r_lo) = (x, r),
+            false => (self.hi, self.r_hi) = (x, r),
+        }
+    }
+
+    fn holds(&self, x: f64) -> bool {
+        x > self.lo && x < self.hi
+    }
+
+    fn width(&self) -> f64 {
+        self.hi - self.lo
+    }
+
+    fn mid(&self) -> f64 {
+        0.5 * (self.lo + self.hi)
+    }
+
+    fn closed(&self, source_fn: &str) -> Result<f64, String> {
+        let (x, r) = self.best();
+        match r.abs() <= self.entry {
+            true => Ok(x),
+            false => Err(format!("solve: '{source_fn}' jumps past the target near x={x} without reaching it")),
+        }
     }
 }
 

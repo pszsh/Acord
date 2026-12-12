@@ -30,6 +30,30 @@ pub fn module_of(root: &Path, source: &str) -> Option<String> {
     Some(parts.join("::"))
 }
 
+pub fn taken(stage: &Path) -> Result<Option<std::fs::File>, String> {
+    let at = stage.with_extension("lock");
+    if let Some(parent) = at.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+    let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&at).map_err(|e| format!("{}: {e}", at.display()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(format!("{}: {e}", at.display())),
+    }
+}
+
+pub fn held(stage: &Path) -> Result<std::fs::File, String> {
+    if let Some(file) = taken(stage)? {
+        return Ok(file);
+    }
+    let at = stage.with_extension("lock");
+    eprintln!("Waiting for another sapling run in this plot to finish ({})", at.display());
+    let file = std::fs::OpenOptions::new().write(true).open(&at).map_err(|e| format!("{}: {e}", at.display()))?;
+    file.lock().map_err(|e| format!("{}: {e}", at.display()))?;
+    Ok(file)
+}
+
 pub fn copied(plot: &Path, into: &Path) -> Result<(), String> {
     let _ = std::fs::remove_dir_all(into);
     copy_plot(plot, into)?;
@@ -98,7 +122,7 @@ fn copy_plot(from: &Path, to: &Path) -> Result<(), String> {
                 .map_err(|e| format!("{}: {e}", landing.display()))?;
             continue;
         }
-        std::fs::copy(&at, &landing).map_err(|e| format!("{}: {e}", at.display()))?;
+        std::fs::copy(&at, &landing).map_err(|e| format!("{} to {}: {e}", at.display(), landing.display()))?;
     }
     Ok(())
 }

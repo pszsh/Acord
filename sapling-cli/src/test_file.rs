@@ -1,11 +1,12 @@
 use std::path::{Path, PathBuf};
 
+use crate::codes::{refused, Code};
+
 pub const EXTENSION: &str = "b";
 
 pub struct TestFile {
     pub path: PathBuf,
     pub text: String,
-    pub rust: Vec<Numbered>,
     pub preamble: Vec<Numbered>,
     pub blocks: Vec<Block>,
 }
@@ -37,7 +38,7 @@ impl Kind {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Block {
     pub kind: Kind,
     pub line: usize,
@@ -47,7 +48,7 @@ pub struct Block {
     pub body: Vec<Entry>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum Entry {
     Statement(Numbered),
     Check(Check),
@@ -84,12 +85,20 @@ struct Header {
     aliases: Vec<String>,
 }
 
-const FENCE_OPEN: &str = "```rust";
-const FENCE_CLOSE: &str = "```";
-
 impl Reader<'_> {
     fn refused(&self, line: usize, why: &str) -> String {
         format!("{}:{line}: {why}", self.path.display())
+    }
+
+    fn refused_by(&self, line: usize, code: Code, why: &str) -> String {
+        self.refused(line, &refused(code, why, &[]))
+    }
+
+    fn defines_nothing(&self, line: usize, text: &str) -> Result<(), String> {
+        match defining_word(text) {
+            Some(word) => Err(self.refused_by(line, Code::DefinedHere, &format!("a test file defines nothing, and this line opens `{word}`"))),
+            None => Ok(()),
+        }
     }
 
     fn here(&self) -> Option<&str> {
@@ -97,7 +106,6 @@ impl Reader<'_> {
     }
 
     fn file(&mut self) -> Result<TestFile, String> {
-        let mut rust = Vec::new();
         let mut preamble = Vec::new();
         let mut blocks = Vec::new();
         while let Some(line) = self.here() {
@@ -106,9 +114,8 @@ impl Reader<'_> {
                 self.at += 1;
                 continue;
             }
-            if line == FENCE_OPEN {
-                rust.push(self.fence()?);
-                continue;
+            if line.starts_with("```") {
+                return Err(self.refused_by(number, Code::DefinedHere, "a test file holds no code block; a check calls the program itself"));
             }
             if let Some(header) = self.header(line, number)? {
                 blocks.push(self.block(header)?);
@@ -120,23 +127,11 @@ impl Reader<'_> {
             if check_word(line).is_some() {
                 return Err(self.refused(number, "a `make` or `break` belongs inside a `seed` or a `branch`"));
             }
-            preamble.push(self.statement()?);
+            let statement = self.statement()?;
+            self.defines_nothing(statement.line, &statement.text)?;
+            preamble.push(statement);
         }
-        Ok(TestFile { path: self.path.to_path_buf(), text: self.lines.join("\n"), rust, preamble, blocks })
-    }
-
-    fn fence(&mut self) -> Result<Numbered, String> {
-        let opened = self.at + 1;
-        self.at += 1;
-        let mut body = Vec::new();
-        while let Some(line) = self.lines.get(self.at) {
-            self.at += 1;
-            if line.trim() == FENCE_CLOSE {
-                return Ok(Numbered { line: opened + 1, text: body.join("\n") });
-            }
-            body.push(*line);
-        }
-        Err(self.refused(opened, "this ```rust block never closes"))
+        Ok(TestFile { path: self.path.to_path_buf(), text: self.lines.join("\n"), preamble, blocks })
     }
 
     fn header(&self, line: &str, number: usize) -> Result<Option<Header>, String> {
@@ -198,10 +193,12 @@ impl Reader<'_> {
             }
             if line == "}" {
                 self.at += 1;
-                return Ok(Block { kind: header.kind, line: opened, end: number, targets: header.targets, aliases: header.aliases, body });
+                let block = Block { kind: header.kind, line: opened, end: number, targets: header.targets, aliases: header.aliases, body };
+                self.calls_the_program(&block)?;
+                return Ok(block);
             }
-            if line == FENCE_OPEN {
-                return Err(self.refused(number, "a ```rust block goes at the top of the file, outside every `seed` and `branch`"));
+            if line.starts_with("```") {
+                return Err(self.refused_by(number, Code::DefinedHere, "a test file holds no code block; a check calls the program itself"));
             }
             if let Some(nested) = self.header(line, number)? {
                 body.push(Entry::Block(self.block(nested)?));
@@ -211,9 +208,46 @@ impl Reader<'_> {
                 body.push(Entry::Check(self.check(making)?));
                 continue;
             }
-            body.push(Entry::Statement(self.statement()?));
+            let statement = self.statement()?;
+            self.defines_nothing(statement.line, &statement.text)?;
+            body.push(Entry::Statement(statement));
         }
         Err(self.refused(opened, &format!("this `{}` never closes", header.kind.word())))
+    }
+
+    fn calls_the_program(&self, block: &Block) -> Result<(), String> {
+        let mut claim: Option<&Check> = None;
+        for entry in &block.body {
+            match entry {
+                Entry::Check(check) if check.making => claim = Some(check),
+                Entry::Check(check) => {
+                    if let Some(made) = claim
+                        && same_text(&made.expr, &check.expr)
+                    {
+                        return Err(self.refused_by(
+                            check.line,
+                            Code::SameCase,
+                            &format!("this breaking case runs `{}`, exactly what the claim on line {} runs", check.expr, made.line),
+                        ));
+                    }
+                }
+                Entry::Statement(_) => claim = None,
+                Entry::Block(_) => {}
+            }
+        }
+        for entry in &block.body {
+            let Entry::Check(check) = entry else { continue };
+            if block.kind == Kind::Branch && check.making {
+                continue;
+            }
+            let calls_one = block.aliases.iter().zip(&block.targets).any(|(alias, target)| calls(&check.expr, alias, target));
+            if !calls_one {
+                let which = if check.making { "this claim" } else { "this breaking case" };
+                let named = block.aliases.iter().map(|a| format!("`{a}`")).collect::<Vec<_>>().join(" or ");
+                return Err(self.refused_by(check.line, Code::SeedNotCalled, &format!("{which} never calls {named}")));
+            }
+        }
+        Ok(())
     }
 
     fn statement(&mut self) -> Result<Numbered, String> {
@@ -247,6 +281,33 @@ impl Reader<'_> {
             return Err(self.refused(statement.line, "`when` needs the value to compare with"));
         }
         Ok(Check { line: statement.line, making, expr: expr.to_string(), when })
+    }
+}
+
+fn same_text(a: &str, b: &str) -> bool {
+    let bare = |text: &str| text.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+    bare(a) == bare(b)
+}
+
+fn calls(expr: &str, alias: &str, target: &str) -> bool {
+    crate::reach::methods_called(expr).iter().any(|name| name == alias)
+        || crate::reach::called(expr).iter().any(|name| name == alias || name == target || name.ends_with(&format!("::{target}")))
+}
+
+const DEFINING: [&str; 8] = ["fn", "impl", "trait", "struct", "enum", "mod", "type", "macro_rules!"];
+const QUALIFIERS: [&str; 4] = ["const", "async", "unsafe", "extern"];
+
+fn defining_word(text: &str) -> Option<&'static str> {
+    let first = without_visibility(text).split_whitespace().find(|word| !QUALIFIERS.contains(word) && !word.starts_with('"'))?;
+    let bare = first.split(['(', '<']).next().unwrap_or(first);
+    DEFINING.into_iter().find(|word| bare == *word)
+}
+
+fn without_visibility(text: &str) -> &str {
+    let Some(rest) = text.strip_prefix("pub").map(str::trim_start) else { return text };
+    match rest.strip_prefix('(') {
+        Some(inside) => inside.split_once(')').map_or(rest, |(_, after)| after),
+        None => rest,
     }
 }
 

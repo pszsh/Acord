@@ -75,6 +75,11 @@ pub struct AnchoredItem<'a, Message, Theme = iced_wgpu::core::Theme> {
     pub placement: Placement,
 }
 
+pub struct SeedLead<'a> {
+    pub mark: crate::seeds::SeedMark,
+    pub rows: Vec<Vec<Span<'a, usize, Font>>>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Placement {
     Below,
@@ -216,6 +221,7 @@ fn line_spans(
     accent_gap: f32,
     top: f32,
     collapsed: &dyn Fn(usize) -> bool,
+    lift: &dyn Fn(usize) -> usize,
 ) -> (Vec<crate::scroll::LineSpan>, f32) {
     let mut y = top;
     let mut child = 0;
@@ -225,7 +231,7 @@ fn line_spans(
         let rows = match (line >= scroll_line, collapsed(line)) {
             (true, _) => metrics.get(line).map_or(1, |m| m.visual_rows),
             (false, true) => 0,
-            (false, false) => rows_of(buffer, line),
+            (false, false) => rows_of(buffer, line) + lift(line),
         };
         let height = rows as f32 * line_h;
         spans.push(crate::scroll::LineSpan { top: y, height });
@@ -482,10 +488,6 @@ fn flow_line(
 }
 
 const GUTTER_FADE_CYCLES: f32 = 2.5;
-const SEED_MARK_WIDTH: f32 = 6.0;
-const SEED_MARK_HEIGHT: f32 = 9.0;
-const SEED_MARK_GAP: f32 = 3.0;
-const SEED_MARKS_WIDTH: f32 = 2.0 + SEED_MARK_WIDTH * 2.0 + SEED_MARK_GAP + 6.0;
 fn gutter_fade_t(distance: usize) -> f32 {
     let max_d = GUTTER_FADE_CYCLES * crate::syntax::USER_IDENT_PALETTE_SIZE as f32;
     (distance as f32 / max_d).min(1.0)
@@ -723,7 +725,7 @@ pub struct TextEditor<
     conceal: bool,
     markup: &'a [LineMarkup],
     on_note: Option<Box<dyn Fn(NoteEvent) -> Message + 'a>>,
-    seed_marks: Vec<crate::seeds::SeedMark>,
+    seed_leads: Vec<SeedLead<'a>>,
     on_seed: Option<Box<dyn Fn(std::path::PathBuf, usize) -> Message + 'a>>,
 }
 
@@ -781,7 +783,7 @@ where
             conceal: true,
             markup: &[],
             on_note: None,
-            seed_marks: Vec::new(),
+            seed_leads: Vec::new(),
             on_seed: None,
         }
     }
@@ -925,7 +927,7 @@ where
             conceal: self.conceal,
             markup: self.markup,
             on_note: self.on_note,
-            seed_marks: self.seed_marks,
+            seed_leads: self.seed_leads,
             on_seed: self.on_seed,
         }
     }
@@ -1163,9 +1165,20 @@ where
         self
     }
 
-    pub fn seed_marks(mut self, marks: Vec<crate::seeds::SeedMark>) -> Self {
-        self.seed_marks = marks;
+    pub fn seed_leads(mut self, leads: Vec<SeedLead<'a>>) -> Self {
+        self.seed_leads = leads;
         self
+    }
+
+    fn seed_lead(&self, line_i: usize) -> Option<&SeedLead<'a>> {
+        self.seed_leads.iter().find(|lead| lead.mark.line == line_i)
+    }
+
+    fn lift_rows(&self, line_i: usize) -> usize {
+        match self.seed_lead(line_i) {
+            Some(lead) => lead.rows.len(),
+            None => usize::from(self.lifts_line(line_i)),
+        }
     }
 
     pub fn on_seed(mut self, on_seed: impl Fn(std::path::PathBuf, usize) -> Message + 'a) -> Self {
@@ -1183,59 +1196,42 @@ where
             .map(f32::from)
             .unwrap_or(14.0);
         let char_width = crate::fonts::monospace_cell(crate::fonts::CODE_FONT, font_size);
-        let marks = if self.seed_marks.is_empty() { 0.0 } else { SEED_MARKS_WIDTH };
-        (digits.max(2) as f32 * char_width + 16.0 + marks).ceil()
+        (digits.max(2) as f32 * char_width + 16.0).ceil()
     }
 
-    fn draw_seed_mark(&self, renderer: &mut iced_wgpu::Renderer, mark: &crate::seeds::SeedMark, bounds: Rectangle, y: f32, line_h: f32, p: &crate::palette::Palette) -> Option<Rectangle> {
-        use crate::seeds::Standing;
-        let left = bounds.x + self.padding.left + 2.0;
-        let top = y + (line_h - SEED_MARK_HEIGHT) / 2.0;
-        let quad = |renderer: &mut iced_wgpu::Renderer, x: f32, w: f32, radius: f32, color: Color| {
-            renderer.fill_quad(
-                renderer::Quad {
-                    bounds: Rectangle::new(Point::new(x, top), Size::new(w, SEED_MARK_HEIGHT)),
-                    border: Border { radius: radius.into(), ..Border::default() },
-                    ..renderer::Quad::default()
-                },
-                Background::Color(color),
-            );
-        };
-        let slash = |renderer: &mut iced_wgpu::Renderer, x: f32| {
-            let steps = 8;
-            for step in 0..steps {
-                let t = step as f32 / (steps - 1) as f32;
-                renderer.fill_quad(
-                    renderer::Quad {
-                        bounds: Rectangle::new(Point::new(x - 1.0 + t * (SEED_MARK_WIDTH + 1.0), top + SEED_MARK_HEIGHT - t * SEED_MARK_HEIGHT - 0.75), Size::new(1.5, 1.5)),
-                        border: Border::default(),
-                        ..renderer::Quad::default()
-                    },
-                    Background::Color(p.red),
-                );
-            }
-        };
-        let tint = |standing: Standing| match standing {
-            Standing::Passing => p.green,
-            _ => p.overlay1,
-        };
-        if mark.seed == Standing::Absent {
-            return None;
+    #[allow(clippy::too_many_arguments)]
+    fn draw_seed_lead(
+        &self,
+        renderer: &mut iced_wgpu::Renderer,
+        paras: &mut Vec<iced_graphics::text::Paragraph>,
+        lead: &SeedLead<'a>,
+        text_bounds: Rectangle,
+        top: f32,
+        line_h: f32,
+        text_size: Pixels,
+        fallback: Color,
+    ) -> Rectangle {
+        let area = Rectangle::new(Point::new(text_bounds.x, top), Size::new(text_bounds.width, lead.rows.len() as f32 * line_h));
+        renderer.fill_quad(
+            renderer::Quad { bounds: area, border: Border::default(), ..renderer::Quad::default() },
+            Background::Color(crate::palette::current().mantle),
+        );
+        for (row, spans) in lead.rows.iter().enumerate() {
+            paras.push(iced_graphics::text::Paragraph::with_spans(Text {
+                content: spans.as_slice(),
+                bounds: Size::new(text_bounds.width, line_h),
+                size: text_size,
+                line_height: self.line_height,
+                font: crate::fonts::CODE_FONT,
+                align_x: text::Alignment::Default,
+                align_y: alignment::Vertical::Top,
+                shaping: text::Shaping::Advanced,
+                wrapping: Wrapping::None,
+            }));
+            let origin = Point::new(text_bounds.x, top + row as f32 * line_h);
+            renderer.fill_paragraph(paras.last().expect("a seed lead row was just pushed"), origin, fallback, text_bounds);
         }
-        quad(renderer, left, SEED_MARK_WIDTH, SEED_MARK_WIDTH / 2.0, tint(mark.seed));
-        if mark.seed == Standing::NotPassing {
-            slash(renderer, left);
-        }
-        let split = left + SEED_MARK_WIDTH + SEED_MARK_GAP;
-        if mark.breaking != Standing::Absent {
-            let half = (SEED_MARK_WIDTH - 1.0) / 2.0;
-            quad(renderer, split, half, half, tint(mark.breaking));
-            quad(renderer, split + half + 1.0, half, half, tint(mark.breaking));
-            if mark.breaking == Standing::NotPassing {
-                slash(renderer, split);
-            }
-        }
-        Some(Rectangle::new(Point::new(left, y), Size::new(SEED_MARKS_WIDTH - 4.0, line_h)))
+        area
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1847,15 +1843,16 @@ where
                     }
                 }
             }
-            let lifted = !collapsed && !plans.contains_key(&line) && self.lifts_line(line);
-            if lifted {
-                visual_rows += 1;
-            }
-            let shift = if lifted { line_h } else { 0.0 };
+            let lift = match collapsed || plans.contains_key(&line) {
+                true => 0,
+                false => self.lift_rows(line),
+            };
+            visual_rows += lift;
+            let shift = lift as f32 * line_h;
             metrics.push(LineMetric { widget_y, viewport_y, visual_rows, shift });
             let line_visual_h = visual_rows as f32 * line_h;
             widget_y += line_visual_h;
-            viewport_y += if collapsed || lifted { cosmic_rows as f32 * line_h } else { line_visual_h };
+            viewport_y += if collapsed || lift > 0 { cosmic_rows as f32 * line_h } else { line_visual_h };
             let last_row_y = widget_y - line_h;
             let mut row_end = match plans.contains_key(&line) {
                 true => f32::INFINITY,
@@ -1921,7 +1918,7 @@ where
             state.tail = (tail + state.below).max(0.0);
         }
         let heights: Vec<(usize, f32)> = self.anchored_children.iter().map(|child| (child.after_line, child.height)).collect();
-        let (lines, end) = line_spans(buffer, &metrics, scroll.line, &heights, line_h, accent_gap, self.padding.top, &|line| self.collapses_line(line));
+        let (lines, end) = line_spans(buffer, &metrics, scroll.line, &heights, line_h, accent_gap, self.padding.top, &|line| self.collapses_line(line), &|line| self.lift_rows(line));
         let scrolls = matches!(self.height, Length::Fill | Length::FillPortion(_) | Length::Fixed(_));
         let bounds_h = limits.max().height;
         state.geometry = Geometry {
@@ -2499,10 +2496,18 @@ where
                 if m.visual_rows == 0 {
                     continue;
                 }
-                let y = text_bounds.y + m.widget_y;
-                let row_h = m.visual_rows as f32 * line_h;
+                let top = text_bounds.y + m.widget_y;
+                let full_h = m.visual_rows as f32 * line_h;
+                let seed_lead = self.seed_lead(line_i).filter(|_| m.shift > 0.0);
+                let lead_h = if seed_lead.is_some() { m.shift } else { 0.0 };
+                let (y, row_h) = (top + lead_h, full_h - lead_h);
 
-                let visible = y + row_h > view_top && y < view_bot;
+                let visible = top + full_h > view_top && top < view_bot;
+
+                if visible && let Some(lead) = seed_lead {
+                    let area = self.draw_seed_lead(renderer, &mut paras, lead, text_bounds, top, line_h, text_size, style.value);
+                    state.seed_regions.borrow_mut().push((area, lead.mark.test.clone(), lead.mark.test_line));
+                }
 
                 if visible {
                     let line_text = text_line.text();
@@ -2583,11 +2588,6 @@ where
 
                     if self.show_gutter {
                         self.draw_gutter_line(renderer, line_i, bounds, y, line_h, gw, p, font_size_px);
-                        if let Some(mark) = self.seed_marks.iter().find(|m| m.line == line_i)
-                            && let Some(region) = self.draw_seed_mark(renderer, mark, bounds, y, line_h, p)
-                        {
-                            state.seed_regions.borrow_mut().push((region, mark.test.clone(), mark.test_line));
-                        }
                     }
 
                     let line_len = line_text.len();
@@ -2637,7 +2637,7 @@ where
                             }
                         }
                         _ => {
-                            let lead = (m.shift > 0.0).then(|| self.markup.get(line_i).and_then(|lm| lm.lead.clone())).flatten();
+                            let lead = (lead_h == 0.0 && m.shift > 0.0).then(|| self.markup.get(line_i).and_then(|lm| lm.lead.clone())).flatten();
                             let starts_in = |mark: &Mark, window: &ops::Range<usize>| match mark {
                                 Mark::Hide(r) | Mark::Replace { range: r, .. } | Mark::Paint { range: r, .. } => window.contains(&r.start),
                             };
@@ -3617,7 +3617,7 @@ mod collapsed_lines {
         buffer.shape_until_scroll(system, false);
         let shown = LineMetric { widget_y: 0.0, viewport_y: 0.0, visual_rows: 1, shift: 0.0 };
         let metrics = vec![LineMetric::default(), LineMetric::default(), shown, LineMetric::default()];
-        super::line_spans(&buffer, &metrics, 2, &[], LINE, 0.0, 0.0, &collapsed).0.iter().map(|span| span.top).collect()
+        super::line_spans(&buffer, &metrics, 2, &[], LINE, 0.0, 0.0, &collapsed, &|_| 0).0.iter().map(|span| span.top).collect()
     }
 
     #[test]

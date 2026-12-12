@@ -29,6 +29,10 @@ impl Layout {
     }
 }
 
+const RENDERED_IN_COLOUR: &str = "--json=diagnostic-rendered-ansi,artifacts";
+const RENDERED_PLAINLY: &str = "--json=artifacts";
+const ERRORS_AS_JSON: &str = "--error-format=json";
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Invocation {
     pub program: PathBuf,
@@ -44,7 +48,7 @@ impl Invocation {
     }
 
     pub fn output_line(&self) -> String {
-        self.joined(|arg| arg != "--color=always")
+        self.joined(|arg| arg != ERRORS_AS_JSON && arg != RENDERED_IN_COLOUR && arg != RENDERED_PLAINLY)
     }
 
     fn joined(&self, kept: impl Fn(&std::ffi::OsStr) -> bool) -> String {
@@ -169,12 +173,14 @@ impl<'a> Plan<'a> {
         let rustc = self.compiler.rustc.display().to_string();
         let root = package.root.display().to_string();
         let run = if unit.run { "run" } else { "compile" };
+        let role = format!("{:?}", unit.role);
         let mut parts = vec![
             package.name.as_str(),
             package.version.text.as_str(),
             root.as_str(),
             target.name.as_str(),
             run,
+            role.as_str(),
             features.as_str(),
             profile.as_str(),
             lto.as_str(),
@@ -212,18 +218,36 @@ impl<'a> Plan<'a> {
         self.read.standard && unit.role == units::Role::Normal
     }
 
+    fn through_cranelift(&self, unit: &Unit) -> bool {
+        self.rustflags(unit).iter().any(|flag| flag.starts_with("-Zcodegen-backend="))
+    }
+
+    fn opt_level(&self, unit: &Unit) -> &'static str {
+        match self.through_cranelift(unit) {
+            true => crate::OPT_LEVEL,
+            false => crate::LLVM_OPT_LEVEL,
+        }
+    }
+
     fn lto_for(&self, unit: &Unit) -> Lto {
-        let through_cranelift = self.rustflags(unit).iter().any(|flag| flag.starts_with("-Zcodegen-backend="));
-        match (&unit.lto, through_cranelift) {
+        match (&unit.lto, self.through_cranelift(unit)) {
             (Lto::Run(_), true) => Lto::Off,
             (Lto::OnlyBitcode, true) => Lto::OnlyObject,
             (lto, _) => lto.clone(),
         }
     }
 
+    pub fn keeps(&self, unit: &Unit) -> bool {
+        let target = &self.read.packages[unit.package].targets[unit.target];
+        !unit.run && unit.role == units::Role::Normal && !units::for_host(target)
+    }
+
     pub fn rustflags(&self, unit: &Unit) -> Vec<String> {
         let package = &self.read.packages[unit.package];
         let mut flags = self.compiler.flags();
+        if !self.keeps(unit) {
+            flags.retain(|flag| flag.strip_prefix("-Cllvm-args=") != Some(clif_module::FLAG));
+        }
         if self.standard_unit(unit) {
             flags.push("--sysroot=/dev/null".to_string());
         }
@@ -252,6 +276,14 @@ impl<'a> Plan<'a> {
         let unit = &self.units.units[compile];
         let target = &self.read.packages[unit.package].targets[unit.target];
         self.out_dir(compile).join(format!("{}-{}{}", target.crate_name, self.hashes[compile], std::env::consts::EXE_SUFFIX))
+    }
+
+    pub fn pipelined(&self, dependent: usize, dep: usize) -> bool {
+        let compiles_a_library = |at: usize| {
+            let unit = &self.units.units[at];
+            !unit.run && emits_metadata(&self.read.packages[unit.package].targets[unit.target])
+        };
+        compiles_a_library(dependent) && compiles_a_library(dep)
     }
 
     pub fn produced(&self, at: usize) -> Vec<Produced> {
@@ -422,8 +454,10 @@ impl<'a> Plan<'a> {
         let args = &mut invocation.args;
         let mut arg = |a: &str| args.push(OsString::from(a));
         arg(&src.display().to_string());
-        if self.call.color() {
-            arg("--color=always");
+        arg(ERRORS_AS_JSON);
+        match self.call.color() {
+            true => arg(RENDERED_IN_COLOUR),
+            false => arg(RENDERED_PLAINLY),
         }
         let crate_types = units::crate_types(target);
         for crate_type in &crate_types {
@@ -439,10 +473,8 @@ impl<'a> Plan<'a> {
             arg("-C");
             arg("prefer-dynamic");
         }
-        if profile.opt_level != "0" {
-            arg("-C");
-            arg(&format!("opt-level={}", profile.opt_level));
-        }
+        arg("-C");
+        arg(&format!("opt-level={}", self.opt_level(unit)));
         if profile.panic != "unwind" {
             arg("-C");
             arg(&format!("panic={}", profile.panic));
@@ -498,37 +530,11 @@ impl<'a> Plan<'a> {
         for flag in &profile.rustflags {
             arg(flag);
         }
-        let zero = profile.opt_level == "0";
-        match (zero, profile.debug_assertions, profile.overflow_checks) {
-            (false, true, true) => {
-                arg("-C");
-                arg("debug-assertions=on");
-            }
-            (false, true, false) => {
-                for a in ["-C", "debug-assertions=on", "-C", "overflow-checks=off"] {
-                    arg(a);
-                }
-            }
-            (false, false, true) => {
-                arg("-C");
-                arg("overflow-checks=on");
-            }
-            (false, false, false) => {}
-            (true, false, true) => {
-                for a in ["-C", "debug-assertions=off", "-C", "overflow-checks=on"] {
-                    arg(a);
-                }
-            }
-            (true, false, false) => {
-                arg("-C");
-                arg("debug-assertions=off");
-            }
-            (true, true, false) => {
-                arg("-C");
-                arg("overflow-checks=off");
-            }
-            (true, true, true) => {}
-        }
+        let switch = |on: bool| if on { "on" } else { "off" };
+        arg("-C");
+        arg(&format!("debug-assertions={}", switch(profile.debug_assertions)));
+        arg("-C");
+        arg(&format!("overflow-checks={}", switch(profile.overflow_checks)));
         for feature in &unit.features {
             arg("--cfg");
             arg(&format!("feature=\"{feature}\""));
@@ -574,7 +580,11 @@ impl<'a> Plan<'a> {
             if !units::linkable(dep_target) {
                 continue;
             }
-            for produced in self.produced(dep.unit).iter().filter(|p| p.flavor == Flavor::Linkable) {
+            let read_as = match self.pipelined(at, dep.unit) {
+                true => Flavor::Metadata,
+                false => Flavor::Linkable,
+            };
+            for produced in self.produced(dep.unit).iter().filter(|p| p.flavor == read_as) {
                 externs.push(format!("{name}={}", produced.path.display()));
             }
         }
@@ -677,7 +687,7 @@ impl<'a> Plan<'a> {
         invocation.set("TARGET", self.read.host.clone());
         invocation.set("HOST", self.read.host.clone());
         invocation.set("DEBUG", profile.debuginfo.is_some().to_string());
-        invocation.set("OPT_LEVEL", profile.opt_level.clone());
+        invocation.set("OPT_LEVEL", crate::LLVM_OPT_LEVEL);
         invocation.set("PROFILE", if profile.release { "release" } else { "debug" });
         invocation.set("RUSTC", self.compiler.rustc.clone());
         invocation.set("RUSTDOC", self.compiler.rustc.with_file_name(format!("rustdoc{}", std::env::consts::EXE_SUFFIX)));

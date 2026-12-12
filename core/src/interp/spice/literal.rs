@@ -33,10 +33,17 @@ pub(crate) fn parse_spice_suffix(alpha: &str) -> Option<(f64, String)> {
         return Some((scale, String::new()));
     }
     if SPICE_UNITS.contains(&alpha) {
-        return Some((1.0, alpha.to_string()));
+        return Some((1.0, named(alpha)));
     }
     let (scale, unit) = split_prefix(alpha)?;
-    SPICE_UNITS.contains(&unit).then(|| (scale, unit.to_string()))
+    SPICE_UNITS.contains(&unit).then(|| (scale, named(unit)))
+}
+
+fn named(unit: &str) -> String {
+    match unit {
+        "Ω" => "ohm".to_string(),
+        other => other.to_string(),
+    }
 }
 
 fn split_prefix(alpha: &str) -> Option<(f64, &str)> {

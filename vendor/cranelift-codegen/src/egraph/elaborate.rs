@@ -63,6 +63,7 @@ pub(crate) struct Elaborator<'a> {
     block_stack: Vec<BlockStackEntry>,
     /// Copies of values that have been rematerialized.
     remat_copies: FxHashMap<(Block, Value), Value>,
+    remat_clones: FxHashSet<Value>,
     /// Stats for various events during egraph processing, to help
     /// with optimization of this infrastructure.
     stats: &'a mut Stats,
@@ -163,6 +164,7 @@ impl<'a> Elaborator<'a> {
             elab_result_stack: vec![],
             block_stack: vec![],
             remat_copies: FxHashMap::default(),
+            remat_clones: FxHashSet::default(),
             stats,
             ctrl_plane,
         }
@@ -414,6 +416,7 @@ impl<'a> Elaborator<'a> {
     /// `true` if a rewrite occurred.
     fn maybe_remat_arg(
         remat_values: &FxHashSet<Value>,
+        remat_clones: &FxHashSet<Value>,
         loop_analysis: &LoopAnalysis,
         func: &mut Function,
         remat_copies: &mut FxHashMap<(Block, Value), Value>,
@@ -429,7 +432,7 @@ impl<'a> Elaborator<'a> {
         // currently rematerialized. Right now we don't do this, to
         // avoid the need for another fixpoint loop here.
         if arg.in_block != insert_block
-            && remat_values.contains(&arg.value)
+            && (remat_values.contains(&arg.value) || remat_clones.contains(&arg.value))
             && (Self::is_constant(func, arg.value)
                 || loop_analysis.loop_level(insert_block) <= loop_analysis.loop_level(arg.in_block))
         {
@@ -653,6 +656,7 @@ impl<'a> Elaborator<'a> {
                     for arg_value in arg_values.iter_mut() {
                         if Self::maybe_remat_arg(
                             &self.remat_values,
+                            &self.remat_clones,
                             self.loop_analysis,
                             &mut self.func,
                             &mut self.remat_copies,
@@ -707,6 +711,11 @@ impl<'a> Elaborator<'a> {
                             );
 
                             self.value_to_best_value[new_result] = best_result;
+                            if Self::is_constant(&self.func, result)
+                                && (self.remat_values.contains(&result) || self.remat_clones.contains(&result))
+                            {
+                                self.remat_clones.insert(new_result);
+                            }
 
                             trace!(
                                 " -> cloned inst has new result {} for orig {}",
@@ -801,6 +810,7 @@ impl<'a> Elaborator<'a> {
                 let mut new_arg = self.elaborate_eclass_use(*arg, before);
                 Self::maybe_remat_arg(
                     &self.remat_values,
+                    &self.remat_clones,
                     self.loop_analysis,
                     &mut self.func,
                     &mut self.remat_copies,

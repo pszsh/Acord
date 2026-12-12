@@ -11,8 +11,42 @@ pub(crate) fn try_call(
 ) -> Option<Result<Value, String>> {
     match name {
         "println" | "format" => Some(formatted(interp, name, args, depth)),
+        "lines" | "split" | "contains" | "occurrences" | "after" | "between" => Some(read_text(interp, name, args, depth)),
         _ => None,
     }
+}
+
+fn read_text(interp: &mut Interpreter, name: &str, args: &[Expr], depth: u32) -> Result<Value, String> {
+    let mut texts = Vec::with_capacity(args.len());
+    for arg in args {
+        match interp.eval_expr(arg, depth)? {
+            Value::Str(text) => texts.push(text),
+            other => return Err(format!("{name}() takes text, not {}", other.display())),
+        }
+    }
+    let listed = |parts: std::str::Split<'_, &str>| Value::Array(parts.map(|part| Value::Str(part.to_string())).collect());
+    match (name, texts.as_slice()) {
+        ("lines", [text]) => Ok(Value::Array(text.lines().map(|line| Value::Str(line.to_string())).collect())),
+        ("split", [_, by]) if by.is_empty() => Err("split() needs something to split by".to_string()),
+        ("split", [text, by]) => Ok(listed(text.split(by.as_str()))),
+        ("contains", [text, part]) => Ok(Value::Bool(text.contains(part.as_str()))),
+        ("occurrences", [_, part]) if part.is_empty() => Err("occurrences() needs something to count".to_string()),
+        ("occurrences", [text, part]) => Ok(Value::Number(text.matches(part.as_str()).count() as f64)),
+        ("after", [text, from]) => after(text, from).map(|rest| Value::Str(rest.to_string())),
+        ("between", [text, from, to]) => {
+            let rest = after(text, from)?;
+            Ok(Value::Str(rest[..rest.find(to.as_str()).unwrap_or(rest.len())].to_string()))
+        }
+        ("lines", _) => Err("lines() takes one text".to_string()),
+        ("after", _) => Err("after() takes a text and where to start".to_string()),
+        ("between", _) => Err("between() takes a text, where to start and where to stop".to_string()),
+        _ => Err(format!("{name}() takes a text and the part to look for")),
+    }
+}
+
+fn after<'t>(text: &'t str, from: &str) -> Result<&'t str, String> {
+    let at = text.find(from).ok_or_else(|| format!("`{from}` is not in the text"))?;
+    Ok(&text[at + from.len()..])
 }
 
 fn formatted(interp: &mut Interpreter, name: &str, args: &[Expr], depth: u32) -> Result<Value, String> {

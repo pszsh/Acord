@@ -1882,7 +1882,12 @@ impl Decomposer {
         self.dynamic_failed.borrow().get(name).cloned()
     }
 
-    pub(crate) fn crate_call(&self, segments: &[String], args: &[Value]) -> Option<Result<Value, String>> {
+    pub fn crate_field(&self, handle: &acord_core::interp::ExternHandle, name: &str) -> Option<Result<Value, String>> {
+        let lib = self._lib.as_ref()?;
+        super::foreign_hook::ForeignHook::new(lib.clone(), std::sync::Arc::from(Vec::<String>::new())).field(handle.id, name)
+    }
+
+    pub fn crate_call(&self, segments: &[String], args: &[Value]) -> Option<Result<Value, String>> {
         let lib = self._lib.as_ref()?;
         let symbol = super::crate_shim::mangle(&segments[1..]);
         let hook = super::foreign_hook::ForeignHook::new(lib.clone(), std::sync::Arc::from(vec![symbol.clone()]));
@@ -3668,7 +3673,7 @@ mod tests {
         assert_eq!(chosen(&clamps), [0, 1, 1], "v < lo, then v > hi, the second a least");
         let divides = CLIPPED.replace("GUARD", "v / lo < 1");
         assert_eq!(compiled(&divides, "clip", &at(1.0)), Some(Ok("2".to_string())));
-        assert_eq!(chosen(&divides)[1..], [0, 0], "v / lo can fail");
+        assert_eq!(chosen(&divides), [1, 1, 1], "v / lo can fail, so its check stays a branch ahead of the select");
     }
 
     const INLINED_CHOICES: &str = "fn clip(v, lo, hi) {\n    if (v < lo) { return lo }\n    if (v > hi) { return hi }\n    return v\n}\nfn first(a, b, c) {\n    if (a < b) { return a }\n    return c\n}\nfn f(x, y) {\n    return CALL\n}";

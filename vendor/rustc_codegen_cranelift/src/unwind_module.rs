@@ -6,7 +6,7 @@ use cranelift_codegen::control::ControlPlane;
 use cranelift_codegen::ir::Signature;
 use cranelift_codegen::isa::{TargetFrontendConfig, TargetIsa};
 use cranelift_module::{
-    DataDescription, DataId, FuncId, FuncOrDataId, Linkage, Module, ModuleDeclarations,
+    DataDescription, DataId, FuncId, FuncOrDataId, Init, Linkage, Module, ModuleDeclarations,
     ModuleReloc, ModuleRelocTarget, ModuleResult,
 };
 use cranelift_object::{ObjectModule, ObjectProduct};
@@ -18,12 +18,13 @@ pub(crate) struct UnwindModule<T> {
     pub(crate) module: T,
     unwind_context: UnwindContext,
     referenced: HashSet<FuncId>,
+    constants: clif_optimize::Constants,
     kept: Option<Kept>,
 }
 
 #[derive(Default)]
 struct Kept {
-    bodies: HashMap<FuncId, clif_module::Body>,
+    bodies: clif_module::Keeping,
     data: HashMap<DataId, DataDescription>,
     limits: HashMap<FuncId, usize>,
 }
@@ -31,11 +32,53 @@ struct Kept {
 impl<T: Module> UnwindModule<T> {
     pub(crate) fn new(mut module: T, pic_eh_frame: bool) -> Self {
         let unwind_context = UnwindContext::new(&mut module, pic_eh_frame);
-        UnwindModule { module, unwind_context, referenced: HashSet::new(), kept: None }
+        UnwindModule { module, unwind_context, referenced: HashSet::new(), constants: clif_optimize::Constants::default(), kept: None }
     }
 
     pub(crate) fn referenced(&self) -> &HashSet<FuncId> {
         &self.referenced
+    }
+
+    pub(crate) fn constants(&self) -> &clif_optimize::Constants {
+        &self.constants
+    }
+
+    fn symbol(&self, target: &ModuleRelocTarget) -> Option<clif_optimize::Symbol> {
+        let ModuleRelocTarget::User { namespace, index } = *target else { return None };
+        let declarations = self.module.declarations();
+        let linkage = match namespace {
+            0 => declarations.get_function_decl(FuncId::from_u32(index)).linkage,
+            1 => {
+                let decl = declarations.get_data_decl(DataId::from_u32(index));
+                if decl.tls {
+                    return None;
+                }
+                decl.linkage
+            }
+            _ => return None,
+        };
+        Some(clif_optimize::Symbol { namespace, index, colocated: linkage.is_final() })
+    }
+
+    fn read_only(&self, data_id: DataId, data: &DataDescription) -> Option<clif_optimize::Constant> {
+        let decl = self.module.declarations().get_data_decl(data_id);
+        if decl.writable || decl.tls || !decl.linkage.is_final() {
+            return None;
+        }
+        let bytes = match &data.init {
+            Init::Bytes { contents } => contents.to_vec(),
+            Init::Zeros { size } => vec![0; *size],
+            Init::Uninitialized => return None,
+        };
+        let data_pointers = data.data_relocs.iter().map(|&(offset, gv, addend)| clif_optimize::Pointer {
+            offset,
+            target: self.symbol(&data.data_decls[gv]).map(|symbol| (symbol, addend)),
+        });
+        let function_pointers = data.function_relocs.iter().map(|&(offset, func)| clif_optimize::Pointer {
+            offset,
+            target: self.symbol(&data.function_decls[func]).map(|symbol| (symbol, 0)),
+        });
+        Some(clif_optimize::Constant { bytes, pointers: data_pointers.chain(function_pointers).collect() })
     }
 
     pub(crate) fn keep_definitions(&mut self) {
@@ -62,7 +105,7 @@ impl<T: Module> UnwindModule<T> {
                 name: declared.name.clone(),
                 linkage: declared.linkage,
                 signature: declared.signature.clone(),
-                body: kept.bodies.remove(&id),
+                body: kept.bodies.stored(id),
             })
             .collect();
         let data = declarations
@@ -76,7 +119,7 @@ impl<T: Module> UnwindModule<T> {
                 contents: kept.data.remove(&id),
             })
             .collect();
-        clif_module::Compiled { functions, data }.write(path)
+        kept.bodies.write(&clif_module::Compiled { functions, data }, path)
     }
 }
 
@@ -149,7 +192,7 @@ impl<T: Module> Module for UnwindModule<T> {
     ) -> ModuleResult<()> {
         if let Some(kept) = &mut self.kept {
             let limit = kept.limits.get(&func).copied().unwrap_or(clif_optimize::CALLEE_LIMIT);
-            kept.bodies.insert(func, clif_module::Body { func: ctx.func.clone(), limit });
+            kept.bodies.keep(func, &ctx.func, limit);
         }
         self.module.define_function_with_control_plane(func, ctx, ctrl_plane)?;
         self.unwind_context.add_function(&mut self.module, func, ctx);
@@ -175,6 +218,9 @@ impl<T: Module> Module for UnwindModule<T> {
         }));
         if let Some(kept) = &mut self.kept {
             kept.data.insert(data_id, data.clone());
+        }
+        if let Some(constant) = self.read_only(data_id, data) {
+            self.constants.insert(data_id.as_u32(), constant);
         }
         self.module.define_data(data_id, data)
     }

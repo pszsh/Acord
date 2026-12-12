@@ -30,7 +30,18 @@ impl super::EditorState {
     pub fn run_macro(&mut self, ran: Macro) -> Result<(), String> {
         let ran = self.run_one_macro(ran);
         self.follow_the_searches();
+        self.follow_the_bytes();
         ran
+    }
+
+    pub(super) fn follow_the_bytes(&mut self) {
+        let acord_core::encoding::Layout::Bytes(view) = self.file_layout else {
+            self.inspected = None;
+            return;
+        };
+        let text = self.get_clean_text();
+        let at = self.cursor_ends().map_or(0, |(_, caret)| byte_at(&text, caret));
+        self.inspected = Some(acord_core::encoding::spot(&text, view, at));
     }
 
     fn run_one_macro(&mut self, ran: Macro) -> Result<(), String> {
@@ -65,6 +76,7 @@ impl super::EditorState {
                 self.go_to_byte(line_range(&text, line - 1).start);
             }
             Macro::Save => self.update(Message::Shell(ShellAction::Save)),
+            Macro::Layout(change) => return self.relayout(change),
             Macro::Undo => self.update(Message::Undo),
             Macro::CopyLine => {
                 let (text, line) = self.text_and_line()?;
@@ -109,6 +121,19 @@ impl super::EditorState {
     fn text_and_line(&self) -> Result<(String, usize), String> {
         let (_, caret) = self.cursor_ends().ok_or(String::from("There is no cursor in a line of text here."))?;
         Ok((self.get_clean_text(), caret.line))
+    }
+
+    fn relayout(&mut self, change: acord_core::encoding::Change) -> Result<(), String> {
+        let text = self.get_clean_text();
+        let (text, layout) = acord_core::encoding::change(&text, self.file_layout, change)?;
+        self.push_undo_snapshot();
+        self.redo_stack.clear();
+        self.file_layout = layout;
+        let ext = self.ext.clone();
+        self.set_lang_from_ext(&ext);
+        self.replace_text_no_undo(&text);
+        self.go_to_byte(0);
+        Ok(())
     }
 
     fn rewrite(&mut self, text: &str, cursor: usize) {

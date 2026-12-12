@@ -352,19 +352,7 @@ fn build_isa(sess: &Session, jit: bool) -> Arc<dyn TargetIsa + 'static> {
             .unwrap();
     }
 
-    use rustc_session::config::OptLevel;
-    match sess.opts.optimize {
-        OptLevel::No => {
-            flags_builder.set("opt_level", "none").unwrap();
-        }
-        OptLevel::Less
-        | OptLevel::More
-        | OptLevel::Size
-        | OptLevel::SizeMin
-        | OptLevel::Aggressive => {
-            flags_builder.set("opt_level", "speed_and_size").unwrap();
-        }
-    }
+    flags_builder.set("opt_level", "speed_and_size").unwrap();
 
     if let target_lexicon::OperatingSystem::Windows = target_tuple.operating_system {
         // FIXME remove dependency on this from the Rust ABI. cc bytecodealliance/wasmtime#9510

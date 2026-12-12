@@ -1,16 +1,32 @@
+mod assumed;
+mod choices;
 #[cfg(test)]
 mod codegen;
+mod constants;
+mod copies;
 mod dead;
 mod decided;
+mod demote;
 mod edges;
 mod folded;
 mod forward;
+mod held;
 mod inline;
+mod live;
+mod merge;
+mod peel;
 mod promote;
 mod ranges;
 mod share;
+mod shared;
 mod thread;
+mod widened;
+mod fallthrough;
+mod sums;
 
+pub use constants::{Constant, Constants, Pointer, Symbol};
 pub use dead::dead;
-pub use inline::{ALWAYS_LIMIT, Body, CALLEE_LIMIT, Unit, inline_bottom_up, referenced_ids, Watch};
+pub use inline::{ALWAYS_LIMIT, Body, CALLEE_LIMIT, Hold, Unit, inline_bottom_up, referenced_ids, Watch};
+pub use held::NoAlias;
 pub use share::Overlaps;
+pub use shared::{Cache, Name, Names, Shared, constant_key};

@@ -40,10 +40,50 @@
             <false/>
             <key>QLSupportedContentTypes</key>
             <array>
+                <string>public.plain-text</string>
+                <string>public.utf8-plain-text</string>
+                <string>public.text</string>
+                <string>public.source-code</string>
                 <string>net.daringfireball.markdown</string>
                 <string>org.else-if.acord.cord</string>
-                <string>public.plain-text</string>
-                <string>public.source-code</string>
+                <string>org.else-if.acord.sapling</string>
+                <string>public.shell-script</string>
+                <string>public.zsh-script</string>
+                <string>public.bash-script</string>
+                <string>public.c-source</string>
+                <string>public.c-header</string>
+                <string>public.c-plus-plus-source</string>
+                <string>public.c-plus-plus-header</string>
+                <string>public.css</string>
+                <string>com.sass-lang.scss</string>
+                <string>org.lesscss.less</string>
+                <string>org.golang.go-source</string>
+                <string>com.sun.java-source</string>
+                <string>com.netscape.javascript-source</string>
+                <string>org.facebook.jsx</string>
+                <string>org.nodejs.commonjs-source</string>
+                <string>public.json</string>
+                <string>org.lua.lua-source</string>
+                <string>public.make-source</string>
+                <string>org.openscad.scad</string>
+                <string>public.php-script</string>
+                <string>public.python-script</string>
+                <string>public.ruby-script</string>
+                <string>org.rust-lang.rust</string>
+                <string>org.scheme-lang.scheme-source</string>
+                <string>org.kicad.footprint</string>
+                <string>org.kicad.symbol-library</string>
+                <string>org.kicad.pcb</string>
+                <string>org.kicad.schematic</string>
+                <string>org.kicad.worksheet</string>
+                <string>org.kicad.design-rules</string>
+                <string>org.iso.sql</string>
+                <string>public.swift-source</string>
+                <string>public.toml</string>
+                <string>com.microsoft.typescript</string>
+                <string>org.typescriptlang.commonjs-source</string>
+                <string>public.yaml</string>
+                <string>org.ziglang.zig-source</string>
             </array>
         </dict>
     </dict>

@@ -37,7 +37,31 @@ fn this_program() -> Result<libloading::Library, String> {
     libloading::os::windows::Library::this().map(Into::into).map_err(|e| e.to_string())
 }
 
-pub fn adopted(units: &[PathBuf], native: &crate::building::Native, built_into: &Path, standard_library: &Path, wrappers: &[String], crate_name: &str) -> Result<Adoption, String> {
+pub fn isa() -> Result<cranelift_codegen::isa::OwnedTargetIsa, String> {
+    let mut flags = settings::builder();
+    flags.set("opt_level", "speed").map_err(|e| e.to_string())?;
+    flags.set("enable_llvm_abi_extensions", "true").map_err(|e| e.to_string())?;
+    flags.set("preserve_frame_pointers", "true").map_err(|e| e.to_string())?;
+    cranelift_native::builder().map_err(|e| e.to_string())?.finish(settings::Flags::new(flags)).map_err(|e| e.to_string())
+}
+
+pub fn machine_code(isa: &dyn cranelift_codegen::isa::TargetIsa, path: &Path) -> Result<crate::machine::MachineCode, String> {
+    let program = std::env::current_exe().map_err(|e| format!("sapling could not find its own program: {e}"))?;
+    let bytes = std::fs::read(&program).map_err(|e| format!("{}: {e}", program.display()))?;
+    crate::machine::MachineCode::read(path, crate::machine::identity(&bytes, isa))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn adopted(
+    units: &[PathBuf],
+    native: &crate::building::Native,
+    built_into: &Path,
+    standard_library: &Path,
+    wrappers: &[String],
+    crate_name: &str,
+    isa: cranelift_codegen::isa::OwnedTargetIsa,
+    machine: &mut crate::machine::MachineCode,
+) -> Result<Adoption, String> {
     let prelude = prelude_of(crate_name);
     let mut paths: Vec<PathBuf> = units.to_vec();
     let standard = std::fs::read_dir(standard_library).map_err(|e| format!("{}: {e}", standard_library.display()))?;
@@ -50,11 +74,6 @@ pub fn adopted(units: &[PathBuf], native: &crate::building::Native, built_into: 
     let (compiled, assembled) = clif_module::read_kept(&paths)?;
     let roots: Vec<&str> = wrappers.iter().map(String::as_str).chain(prelude.iter().map(|(exported, _)| exported.as_str())).chain([PERSONALITY]).collect();
 
-    let mut flags = settings::builder();
-    flags.set("opt_level", "speed").map_err(|e| e.to_string())?;
-    flags.set("enable_llvm_abi_extensions", "true").map_err(|e| e.to_string())?;
-    flags.set("preserve_frame_pointers", "true").map_err(|e| e.to_string())?;
-    let isa = cranelift_native::builder().map_err(|e| e.to_string())?.finish(settings::Flags::new(flags)).map_err(|e| e.to_string())?;
     let mut builder = cranelift_jit::JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
     let arena = cranelift_jit::ArenaMemoryProvider::new_with_size(acord_compile::WITHIN_PAGE_REACH).map_err(|e| format!("could not reserve {} bytes for the adoption: {e}", acord_compile::WITHIN_PAGE_REACH))?;
     builder.memory_provider(Box::new(arena));
@@ -83,10 +102,7 @@ pub fn adopted(units: &[PathBuf], native: &crate::building::Native, built_into: 
     }
     let mut frames = clif_module::Frames::default();
     for (id, body) in adopted.bodies {
-        let mut context = module.make_context();
-        context.func = body.func;
-        module.define_function(id, &mut context).map_err(|e| format!("{}: {e}", adopted.names.get(&id).map(String::as_str).unwrap_or("an adopted function")))?;
-        frames.add(id, &context, module.isa())?;
+        machine.define(&mut module, id, body.func, &mut frames).map_err(|e| format!("{}: {e}", adopted.names.get(&id).map(String::as_str).unwrap_or("an adopted function")))?;
     }
     module.finalize_definitions().map_err(|e| e.to_string())?;
     let personality = module.get_finalized_function(adopted.exported[PERSONALITY]);
