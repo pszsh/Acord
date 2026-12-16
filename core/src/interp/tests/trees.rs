@@ -1,8 +1,6 @@
-use std::rc::Rc;
-
 use crate::interp::tree::shape;
 use crate::interp::{
-    DisplayFormat, ExternHandle, Interpreter, InterpreterHook, Lead, Role, Tree, TreeNode, Value,
+    DisplayFormat, Interpreter, KindBuilder, Lead, Role, Tree, TreeNode, Value,
 };
 
 fn is<T: PartialEq + std::fmt::Debug>(got: T, wanted: T, what: &str) -> Result<(), String> {
@@ -120,110 +118,48 @@ mod shape_a_value {
     }
 }
 
-mod render_through_hooks {
+mod render_through_kinds {
     use super::*;
-
-    struct Described {
-        name: &'static str,
-        priority: i32,
-    }
-
-    impl InterpreterHook for Described {
-        fn name(&self) -> &str {
-            self.name
-        }
-
-        fn priority(&self) -> i32 {
-            self.priority
-        }
-
-        fn build_tree(&self, h: &ExternHandle) -> Option<Tree> {
-            (h.kind == "Deck").then(|| Tree {
-                nodes: vec![TreeNode::new("described").role(Role::Good)],
-                lead: Lead::Tips,
-            })
-        }
-    }
-
-    struct Displayed {
-        priority: i32,
-    }
-
-    impl InterpreterHook for Displayed {
-        fn name(&self) -> &str {
-            "displayed"
-        }
-
-        fn priority(&self) -> i32 {
-            self.priority
-        }
-
-        fn display_extern(&self, h: &ExternHandle, fmt: DisplayFormat) -> Option<Value> {
-            (h.kind == "Deck" && fmt == DisplayFormat::Tree)
-                .then(|| Value::Array(vec![Value::Str("pin".into())]))
-        }
-    }
-
-    fn handle(kind: &str) -> Value {
-        Value::Extern(ExternHandle { kind: kind.into(), id: 1 })
-    }
-
-    fn with(hooks: Vec<Rc<dyn InterpreterHook>>) -> Interpreter {
-        let mut interp = Interpreter::new();
-        for hook in hooks {
-            interp.register_hook(hook).expect("each test hook has its own name");
-        }
-        interp
-    }
+    use crate::interp::Act;
 
     fn described_tree() -> Tree {
         Tree { nodes: vec![TreeNode::new("described").role(Role::Good)], lead: Lead::Tips }
     }
 
+    fn deck(kind: KindBuilder<()>) -> Value {
+        kind.build().make(())
+    }
+
+    fn described() -> KindBuilder<()> {
+        KindBuilder::<()>::new("Deck").tree(|_| described_tree())
+    }
+
     #[test]
     fn a_host_describes_the_tree_for_its_own_objects() {
-        let interp = with(vec![Rc::new(Described { name: "described", priority: 0 })]);
+        let interp = Interpreter::new();
 
-        is(interp.render_tree(&handle("Deck")), described_tree(), "a Deck")
+        is(interp.render_tree(&deck(described())), described_tree(), "a Deck")
             .expect("the host's description is the tree, lead and roles included");
 
         is(
-            interp.render_tree(&handle("Card")),
-            Tree { nodes: vec![TreeNode::new("<Card #1>")], lead: Lead::Root },
+            interp.render_tree(&deck(KindBuilder::<()>::new("Card"))),
+            Tree { nodes: vec![TreeNode::new("<Card>")], lead: Lead::Root },
             "a Card the host does not describe",
         )
-        .expect("a kind the host leaves alone is shaped by default, as the handle it is");
+        .expect("a kind the host leaves alone is shaped by default, as the object it is");
     }
 
     mod from_a_host_describes_the_tree_for_its_own_objects {
         use super::*;
-        use crate::interp::Act;
-
-        struct Acting {
-            declared: &'static [&'static str],
-        }
-
-        impl InterpreterHook for Acting {
-            fn name(&self) -> &str {
-                "acting"
-            }
-
-            fn acts(&self) -> &[&str] {
-                self.declared
-            }
-
-            fn build_tree(&self, h: &ExternHandle) -> Option<Tree> {
-                (h.kind == "Deck").then(|| Tree {
-                    nodes: vec![TreeNode::new("card")
-                        .on_click(Act::new("open", vec!["3".into()]))
-                        .on_double(Act::new("launch", vec![]))],
-                    lead: Lead::Root,
-                })
-            }
-        }
 
         fn refused(declared: &'static [&'static str]) -> (Option<bool>, Option<bool>) {
-            let tree = with(vec![Rc::new(Acting { declared })]).render_tree(&handle("Deck"));
+            let acting = KindBuilder::<()>::new("Deck").acts(declared).tree(|_| Tree {
+                nodes: vec![TreeNode::new("card")
+                    .on_click(Act::new("open", vec!["3".into()]))
+                    .on_double(Act::new("launch", vec![]))],
+                lead: Lead::Root,
+            });
+            let tree = Interpreter::new().render_tree(&deck(acting));
             let node = &tree.nodes[0];
             (
                 node.on_click.as_ref().map(|a| a.undeclared),
@@ -243,29 +179,12 @@ mod render_through_hooks {
         mod from_an_act_the_host_did_not_declare_is_refused {
             use super::*;
 
-            struct Offering {
-                declared: &'static [&'static str],
-            }
-
-            impl InterpreterHook for Offering {
-                fn name(&self) -> &str {
-                    "offering"
-                }
-
-                fn acts(&self) -> &[&str] {
-                    self.declared
-                }
-
-                fn build_tree(&self, h: &ExternHandle) -> Option<Tree> {
-                    (h.kind == "Deck").then(|| Tree {
-                        nodes: vec![TreeNode::new("card").action("Deal", Act::new("deal", vec!["3".into()]))],
-                        lead: Lead::Root,
-                    })
-                }
-            }
-
             fn offered(declared: &'static [&'static str]) -> Vec<bool> {
-                let tree = with(vec![Rc::new(Offering { declared })]).render_tree(&handle("Deck"));
+                let offering = KindBuilder::<()>::new("Deck").acts(declared).tree(|_| Tree {
+                    nodes: vec![TreeNode::new("card").action("Deal", Act::new("deal", vec!["3".into()]))],
+                    lead: Lead::Root,
+                });
+                let tree = Interpreter::new().render_tree(&deck(offering));
                 tree.nodes[0].actions.iter().map(|a| a.act.undeclared).collect()
             }
 
@@ -280,24 +199,22 @@ mod render_through_hooks {
         }
 
         #[test]
-        fn the_first_host_in_order_to_answer_shapes_the_object() {
-            let displayed_first = with(vec![
-                Rc::new(Displayed { priority: 5 }),
-                Rc::new(Described { name: "described", priority: 0 }),
-            ]);
+        fn a_kind_that_describes_its_tree_is_shaped_by_that_and_one_that_only_displays_by_its_display() {
+            let pinned = |kind: KindBuilder<()>| {
+                kind.display(|_, fmt| match fmt {
+                    DisplayFormat::Tree => Value::Array(vec![Value::Str("pin".into())]),
+                    _ => Value::Void,
+                })
+            };
             is(
-                displayed_first.render_tree(&handle("Deck")),
+                Interpreter::new().render_tree(&deck(pinned(KindBuilder::<()>::new("Deck")))),
                 Tree { nodes: vec![TreeNode::new("\"pin\"")], lead: Lead::Root },
-                "a host that only displays, ranked above one that describes",
+                "a kind that only displays",
             )
-            .expect("the higher host answered first, so its display is shaped and the description is never asked");
+            .expect("its display for a tree is shaped");
 
-            let described_first = with(vec![
-                Rc::new(Displayed { priority: 0 }),
-                Rc::new(Described { name: "described", priority: 5 }),
-            ]);
-            is(described_first.render_tree(&handle("Deck")), described_tree(), "the same two, ranked the other way")
-                .expect("with the describing host first, its description wins over the other's display");
+            is(Interpreter::new().render_tree(&deck(pinned(described()))), described_tree(), "a kind that does both")
+                .expect("its own tree wins over its display");
         }
     }
 }

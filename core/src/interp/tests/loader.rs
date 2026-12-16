@@ -237,24 +237,12 @@ fn exports_carry_methods_and_traits() {
 }
 
 #[test]
-fn load_module_hooks_inherit_into_subinterp() {
-    use std::rc::Rc;
-
-    struct ConstHook;
-    impl InterpreterHook for ConstHook {
-        fn name(&self) -> &str { "const_hook" }
-        fn try_call(&self, _i: &mut Interpreter, name: &str, _args: &[Expr], _depth: u32)
-            -> Option<Result<Value, String>>
-        {
-            if name == "magic" { Some(Ok(Value::Number(99.0))) } else { None }
-        }
-    }
-
+fn load_module_extensions_inherit_into_subinterp() {
     let dir = tmp_dir("hookinherit");
     fs::write(dir.join("lib.cord"), "let secret = magic()").unwrap();
 
     let mut i = Interpreter::new();
-    i.register_hook(Rc::new(ConstHook)).unwrap();
+    i.extend(Extension::new("constants").function("magic", || 99.0)).unwrap();
     i.add_module_path("lib", dir.join("lib.cord"));
     i.exec("use lib").unwrap();
 

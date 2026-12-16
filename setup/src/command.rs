@@ -1,5 +1,4 @@
 use std::env;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -22,8 +21,7 @@ fn launcher(app: &Path) -> String {
 pub fn install(app: &Path) -> Result<(), String> {
     let bin = places::made(places::bin_home()?)?;
     let command = bin.join("acord");
-    places::replace(&command, launcher(app).as_bytes())?;
-    std::fs::set_permissions(&command, std::fs::Permissions::from_mode(0o755)).map_err(|why| format!("{}: {why}", command.display()))?;
+    places::replace(&command, launcher(app).as_bytes(), places::Made::Program)?;
     eprintln!("Installed the acord command: {}", command.display());
     if !on_path(&bin) {
         eprintln!("note: {} is not on your PATH", bin.display());
@@ -46,7 +44,7 @@ fn complete(shell: &str, dir: PathBuf, file: &str, script: &str) -> Result<(), S
         return Ok(());
     }
     let dir = places::made(dir)?;
-    places::replace(&dir.join(file), script.as_bytes())?;
+    places::replace(&dir.join(file), script.as_bytes(), places::Made::Data)?;
     eprintln!("Installed {shell} completions for acord in {}", dir.display());
     Ok(())
 }

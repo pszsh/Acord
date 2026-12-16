@@ -1,9 +1,7 @@
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use acord_core::interp::{
-    Act, DisplayFormat, ExternHandle, Interpreter, InterpreterHook, Lead, Role, Tree, TreeNode, Value,
-};
+use acord_core::interp::{Act, Extension, Interpreter, Kind, KindBuilder, Lead, Names, Role, Syntax, Tree, TreeNode, Value};
 
 use crate::session::Walked;
 
@@ -12,7 +10,9 @@ const FUNCTIONS: &str = "Functions";
 pub const CENTRE: &str = "centre";
 pub const SINGLE: &str = "single";
 
-pub struct SaplingHook {
+const ACTS: &[&str] = &[CENTRE, SINGLE, crate::seeding::PLANT];
+
+struct Garden {
     walked: Vec<Walked>,
     plot: Vec<Walked>,
     open: Vec<String>,
@@ -78,24 +78,51 @@ pub fn sequence(plot: &[Walked]) -> Vec<Walked> {
     tree.tiers().into_iter().flatten().map(|i| tests[i].clone()).collect()
 }
 
-impl SaplingHook {
-    pub fn install(interp: &mut Interpreter, walked: Vec<Walked>) -> Result<Rc<Self>, String> {
-        let plot = walked.clone();
-        Self::over(interp, walked, plot, Vec::new(), Tree::default())
-    }
+pub fn install(interp: &mut Interpreter, walked: Vec<Walked>) -> Result<(), String> {
+    let plot = walked.clone();
+    over(interp, walked, plot, Vec::new(), Tree::default())
+}
 
-    pub fn over(
-        interp: &mut Interpreter,
-        walked: Vec<Walked>,
-        plot: Vec<Walked>,
-        open: Vec<String>,
-        map: Tree,
-    ) -> Result<Rc<Self>, String> {
-        let hook = Rc::new(SaplingHook { walked, plot, open, map });
-        interp.register_hook(hook.clone())?;
-        Ok(hook)
-    }
+pub fn over(interp: &mut Interpreter, walked: Vec<Walked>, plot: Vec<Walked>, open: Vec<String>, map: Tree) -> Result<(), String> {
+    let garden = Rc::new(Garden { walked, plot, open, map });
+    let plot = KindBuilder::<Rc<Garden>>::new(PLOT)
+        .acts(ACTS)
+        .tree(|garden| garden.drawn())
+        .display(|garden, _| garden.nested())
+        .build();
+    let functions = KindBuilder::<Rc<Garden>>::new(FUNCTIONS).acts(ACTS).tree(|garden| garden.map.clone()).build();
+    interp.extend(Extension::new("sapling").names(Pages { garden, plot, functions }).syntax(NotCode))
+}
 
+struct Pages {
+    garden: Rc<Garden>,
+    plot: Kind<Rc<Garden>>,
+    functions: Kind<Rc<Garden>>,
+}
+
+struct NotCode;
+
+impl Syntax for NotCode {
+    fn classify_line(&self, _trimmed: &str) -> Option<bool> {
+        Some(false)
+    }
+}
+
+impl Names for Pages {
+    fn ident(&self, _i: &Interpreter, name: &str) -> Option<Result<Value, String>> {
+        match name {
+            "structure" => Some(Ok(self.plot.make(self.garden.clone()))),
+            "functions" => Some(Ok(self.functions.make(self.garden.clone()))),
+            "test" => Some(match self.garden.settled() {
+                true => Ok(Value::Str(self.garden.results())),
+                false => Err(self.garden.results()),
+            }),
+            _ => None,
+        }
+    }
+}
+
+impl Garden {
     fn standing(w: &Walked) -> Value {
         Value::Str(match w.reason.is_empty() {
             true => w.verdict.clone(),
@@ -151,51 +178,5 @@ impl SaplingHook {
 
     fn settled(&self) -> bool {
         self.walked.iter().all(|e| e.verdict == "passed")
-    }
-}
-
-impl InterpreterHook for SaplingHook {
-    fn name(&self) -> &str {
-        "sapling"
-    }
-
-    fn priority(&self) -> i32 {
-        10
-    }
-
-    fn provides(&self) -> &[&str] {
-        &["test", "structure", "functions"]
-    }
-
-    fn acts(&self) -> &[&str] {
-        &[CENTRE, SINGLE, crate::seeding::PLANT]
-    }
-
-    fn resolve_ident(&self, _i: &Interpreter, name: &str) -> Option<Result<Value, String>> {
-        match name {
-            "structure" => Some(Ok(Value::Extern(ExternHandle { kind: PLOT.to_string(), id: 0 }))),
-            "functions" => Some(Ok(Value::Extern(ExternHandle { kind: FUNCTIONS.to_string(), id: 0 }))),
-            "test" => Some(match self.settled() {
-                true => Ok(Value::Str(self.results())),
-                false => Err(self.results()),
-            }),
-            _ => None,
-        }
-    }
-
-    fn classify_line(&self, _trimmed: &str) -> Option<bool> {
-        Some(false)
-    }
-
-    fn build_tree(&self, h: &ExternHandle) -> Option<Tree> {
-        match h.kind.as_str() {
-            PLOT => Some(self.drawn()),
-            FUNCTIONS => Some(self.map.clone()),
-            _ => None,
-        }
-    }
-
-    fn display_extern(&self, h: &ExternHandle, _fmt: DisplayFormat) -> Option<Value> {
-        (h.kind == PLOT).then(|| self.nested())
     }
 }

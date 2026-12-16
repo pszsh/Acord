@@ -172,18 +172,10 @@ pub enum Value {
     Enum { kind: Rc<str>, variant: Rc<str> },
     Ring(Rc<RefCell<RingBuf>>),
     Fn(Rc<FnRef>),
-    Extern(ExternHandle),
-    /// scalar paired with a unit label, produced by SPICE literals like `1nF`.
+    Object(super::extension::Object),
     Spice(Mag, String),
     Void,
     Error(String),
-}
-
-/// opaque handle for an embedder-owned object, addressed by kind and id.
-#[derive(Clone, Debug)]
-pub struct ExternHandle {
-    pub kind: String,
-    pub id: u64,
 }
 
 impl Value {
@@ -225,7 +217,10 @@ impl Value {
                 shown
             }
             Value::Fn(f) => f.label(),
-            Value::Extern(h) => format!("<{} #{}>", h.kind, h.id),
+            Value::Object(object) => match object.displayed(super::DisplayFormat::Inline) {
+                Some(shown) => shown.shown_on(notation, path),
+                None => format!("<{}>", object.name()),
+            },
             Value::Struct(map) => {
                 let parts: Vec<String> = map.iter()
                     .filter(|(k, _)| k.as_str() != TYPE_TAG)
@@ -259,7 +254,7 @@ impl Value {
             Value::Fn(_) => true,
             Value::Struct(s) => !s.is_empty(),
             Value::Enum { .. } => true,
-            Value::Extern(_) => true,
+            Value::Object(_) => true,
             Value::Void => false,
             Value::Error(_) => false,
         }
@@ -343,7 +338,7 @@ pub fn format_number(n: f64) -> String {
 }
 
 /// names the kind of a Value for error messages and dispatch.
-pub(crate) fn type_name(v: &Value) -> &'static str {
+pub fn type_name(v: &Value) -> &'static str {
     match v {
         Value::Number(_) => "number",
         Value::Big(n) => n.kind_name(),
@@ -355,7 +350,7 @@ pub(crate) fn type_name(v: &Value) -> &'static str {
         Value::Fn(_) => "fn",
         Value::Struct(_) => "struct",
         Value::Enum { .. } => "enum",
-        Value::Extern(_) => "extern",
+        Value::Object(_) => "object",
         Value::Void => "void",
         Value::Error(_) => "error",
     }
@@ -374,6 +369,7 @@ pub(crate) fn values_equal(a: &Value, b: &Value) -> bool {
         (Value::Number(x), Value::Number(y)) => x == y,
         (Value::Bool(x), Value::Bool(y)) => x == y,
         (Value::Str(x), Value::Str(y)) => x == y,
+        (Value::Object(x), Value::Object(y)) => x.equal(y),
         (
             Value::Enum { kind: ak, variant: av },
             Value::Enum { kind: bk, variant: bv },

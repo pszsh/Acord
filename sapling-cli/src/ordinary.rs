@@ -35,6 +35,7 @@ pub struct Ran {
     pub source: String,
     pub path: String,
     pub outcome: Outcome,
+    pub why: String,
 }
 
 const WRAPPED: &str = "_must_come_out_false";
@@ -101,6 +102,22 @@ pub fn outcomes(stdout: &str) -> Vec<(String, Outcome)> {
         .collect()
 }
 
+pub fn failures(stdout: &str) -> Vec<(String, String)> {
+    let mut found: Vec<(String, Vec<&str>)> = Vec::new();
+    let mut reading = false;
+    for line in stdout.lines() {
+        if let Some(path) = line.strip_prefix("---- ").and_then(|rest| rest.strip_suffix(" stdout ----")) {
+            found.push((path.to_string(), Vec::new()));
+            reading = true;
+        } else if line == "failures:" || line.starts_with("test result: ") {
+            reading = false;
+        } else if reading && !line.starts_with("note: run with `RUST_BACKTRACE=1`") {
+            found.last_mut().expect("a block is read only after its heading").1.push(line);
+        }
+    }
+    found.into_iter().map(|(path, lines)| (path, lines.join("\n").trim().to_string())).collect()
+}
+
 struct Binary {
     executable: PathBuf,
     root: PathBuf,
@@ -160,6 +177,7 @@ fn binaries(plot: &Path, at: Option<&Point>) -> Result<Vec<Binary>, String> {
         .arg("test")
         .args(&reach)
         .args(["--no-run", "--tests", "--message-format", "json"])
+        .args(spore::profile::Profile::Tested.cargo_args())
         .current_dir(plot)
         .output()
         .map_err(|e| format!("cargo would not start: {e}"))?;
@@ -202,17 +220,20 @@ pub fn run(plot: &Path, at: Option<&Point>) -> Result<Vec<Ran>, String> {
             .env("CARGO_MANIFEST_DIR", &binary.root)
             .output()
             .map_err(|e| format!("{} would not start: {e}", binary.executable.display()))?;
-        for (path, outcome) in outcomes(&String::from_utf8_lossy(&output.stdout)) {
+        let said = String::from_utf8_lossy(&output.stdout);
+        let failed = failures(&said);
+        for (path, outcome) in outcomes(&said) {
             if path.ends_with(WRAPPED) || at.is_some_and(|p| !p.holds(&package, &path)) {
                 continue;
             }
-            ran.push(Ran { package: package.clone(), source: binary.source.clone(), path, outcome });
+            let why = failed.iter().find(|(failing, _)| *failing == path).map(|(_, why)| why.clone()).unwrap_or_default();
+            ran.push(Ran { package: package.clone(), source: binary.source.clone(), path, outcome, why });
         }
     }
     Ok(ran)
 }
 
-pub type Tree = BTreeMap<String, BTreeMap<String, Vec<(usize, String, Outcome)>>>;
+pub type Tree = BTreeMap<String, BTreeMap<String, Vec<(usize, String, Outcome, String)>>>;
 
 pub fn grouped(scanned: &[Scanned], ran: &[Ran], sapling: &[String]) -> Tree {
     let mut tree = Tree::new();
@@ -222,7 +243,7 @@ pub fn grouped(scanned: &[Scanned], ran: &[Ran], sapling: &[String]) -> Tree {
             Some(s) => (s.file.clone(), s.line, one.path.rsplit("::").next().unwrap_or(&one.path).to_string()),
             None => (one.source.clone(), 0, one.path.clone()),
         };
-        tree.entry(one.package.clone()).or_default().entry(file).or_default().push((line, name, one.outcome));
+        tree.entry(one.package.clone()).or_default().entry(file).or_default().push((line, name, one.outcome, one.why.clone()));
     }
     for files in tree.values_mut() {
         for tests in files.values_mut() {
@@ -253,8 +274,11 @@ pub fn text(tree: &Tree) -> String {
         out.push_str(&format!("\n{package}\n"));
         for (file, tests) in files {
             out.push_str(&format!("  {file}\n"));
-            for (_, name, outcome) in tests {
+            for (_, name, outcome, why) in tests {
                 out.push_str(&format!("    {name:<72} {}\n", outcome.word()));
+                for line in why.lines() {
+                    out.push_str(&format!("        {line}\n"));
+                }
             }
         }
     }
@@ -273,8 +297,11 @@ pub fn markdown(tree: &Tree) -> String {
         out.push_str(&format!("- {package}\n"));
         for (file, tests) in files {
             out.push_str(&format!("  - {file}\n"));
-            for (_, name, outcome) in tests {
+            for (_, name, outcome, why) in tests {
                 out.push_str(&format!("    - {} {name}\n", mark(*outcome)));
+                for line in why.lines() {
+                    out.push_str(&format!("      {line}\n"));
+                }
             }
         }
     }

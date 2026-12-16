@@ -1,9 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 use std::sync::Arc;
 
-use acord_core::interp::{CompiledDispatch, CompiledTypes, Interpreter, LambdaDef, Value};
+use acord_core::interp::{Interpreter, Value};
 
 use crate::reach::{Place, Reached};
 use crate::structure::{check, Check, GrowthId, Item, NodeId, Tests};
@@ -63,16 +62,12 @@ pub fn plant(root: &Path, files: &[crate::SourceFile], within: Option<&Path>) ->
 }
 
 pub struct Loaded {
-    pub libraries: BTreeMap<PathBuf, Arc<dyn acord_compile::Symbols>>,
+    pub libraries: BTreeMap<PathBuf, Arc<dyn acord_scion::Symbols>>,
     pub held: std::fs::File,
 }
 
 pub fn staged_at(root: &Path) -> Result<PathBuf, String> {
     Ok(crate::paths::cache_dir(root)?.join(format!("{}.b", root.file_name().and_then(|n| n.to_str()).unwrap_or("plot"))))
-}
-
-pub fn built_at(root: &Path) -> Result<PathBuf, String> {
-    Ok(staged_at(root)?.with_extension("target"))
 }
 
 pub fn build(root: &Path, stage: &Path, planted: &[Planted]) -> Result<Loaded, String> {
@@ -86,7 +81,6 @@ pub fn build(root: &Path, stage: &Path, planted: &[Planted]) -> Result<Loaded, S
             .map_err(|_| format!("{} sits outside {}", path.display(), root.display()))
     };
     let crates: BTreeSet<PathBuf> = planted.iter().map(|p| p.place.crate_root.clone()).collect();
-    let says = crate::building::declared(stage)?;
     for planted in planted {
         for (beside, module) in &planted.reached.modules {
             append(&staged(beside)?, module)?;
@@ -106,14 +100,31 @@ pub fn build(root: &Path, stage: &Path, planted: &[Planted]) -> Result<Loaded, S
             .flat_map(|text| crate::reach::fields_read(&text))
             .collect();
         let dependencies = crate::reach::dependency_field_readers(crate_root, root, &fields)?;
-        append(&staged(&lib)?, &crate::reach::abi_module(&crate_name_of(planted, crate_root)?, &dependencies))?;
+        let root_text = std::fs::read_to_string(&lib).map_err(|e| format!("{}: {e}", lib.display()))?;
+        append(&staged(&lib)?, &crate::reach::abi_module(&crate_name_of(planted, crate_root)?, &dependencies, crate::reach::without_std(&root_text)))?;
         for (source, readers) in crate::reach::field_readers(crate_root, &fields)? {
             append(&staged(&source)?, &readers)?;
         }
         let manifest = staged(&crate_root.join("Cargo.toml"))?;
         let text = std::fs::read_to_string(&manifest).map_err(|e| format!("{}: {e}", manifest.display()))?;
-        let made = crate::manifest::a_library_of_its_tests(&text, &manifest, &["rlib"], binary)?;
+        let made = crate::manifest::a_library_of_its_tests(&text, &manifest, binary)?;
         std::fs::write(&manifest, made).map_err(|e| format!("{}: {e}", manifest.display()))?;
+    }
+    let stage_named = stage_name(&into)?;
+    let feature = crate::manifest::stage_feature(&stage_named);
+    let mut tested = Vec::new();
+    for crate_root in &crates {
+        let manifest = staged(&crate_root.join("Cargo.toml"))?;
+        let text = std::fs::read_to_string(&manifest).map_err(|e| format!("{}: {e}", manifest.display()))?;
+        let featured = crate::manifest::with_feature(&text, &manifest, &feature)?;
+        std::fs::write(&manifest, featured).map_err(|e| format!("{}: {e}", manifest.display()))?;
+        let within = crate_root.strip_prefix(root).map_err(|_| format!("{} sits outside {}", crate_root.display(), root.display()))?;
+        let path = Path::new("..").join("..").join(within);
+        tested.push((crate::sandbox::package_name(crate_root)?, path.display().to_string()));
+    }
+    for crate_root in &crates {
+        let package = crate::sandbox::package_name(crate_root)?;
+        loader_planted(&fresh, &stage_named, &package, &crate_name_of(planted, crate_root)?, &tested, &feature)?;
     }
     crate::sandbox::settled(&fresh, &into)?;
     std::fs::remove_dir_all(&fresh).map_err(|e| format!("{}: {e}", fresh.display()))?;
@@ -124,26 +135,57 @@ pub fn build(root: &Path, stage: &Path, planted: &[Planted]) -> Result<Loaded, S
         })?),
         None => None,
     };
-    let sysroot = crate::building::sysroot()?;
-    let target = crate::building::for_this_code_generator(&built_at(root)?, &sysroot)?;
-    let isa = crate::adoption::isa()?;
-    let machine_at = into.with_extension("machine");
-    let mut machine = crate::adoption::machine_code(&*isa, &machine_at)?;
-    let mut libraries: BTreeMap<PathBuf, Arc<dyn acord_compile::Symbols>> = BTreeMap::new();
+    let target = crate::paths::target_dir(root)?;
+    let mut libraries: BTreeMap<PathBuf, Arc<dyn acord_scion::Symbols>> = BTreeMap::new();
     for crate_root in crates {
         let package = crate::sandbox::package_name(&crate_root)?;
-        let built = crate::building::library(&says, &into, &target, &package, carried.as_ref()).map_err(|why| {
-            crate::codes::refused(crate::codes::Code::StagedBuild, "The tests did not build.", &[why])
-        })?;
-        let wrappers: Vec<String> = planted.iter().filter(|p| p.place.crate_root == crate_root).flat_map(|p| p.reached.symbols.values().cloned()).collect();
-        let crate_name = crate_name_of(planted, &crate_root)?;
-        let standard = spore_cli::sysroot::units_of_the_standard_library(&sysroot);
-        let library: Arc<dyn acord_compile::Symbols> =
-            Arc::new(crate::adoption::adopted(&built.units, &built.native, &target, &standard, &wrappers, &crate_name, isa.clone(), &mut machine)?);
-        libraries.insert(crate_root, library);
+        let loader = crate::manifest::loader_name(&stage_name(&into)?, &package);
+        let manifest = into.join(crate::manifest::LOADERS).join(&loader).join("Cargo.toml");
+        let asked = crate::building::Asked { workspace: &into, manifest: &manifest, into: &target, carried: carried.as_ref() };
+        let held_at = into.with_file_name(&loader).with_extension(std::env::consts::DLL_EXTENSION);
+        let library = loaded(&asked, &held_at, &crate_name_of(planted, &crate_root)?)?;
+        libraries.insert(crate_root, Arc::new(library));
     }
-    machine.write(&machine_at)?;
     Ok(Loaded { libraries, held })
+}
+
+fn loaded(asked: &crate::building::Asked, held_at: &Path, crate_name: &str) -> Result<Exported, String> {
+    let built = crate::building::library(asked).map_err(|why| crate::codes::refused(crate::codes::Code::StagedBuild, "The tests did not build.", &[why]))?;
+    std::fs::copy(&built, held_at).map_err(|e| format!("{} to {}: {e}", built.display(), held_at.display()))?;
+    let library = unsafe { libloading::Library::new(held_at) }.map_err(|e| format!("{}: {e}", held_at.display()))?;
+    Ok(Exported { library, crate_name: crate_name.to_string() })
+}
+
+struct Exported {
+    library: libloading::Library,
+    crate_name: String,
+}
+
+impl acord_scion::Symbols for Exported {
+    fn address(&self, name: &str) -> Option<*const u8> {
+        let named = match crate::reach::PRELUDE_EXPORTS.contains(&name) {
+            true => crate::reach::exported_for(&self.crate_name, name),
+            false => name.to_string(),
+        };
+        self.library.address(&named)
+    }
+}
+
+fn stage_name(into: &Path) -> Result<String, String> {
+    into.file_stem().and_then(|s| s.to_str()).map(str::to_string).ok_or_else(|| format!("{} names no stage", into.display()))
+}
+
+fn loader_planted(plot: &Path, stage: &str, package: &str, crate_name: &str, tested: &[(String, String)], feature: &str) -> Result<(), String> {
+    let name = crate::manifest::loader_name(stage, package);
+    let dir = plot.join(crate::manifest::LOADERS).join(&name);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let (manifest, lib) = crate::manifest::loader(&name, crate_name, tested, feature);
+    std::fs::write(dir.join("Cargo.toml"), manifest).map_err(|e| format!("{}: {e}", dir.display()))?;
+    std::fs::write(dir.join("lib.rs"), lib).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let root = plot.join("Cargo.toml");
+    let text = std::fs::read_to_string(&root).map_err(|e| format!("{}: {e}", root.display()))?;
+    let member = format!("{}/{name}", crate::manifest::LOADERS);
+    std::fs::write(&root, crate::manifest::with_member(&text, &root, &member)?).map_err(|e| format!("{}: {e}", root.display()))
 }
 
 fn crate_name_of(planted: &[Planted], crate_root: &Path) -> Result<String, String> {
@@ -162,63 +204,27 @@ fn append(path: &Path, text: &str) -> Result<(), String> {
 
 struct Runner {
     path: PathBuf,
-    library: Arc<dyn acord_compile::Symbols>,
+    library: Arc<dyn acord_scion::Symbols>,
     wrappers: Arc<[String]>,
     paths: BTreeMap<String, Vec<String>>,
     values: BTreeSet<String>,
     preamble: Vec<Numbered>,
 }
 
-struct Served {
-    compiled: Rc<acord_compile::Decomposer>,
-    served: Rc<std::cell::Cell<u32>>,
+struct Reaching {
+    layer: acord_scion::CrateLayer,
+    kind: acord_core::interp::Kind<acord_scion::Handle>,
 }
 
-impl CompiledDispatch for Served {
-    fn call(&self, interp: &mut Interpreter, depth: u32, name: &str, args: &[Value]) -> Option<Result<Value, String>> {
-        let answer = self.compiled.call(interp, depth, name, args);
-        if answer.is_some() && name.starts_with(COMPILED_PREFIX) {
-            self.served.set(self.served.get() + 1);
-        }
-        answer
-    }
-
-    fn call_closure(&self, interp: &mut Interpreter, depth: u32, def: &LambdaDef, args: &[Value]) -> Option<Result<Value, String>> {
-        self.compiled.call_closure(interp, depth, def, args)
-    }
-
-    fn compiled_types(&self, interp: &Interpreter, name: &str) -> Vec<CompiledTypes> {
-        self.compiled.compiled_types(interp, name)
-    }
-}
-
-type Compiled = (Interpreter, Rc<std::cell::Cell<u32>>, Rc<acord_compile::Decomposer>);
-
-struct Adopted(Rc<acord_compile::Decomposer>);
-
-impl acord_core::interp::InterpreterHook for Adopted {
-    fn name(&self) -> &str {
-        "adopted"
-    }
-
-    fn takes_call(&self, _name: &str) -> bool {
-        false
-    }
-
-    fn extern_field_get(&self, handle: &acord_core::interp::ExternHandle, field: &str) -> Option<Value> {
-        Some(self.0.crate_field(handle, field)?.unwrap_or_else(Value::Error))
-    }
-
+impl acord_core::interp::Names for Reaching {
     fn call_path(&self, _interp: &mut Interpreter, segments: &[&str], args: &[Value], _depth: u32) -> Option<Result<Value, String>> {
         if segments.first() != Some(&"crate") {
             return None;
         }
-        let owned: Vec<String> = segments.iter().map(|segment| segment.to_string()).collect();
-        self.0.crate_call(&owned, args)
+        Some(self.layer.call_path(&self.kind, segments, args).unwrap_or_else(|| Err(format!("`{}` names no function of the program that takes these arguments", segments.join("::")))))
     }
 }
 
-const COMPILED_PREFIX: &str = "__sapling_";
 const CHECKED: &str = "__sapling_check";
 const WANTED: &str = "__sapling_wanted";
 
@@ -278,69 +284,53 @@ impl Runner {
         outcome
     }
 
-    fn compiled(&self, context: &[Numbered], check: &crate::test_file::Check, wanted: Option<&str>) -> Result<Compiled, String> {
+    fn prepared(&self, context: &[Numbered], check: &crate::test_file::Check, wanted: Option<&str>) -> Result<Interpreter, String> {
         let rewritten = |text: &str| through_crate(text, &self.paths, &self.values);
         let lines: String = self.preamble.iter().chain(context).map(|line| format!("    {}\n", rewritten(&line.text))).collect();
         let mut source = format!("fn {CHECKED}() {{\n{lines}    return {}\n}}\n", rewritten(&check.expr));
         if let Some(wanted) = wanted {
             source.push_str(&format!("fn {WANTED}() {{\n{lines}    return {}\n}}\n", rewritten(wanted)));
         }
-        let stmts = acord_core::interp::parse_program(&source).map_err(|d| self.at(check.line, &d.message))?;
-        let compiled = Rc::new(
-            acord_compile::Decomposer::build_with_symbols(stmts, self.library.clone(), &self.wrappers, acord_core::interp::limits::Limits::default())
-                .map_err(|why| self.at(check.line, &why))?,
-        );
         let mut interp = Interpreter::new();
-        let served = Rc::new(std::cell::Cell::new(0));
-        interp.set_compiled_dispatch(Rc::new(Served { compiled: compiled.clone(), served: served.clone() }));
-        interp.register_hook(Rc::new(Adopted(compiled.clone()))).map_err(|why| self.at(check.line, &why))?;
+        let layer = self.layer();
+        let reaching = Reaching { kind: layer.kind(), layer };
+        interp.extend(acord_core::interp::Extension::new("reaching").names(reaching)).map_err(|why| self.at(check.line, &why))?;
         interp.exec(&source).map_err(|d| self.at(check.line, &d.message))?;
-        Ok((interp, served, compiled))
+        Ok(interp)
     }
 
-    fn ran(&self, interp: &mut Interpreter, served: &std::cell::Cell<u32>, compiled: &acord_compile::Decomposer, named: &str, line: usize, written: &str) -> Result<Result<Value, String>, String> {
-        let before = served.get();
-        let got = interp.eval(&format!("{named}()")).map_err(|d| d.message);
-        match served.get() > before {
-            true => Ok(got),
-            false => Err(self.at(
-                line,
-                &format!("`{written}` did not compile: {}", compiled.declined(named).unwrap_or_else(|| "the decomposer left it to the interpreter".to_string())),
-            )),
-        }
+    fn ran(interp: &mut Interpreter, named: &str) -> Result<Value, String> {
+        interp.eval(&format!("{named}()")).map_err(|d| d.message)
+    }
+
+    fn layer(&self) -> acord_scion::CrateLayer {
+        acord_scion::CrateLayer::new(self.library.clone(), self.wrappers.clone())
     }
 
     fn shown(&self, v: Value) -> Value {
-        use acord_compile::HookAbi;
-        let handle = match v {
-            Value::Array(items) => return Value::Array(items.into_iter().map(|item| self.shown(item)).collect()),
-            Value::Extern(handle) => handle,
-            other => return other,
-        };
-        let Some(address) = self.library.address("acord__obj_debug") else { return Value::Extern(handle) };
-        let debug: unsafe extern "C" fn(u64, *mut HookAbi) = unsafe { std::mem::transmute(address) };
-        let mut out = HookAbi { tag: 0, num: 0.0, ptr: std::ptr::null(), len: 0, handle: 0 };
-        unsafe { debug(handle.id, &mut out) };
-        if out.ptr.is_null() {
-            return Value::Extern(handle);
+        match v {
+            Value::Array(items) => Value::Array(items.into_iter().map(|item| self.shown(item)).collect()),
+            object @ Value::Object(_) => match acord_scion::handle_of(&object).and_then(|id| self.layer().debug(id)) {
+                Some(text) => Value::Str(text),
+                None => object,
+            },
+            other => other,
         }
-        let bytes = unsafe { std::slice::from_raw_parts(out.ptr, out.len) };
-        Value::Str(String::from_utf8_lossy(bytes).into_owned())
     }
 
     fn judged(&self, context: &[Numbered], check: &crate::test_file::Check) -> Result<(), String> {
         let failing = check.when.as_deref().and_then(|w| w.strip_prefix("Err(").and_then(|w| w.strip_suffix(')')));
         let wanted_text = failing.or(check.when.as_deref());
-        let (mut interp, served, compiled) = self.compiled(context, check, wanted_text)?;
-        let got = self.ran(&mut interp, &served, &compiled, CHECKED, check.line, &check.expr)?.map(|v| self.shown(v));
-        let Some(wanted_text) = wanted_text else {
+        let mut interp = self.prepared(context, check, wanted_text)?;
+        let got = Self::ran(&mut interp, CHECKED).map(|v| self.shown(v));
+        if wanted_text.is_none() {
             return match got {
                 Ok(Value::Bool(true) | Value::Void) => Ok(()),
                 Ok(other) => Err(self.at(check.line, &format!("`{}` gave {}, not true", check.expr, other.display()))),
                 Err(why) => Err(self.at(check.line, &why)),
             };
-        };
-        let wanted = self.ran(&mut interp, &served, &compiled, WANTED, check.line, wanted_text)?.map(|v| self.shown(v)).map_err(|why| self.at(check.line, &why))?;
+        }
+        let wanted = Self::ran(&mut interp, WANTED).map(|v| self.shown(v)).map_err(|why| self.at(check.line, &why))?;
         if failing.is_some() {
             let wanted = wanted.display();
             return match got {

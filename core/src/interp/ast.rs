@@ -254,7 +254,7 @@ pub struct LambdaDef {
 
 impl LambdaDef {
     pub fn new(params: Vec<String>, body: Vec<Stmt>) -> LambdaDef {
-        let identity = crate::interp::jit::closure_identity(&params, &body);
+        let identity = crate::interp::compiled::closure_identity(&params, &body);
         LambdaDef { params, body, identity }
     }
 }

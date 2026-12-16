@@ -145,6 +145,10 @@ impl App {
         editor.viewport.set_waker(Arc::new(move || {
             let _ = proxy.send_event(Wake::Output);
         }));
+        let proxy = self.proxy.clone();
+        editor.viewport.edit().start_jit(move || {
+            let _ = proxy.send_event(Wake::Compiled(id));
+        });
         self.editors.push(editor);
         self.front = Some(id);
         if let Some(path) = path {
@@ -213,7 +217,7 @@ impl App {
     }
 
     fn reusable(&mut self, id: Option<WindowId>) -> Option<WindowId> {
-        id.filter(|id| self.editor(*id).is_some_and(|editor| !editor.is_edited()))
+        id.filter(|id| self.editor(*id).is_some_and(|editor| editor.loses_nothing_when_replaced()))
     }
 
     fn open_in(&mut self, event_loop: &ActiveEventLoop, id: Option<WindowId>, path: &Path) {
@@ -1118,6 +1122,12 @@ impl ApplicationHandler<Wake> for App {
                 }
             }
             Wake::Output => {}
+            Wake::Compiled(id) => {
+                if let Some(editor) = self.editor(id) {
+                    editor.viewport.edit().compiled_arrived();
+                    editor.window.request_redraw();
+                }
+            }
             #[cfg(target_os = "macos")]
             Wake::Associated(id, applied) => {
                 let ask = match applied {

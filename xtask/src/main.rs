@@ -231,13 +231,7 @@ fn install_tool(repo_root: &Path, tool: &Tool) -> Result<(), ExitCode> {
 
 fn install_binary(from: &Path, to: &Path) -> Result<(), String> {
     let bytes = std::fs::read(from).map_err(|why| format!("{}: {why}", from.display()))?;
-    acord_setup::places::replace(to, &bytes)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(to, std::fs::Permissions::from_mode(0o755)).map_err(|why| format!("{}: {why}", to.display()))?;
-    }
-    Ok(())
+    acord_setup::places::replace(to, &bytes, acord_setup::places::Made::Program)
 }
 
 fn cargo_bin() -> Result<PathBuf, String> {

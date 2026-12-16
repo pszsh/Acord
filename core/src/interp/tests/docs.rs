@@ -1,7 +1,5 @@
-use std::rc::Rc;
-
 use crate::eval::{evaluate_document, evaluate_document_with_interp, DocumentResult};
-use crate::interp::{Interpreter, InterpreterHook};
+use crate::interp::{Extension, Interpreter};
 
 fn last_line(doc: DocumentResult) -> Result<String, String> {
     if let Some(err) = doc.errors.last() {
@@ -355,28 +353,18 @@ mod a_term_that_is_not_a_value_shows_its_doc {
     }
 }
 
-struct VoltHook;
-
-impl InterpreterHook for VoltHook {
-    fn name(&self) -> &str {
-        "volts"
-    }
-
-    fn doc(&self, term: &str) -> Option<String> {
-        match term {
-            "sum" => Some("Adds volts as well.".to_string()),
-            "coil" => Some("A wound conductor: `coil: Coil {}`".to_string()),
-            _ => None,
-        }
-    }
+fn volts() -> Extension {
+    Extension::new("volts")
+        .doc("sum", "Adds volts as well.")
+        .doc("coil", "A wound conductor: `coil: Coil {}`")
 }
 
-mod a_hook_extends_the_documentation {
+mod an_extension_extends_the_documentation {
     use super::*;
 
     fn with_hook(src: &str) -> Result<String, String> {
         let mut interp = Interpreter::new();
-        interp.register_hook(Rc::new(VoltHook)).expect("one hook registers");
+        interp.extend(volts()).expect("the extension is added");
         last_line(evaluate_document_with_interp(&mut interp, src))
     }
 
@@ -394,8 +382,8 @@ mod a_hook_extends_the_documentation {
     }
 
     #[test]
-    fn without_the_hook_the_term_is_unknown() {
-        fails("/= coil", "undefined variable 'coil'").expect("the term belongs to the hook");
+    fn without_the_extension_the_term_is_unknown() {
+        fails("/= coil", "undefined variable 'coil'").expect("the term belongs to the extension");
     }
 }
 

@@ -363,6 +363,7 @@ mod running {
                 render(&mixed, &run(&mixed), 0.0),
                 concat!(
                 "seed    first                                                passed\n",
+                "        broke: the claim came out false\n",
                 "seed    second                                               failed  the claim came out false\n",
                 "\n",
                 "result: failed. 1 passed; 1 failed; 0 rejected; 1 not run\n",
@@ -385,11 +386,20 @@ mod running {
                 render(&sound, &run(&sound), 272.0),
                 concat!(
                 "seed    first                                                passed\n",
+                "        broke: the claim came out false\n",
                 "seed    second                                               passed\n",
+                "        broke: the claim came out false\n",
                 "branch  joins                                                passed\n",
+                "        broke: the claim came out false\n",
+                "        broke: the claim came out false\n",
                 "seed    above                                                passed\n",
+                "        broke: the claim came out false\n",
                 "seed    third                                                passed\n",
+                "        broke: the claim came out false\n",
                 "branch  reaches                                              passed\n",
+                "        broke: the claim came out false\n",
+                "        broke: the claim came out false\n",
+
                 "\n",
                 "result: ok. 6 passed; 0 failed; 0 rejected; 0 not run\n",
                 "score: -272 | 69 | -203, 2 branches deep\n",
@@ -884,7 +894,6 @@ mod codes {
 
 mod noting {
     use super::is;
-    use crate::hook::SaplingHook;
     use crate::session::{Entry, Walked};
     use acord_core::interp::Interpreter;
 
@@ -915,7 +924,7 @@ mod noting {
     fn read(entries: &[Entry]) -> Doc {
         let note = entries[0].note();
         let mut interp = Interpreter::new();
-        SaplingHook::install(&mut interp, entries.iter().map(walked).collect())
+        crate::hook::install(&mut interp, entries.iter().map(walked).collect())
             .expect("a fresh interpreter has no sapling hook yet");
         let doc = acord_core::eval::evaluate_document_with_interp(&mut interp, &note);
         Doc {
@@ -984,7 +993,6 @@ mod noting {
 
 mod treeing {
     use super::is;
-    use crate::hook::SaplingHook;
     use crate::session::{Walked, TREES};
     use acord_core::interp::{Interpreter, Lead, Role, Tree, TreeNode};
 
@@ -1009,7 +1017,7 @@ mod treeing {
 
     fn opened(plot: Vec<Walked>, open: Vec<String>, page: &str) -> (Result<String, String>, Vec<String>) {
         let mut interp = Interpreter::new();
-        SaplingHook::over(&mut interp, Vec::new(), plot, open, Tree::default())
+        crate::hook::over(&mut interp, Vec::new(), plot, open, Tree::default())
             .expect("a fresh interpreter has no sapling hook yet");
         let doc = acord_core::eval::evaluate_document_with_interp(&mut interp, &format!("{page}\n"));
         (

@@ -59,7 +59,7 @@ pub struct MemberDoc {
 
 /// parses without running anything
 pub fn module_docs(interp: &Interpreter, name: &str, source: &str) -> Result<ModuleDoc, Diagnostic> {
-    let stmts = interp.parse_program_with_hooks(source)?;
+    let stmts = interp.parse_program_extended(source)?;
     Ok(ModuleDoc {
         name: name.to_string(),
         lang: "cordial".to_string(),
@@ -70,13 +70,13 @@ pub fn module_docs(interp: &Interpreter, name: &str, source: &str) -> Result<Mod
 
 /// reads only the note's code and doc lines, without running them
 pub fn note_docs(interp: &Interpreter, name: &str, text: &str) -> Result<ModuleDoc, Diagnostic> {
-    let code: Vec<String> = classify_document_with(text, |line| interp.hook_classify_line(line))
+    let code: Vec<String> = classify_document_with(text, |line| interp.classify_line(line))
         .into_iter()
         .filter(|line| matches!(line.kind, LineKind::Cordial | LineKind::Doc))
         .map(|line| line.content)
         .collect();
     let code = code.join("\n");
-    let stmts = interp.parse_program_with_hooks(&code)?;
+    let stmts = interp.parse_program_extended(&code)?;
     Ok(ModuleDoc {
         name: name.to_string(),
         lang: "cordial".to_string(),

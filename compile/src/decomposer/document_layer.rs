@@ -5,9 +5,9 @@ use std::sync::Arc;
 
 use acord_core::interp::limits::Limits;
 use acord_core::interp::Interpreter;
+use acord_scion::{LoadedShim, FOREIGN};
 
-use super::engine::{Decomposer, LoadedShim};
-use super::foreign_hook::{CrateLayer, FOREIGN_HOOK_NAME};
+use super::engine::Decomposer;
 
 #[derive(Clone, PartialEq, Eq)]
 struct ShimRef {
@@ -18,20 +18,16 @@ struct ShimRef {
 #[derive(Clone)]
 pub struct DocumentLayer {
     source: Arc<str>,
+    crates: acord_scion::DocumentLayer,
     shim: Option<ShimRef>,
     key: u64,
 }
 
-struct Compiled {
-    jit: Rc<Decomposer>,
-}
-
 struct Prepared {
     key: u64,
-    hooks: Vec<String>,
+    extensions: Vec<String>,
     limits: Limits,
-    crate_layer: Option<CrateLayer>,
-    compiled: Result<Compiled, String>,
+    compiled: Result<Rc<Decomposer>, String>,
 }
 
 thread_local! {
@@ -49,70 +45,56 @@ fn layer_key(source: &str, shim: Option<&ShimRef>) -> u64 {
     h.finish()
 }
 
-fn host_hooks(interp: &Interpreter) -> Vec<String> {
-    interp
-        .hooks_snapshot()
-        .iter()
-        .map(|h| h.name().to_string())
-        .filter(|n| n != FOREIGN_HOOK_NAME)
-        .collect()
+fn host_extensions(interp: &Interpreter) -> Vec<String> {
+    interp.extensions().into_iter().filter(|name| name != FOREIGN).collect()
 }
 
 impl DocumentLayer {
     pub fn new(source: &str, shim: Option<&LoadedShim>) -> Self {
-        let shim = shim.map(|s| ShimRef {
-            path: s.path().to_path_buf(),
-            mangled: s.mangled(),
-        });
+        let crates = acord_scion::DocumentLayer::new(shim);
+        let shim = shim.map(|s| ShimRef { path: s.path().to_path_buf(), mangled: s.mangled() });
         let key = layer_key(source, shim.as_ref());
-        DocumentLayer {
-            source: Arc::from(source),
-            shim,
-            key,
-        }
+        DocumentLayer { source: Arc::from(source), crates, shim, key }
+    }
+
+    pub fn key(&self) -> u64 {
+        self.key
     }
 
     pub fn apply(&self, interp: &mut Interpreter) -> Result<(), String> {
-        let hooks = host_hooks(interp);
+        self.apply_crates(interp)?;
+        let compiled = self.compiled(interp)?;
+        interp.set_compiled_dispatch(compiled);
+        Ok(())
+    }
+
+    pub fn apply_crates(&self, interp: &mut Interpreter) -> Result<(), String> {
+        self.crates.apply(interp)
+    }
+
+    pub fn compiled(&self, interp: &Interpreter) -> Result<Rc<Decomposer>, String> {
+        let extensions = host_extensions(interp);
         let limits = interp.limits();
         PREPARED.with(|slot| {
             let mut slot = slot.borrow_mut();
-            let stale =
-                slot.as_ref().is_none_or(|p| p.key != self.key || p.hooks != hooks || p.limits != limits);
+            let stale = slot.as_ref().is_none_or(|p| p.key != self.key || p.extensions != extensions || p.limits != limits);
             if stale {
-                *slot = Some(self.prepare(interp, hooks, limits)?);
+                *slot = Some(Prepared { key: self.key, compiled: self.built(interp, limits), extensions, limits });
             }
-            let prepared = slot.as_ref().expect("prepared above");
-            if let Some(layer) = &prepared.crate_layer {
-                layer.apply(interp);
-            }
-            let compiled = prepared.compiled.as_ref().map_err(|e| e.clone())?;
-            interp.set_compiled_dispatch(compiled.jit.clone());
-            Ok(())
+            slot.as_ref().expect("prepared above").compiled.clone()
         })
     }
 
-    fn prepare(&self, interp: &Interpreter, hooks: Vec<String>, limits: Limits) -> Result<Prepared, String> {
+    fn built(&self, interp: &Interpreter, limits: Limits) -> Result<Rc<Decomposer>, String> {
         let stmts = interp.parse_program_for_compile(&self.source).map_err(|e| match e.span {
             Some(span) => format!("line {}: {}", self.source[..span.start.min(self.source.len())].matches('\n').count() + 1, e.message),
             None => e.message,
         })?;
-        let (crate_layer, jit) = match &self.shim {
-            Some(shim) => {
-                let loaded = LoadedShim::load(&shim.path, &shim.mangled)?;
-                let layer = loaded.layer();
-                let jit = Decomposer::build_with_shim(stmts, &loaded, limits);
-                (Some(layer), jit)
-            }
-            None => (None, Decomposer::build(stmts, limits)),
+        let built = match &self.shim {
+            Some(shim) => Decomposer::build_with_shim(stmts, &LoadedShim::load(&shim.path, &shim.mangled)?, limits),
+            None => Decomposer::build(stmts, limits),
         };
-        Ok(Prepared {
-            key: self.key,
-            hooks,
-            limits,
-            crate_layer,
-            compiled: jit.map(|jit| Compiled { jit: Rc::new(jit) }),
-        })
+        built.map(Rc::new)
     }
 }
 
@@ -120,16 +102,12 @@ impl DocumentLayer {
 mod tests {
     use super::*;
     use crate::decomposer::engine::counting::count_dispatch;
-    use acord_core::interp::{parse_program, CompiledDispatch, InterpreterHook, Token, TokenKind, Value};
+    use acord_core::interp::{parse_program, CompiledDispatch, Extension, Syntax, Token, TokenKind, Value};
 
-    struct DeclHook;
+    struct Declares;
 
-    impl InterpreterHook for DeclHook {
-        fn name(&self) -> &str {
-            "decl_test"
-        }
-
-        fn rewrite_tokens(&self, toks: &mut Vec<Token>) {
+    impl Syntax for Declares {
+        fn rewrite(&self, toks: &mut Vec<Token>) {
             let mut out: Vec<Token> = Vec::with_capacity(toks.len());
             let mut i = 0;
             while i < toks.len() {
@@ -158,9 +136,9 @@ mod tests {
 
     const DECLARED: &str = "mag: Block\nfn sq(x) {\n    return x * x\n}\n";
 
-    fn hooked() -> Interpreter {
+    fn extended() -> Interpreter {
         let mut i = Interpreter::new();
-        i.register_hook(Rc::new(DeclHook)).expect("hook registers");
+        i.extend(Extension::new("decl_test").syntax(Declares)).expect("the extension is added");
         i
     }
 
@@ -168,18 +146,14 @@ mod tests {
         PREPARED.with(|slot| {
             let slot = slot.borrow();
             let prepared = slot.as_ref().expect("a layer was prepared on this thread");
-            prepared.compiled.as_ref().expect("the document's jit built").jit.clone()
+            prepared.compiled.as_ref().expect("the document's jit built").clone()
         })
     }
 
     struct Swap(f64);
 
-    impl InterpreterHook for Swap {
-        fn name(&self) -> &str {
-            "swap"
-        }
-
-        fn rewrite_tokens(&self, toks: &mut Vec<Token>) {
+    impl Syntax for Swap {
+        fn rewrite(&self, toks: &mut Vec<Token>) {
             for t in toks.iter_mut().filter(|t| matches!(t.kind, TokenKind::Number(n) if n == 1.0)) {
                 t.kind = TokenKind::Number(self.0);
             }
@@ -190,13 +164,13 @@ mod tests {
 
     fn swapped(by: f64) -> Interpreter {
         let mut interp = Interpreter::new();
-        interp.register_hook(Rc::new(Swap(by))).expect("hook registers");
+        interp.extend(Extension::new("swap").syntax(Swap(by))).expect("the extension is added");
         interp.exec(ADDS_ONE).expect("the document runs");
         interp
     }
 
     #[test]
-    fn a_jit_kept_across_a_hook_of_the_same_name_that_reads_the_source_differently_answers_nothing() {
+    fn a_jit_kept_across_an_extension_of_the_same_name_that_reads_the_source_differently_answers_nothing() {
         let answered = |first: f64, then: f64| {
             let layer = DocumentLayer::new(ADDS_ONE, None);
             layer.apply(&mut swapped(first)).expect("the layer applies");
@@ -219,7 +193,7 @@ mod tests {
 
         fn shown(src: &str) -> Result<String, String> {
             let mut interp = Interpreter::new();
-            let code = acord_core::doc::cordial_source_with(src, |line| interp.hook_classify_line(line));
+            let code = acord_core::doc::cordial_source_with(src, |line| interp.classify_line(line));
             DocumentLayer::new(&code, None).apply(&mut interp)?;
             let doc = acord_core::eval::evaluate_document_with_interp(&mut interp, src);
             if let Some(err) = doc.errors.last() {
@@ -248,7 +222,7 @@ mod tests {
             assert_eq!(
                 shown(&my_fun("")),
                 Ok(concat!(
-                    "pub fn myFun(rounds, base) -> value\n\nArguments\n",
+                    "pub fn myFun(rounds, base) -> value\n\nCompiled by Cranelift.\n\nArguments\n",
                     "  rounds  a64  how many iterations to run the loop for\n",
                     "  base    a64  what number to use as the base multiplier\n",
                     "\nReturns\n",
@@ -263,7 +237,7 @@ mod tests {
             assert_eq!(
                 shown(&my_fun(" -> int")),
                 Ok(concat!(
-                    "pub fn myFun(rounds, base) -> int\n\nArguments\n",
+                    "pub fn myFun(rounds, base) -> int\n\nRuns on the interpreter.\n\nArguments\n",
                     "  rounds  any  how many iterations to run the loop for\n",
                     "  base    any  what number to use as the base multiplier\n",
                     "\nReturns\n",
@@ -277,7 +251,7 @@ mod tests {
         fn a_call_with_a_string_adds_the_string_variant() {
             assert_eq!(
                 shown("fn id(x) {\n    x\n}\n/= id(\"a\")\n/= id"),
-                Ok("fn id(x) -> value\n\nArguments\n  x  a64 or str\n\nReturns\n  x  a64 or str".to_string()),
+                Ok("fn id(x) -> value\n\nCompiled by Cranelift.\n\nArguments\n  x  a64 or str\n\nReturns\n  x  a64 or str".to_string()),
             );
         }
 
@@ -285,7 +259,7 @@ mod tests {
         fn without_that_call_only_the_number_variant_is_compiled() {
             assert_eq!(
                 shown("fn id(x) {\n    x\n}\n/= id"),
-                Ok("fn id(x) -> value\n\nArguments\n  x  a64\n\nReturns\n  x  a64".to_string()),
+                Ok("fn id(x) -> value\n\nCompiled by Cranelift.\n\nArguments\n  x  a64\n\nReturns\n  x  a64".to_string()),
             );
         }
 
@@ -293,7 +267,7 @@ mod tests {
         fn a_documented_local_takes_its_compiled_type() {
             assert_eq!(
                 shown("fn split(n) {\n    let half = n / 2 \\\\ half of n \\\\\n    half + 1\n}\n/= split"),
-                Ok("fn split(n) -> value\n\nArguments\n  n  a64\n\nReturns\n  a64\n\nLocals\n  half  a64  half of n".to_string()),
+                Ok("fn split(n) -> value\n\nCompiled by Cranelift.\n\nArguments\n  n  a64\n\nReturns\n  a64\n\nLocals\n  half  a64  half of n".to_string()),
             );
         }
 
@@ -301,7 +275,7 @@ mod tests {
         fn a_local_in_a_function_the_jit_never_compiles_says_any() {
             assert_eq!(
                 shown("fn split(n) -> int {\n    let half = n / 2 \\\\ half of n \\\\\n    half + 1\n}\n/= split"),
-                Ok("fn split(n) -> int\n\nArguments\n  n  any\n\nReturns\n  int\n\nLocals\n  half  any  half of n".to_string()),
+                Ok("fn split(n) -> int\n\nRuns on the interpreter.\n\nArguments\n  n  any\n\nReturns\n  int\n\nLocals\n  half  any  half of n".to_string()),
             );
         }
     }
@@ -346,24 +320,24 @@ mod tests {
     }
 
     #[test]
-    fn the_base_language_cannot_parse_a_hook_extended_document() {
+    fn the_base_language_cannot_parse_an_extended_document() {
         let e = parse_program(DECLARED).expect_err("base parser has no decl syntax");
         assert!(e.message.contains("`:`"), "{}", e.message);
     }
 
     #[test]
-    fn a_hook_extended_document_is_parsed_with_the_hosts_hooks() {
+    fn an_extended_document_is_parsed_with_the_hosts_extensions() {
         let layer = DocumentLayer::new(DECLARED, None);
-        let mut interp = hooked();
-        interp.exec(DECLARED).expect("hooked interpreter runs the document");
-        layer.apply(&mut interp).expect("layer applies to a hook-extended document");
+        let mut interp = extended();
+        interp.exec(DECLARED).expect("extended interpreter runs the document");
+        layer.apply(&mut interp).expect("layer applies to an extended document");
         assert_eq!(interp.eval("sq(9)").unwrap().display(), "81");
     }
 
     #[test]
-    fn the_jit_compiles_a_function_out_of_a_hook_extended_document() {
+    fn the_jit_compiles_a_function_out_of_an_extended_document() {
         let layer = DocumentLayer::new(DECLARED, None);
-        let mut interp = hooked();
+        let mut interp = extended();
         interp.exec(DECLARED).unwrap();
         layer.apply(&mut interp).expect("layer applies");
 
@@ -376,9 +350,9 @@ mod tests {
     }
 
     #[test]
-    fn the_interpreter_serves_a_hook_extended_document_from_its_jit() {
+    fn the_interpreter_serves_an_extended_document_from_its_jit() {
         let layer = DocumentLayer::new(DECLARED, None);
-        let mut interp = hooked();
+        let mut interp = extended();
         interp.exec(DECLARED).unwrap();
         layer.apply(&mut interp).expect("layer applies");
 
@@ -392,7 +366,7 @@ mod tests {
     #[test]
     fn a_definition_changed_after_the_build_is_left_to_the_interpreter() {
         let layer = DocumentLayer::new(DECLARED, None);
-        let mut interp = hooked();
+        let mut interp = extended();
         interp.exec(DECLARED).unwrap();
         layer.apply(&mut interp).expect("layer applies");
         let served = count_dispatch(&mut interp, prepared_jit());
@@ -403,9 +377,9 @@ mod tests {
     }
 
     #[test]
-    fn a_hook_extended_document_compiles_the_same_answers_on_a_worker() {
+    fn an_extended_document_compiles_the_same_answers_on_a_worker() {
         let layer = DocumentLayer::new(DECLARED, None);
-        let mut here = hooked();
+        let mut here = extended();
         here.exec(DECLARED).unwrap();
         layer.apply(&mut here).expect("layer applies here");
         let here = here.eval("sq(12)").unwrap().display();
@@ -413,7 +387,7 @@ mod tests {
         let moved = layer.clone();
         let (there, served) = std::thread::spawn(move || {
             let mut i = Interpreter::new();
-            i.register_hook(Rc::new(DeclHook)).unwrap();
+            i.extend(Extension::new("decl_test").syntax(Declares)).unwrap();
             i.exec(DECLARED).unwrap();
             moved.apply(&mut i).expect("layer applies on a worker");
             let served = count_dispatch(&mut i, prepared_jit());
@@ -429,7 +403,7 @@ mod tests {
     #[test]
     fn a_reapplied_layer_hands_back_the_same_jit() {
         let layer = DocumentLayer::new(DECLARED, None);
-        let mut interp = hooked();
+        let mut interp = extended();
         interp.exec(DECLARED).unwrap();
 
         layer.apply(&mut interp).expect("first apply");
@@ -445,20 +419,20 @@ mod tests {
     }
 
     #[test]
-    fn one_thread_serves_two_hook_sets_from_one_source() {
+    fn one_thread_serves_two_extension_sets_from_one_source() {
         let layer = DocumentLayer::new(DECLARED, None);
 
-        let mut hooked_interp = hooked();
-        hooked_interp.exec(DECLARED).unwrap();
-        layer.apply(&mut hooked_interp).expect("hooked host");
+        let mut extended_interp = extended();
+        extended_interp.exec(DECLARED).unwrap();
+        layer.apply(&mut extended_interp).expect("extended host");
 
         let plain = DocumentLayer::new("fn sq(x) {\n    return x * x\n}\n", None);
         let mut plain_interp = Interpreter::new();
         plain_interp.exec("fn sq(x) {\n    return x * x\n}\n").unwrap();
         plain.apply(&mut plain_interp).expect("plain host");
 
-        layer.apply(&mut hooked_interp).expect("hooked host again");
-        assert_eq!(hooked_interp.eval("sq(6)").unwrap().display(), "36");
+        layer.apply(&mut extended_interp).expect("extended host again");
+        assert_eq!(extended_interp.eval("sq(6)").unwrap().display(), "36");
         assert_eq!(plain_interp.eval("sq(6)").unwrap().display(), "36");
     }
 }

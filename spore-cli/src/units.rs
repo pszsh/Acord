@@ -98,9 +98,10 @@ fn root_targets(package: &Package, task: Task) -> Result<Vec<usize>, String> {
     let enabled = |target: &Target| {
         target.required_features.iter().flatten().all(|f| package.features.normal.contains(f))
     };
-    let bins: Vec<usize> = (0..package.targets.len())
-        .filter(|&t| package.targets[t].kind == Kind::Bin && enabled(&package.targets[t]))
-        .collect();
+    let of_kind = |wanted: fn(&Kind) -> bool| -> Vec<usize> {
+        (0..package.targets.len()).filter(|&t| wanted(&package.targets[t].kind) && enabled(&package.targets[t])).collect()
+    };
+    let bins = of_kind(|kind| *kind == Kind::Bin);
     match task {
         Task::Build => {
             let lib = lib_of(package);
@@ -113,6 +114,7 @@ fn root_targets(package: &Package, task: Task) -> Result<Vec<usize>, String> {
             };
             Ok(chosen)
         }
+        Task::Bench => Ok(of_kind(|kind| matches!(kind, Kind::Bench { .. }))),
     }
 }
 
@@ -133,15 +135,23 @@ pub fn linkable(target: &Target) -> bool {
         Kind::Lib { crate_types, .. } => {
             crate_types.iter().any(|t| matches!(t.as_str(), "lib" | "rlib" | "dylib" | "proc-macro"))
         }
-        Kind::Bin | Kind::Script => false,
+        Kind::Bin | Kind::Bench { .. } | Kind::Script => false,
     }
 }
 
 pub fn crate_types(target: &Target) -> Vec<String> {
     match &target.kind {
         Kind::Lib { crate_types, .. } => crate_types.clone(),
-        Kind::Bin | Kind::Script => vec!["bin".to_string()],
+        Kind::Bin | Kind::Bench { .. } | Kind::Script => vec!["bin".to_string()],
     }
+}
+
+pub fn under_libtest(target: &Target) -> bool {
+    target.kind == Kind::Bench { harness: true }
+}
+
+fn executable(target: &Target) -> bool {
+    matches!(target.kind, Kind::Bin | Kind::Bench { .. })
 }
 
 pub fn for_host(target: &Target) -> bool {
@@ -213,6 +223,7 @@ impl Graph<'_> {
             return vec![Dep { unit: self.compile(package, target, role.of_script()), extern_name: None }];
         }
         let is_script = p.targets[target].kind == Kind::Script;
+        let takes_dev = matches!(p.targets[target].kind, Kind::Bench { .. });
         let mut deps = Vec::new();
         for group in &p.groups {
             let used = group.edges.iter().any(|e| {
@@ -220,7 +231,7 @@ impl Graph<'_> {
                     true => e.active.host,
                     false => e.active.normal,
                 };
-                e.build == is_script && e.transitive && e.platform && active
+                e.build == is_script && (e.transitive || takes_dev) && e.platform && active
             });
             if !used {
                 continue;
@@ -236,7 +247,7 @@ impl Graph<'_> {
         if let Some(script) = script_of(p) {
             deps.push(Dep { unit: self.run(package, script, role), extern_name: None });
         }
-        if p.targets[target].kind == Kind::Bin
+        if executable(&p.targets[target])
             && let Some(lib) = lib_of(p)
         {
             let lib_role = role.of_dependency(false, proc_macro(&p.targets[lib]));

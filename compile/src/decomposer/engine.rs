@@ -6,9 +6,10 @@ use acord_core::interp::enables;
 use acord_core::interp::limits::Limits;
 use acord_core::interp::stack::deep;
 use acord_core::interp::{
-    builtin_constant, fn_identity, held_annotation, integer_of, is_pure_numeric_body, whole_number, CompiledDispatch, CompiledTypes, ExternHandle, Expr,
+    builtin_constant, fn_identity, held_annotation, integer_of, is_pure_numeric_body, whole_number, CompiledDispatch, CompiledTypes, Expr,
     Interpreter, LambdaDef, Stmt, Value,
 };
+use acord_scion::{handle_of, CrateLayer, Handle, LoadedShim};
 use cranelift_codegen::ir::{types, AbiParam};
 use cranelift_codegen::isa::OwnedTargetIsa;
 use cranelift_codegen::settings::{self, Configurable};
@@ -304,9 +305,23 @@ struct Compiled {
 }
 type CompiledSlot = (*const u8, Kind);
 
+struct Foreign {
+    layer: CrateLayer,
+    kind: acord_core::interp::Kind<Handle>,
+}
+
+impl Foreign {
+    fn new(lib: std::sync::Arc<dyn acord_scion::Symbols>, crate_symbols: &[(String, *const u8)]) -> Foreign {
+        let layer = CrateLayer::new(lib, crate_symbols.iter().map(|(name, _)| name.clone()).collect());
+        let kind = layer.kind();
+        Foreign { layer, kind }
+    }
+}
+
 pub struct Decomposer {
     module: RefCell<JITModule>,
-    _lib: Option<std::sync::Arc<dyn super::foreign_hook::Symbols>>,
+    _lib: Option<std::sync::Arc<dyn acord_scion::Symbols>>,
+    foreign: Option<Foreign>,
     pool: RefCell<Pool>,
     candidates: HashMap<String, CandInfo>,
     typed: HashSet<String>,
@@ -321,7 +336,7 @@ pub struct Decomposer {
     libm: HashMap<&'static str, FuncId>,
     rt: HashMap<&'static str, FuncId>,
     crate_ids: HashMap<String, FuncId>,
-    crate_flat_ids: HashMap<String, (FuncId, super::crate_shim::FlatSignature)>,
+    crate_flat_ids: HashMap<String, (FuncId, acord_scion::crate_shim::FlatSignature)>,
     name_counter: RefCell<u32>,
     slots: RefCell<HashMap<SpecKey, CompiledSlot>>,
     var_kinds: RefCell<HashMap<SpecKey, HashMap<String, Kind>>>,
@@ -377,12 +392,12 @@ impl Decomposer {
     }
 
     pub fn build_with_shim(stmts: Vec<Stmt>, shim: &LoadedShim, limits: Limits) -> Result<Self, String> {
-        unsafe { Self::build_with_crate(stmts, &shim.symbols, Some(shim.lib.clone()), limits) }
+        unsafe { Self::build_with_crate(stmts, shim.symbols(), Some(shim.library()), limits) }
     }
 
     pub fn build_with_symbols(
         stmts: Vec<Stmt>,
-        lib: std::sync::Arc<dyn super::foreign_hook::Symbols>,
+        lib: std::sync::Arc<dyn acord_scion::Symbols>,
         mangled: &[String],
         limits: Limits,
     ) -> Result<Self, String> {
@@ -410,7 +425,7 @@ impl Decomposer {
     pub(crate) unsafe fn build_with_crate(
         stmts: Vec<Stmt>,
         crate_symbols: &[(String, *const u8)],
-        lib: Option<std::sync::Arc<dyn super::foreign_hook::Symbols>>,
+        lib: Option<std::sync::Arc<dyn acord_scion::Symbols>>,
         limits: Limits,
     ) -> Result<Self, String> {
         deep(|| Self::compile_stmts(stmts, crate_symbols, lib, limits, None, checks_facts(), None))
@@ -419,7 +434,7 @@ impl Decomposer {
     fn compile_stmts(
         mut stmts: Vec<Stmt>,
         crate_symbols: &[(String, *const u8)],
-        lib: Option<std::sync::Arc<dyn super::foreign_hook::Symbols>>,
+        lib: Option<std::sync::Arc<dyn acord_scion::Symbols>>,
         limits: Limits,
         disasm: Option<&RefCell<Vec<(String, String)>>>,
         checks: bool,
@@ -432,7 +447,8 @@ impl Decomposer {
         constants_as_lets(&mut stmts);
         super::if_values::as_statements(&mut stmts);
         super::unswitch::split_invariant_tests(&mut stmts);
-        super::crate_shim::resolve_crate_aliases(&mut stmts);
+        acord_scion::crate_shim::resolve_crate_aliases(&mut stmts);
+        let foreign = lib.clone().map(|lib| Foreign::new(lib, crate_symbols));
         let crate_symbols = with_flat_wrappers(crate_symbols, &lib);
         let (module, mut optimizer) = make_module(&crate_symbols, checks)?;
         if let Some(dir) = passes {
@@ -442,6 +458,7 @@ impl Decomposer {
         let mut jit = Decomposer {
             module: RefCell::new(module),
             _lib: lib,
+            foreign,
             pool: RefCell::new(Pool::default()),
             candidates: HashMap::new(),
             typed: HashSet::new(),
@@ -595,7 +612,7 @@ impl Decomposer {
         let mut embeds = reachable_from(candidates.iter().chain(&untyped), |g| leaves.contains(g));
         let body_of = |c: &Candidate| inlined.get(&c.name).cloned().unwrap_or_else(|| Rc::clone(&c.body));
 
-        let crate_calls = super::crate_shim::collect_crate_calls(&stmts);
+        let crate_calls = acord_scion::crate_shim::collect_crate_calls(&stmts);
         let crate_kinds = query_crate_kinds(&crate_calls, &crate_symbols, &jit._lib);
 
         let bodies: Vec<Rc<Vec<Stmt>>> = candidates.iter().map(body_of).collect();
@@ -621,7 +638,7 @@ impl Decomposer {
 
         let mut tagged = crate_calls.clone();
         if let Some(lib) = &jit._lib {
-            unsafe { super::crate_shim::classify_arg_kinds(&mut tagged, lib.as_ref()) };
+            acord_scion::crate_shim::classify_arg_kinds(&mut tagged, lib.as_ref());
         }
         {
             let mut module = jit.module.borrow_mut();
@@ -639,7 +656,7 @@ impl Decomposer {
                 }
                 let flat = format!("{}__flat", c.mangled);
                 if provided.contains(flat.as_str())
-                    && let Some(shape) = super::crate_shim::flat_signature(c)
+                    && let Some(shape) = acord_scion::crate_shim::flat_signature(c)
                 {
                     let fsig = flat_entry_signature(&module, &shape);
                     if let Ok(id) = module.declare_function(&flat, Linkage::Import, &fsig) {
@@ -1167,9 +1184,9 @@ impl Decomposer {
                 }
                 Some(Kind::Struct(self.layouts.borrow_mut().intern(layout)))
             }
-            Value::Extern(h) => {
-                (self.query_obj_typename(h.id as i64).as_deref() == Some(h.kind.as_str()))
-                    .then_some(Kind::Handle)
+            Value::Object(object) => {
+                let handle = object.borrow::<Handle>()?;
+                (self.query_obj_typename(handle.id as i64).as_deref() == Some(handle.type_name.as_str())).then_some(Kind::Handle)
             }
             _ => None,
         }
@@ -1222,7 +1239,7 @@ impl Decomposer {
                 super::arrt::from_slots(&slots, holds) as u64
             }
             Value::Struct(_) => self.intern_struct(v)? as u64,
-            Value::Extern(h) => h.id,
+            Value::Object(_) => handle_of(v)?,
             _ => return None,
         })
     }
@@ -1330,38 +1347,6 @@ impl Decomposer {
         }
         let bytes = unsafe { std::slice::from_raw_parts(out.ptr, out.len) };
         Some(String::from_utf8_lossy(bytes).into_owned())
-    }
-}
-
-pub struct LoadedShim {
-    lib: std::sync::Arc<dyn super::foreign_hook::Symbols>,
-    symbols: Vec<(String, *const u8)>,
-    path: std::path::PathBuf,
-}
-
-impl LoadedShim {
-    pub fn layer(&self) -> super::foreign_hook::CrateLayer {
-        super::foreign_hook::CrateLayer::new(self.lib.clone(), self.mangled().into())
-    }
-
-    /// the staged artifact this was loaded from, reloadable on any thread.
-    pub fn path(&self) -> &std::path::Path {
-        &self.path
-    }
-
-    pub fn mangled(&self) -> Vec<String> {
-        self.symbols.iter().map(|(m, _)| m.clone()).collect()
-    }
-
-    pub fn load(path: &std::path::Path, mangled: &[String]) -> Result<Self, String> {
-        let lib: std::sync::Arc<dyn super::foreign_hook::Symbols> =
-            std::sync::Arc::new(unsafe { libloading::Library::new(path) }.map_err(|e| e.to_string())?);
-        let mut symbols = Vec::new();
-        for m in mangled {
-            let ptr = lib.address(m).ok_or_else(|| format!("{m}: {} does not define it", path.display()))?;
-            symbols.push((m.clone(), ptr));
-        }
-        Ok(LoadedShim { lib, symbols, path: path.to_path_buf() })
     }
 }
 
@@ -1557,12 +1542,22 @@ impl CompiledDispatch for Decomposer {
         variants.sort_by(|a, b| a.0.cmp(&b.0));
         variants.into_iter().map(|(_, types)| types).collect()
     }
+
+    fn runs(&self, interp: &Interpreter, name: &str) -> String {
+        if !self.compiled_types(interp, name).is_empty() {
+            return "Compiled by Cranelift.".to_string();
+        }
+        match self.declined(name) {
+            Some(why) => format!("Runs on the interpreter: {why}."),
+            None => "Runs on the interpreter.".to_string(),
+        }
+    }
 }
 
 impl Decomposer {
     pub(super) fn direct_target(&self, interp: &Interpreter, name: &str, nargs: usize) -> Option<*const u8> {
         let cand = self.candidates.get(name)?;
-        if cand.typed || cand.method || cand.params.len() != nargs || interp.has_custom_builtin(name) {
+        if cand.typed || cand.method || cand.params.len() != nargs {
             return None;
         }
         if interp.definition_identity(name) != self.compiled.get(name).copied() || !self.serves(interp, &cand.assumed, &cand.callees) {
@@ -1583,7 +1578,7 @@ impl Decomposer {
         let Some(&baked) = self.compiled.get(name) else {
             return false;
         };
-        !interp.has_custom_builtin(name) && interp.definition_identity(name) == Some(baked)
+        interp.definition_identity(name) == Some(baked)
     }
 
     fn serves(&self, interp: &Interpreter, assumed: &[String], callees: &[String]) -> bool {
@@ -1852,8 +1847,9 @@ impl Decomposer {
             ),
             Kind::BoolArray => Value::Array(array().into_iter().map(|b| Value::Bool(f64::from_bits(b) != 0.0)).collect()),
             Kind::Handle => {
-                let kind = self.query_obj_typename(bits).unwrap_or_else(|| "crate".to_string());
-                Value::Extern(ExternHandle { kind, id: bits as u64 })
+                let type_name = self.query_obj_typename(bits).unwrap_or_else(|| "crate".to_string());
+                let foreign = self.foreign.as_ref().expect("a crate object comes back only from code built against a shim");
+                foreign.kind.make(Handle { id: bits as u64, type_name })
             }
             Kind::Struct(lid) => self.rebuild_struct(lid, bits).expect("a compiled struct result rebuilds"),
             Kind::Array(_) => {
@@ -1878,20 +1874,24 @@ fn is_buffer(kind: Kind) -> bool {
 }
 
 impl Decomposer {
+    pub fn compiled_count(&self) -> usize {
+        let declined = self.dynamic_failed.borrow();
+        self.compiled.keys().filter(|name| !declined.contains_key(*name)).count()
+    }
+
     pub fn declined(&self, name: &str) -> Option<String> {
         self.dynamic_failed.borrow().get(name).cloned()
     }
 
-    pub fn crate_field(&self, handle: &acord_core::interp::ExternHandle, name: &str) -> Option<Result<Value, String>> {
-        let lib = self._lib.as_ref()?;
-        super::foreign_hook::ForeignHook::new(lib.clone(), std::sync::Arc::from(Vec::<String>::new())).field(handle.id, name)
-    }
-
     pub fn crate_call(&self, segments: &[String], args: &[Value]) -> Option<Result<Value, String>> {
-        let lib = self._lib.as_ref()?;
-        let symbol = super::crate_shim::mangle(&segments[1..]);
-        let hook = super::foreign_hook::ForeignHook::new(lib.clone(), std::sync::Arc::from(vec![symbol.clone()]));
-        Some(hook.call(&symbol, args).unwrap_or_else(|| Err(format!("`{}` names no adopted function that takes these arguments", segments.join("::")))))
+        let foreign = self.foreign.as_ref()?;
+        let segments: Vec<&str> = segments.iter().map(String::as_str).collect();
+        Some(
+            foreign
+                .layer
+                .call_path(&foreign.kind, &segments, args)
+                .unwrap_or_else(|| Err(format!("`{}` names no adopted function that takes these arguments", segments.join("::")))),
+        )
     }
 
     #[cfg(test)]
@@ -1931,7 +1931,7 @@ fn resolve_as_compiled(interp: &Interpreter, assumed: &[String]) -> bool {
 
 fn with_flat_wrappers(
     crate_symbols: &[(String, *const u8)],
-    lib: &Option<std::sync::Arc<dyn super::foreign_hook::Symbols>>,
+    lib: &Option<std::sync::Arc<dyn acord_scion::Symbols>>,
 ) -> Vec<(String, *const u8)> {
     let mut symbols = crate_symbols.to_vec();
     let Some(lib) = lib else { return symbols };
@@ -1945,7 +1945,7 @@ fn with_flat_wrappers(
 }
 
 fn kind_of_tag(tag: u16) -> Option<Kind> {
-    use super::crate_shim::{tag_base, tag_elem};
+    use acord_scion::crate_shim::{tag_base, tag_elem};
     match tag_base(tag) {
         1 => Some(Kind::Num),
         2 => Some(Kind::Bool),
@@ -1962,8 +1962,8 @@ fn kind_of_tag(tag: u16) -> Option<Kind> {
     }
 }
 
-fn flat_entry_signature(module: &JITModule, shape: &super::crate_shim::FlatSignature) -> cranelift_codegen::ir::Signature {
-    use super::crate_shim::FlatPart;
+fn flat_entry_signature(module: &JITModule, shape: &acord_scion::crate_shim::FlatSignature) -> cranelift_codegen::ir::Signature {
+    use acord_scion::crate_shim::FlatPart;
     let pt = module.target_config().pointer_type();
     let mut sig = module.make_signature();
     for part in &shape.params {
@@ -1989,9 +1989,9 @@ fn flat_entry_signature(module: &JITModule, shape: &super::crate_shim::FlatSigna
 }
 
 fn query_crate_kinds(
-    calls: &[super::crate_shim::CrateCall],
+    calls: &[acord_scion::crate_shim::CrateCall],
     symbols: &[(String, *const u8)],
-    lib: &Option<std::sync::Arc<dyn super::foreign_hook::Symbols>>,
+    lib: &Option<std::sync::Arc<dyn acord_scion::Symbols>>,
 ) -> HashMap<String, Kind> {
     let mut out = HashMap::new();
     for c in calls {
@@ -2221,6 +2221,10 @@ pub(super) mod counting {
         fn compiled_types(&self, interp: &Interpreter, name: &str) -> Vec<CompiledTypes> {
             self.inner.compiled_types(interp, name)
         }
+
+        fn runs(&self, interp: &Interpreter, name: &str) -> String {
+            self.inner.runs(interp, name)
+        }
     }
 
     pub fn count_dispatch(interp: &mut Interpreter, jit: Rc<Decomposer>) -> Rc<Cell<u32>> {
@@ -2279,7 +2283,7 @@ mod tests {
         crate_symbols: &[(String, *const u8)],
         lib: Option<std::sync::Arc<libloading::Library>>,
     ) -> Result<Decomposer, String> {
-        let lib = lib.map(|lib| lib as std::sync::Arc<dyn super::super::foreign_hook::Symbols>);
+        let lib = lib.map(|lib| lib as std::sync::Arc<dyn acord_scion::Symbols>);
         unsafe { Decomposer::build_with_crate(parse_program(src).map_err(|e| e.to_string())?, crate_symbols, lib, Limits::default()) }
     }
 
@@ -2359,7 +2363,7 @@ mod tests {
     }
 
     extern "C" fn stand_in_sqrt(out: *mut u8, args: *const u8, _count: usize) {
-        use crate::decomposer::crate_shim::{ABI_OFF_NUM, ABI_OFF_TAG};
+        use acord_scion::crate_shim::{ABI_OFF_NUM, ABI_OFF_TAG};
         unsafe {
             let x = (args.add(ABI_OFF_NUM as usize) as *const f64).read_unaligned();
             out.add(ABI_OFF_TAG as usize).write(1);
@@ -2546,25 +2550,6 @@ mod tests {
     fn user_fn_shadows_builtin_name() {
         let mut jit = held("fn sin(x) {\n    return x + 1\n}");
         assert_eq!(jit.call_num("sin", &[3.0]), Some(4.0));
-    }
-
-    const SHADOWED: &str = "fn root(x) {\n    return sqrt(x)\n}\nfn inner(x) {\n    return x + 1\n}\nfn outer(x) {\n    return inner(x) * 2\n}";
-
-    #[test]
-    fn a_host_builtin_over_a_builtin_or_a_function_a_typed_body_calls_is_answered_by_the_host() {
-        let answered = |shadowed: Option<&str>| {
-            let mut interp = Interpreter::new();
-            interp.exec(SHADOWED).unwrap();
-            if let Some(name) = shadowed {
-                interp.register_builtin(name, |_, _| Ok(Value::Number(-1.0)));
-            }
-            let count = counting::count_dispatch(&mut interp, Rc::new(build(SHADOWED).unwrap()));
-            let answers = ["root(4)", "outer(3)"].map(|call| interp.eval(call).unwrap().display());
-            (answers, count.get())
-        };
-        let shown = |answers: [&str; 2]| answers.map(str::to_string);
-        let cases = [answered(None), answered(Some("sqrt")), answered(Some("inner"))];
-        assert_eq!(cases, [(shown(["2", "8"]), 2), (shown(["-1", "8"]), 1), (shown(["2", "-2"]), 1)]);
     }
 
     fn typed_after(src: &str, call: &str) -> (Result<String, String>, bool) {
@@ -2939,7 +2924,7 @@ mod tests {
         )
         .unwrap();
         std::fs::write(dir.join("src").join("lib.rs"), shim).unwrap();
-        let build = crate::decomposer::crate_shim::shim_cargo("cargo", &dir)
+        let build = acord_scion::crate_shim::shim_cargo("cargo", &dir)
             .args(["build", "--quiet"])
             .output();
         let build = match build {
@@ -3013,9 +2998,9 @@ mod tests {
 
         let src = "use crate::libm\nfn s(x) {\n    return crate::libm::sin(x)\n}\nfn c(x) {\n    return crate::libm::cos(x)\n}";
         let stmts = parse_program(src).unwrap();
-        let calls = crate::decomposer::crate_shim::collect_crate_calls(&stmts);
-        let deps = crate::decomposer::crate_shim::crate_deps(&stmts);
-        let shim_src = crate::decomposer::crate_shim::emit_shim(&calls);
+        let calls = acord_scion::crate_shim::collect_crate_calls(&stmts);
+        let deps = acord_scion::crate_shim::crate_deps(&stmts);
+        let shim_src = acord_scion::crate_shim::emit_shim(&calls);
         assert_eq!(deps, vec!["libm".to_string()]);
         assert!(shim_src.contains("acord__libm__sin"), "{shim_src}");
         assert!(!shim_src.contains("V::"), "shim must not mention V: {shim_src}");
@@ -3031,7 +3016,7 @@ mod tests {
         }
         std::fs::write(dir.join("Cargo.toml"), manifest).unwrap();
         std::fs::write(dir.join("src").join("lib.rs"), &shim_src).unwrap();
-        let build = crate::decomposer::crate_shim::shim_cargo("cargo", &dir)
+        let build = acord_scion::crate_shim::shim_cargo("cargo", &dir)
             .args(["build", "--quiet"])
             .output();
         let build = match build {
@@ -3074,8 +3059,8 @@ mod tests {
     fn a_crate_function_returning_nested_vectors_is_never_read_as_a_number() {
         let src = "use crate::nested\nfn grid_of(n) {\n    return crate::nested::grid(n)\n}\nfn row_of(n) {\n    return crate::nested::row(n)\n}";
         let stmts = parse_program(src).unwrap();
-        let calls = crate::decomposer::crate_shim::collect_crate_calls(&stmts);
-        let shim_src = crate::decomposer::crate_shim::emit_shim(&calls);
+        let calls = acord_scion::crate_shim::collect_crate_calls(&stmts);
+        let shim_src = acord_scion::crate_shim::emit_shim(&calls);
         let dir = std::env::temp_dir().join(format!("acord-nested-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("src")).unwrap();
@@ -3089,7 +3074,7 @@ mod tests {
         let manifest = "[package]\nname = \"shim\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n\n[dependencies]\nnested = { path = \"nested\" }\n";
         std::fs::write(dir.join("Cargo.toml"), manifest).unwrap();
         std::fs::write(dir.join("src").join("lib.rs"), &shim_src).unwrap();
-        let build = crate::decomposer::crate_shim::shim_cargo("cargo", &dir).args(["build", "--quiet"]).output().expect("cargo runs");
+        let build = acord_scion::crate_shim::shim_cargo("cargo", &dir).args(["build", "--quiet"]).output().expect("cargo runs");
         assert!(build.status.success(), "shim build failed:\n{}", String::from_utf8_lossy(&build.stderr));
         let lib_path = std::fs::read_dir(dir.join("target").join("debug"))
             .unwrap()
@@ -3113,13 +3098,13 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "co-compiles a shim against glam and returns a foreign object as Value::Extern; run with --ignored"]
+    #[ignore = "co-compiles a shim against glam and returns a foreign object; run with --ignored"]
     fn foreign_object_crate_return_is_extern_handle() {
         let src = "use crate::glam\nfn v(x) {\n    return crate::glam::Vec3::splat(x)\n}";
         let stmts = parse_program(src).unwrap();
-        let calls = crate::decomposer::crate_shim::collect_crate_calls(&stmts);
-        let deps = crate::decomposer::crate_shim::crate_deps(&stmts);
-        let shim_src = crate::decomposer::crate_shim::emit_shim(&calls);
+        let calls = acord_scion::crate_shim::collect_crate_calls(&stmts);
+        let deps = acord_scion::crate_shim::crate_deps(&stmts);
+        let shim_src = acord_scion::crate_shim::emit_shim(&calls);
         assert!(shim_src.contains("acord__glam__Vec3__splat"), "{shim_src}");
         assert!(shim_src.contains("acord__glam__Vec3__splat__kind"), "{shim_src}");
         assert!(!shim_src.contains("V::"), "shim must not mention V");
@@ -3135,7 +3120,7 @@ mod tests {
         }
         std::fs::write(dir.join("Cargo.toml"), manifest).unwrap();
         std::fs::write(dir.join("src").join("lib.rs"), &shim_src).unwrap();
-        let build = crate::decomposer::crate_shim::shim_cargo("cargo", &dir)
+        let build = acord_scion::crate_shim::shim_cargo("cargo", &dir)
             .args(["build", "--quiet"])
             .output();
         let build = match build {
@@ -3160,8 +3145,9 @@ mod tests {
 
         let mut jit = hold(src, build_with_crate(src, &symbols, Some(std::sync::Arc::new(lib))).unwrap());
         match jit.call("v", &[Value::Number(2.0)]) {
-            Some(Ok(Value::Extern(h))) => {
-                assert!(h.kind.contains("Vec3"), "expected the real Rust type name, got {:?}", h.kind)
+            Some(Ok(Value::Object(object))) => {
+                let handle = object.borrow::<Handle>().expect("a crate object holds a handle");
+                assert!(handle.type_name.contains("Vec3"), "expected the real Rust type name, got {:?}", handle.type_name)
             }
             other => panic!("expected a foreign handle, got {other:?}"),
         }
@@ -3170,20 +3156,20 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "co-compiles a shim against glam and passes a Value::Extern INTO a JIT fn (R1); run with --ignored"]
+    #[ignore = "co-compiles a shim against glam and passes a foreign object INTO a JIT fn (R1); run with --ignored"]
     fn extern_argument_into_jit_dispatches_and_calls_crate() {
-        use crate::decomposer::crate_shim::ArgKind;
+        use acord_scion::crate_shim::ArgKind;
 
         let src = "use crate::glam\nfn mk(x) {\n    return crate::glam::Vec3::splat(x)\n}\nfn lensq(p) {\n    return crate::glam::Vec3::length_squared(p)\n}";
         let stmts = parse_program(src).unwrap();
-        let mut calls = crate::decomposer::crate_shim::collect_crate_calls(&stmts);
+        let mut calls = acord_scion::crate_shim::collect_crate_calls(&stmts);
         for c in calls.iter_mut() {
             if c.mangled == "acord__glam__Vec3__length_squared" {
                 c.arg_kinds = vec![ArgKind::Handle];
             }
         }
-        let deps = crate::decomposer::crate_shim::crate_deps(&stmts);
-        let shim_src = crate::decomposer::crate_shim::emit_shim(&calls);
+        let deps = acord_scion::crate_shim::crate_deps(&stmts);
+        let shim_src = acord_scion::crate_shim::emit_shim(&calls);
 
         let dir = std::env::temp_dir().join(format!("acord-externarg-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -3196,7 +3182,7 @@ mod tests {
         }
         std::fs::write(dir.join("Cargo.toml"), manifest).unwrap();
         std::fs::write(dir.join("src").join("lib.rs"), &shim_src).unwrap();
-        let build = crate::decomposer::crate_shim::shim_cargo("cargo", &dir)
+        let build = acord_scion::crate_shim::shim_cargo("cargo", &dir)
             .args(["build", "--quiet"])
             .output();
         let build = match build {
@@ -3221,7 +3207,7 @@ mod tests {
 
         let mut jit = hold(src, build_with_crate(src, &symbols, Some(std::sync::Arc::new(lib))).unwrap());
         let handle = match jit.call("mk", &[Value::Number(2.0)]) {
-            Some(Ok(v @ Value::Extern(_))) => v,
+            Some(Ok(v @ Value::Object(_))) => v,
             other => panic!("mk should return a foreign handle, got {other:?}"),
         };
         match jit.call("lensq", &[handle]) {
@@ -3249,15 +3235,15 @@ mod tests {
 
     fn prov(tag: &str, src: &str, module: &str) -> (Held, Built) {
         let stmts = parse_program(src).expect("the program parses");
-        let calls = crate::decomposer::crate_shim::collect_crate_calls(&stmts);
-        let shim = crate::decomposer::crate_shim::emit_shim(&calls);
+        let calls = acord_scion::crate_shim::collect_crate_calls(&stmts);
+        let shim = acord_scion::crate_shim::emit_shim(&calls);
         let dir = Gone(std::env::temp_dir().join(format!("acord-{tag}-{}", std::process::id())));
         let _ = std::fs::remove_dir_all(&dir.0);
         std::fs::create_dir_all(&dir.0).expect("the crate's folder is made");
         let srcfile = dir.0.join("lib.rs");
         std::fs::write(&srcfile, format!("{shim}\n{module}\n")).expect("the crate's source is written");
         let out_lib = dir.0.join(libloading::library_filename("prov"));
-        let build = crate::decomposer::crate_shim::shim_rustc()
+        let build = acord_scion::crate_shim::shim_rustc()
             .args(["--crate-name", "prov", "--crate-type", "cdylib", "--edition", "2021", "-O"])
             .arg(&srcfile)
             .arg("-o")
@@ -3275,7 +3261,7 @@ mod tests {
             .collect();
         let jit = Rc::new(build_with_crate(src, &symbols, Some(lib.clone())).expect("the program builds"));
         let mut interp = Interpreter::new();
-        crate::decomposer::foreign_hook::CrateLayer::new(lib.clone(), crate::decomposer::crate_shim::wrapper_names(&calls)).apply(&mut interp);
+        CrateLayer::new(lib.clone(), acord_scion::crate_shim::wrapper_names(&calls)).apply(&mut interp).expect("the crate layer extends a fresh interpreter");
         interp.exec(src).expect("the program runs");
         interp.set_compiled_dispatch(jit.clone());
         (Held { jit, interp }, Built { _lib: lib, _dir: dir })
@@ -3421,9 +3407,9 @@ mod tests {
         assert!(interp_errs && jit_errs, "interp={interp_errs} jit={jit_errs}");
     }
 
-    use crate::decomposer::foreign_hook::HookAbi;
+    use acord_scion::ForeignAbi;
 
-    extern "C" fn probe_shim(out: *mut HookAbi, args: *const HookAbi, n: usize) {
+    extern "C" fn probe_shim(out: *mut ForeignAbi, args: *const ForeignAbi, n: usize) {
         assert_eq!(n, 1);
         let a = unsafe { &*args };
         let r = a.num * 2.0;
@@ -3444,7 +3430,7 @@ mod tests {
         use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
         use cranelift_module::{Linkage, Module};
 
-        use crate::decomposer::crate_shim::{ABI_OFF_HANDLE as OFF_HANDLE, ABI_OFF_NUM as OFF_NUM, ABI_OFF_TAG as OFF_TAG, ABI_SIZE};
+        use acord_scion::crate_shim::{ABI_OFF_HANDLE as OFF_HANDLE, ABI_OFF_NUM as OFF_NUM, ABI_OFF_TAG as OFF_TAG, ABI_SIZE};
 
         let ptr = probe_shim as *const u8;
 
@@ -3777,14 +3763,9 @@ mod tests {
     const GROWN_DYNAMIC: &str = "fn grow(n) {\n    let unit = len(flatten([[1]]))\n    let a = [7]\n    let k = 0\n    while k < n {\n        a = push(a, len(a) * unit)\n        k = k + 1\n    }\n    return a\n}";
 
     #[test]
-    fn a_dynamic_push_into_its_own_array_reads_the_value_first_and_a_host_push_still_answers() {
+    fn a_dynamic_push_into_its_own_array_reads_the_value_first() {
         assert_eq!(interpreted(GROWN_DYNAMIC, "grow(3)"), Ok("[7, 1, 2, 3]".to_string()));
         assert_eq!(tiered(GROWN_DYNAMIC, "grow(3)"), (Ok("[7, 1, 2, 3]".to_string()), 1, 1));
-        let mut interp = Interpreter::new();
-        interp.register_builtin("push", |_, _| Ok(Value::Str("hosted".into())));
-        interp.exec(GROWN_DYNAMIC).unwrap();
-        let count = counting::count_dispatch(&mut interp, Rc::new(build(GROWN_DYNAMIC).unwrap()));
-        assert_eq!((interp.eval("grow(2)").map(|v| v.display()).map_err(|e| e.to_string()), count.get()), (Ok("hosted".to_string()), 1));
     }
 
     const SECOND_NAME: &str = "fn f() {\n    let p = {x: 1}\n    let q = p\n    q.x = 2\n    return [p.x, q.x]\n}";
@@ -3808,20 +3789,24 @@ mod tests {
         );
     }
 
-    struct Controller(RefCell<HashMap<String, Value>>);
+    struct Controller(acord_core::interp::Object);
 
-    impl acord_core::interp::InterpreterHook for Controller {
-        fn name(&self) -> &str { "controller" }
-        fn resolve_ident(&self, _i: &Interpreter, name: &str) -> Option<Result<Value, String>> {
-            (name == "ctl").then(|| Ok(Value::Extern(ExternHandle { kind: "ctl".into(), id: 1 })))
+    impl acord_core::interp::Names for Controller {
+        fn ident(&self, _interp: &Interpreter, name: &str) -> Option<Result<Value, String>> {
+            (name == "ctl").then(|| Ok(Value::Object(self.0.clone())))
         }
-        fn extern_field_get(&self, _h: &ExternHandle, field: &str) -> Option<Value> {
-            self.0.borrow().get(field).cloned()
-        }
-        fn extern_field_set(&self, _h: &ExternHandle, field: &str, v: Value) -> Option<Result<(), String>> {
-            self.0.borrow_mut().insert(field.to_string(), v);
-            Some(Ok(()))
-        }
+    }
+
+    fn controller() -> acord_core::interp::Extension {
+        type Fields = HashMap<String, Value>;
+        let kind = acord_core::interp::KindBuilder::<Fields>::new("ctl")
+            .any_field(|object, field| object.borrow::<Fields>()?.get(field).cloned())
+            .any_set(|object, field, value| {
+                object.borrow_mut::<Fields>()?.insert(field.to_string(), value);
+                Some(Ok(()))
+            })
+            .build();
+        acord_core::interp::Extension::new("controller").names(Controller(kind.object(HashMap::new())))
     }
 
     const BUMPED: &str = "fn bump(by) {\n    ctl.n = ctl.n + by\n    return ctl.n\n}";
@@ -3830,7 +3815,7 @@ mod tests {
     fn a_dynamic_write_to_a_name_a_hook_declares_goes_through_to_the_hook() {
         let run = |src: &str| {
             let mut interp = Interpreter::new();
-            interp.register_hook(Rc::new(Controller(RefCell::new(HashMap::new())))).expect("the hook registers");
+            interp.extend(controller()).expect("the extension is added");
             interp.exec("ctl.n = 1").expect("the hook takes the first write");
             interp.exec(src).expect("the source defines");
             let count = counting::count_dispatch(&mut interp, Rc::new(build(src).expect("the source builds")));
@@ -5292,13 +5277,13 @@ mod tests {
     #[test]
     #[ignore = "co-compiles a PROBE shim against glam and classifies each crate fn's arg kinds from the signature; run with --ignored"]
     fn probe_classifies_foreign_object_arg_kinds() {
-        use crate::decomposer::crate_shim::ArgKind;
+        use acord_scion::crate_shim::ArgKind;
 
         let src = "use crate::glam\nfn f(x) {\n    return crate::glam::Vec3::dot(crate::glam::Vec3::splat(x), crate::glam::Vec3::splat(x))\n}";
         let stmts = parse_program(src).unwrap();
-        let mut calls = crate::decomposer::crate_shim::collect_crate_calls(&stmts);
-        let deps = crate::decomposer::crate_shim::crate_deps(&stmts);
-        let probe_src = crate::decomposer::crate_shim::emit_probe_shim(&calls);
+        let mut calls = acord_scion::crate_shim::collect_crate_calls(&stmts);
+        let deps = acord_scion::crate_shim::crate_deps(&stmts);
+        let probe_src = acord_scion::crate_shim::emit_probe_shim(&calls);
 
         let dir = std::env::temp_dir().join(format!("acord-probe-argtags-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -5311,7 +5296,7 @@ mod tests {
         }
         std::fs::write(dir.join("Cargo.toml"), manifest).unwrap();
         std::fs::write(dir.join("src").join("lib.rs"), &probe_src).unwrap();
-        let build = crate::decomposer::crate_shim::shim_cargo("cargo", &dir)
+        let build = acord_scion::crate_shim::shim_cargo("cargo", &dir)
             .args(["build", "--quiet"])
             .output();
         let build = match build {
@@ -5329,7 +5314,7 @@ mod tests {
             .expect("no dylib");
 
         let lib = unsafe { libloading::Library::new(&lib_path) }.expect("load");
-        unsafe { crate::decomposer::crate_shim::classify_arg_kinds(&mut calls, &lib) };
+        acord_scion::crate_shim::classify_arg_kinds(&mut calls, &lib);
 
         let dot = calls.iter().find(|c| c.mangled == "acord__glam__Vec3__dot").unwrap();
         assert_eq!(dot.arg_kinds, vec![ArgKind::Handle, ArgKind::Handle], "dot(Vec3, Vec3) params are foreign");
@@ -5343,18 +5328,18 @@ mod tests {
     #[test]
     #[ignore = "co-compiles a shim against glam and passes foreign objects back in as crate-call args through the full JIT; run with --ignored"]
     fn foreign_object_argument_through_full_jit() {
-        use crate::decomposer::crate_shim::ArgKind;
+        use acord_scion::crate_shim::ArgKind;
 
         let src = "use crate::glam\nfn f(x) {\n    return crate::glam::Vec3::dot(crate::glam::Vec3::splat(x), crate::glam::Vec3::splat(x))\n}";
         let stmts = parse_program(src).unwrap();
-        let mut calls = crate::decomposer::crate_shim::collect_crate_calls(&stmts);
+        let mut calls = acord_scion::crate_shim::collect_crate_calls(&stmts);
         for c in calls.iter_mut() {
             if c.mangled == "acord__glam__Vec3__dot" {
                 c.arg_kinds = vec![ArgKind::Handle; c.arity];
             }
         }
-        let deps = crate::decomposer::crate_shim::crate_deps(&stmts);
-        let shim_src = crate::decomposer::crate_shim::emit_shim(&calls);
+        let deps = acord_scion::crate_shim::crate_deps(&stmts);
+        let shim_src = acord_scion::crate_shim::emit_shim(&calls);
         assert!(shim_src.contains("acord_obj_cloned(&s[0])"), "{shim_src}");
 
         let dir = std::env::temp_dir().join(format!("acord-argjit-{}", std::process::id()));
@@ -5368,7 +5353,7 @@ mod tests {
         }
         std::fs::write(dir.join("Cargo.toml"), manifest).unwrap();
         std::fs::write(dir.join("src").join("lib.rs"), &shim_src).unwrap();
-        let build = crate::decomposer::crate_shim::shim_cargo("cargo", &dir)
+        let build = acord_scion::crate_shim::shim_cargo("cargo", &dir)
             .args(["build", "--quiet"])
             .output();
         let build = match build {
@@ -5402,85 +5387,6 @@ mod tests {
             other => panic!("expected 12.0, got {other:?}"),
         }
 
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    fn build_cdylib(dir: &std::path::Path, name: &str, sym: &str) -> Option<std::path::PathBuf> {
-        let src = dir.join(format!("{name}.rs"));
-        std::fs::write(
-            &src,
-            format!("#[no_mangle]\npub extern \"C\" fn {sym}() -> u8 {{ 7 }}\n"),
-        )
-        .unwrap();
-        let out = dir.join(if cfg!(target_os = "windows") {
-            format!("{name}.dll")
-        } else if cfg!(target_os = "macos") {
-            format!("lib{name}.dylib")
-        } else {
-            format!("lib{name}.so")
-        });
-        let build = crate::decomposer::crate_shim::shim_rustc()
-            .args(["--crate-type", "cdylib", "--edition", "2021", "-O"])
-            .arg("--crate-name")
-            .arg(name)
-            .arg(&src)
-            .arg("-o")
-            .arg(&out)
-            .env_remove("CARGO_TARGET_DIR")
-            .output()
-            .ok()?;
-        build.status.success().then_some(out)
-    }
-
-    #[test]
-    #[ignore = "rustc-compiles two cdylibs and pins how a shim path may be reused; run with --ignored"]
-    fn an_artifact_path_serves_the_new_image_when_the_old_file_is_unlinked_first() {
-        let dir = std::env::temp_dir().join(format!("acord-stalepath-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-
-        let Some(probe) = build_cdylib(&dir, "probeshim", "acord__probe_only") else {
-            std::fs::remove_dir_all(&dir).ok();
-            return;
-        };
-        let Some(real) = build_cdylib(&dir, "realshim", "acord__wrapper_sym") else {
-            std::fs::remove_dir_all(&dir).ok();
-            return;
-        };
-
-        let shared = dir.join(if cfg!(target_os = "windows") {
-            "acord_compilercache.dll"
-        } else if cfg!(target_os = "macos") {
-            "libacord_compilercache.dylib"
-        } else {
-            "libacord_compilercache.so"
-        });
-
-        std::fs::copy(&probe, &shared).unwrap();
-        let first = LoadedShim::load(&shared, &["acord__probe_only".to_string()]);
-        assert!(first.is_ok(), "probe build should load: {:?}", first.err());
-
-        std::fs::remove_file(&shared).unwrap();
-        std::fs::copy(&real, &shared).unwrap();
-        let reused = LoadedShim::load(&shared, &["acord__wrapper_sym".to_string()]);
-        assert!(
-            reused.is_ok(),
-            "unlinking before rewriting gives the path a new inode, so the new image loads: {:?}",
-            reused.err()
-        );
-        let stale_symbol = LoadedShim::load(&shared, &["acord__probe_only".to_string()]);
-        assert!(
-            stale_symbol.is_err(),
-            "the reused path must serve the image written last, not the one it first loaded"
-        );
-
-        let staged = dir.join(format!("acord_shim_{:016x}.dylib", 0xabcdu64));
-        std::fs::copy(&real, &staged).unwrap();
-        let fresh = LoadedShim::load(&staged, &["acord__wrapper_sym".to_string()]);
-        assert!(fresh.is_ok(), "a path of its own must load: {:?}", fresh.err());
-
-        drop(first);
-        drop(fresh);
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -7814,22 +7720,6 @@ mod tests {
             }
 
             #[test]
-            fn a_host_builtin_of_the_same_name_still_wins() {
-                let shadowed = |interp: &mut Interpreter| {
-                    interp.register_builtin("inner", |_, _| Ok(Value::Number(100.0)));
-                };
-                let mut plain = Interpreter::new();
-                plain.exec(NESTED_CALLS).unwrap();
-                shadowed(&mut plain);
-                assert_eq!(plain.eval("outer([1, 2])").unwrap().display(), "200");
-                let mut fast = Interpreter::new();
-                fast.exec(NESTED_CALLS).unwrap();
-                shadowed(&mut fast);
-                let count = counting::count_dispatch(&mut fast, Rc::new(build(NESTED_CALLS).unwrap()));
-                assert_eq!((fast.eval("outer([1, 2])").unwrap().display(), count.get()), ("200".to_string(), 0));
-            }
-
-            #[test]
             fn a_redefined_callee_is_called_as_redefined() {
                 let mut interp = Interpreter::new();
                 interp.exec(NESTED_CALLS).unwrap();
@@ -8036,26 +7926,6 @@ mod tests {
             }
 
             #[test]
-            fn a_builtin_something_else_takes_leaves_the_inlined_code_unused() {
-                let src = "fn f(xs) {\n    return map(xs, |v| v * 2)\n}\nfn g(xs) {\n    return f(xs)\n}\nlet h = |xs| map(xs, |v| v * 2)";
-                let run = |taken: bool, call: &str| {
-                    let mut interp = Interpreter::new();
-                    if taken {
-                        interp.register_builtin("map", |_, _| Ok(Value::Str("taken".into())));
-                    }
-                    interp.exec(src).unwrap();
-                    let count = counting::count_dispatch(&mut interp, Rc::new(build(src).unwrap()));
-                    (interp.eval(call).map(|v| v.display()).map_err(|e| e.to_string()), count.get())
-                };
-                let doubled = Ok("[2, 4]".to_string());
-                let taken = Ok("taken".to_string());
-                assert_eq!(
-                    [run(false, "f([1, 2])"), run(true, "f([1, 2])"), run(true, "g([1, 2])"), run(false, "h([1, 2])"), run(true, "h([1, 2])")],
-                    [(doubled.clone(), 1), (taken.clone(), 0), (taken.clone(), 1), (doubled, 1), (taken, 0)],
-                );
-            }
-
-            #[test]
             fn a_closure_inline_keeps_the_interpreters_scoping() {
                 let cases = [
                     ("fn f(xs) {\n    return map(xs, |v| {\n        if (v > 1) {\n            return 0\n        }\n        v\n    })\n}", "[1, 0, 0]"),
@@ -8194,7 +8064,9 @@ mod tests {
                 let run = |program: &str, taken: bool| {
                     let mut interp = Interpreter::new();
                     if taken {
-                        interp.register_builtin("g", |_, _| Ok(Value::Str("taken".into())));
+                        interp
+                            .extend(acord_core::interp::Extension::new("g").values("g", |_, _, _| Ok(Value::Str("taken".into()))))
+                            .expect("the extension is added");
                     }
                     interp.exec(program).unwrap();
                     let count = counting::count_dispatch(&mut interp, Rc::new(build(program).unwrap()));
@@ -8280,31 +8152,19 @@ mod tests {
 
         mod hooks {
             use super::*;
-            use acord_core::interp::InterpreterHook;
-
-            struct NameOf;
-
-            impl InterpreterHook for NameOf {
-                fn name(&self) -> &str {
-                    "name_of"
-                }
-
-                fn try_call(&self, _i: &mut Interpreter, name: &str, args: &[Expr], _depth: u32) -> Option<Result<Value, String>> {
-                    if name != "name_of" {
-                        return None;
-                    }
-                    let shape = match args.first() {
+            fn name_of() -> acord_core::interp::Extension {
+                acord_core::interp::Extension::new("name_of").form("name_of", |_interp, args, _depth| {
+                    Ok(Value::Str(match args.first() {
                         Some(Expr::Ident(n)) => n.clone(),
                         Some(Expr::Str(s)) => format!("text {s}"),
                         _ => "an expression".to_string(),
-                    };
-                    Some(Ok(Value::Str(shape)))
-                }
+                    }))
+                })
             }
 
             fn hooked(src: &str) -> Interpreter {
                 let mut interp = Interpreter::new();
-                interp.register_hook(Rc::new(NameOf)).expect("the hook registers");
+                interp.extend(name_of()).expect("the extension is added");
                 interp.exec(src).unwrap();
                 interp
             }

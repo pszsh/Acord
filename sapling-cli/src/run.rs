@@ -35,6 +35,7 @@ impl Verdict {
 
 pub struct Report {
     pub steps: Vec<(Step, Verdict)>,
+    pub broke: Vec<Vec<String>>,
     pub growths: Vec<Option<Verdict>>,
     pub connectors: Vec<Option<Verdict>>,
     pub credit: f64,
@@ -102,16 +103,23 @@ fn panic_message(payload: &(dyn Any + Send)) -> String {
     "Box<dyn Any>".to_string()
 }
 
-fn judge(passing: &Check, failing: &[Check], whose: &str) -> Verdict {
+fn judge(passing: &Check, failing: &[Check], whose: &str) -> (Verdict, Vec<String>) {
     if let Err(why) = attempt(passing) {
-        return Verdict::Failed(why);
+        return (Verdict::Failed(why), Vec::new());
     }
-    match failing.iter().any(|breaking| attempt(breaking).is_ok()) {
-        false => Verdict::Passed,
-        true => Verdict::Rejected(format!(
-            "the breaking case for {whose} passed, so there is nothing {whose} could get wrong"
-        )),
+    let mut broke = Vec::new();
+    for breaking in failing {
+        match attempt(breaking) {
+            Err(why) => broke.push(why),
+            Ok(()) => {
+                return (
+                    Verdict::Rejected(format!("the breaking case for {whose} passed, so there is nothing {whose} could get wrong")),
+                    broke,
+                );
+            }
+        }
     }
+    (Verdict::Passed, broke)
 }
 
 fn chains(tests: &Tests) -> Vec<Vec<usize>> {
@@ -166,7 +174,7 @@ fn chains(tests: &Tests) -> Vec<Vec<usize>> {
     chains
 }
 
-fn walk(tests: &Tests, chain: &[usize]) -> Vec<(usize, Verdict)> {
+fn walk(tests: &Tests, chain: &[usize]) -> Vec<(usize, Verdict, Vec<String>)> {
     let mut growth_passed = vec![false; tests.growths.len()];
     let mut connector_passed = vec![false; tests.connectors.len()];
     let mut out = Vec::new();
@@ -181,9 +189,9 @@ fn walk(tests: &Tests, chain: &[usize]) -> Vec<(usize, Verdict)> {
                 if growth.on.is_some_and(|on| !growth_passed[on]) {
                     continue;
                 }
-                let verdict = judge(&growth.passing, &growth.failing, &growth.name);
-                growth_passed[g] = verdict.passed();
-                verdict
+                let judged = judge(&growth.passing, &growth.failing, &growth.name);
+                growth_passed[g] = judged.0.passed();
+                judged
             }
             Step::Connector(c) => {
                 let connector = &tests.connectors[c];
@@ -194,35 +202,39 @@ fn walk(tests: &Tests, chain: &[usize]) -> Vec<(usize, Verdict)> {
                 if !ready {
                     continue;
                 }
-                let verdict = match attempt(&connector.passing) {
-                    Err(why) => Verdict::Failed(why),
-                    Ok(()) => connector
-                        .joins
-                        .iter()
-                        .zip(&connector.failing)
-                        .find_map(|(joined, failing)| {
+                let judged = match attempt(&connector.passing) {
+                    Err(why) => (Verdict::Failed(why), Vec::new()),
+                    Ok(()) => {
+                        let mut broke = Vec::new();
+                        let mut verdict = Verdict::Passed;
+                        for (joined, failing) in connector.joins.iter().zip(&connector.failing) {
                             let whose = format!("{} on {}", joined.label, connector.name);
                             match attempt(failing) {
-                                Err(_) => None,
-                                Ok(()) => Some(Verdict::Rejected(format!(
-                                    "the breaking case for {whose} passed, so there is nothing {whose} could get wrong"
-                                ))),
+                                Err(why) => broke.push(why),
+                                Ok(()) => {
+                                    verdict = Verdict::Rejected(format!(
+                                        "the breaking case for {whose} passed, so there is nothing {whose} could get wrong"
+                                    ));
+                                    break;
+                                }
                             }
-                        })
-                        .unwrap_or(Verdict::Passed),
+                        }
+                        (verdict, broke)
+                    }
                 };
-                connector_passed[c] = verdict.passed();
-                verdict
+                connector_passed[c] = judged.0.passed();
+                judged
             }
         };
-        out.push((*at, verdict));
+        let (verdict, broke) = verdict;
+        out.push((*at, verdict, broke));
     }
     out
 }
 
 pub fn run(tests: &Tests) -> Report {
     let chains = chains(tests);
-    let mut ran: Vec<(usize, Verdict)> = std::thread::scope(|scope| {
+    let mut ran: Vec<(usize, Verdict, Vec<String>)> = std::thread::scope(|scope| {
         let handles: Vec<_> =
             chains.iter().map(|chain| scope.spawn(move || walk(tests, chain))).collect();
         handles
@@ -230,12 +242,14 @@ pub fn run(tests: &Tests) -> Report {
             .flat_map(|h| h.join().expect("every check is caught, so a chain never unwinds"))
             .collect()
     });
-    ran.sort_by_key(|(at, _)| *at);
+    ran.sort_by_key(|(at, _, _)| *at);
 
     let mut growths = vec![None; tests.growths.len()];
     let mut connectors = vec![None; tests.connectors.len()];
     let mut steps = Vec::with_capacity(ran.len());
-    for (at, verdict) in ran {
+    let mut broke = Vec::with_capacity(ran.len());
+    for (at, verdict, why) in ran {
+        broke.push(why);
         match tests.order[at] {
             Step::Growth(g) => growths[g] = Some(verdict.clone()),
             Step::Connector(c) => connectors[c] = Some(verdict.clone()),
@@ -260,7 +274,7 @@ pub fn run(tests: &Tests) -> Report {
     }
 
     let not_run = tests.order.len() - steps.len();
-    Report { steps, growths, connectors, credit, not_run, highest }
+    Report { steps, broke, growths, connectors, credit, not_run, highest }
 }
 
 fn settle(n: f64) -> f64 {
@@ -270,7 +284,7 @@ fn settle(n: f64) -> f64 {
 
 pub fn render(tests: &Tests, report: &Report, debt: f64) -> String {
     let mut out = String::new();
-    for (step, verdict) in &report.steps {
+    for ((step, verdict), broke) in report.steps.iter().zip(&report.broke) {
         let name = match *step {
             Step::Growth(g) => &tests.growths[g].name,
             Step::Connector(c) => &tests.connectors[c].name,
@@ -281,6 +295,9 @@ pub fn render(tests: &Tests, report: &Report, debt: f64) -> String {
             out.push_str(&format!("  {told}"));
         }
         out.push('\n');
+        for why in broke {
+            out.push_str(&format!("        broke: {}\n", why.replace('\n', "\n               ")));
+        }
     }
     let [passed, failed, rejected] = report.tally();
     out.push_str(&format!(

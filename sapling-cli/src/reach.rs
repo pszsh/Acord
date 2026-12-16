@@ -411,11 +411,11 @@ pub fn crate_path_for(place: &Place, name: &str) -> Vec<String> {
 }
 
 fn symbol_for(place: &Place, name: &str) -> String {
-    acord_compile::crate_shim::mangle(&crate_path_for(place, name))
+    acord_scion::crate_shim::mangle(&crate_path_for(place, name))
 }
 
 fn tag_of(shape: &Shape) -> String {
-    use acord_compile::crate_shim::{TAG_FIXED, TAG_OBJECT, TAG_REF, TAG_SEQ};
+    use acord_scion::crate_shim::{TAG_FIXED, TAG_OBJECT, TAG_REF, TAG_SEQ};
     let seq = |inner: &Shape| format!("({TAG_SEQ} | (({} & 0xff) << 8))", tag_of(inner));
     match shape {
         Shape::Nothing => "6".to_string(),
@@ -436,14 +436,30 @@ fn tag_of(shape: &Shape) -> String {
     }
 }
 
+fn borrows_its_arguments(shape: &Shape) -> bool {
+    match shape {
+        Shape::Named(t) => t.replace("'static", "").contains('\''),
+        Shape::List(inner) | Shape::Array(inner, _) | Shape::Maybe(inner) => borrows_its_arguments(inner),
+        Shape::Tuple(items) => items.iter().any(borrows_its_arguments),
+        _ => false,
+    }
+}
+
+fn returned_shape_tag(shape: &Shape) -> String {
+    match borrows_its_arguments(shape) {
+        true => tag_of(&Shape::Text),
+        false => tag_of(shape),
+    }
+}
+
 fn returned_tag(output: &syn::ReturnType, self_type: Option<&str>) -> Result<String, String> {
     let syn::ReturnType::Type(_, ty) = output else { return Ok("6".to_string()) };
     if let syn::Type::Path(p) = &**ty
         && last_ident(p) == "Result"
     {
-        return Ok(format!("({} | {})", tag_of(&shape(&only_argument(p)?, self_type)?), acord_compile::crate_shim::TAG_FALLIBLE));
+        return Ok(format!("({} | {})", returned_shape_tag(&shape(&only_argument(p)?, self_type)?), acord_scion::crate_shim::TAG_FALLIBLE));
     }
-    Ok(tag_of(&shape(ty, self_type)?))
+    Ok(returned_shape_tag(&shape(ty, self_type)?))
 }
 
 fn parsed_file(path: &Path) -> Result<syn::File, String> {
@@ -1017,7 +1033,7 @@ fn staged_borrowed(shape: &Shape, i: usize) -> (String, String) {
         Shape::NamedMut(t) => (
             format!(
                 "        if (&sapling_as::<{t}>()).tag() != {} {{\n            return Err(\"takes `&mut {t}`, and a test lends out only an object to change\".to_string());\n        }}\n        let h{i} = acord_obj_held({cell});\n        let mut g{i} = acord_obj_lent_mut(&h{i});\n",
-                acord_compile::crate_shim::TAG_OBJECT
+                acord_scion::crate_shim::TAG_OBJECT
             ),
             format!("acord_obj_mut::<{t}>(&mut g{i})"),
         ),
@@ -1028,7 +1044,8 @@ fn staged_borrowed(shape: &Shape, i: usize) -> (String, String) {
                 ),
                 format!("a{i}.as_ref().or(g{i}.as_ref().map(|g| acord_obj_ref::<{t}>(g)))"),
             ),
-            Shape::TextRef | Shape::PathRef => (format!("        let a{i} = {};\n", owned(shape, &cell)), format!("a{i}.as_deref()")),
+            Shape::TextRef | Shape::PathRef | Shape::ListRef(_) => (format!("        let a{i} = {};\n", owned(shape, &cell)), format!("a{i}.as_deref()")),
+            Shape::ArrayRef(..) => (format!("        let a{i} = {};\n", owned(shape, &cell)), format!("a{i}.as_ref()")),
             _ => (format!("        let a{i} = {};\n", owned(shape, &cell)), format!("a{i}")),
         },
         _ => (format!("        let a{i} = {};\n", owned(shape, &cell)), format!("a{i}")),
@@ -1056,10 +1073,18 @@ fn returned(output: &syn::ReturnType, self_type: Option<&str>) -> Result<String,
         let ok = only_argument(p)?;
         return Ok(format!(
             "        match r {{\n            Ok(v) => Ok({}),\n            Err(e) => Err({told}),\n        }}\n",
-            given(&ok, self_type)?
+            given_back(&ok, self_type)?
         ));
     }
-    Ok(format!("        let v = r;\n        Ok({})\n", given(ty, self_type)?))
+    Ok(format!("        let v = r;\n        Ok({})\n", given_back(ty, self_type)?))
+}
+
+fn given_back(ty: &syn::Type, self_type: Option<&str>) -> Result<String, String> {
+    let returned = shape(ty, self_type)?;
+    match borrows_its_arguments(&returned) {
+        true => Ok("IntoAbi::into_abi(format!(\"{v:?}\"))".to_string()),
+        false => Ok(given_shape(&returned)),
+    }
 }
 
 fn flat_passable(shape: &Shape) -> bool {
@@ -1148,10 +1173,6 @@ fn flat_entry(symbol: &str, shapes: &[Shape], invoked: &str, output: &syn::Retur
         params = params.join(", "),
         ret = returned(output, self_type)?,
     ))
-}
-
-fn given(ty: &syn::Type, self_type: Option<&str>) -> Result<String, String> {
-    Ok(given_shape(&shape(ty, self_type)?))
 }
 
 const GIVEN_NAMED: &str = "match (&sapling_as_of(&v)).give(v) { Ok(given) => given, Err(v) => sapling_object!(v) }";
@@ -1488,6 +1509,22 @@ impl syn::visit_mut::VisitMut for Substituting<'_> {
     }
 }
 
+struct Held;
+
+impl syn::visit_mut::VisitMut for Held {
+    fn visit_lifetime_mut(&mut self, lifetime: &mut syn::Lifetime) {
+        if lifetime.ident != "_" {
+            lifetime.ident = syn::Ident::new("static", lifetime.ident.span());
+        }
+    }
+}
+
+fn held_as(ty: &syn::Type) -> syn::Type {
+    let mut ty = ty.clone();
+    syn::visit_mut::VisitMut::visit_type_mut(&mut Held, &mut ty);
+    ty
+}
+
 fn substituted(ty: &syn::Type, map: &std::collections::HashMap<String, syn::Type>) -> syn::Type {
     let mut ty = ty.clone();
     syn::visit_mut::VisitMut::visit_type_mut(&mut Substituting(map), &mut ty);
@@ -1599,11 +1636,20 @@ fn wrapper(symbol: &str, found: &Found, foreign: Option<&Foreign>) -> Result<Str
     let mut passed = Vec::new();
     let mut tags = Vec::new();
     let mut shapes = Vec::new();
-    let self_text = found
-        .self_type
-        .as_deref()
-        .map(|own| syn::parse_str::<syn::Type>(own).map(|ty| typed(&ty).to_token_stream().to_string()).unwrap_or_else(|_| own.to_string()));
-    let self_type = self_text.as_deref();
+    let self_text = |held: bool| {
+        found.self_type.as_deref().map(|own| {
+            syn::parse_str::<syn::Type>(own)
+                .map(|ty| match held {
+                    true => held_as(&typed(&ty)),
+                    false => typed(&ty),
+                })
+                .map(|ty| ty.to_token_stream().to_string())
+                .unwrap_or_else(|_| own.to_string())
+        })
+    };
+    let self_held = self_text(true);
+    let self_returned = self_text(false);
+    let self_type = self_held.as_deref();
     for (i, input) in sig.inputs.iter().enumerate() {
         let shape = match input {
             syn::FnArg::Receiver(r) => match (&r.reference, r.mutability) {
@@ -1611,7 +1657,7 @@ fn wrapper(symbol: &str, found: &Found, foreign: Option<&Foreign>) -> Result<Str
                 (Some(_), None) => Shape::ObjectRef(self_type.unwrap_or("Self").to_string()),
                 (None, _) => Shape::Object(self_type.unwrap_or("Self").to_string()),
             },
-            syn::FnArg::Typed(t) => shape(&typed(&t.ty), self_type)?,
+            syn::FnArg::Typed(t) => shape(&held_as(&typed(&t.ty)), self_type)?,
         };
         tags.push(tag_of(&shape));
         let (binding, pass, restored) = staged(&shape, i);
@@ -1632,6 +1678,7 @@ fn wrapper(symbol: &str, found: &Found, foreign: Option<&Foreign>) -> Result<Str
         syn::ReturnType::Type(arrow, ty) => syn::ReturnType::Type(*arrow, Box::new(typed(ty))),
         none => none.clone(),
     };
+    let self_type = self_returned.as_deref();
     let kind = returned_tag(&output, self_type)?;
     let written_tags: String = tags.iter().enumerate().map(|(at, tag)| format!("        unsafe {{ *out.add({at}) = {tag}; }}\n")).collect();
     let probes = format!(
@@ -1654,8 +1701,15 @@ pub fn exported_for(crate_name: &str, export: &str) -> String {
     format!("acord__{crate_name}__{}", export.strip_prefix("acord__").unwrap_or(export))
 }
 
-pub fn abi_module(crate_name: &str, readers: &str) -> String {
-    let mut prelude = acord_compile::crate_shim::ABI_PRELUDE
+pub fn without_std(crate_root: &str) -> bool {
+    crate_root.lines().any(|line| line.trim() == "#![no_std]")
+}
+
+const STD_FOR_NO_STD: &str = "\n#[macro_use]\nextern crate std;\n";
+const STD_PRELUDE: &str = "pub use std::prelude::rust_2021::*;\n";
+
+pub fn abi_module(crate_name: &str, readers: &str, no_std: bool) -> String {
+    let mut prelude = acord_scion::crate_shim::ABI_PRELUDE
         .replace("#![allow(dead_code)]", "")
         .replace("\nfn ", "\npub fn ");
     for export in PRELUDE_EXPORTS {
@@ -1665,8 +1719,12 @@ pub fn abi_module(crate_name: &str, readers: &str) -> String {
         );
     }
     let prelude = prelude.replace("#[no_mangle]", "#[unsafe(no_mangle)]");
+    let (root, std_prelude) = match no_std {
+        true => (STD_FOR_NO_STD, STD_PRELUDE),
+        false => ("", ""),
+    };
     format!(
-        "\n#[doc(hidden)]\n#[allow(dead_code, unused_imports, unused_variables, clippy::all)]\npub mod {ABI_MODULE} {{\n{prelude}\n{SAPLING_HELPERS}\n{readers}\n}}\n"
+        "{root}\n#[doc(hidden)]\n#[allow(dead_code, unused_imports, unused_variables, non_snake_case, clippy::all)]\npub mod {ABI_MODULE} {{\n{std_prelude}{prelude}\n{SAPLING_HELPERS}\n{readers}\n}}\n"
     )
 }
 

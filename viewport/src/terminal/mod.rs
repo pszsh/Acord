@@ -223,7 +223,7 @@ impl Drop for Terminal {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
@@ -246,7 +246,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn what_is_typed_into_the_shell_runs_and_its_output_lands_on_the_screen() {
         let shell = tty::Shell::new(String::from("/bin/sh"), Vec::new());

@@ -14,6 +14,8 @@ pub mod fresh;
 pub mod help;
 pub mod jobs;
 pub mod learn;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod live;
 pub mod memory;
 pub mod read;
 pub mod script;
@@ -102,6 +104,7 @@ fn dispatch(args: &[String], call: &Call, base: Option<&Path>, expanding: &mut V
         Some("run") => run_command(&args[1..], call, base),
         Some("build") => build_command(&args[1..], call, base),
         Some("check") => check_command(&args[1..], call, base),
+        Some("bench") => bench_command(&args[1..], call, base),
         Some("clean") => clean_command(&args[1..], call),
         Some("add") => changed("add", &args[1..], workspace::add, call),
         Some("remove") => changed("remove", &args[1..], workspace::remove, call),
@@ -141,7 +144,6 @@ pub struct Named {
     pub quiet: bool,
     pub locked: bool,
     pub offline: bool,
-    pub units: bool,
     pub program_args: Vec<String>,
 }
 
@@ -161,7 +163,7 @@ pub fn named(command: &str, args: &[String], takes: &str) -> Result<Named, Strin
         };
         let mut value = || joined.clone().or_else(|| words.next().cloned()).ok_or_else(|| format!("`{flag}` needs a value"));
         match flag {
-            "--" if command == "run" => {
+            "--" if command == "run" || command == "bench" => {
                 named.program_args = words.by_ref().cloned().collect();
             }
             "--release" | "-r" => named.release = true,
@@ -175,7 +177,6 @@ pub fn named(command: &str, args: &[String], takes: &str) -> Result<Named, Strin
             }
             "--package" | "-p" => named.packages.push(value()?),
             "--workspace" | "--all" if command == "build" => named.workspace = true,
-            "--units" if command == "build" => named.units = true,
             "--manifest-path" => named.manifest = Some(PathBuf::from(value()?)),
             "--path" if command == "install" => named.path = Some(PathBuf::from(value()?)),
             "--root" if command == "install" => named.root = Some(PathBuf::from(value()?)),
@@ -215,44 +216,40 @@ fn run_command(args: &[String], call: &Call, base: Option<&Path>) -> Result<u8, 
     match named_input(&named, &call.here, base, "run", RUN_TAKES)? {
         Input::Cord(path) if named.program_args.is_empty() => Ok(shown(run_file(&path)?, call)),
         Input::Cord(path) => Err(format!("{} is a Cord, and a Cord takes no arguments after `--`", path.display())),
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        Input::Scope(scope) => live::run(workspace::runnable(&scope, &compiler(call)?, &settings)?, &named.program_args, call),
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         Input::Scope(scope) => {
-            let built = workspace::build(Task::Run, &scope, &spore_compiler(call)?, &settings)?;
+            let built = workspace::build(Task::Run, &scope, &compiler(call)?, &settings)?;
             Ok(exit_code(workspace::run(&built, &named.program_args, call)?))
         }
     }
 }
 
 fn build_command(args: &[String], call: &Call, base: Option<&Path>) -> Result<u8, String> {
-    let (llvm_for, args) = match args {
-        [flag, package, rest @ ..] if flag == "--llvm" => (Some(package.clone()), rest),
-        [flag] if flag == "--llvm" => return Err("`--llvm` needs the package to compile with LLVM".to_string()),
-        _ => (None, args),
-    };
     let named = named("build", args, BUILD_TAKES)?;
-    acord_compile::check_facts(named.check);
     let settings = named.settings(call);
     match named_input(&named, &call.here, base, "build", BUILD_TAKES)? {
         Input::Cord(path) => {
             Err(format!("`spore build` takes a directory, package or crate, and {} is none of those", path.display()))
         }
         Input::Scope(scope) => {
-            let mut compiler = Compiler { llvm_for, ..spore_compiler(call)? };
-            if named.units {
-                compiler.rustflags.push(format!("-Cllvm-args={}", clif_module::FLAG));
-            }
-            let built = workspace::build(Task::Build, &scope, &compiler, &settings)?;
-            if named.units {
-                for unit in &built.units {
-                    println!("{}", unit.display());
-                }
-                for searched in &built.native.searched {
-                    println!("{SEARCHED} {searched}");
-                }
-                for linked in &built.native.linked {
-                    println!("{LINKED} {linked}");
-                }
-            }
+            workspace::build(Task::Build, &scope, &compiler(call)?, &settings)?;
             Ok(0)
+        }
+    }
+}
+
+fn bench_command(args: &[String], call: &Call, base: Option<&Path>) -> Result<u8, String> {
+    let named = named("bench", args, BUILD_TAKES)?;
+    let settings = Settings { profile: workspace::BENCH_PROFILE, ..named.settings(call) };
+    match named_input(&named, &call.here, base, "bench", BUILD_TAKES)? {
+        Input::Cord(path) => {
+            Err(format!("`spore bench` takes a directory, package or crate, and {} is none of those", path.display()))
+        }
+        Input::Scope(scope) => {
+            let built = workspace::build(Task::Bench, &scope, &compiler(call)?, &settings)?;
+            workspace::bench(&built, &named.program_args, call)
         }
     }
 }
@@ -265,16 +262,12 @@ fn check_command(args: &[String], call: &Call, base: Option<&Path>) -> Result<u8
         Input::Cord(path) => {
             let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
             let stmts = acord_core::interp::parse_program(&acord_core::doc::cordial_source(&text)).map_err(|e| format!("{}: {e}", path.display()))?;
-            match acord_compile::Decomposer::build(stmts, acord_core::interp::limits::Limits::default()) {
-                Ok(_) => {
-                    call.line(&call.style().line("Checked", &path.display().to_string()));
-                    Ok(0)
-                }
-                Err(why) => Err(format!("{}: {why}", path.display())),
-            }
+            acord_compile::Decomposer::build(stmts, acord_core::interp::limits::Limits::default()).map_err(|why| format!("{}: {why}", path.display()))?;
+            call.line(&call.style().line("Checked", &path.display().to_string()));
+            Ok(0)
         }
         Input::Scope(scope) => {
-            workspace::build(Task::Build, &scope, &spore_compiler(call)?, &settings)?;
+            workspace::build(Task::Build, &scope, &compiler(call)?, &settings)?;
             Ok(0)
         }
     }
@@ -300,7 +293,7 @@ fn clean_command(args: &[String], call: &Call) -> Result<u8, String> {
             Err(format!("`spore clean` takes a directory, package or crate, and {} is none of those", path.display()))
         }
         Input::Scope(scope) => {
-            workspace::clean(&scope, &plain_compiler(call)?, &Settings::spore(call.clone()))?;
+            workspace::clean(&scope, &compiler(call)?, &Settings::spore(call.clone()))?;
             Ok(0)
         }
     }
@@ -312,7 +305,7 @@ fn changed(command: &str, crates: &[String], change: Change, call: &Call) -> Res
     if crates.is_empty() {
         return Err(format!("`spore {command}` needs a crate, such as `spore {command} glam`"));
     }
-    change(&Scope::Here, crates, &plain_compiler(call)?, &Settings::spore(call.clone()))?;
+    change(&Scope::Here, crates, &compiler(call)?, &Settings::spore(call.clone()))?;
     Ok(0)
 }
 
@@ -361,22 +354,22 @@ fn metadata_command(args: &[String], call: &Call) -> Result<u8, String> {
             other => return Err(format!("`spore metadata` does not take `{other}`")),
         }
     }
-    call.print(&format!("{}\n", workspace::metadata(&asked, &plain_compiler(call)?, &settings)?));
+    call.print(&format!("{}\n", workspace::metadata(&asked, &compiler(call)?, &settings)?));
     Ok(0)
 }
 
-pub fn spore_compiler(call: &Call) -> Result<Compiler, String> {
+pub fn compiler(call: &Call) -> Result<Compiler, String> {
     toolchain::provide(call)?;
-    let (backend, sysroot) = match &call.code_generator {
-        call::CodeGenerator::Carried => code_generator(call)?,
-        call::CodeGenerator::Installed(spore) => asked_for_code_generator(call, spore)?,
-    };
+    Ok(Compiler { rustc: toolchain::rustc(call)?, libraries: toolchain::libraries(call)?, sysroot: None, rustflags: Vec::new() })
+}
+
+pub fn spore_compiler(call: &Call) -> Result<Compiler, String> {
+    let (backend, sysroot) = code_generator(call)?;
     Ok(Compiler {
         rustc: toolchain::rustc(call)?,
         libraries: toolchain::libraries(call)?,
         sysroot: Some(sysroot),
         rustflags: through_cranelift(&backend),
-        llvm_for: None,
     })
 }
 
@@ -384,13 +377,14 @@ pub const RUSTC_UNOPTIMIZED: &str = "-Zmir-opt-level=0";
 
 pub const OPT_LEVEL: &str = "0";
 
-pub const LLVM_OPT_LEVEL: &str = "3";
-
 pub fn through_cranelift(backend: &str) -> Vec<String> {
     vec![format!("-Zcodegen-backend={backend}"), RUSTC_UNOPTIMIZED.to_string()]
 }
 
 fn code_generator(call: &Call) -> Result<(String, PathBuf), String> {
+    for component in toolchain::COMPONENTS {
+        toolchain::provide_component(call, component)?;
+    }
     let home = spore_home()?;
     let backend = backend::provide(call, &home)?;
     let fork = Compiler {
@@ -398,49 +392,19 @@ fn code_generator(call: &Call) -> Result<(String, PathBuf), String> {
         libraries: toolchain::libraries(call)?,
         sysroot: None,
         rustflags: through_cranelift(&backend),
-        llvm_for: None,
     };
-    let staged = Path::new(&backend);
-    let sysroot = sysroot::provide(staged, &fork, &home, call)?;
+    let sysroot = sysroot::provide(Path::new(&backend), &fork, &home, call)?;
     let keep = sysroot.file_name().ok_or_else(|| format!("{} names no sysroot", sysroot.display()))?;
     sysroot::prune(&home, keep, call)?;
     Ok((backend, sysroot))
 }
 
-fn asked_for_code_generator(call: &Call, spore: &Path) -> Result<(String, PathBuf), String> {
-    let asked = call.command(spore).arg(CODE_GENERATOR).output().map_err(|e| format!("{} would not start: {e}", spore.display()))?;
-    let said = String::from_utf8_lossy(&asked.stdout).into_owned();
-    let lines: Vec<&str> = said.lines().collect();
-    match (asked.status.success(), lines.as_slice()) {
-        (true, [backend, sysroot]) => {
-            let _lock = read::locked(&backend::home(&spore_home()?), call)?;
-            sysroot::hold(Path::new(backend))?;
-            Ok((backend.to_string(), PathBuf::from(sysroot)))
-        }
-        _ => Err(format!("{} gave no code generator: {}", spore.display(), String::from_utf8_lossy(&asked.stderr).trim_end())),
-    }
-}
-
 const CODE_GENERATOR: &str = "code-generator";
-pub const SEARCHED: &str = "link-search";
-pub const LINKED: &str = "link-lib";
 
 fn code_generator_command(call: &Call) -> Result<u8, String> {
-    toolchain::provide(call)?;
     let (backend, sysroot) = code_generator(call)?;
     println!("{backend}\n{}", sysroot.display());
     Ok(0)
-}
-
-pub(crate) fn plain_compiler(call: &Call) -> Result<Compiler, String> {
-    toolchain::provide(call)?;
-    Ok(Compiler {
-        rustc: toolchain::rustc(call)?,
-        libraries: toolchain::libraries(call)?,
-        sysroot: None,
-        rustflags: Vec::new(),
-        llvm_for: None,
-    })
 }
 
 fn workspace_command(command: &str, args: &[String], call: &Call, expanding: &mut Vec<String>) -> Result<u8, String> {

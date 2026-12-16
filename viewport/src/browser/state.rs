@@ -145,7 +145,10 @@ impl BrowserState {
     }
 
     pub fn refresh(&mut self) {
-        self.reload_async();
+        self.pending_scan = None;
+        self.items = model::list_directory(&self.current, &self.items);
+        self.prune_selection();
+        self.begin_scan();
     }
 
     pub fn reload_async(&mut self) {

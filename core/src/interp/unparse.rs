@@ -265,7 +265,7 @@ pub(crate) fn value_source(v: &Value) -> Result<String, String> {
         },
         Value::Void => Err("void has no source form".into()),
         Value::Ring(_) => Err("ring has no source form".into()),
-        Value::Extern(_) => Err("extern handle has no source form".into()),
+        Value::Object(object) => Err(format!("a {} has no source form", object.name())),
         Value::Error(e) => Err(format!("cannot spit an error value: {}", e)),
     }
 }

@@ -141,10 +141,10 @@ mod checks {
 
     #[test]
     fn the_progress_line_names_the_count_and_a_bar() {
-        let line = plain().progress(12, 85, &["cranelift-codegen", "object"], 80);
+        let line = plain().progress(12, 85, &["regex-syntax", "object"], 80);
         assert!(line.contains("12/85"));
         assert!(line.contains("━"));
-        assert!(line.contains("cranelift-codegen"));
+        assert!(line.contains("regex-syntax"));
     }
 
     #[test]

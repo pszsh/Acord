@@ -12,6 +12,7 @@ bench-extras = []
 
 [dependencies]
 acord-core = { path = "../core" }
+acord-scion = { path = "../scion" }
 libloading = "0.9"
 clif-optimize = { path = "../clif-optimize" }
 count-ir = { path = "../count-ir" }

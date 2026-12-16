@@ -14,6 +14,6 @@ seed Interpreter::exec {
 }
 
 seed Interpreter::exec {
-    make Value::display(Interpreter::exec(Interpreter::new(), "between(\"== f as i64 clif ==\\nv0\\n== g\", \"clif ==\", \"\\n== \")")[0]) when "\nv0"
-    break Value::display(Interpreter::exec(Interpreter::new(), "between(\"== f as i64 clif ==\\nv0\\n\", \"clif ==\", \"\\n== \")")[0]) when "\nv0"
+    make Value::display(Interpreter::exec(Interpreter::new(), "between(\"== f as i64 ir ==\\nv0\\n== g\", \"ir ==\", \"\\n== \")")[0]) when "\nv0"
+    break Value::display(Interpreter::exec(Interpreter::new(), "between(\"== f as i64 ir ==\\nv0\\n\", \"ir ==\", \"\\n== \")")[0]) when "\nv0"
 }

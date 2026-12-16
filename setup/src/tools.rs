@@ -38,20 +38,8 @@ pub fn install(tool: Tool, helpers: &Path, bin: &Path) -> Result<(), String> {
         let from = helpers.join(exe(name));
         let bytes = std::fs::read(&from).map_err(|why| format!("{}: {why}", from.display()))?;
         let to = bin.join(exe(name));
-        places::replace(&to, &bytes)?;
-        executable(&to)?;
+        places::replace(&to, &bytes, places::Made::Program)?;
         eprintln!("Installed {}", to.display());
     }
-    Ok(())
-}
-
-#[cfg(unix)]
-fn executable(path: &Path) -> Result<(), String> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).map_err(|why| format!("{}: {why}", path.display()))
-}
-
-#[cfg(not(unix))]
-fn executable(_path: &Path) -> Result<(), String> {
     Ok(())
 }

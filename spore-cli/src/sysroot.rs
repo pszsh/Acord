@@ -46,7 +46,6 @@ pub fn provide(backend: &Path, fork: &Compiler, home: &Path, call: &Call) -> Res
         libraries: fork.libraries.clone(),
         sysroot: fork.sysroot.clone(),
         rustflags: fork.rustflags.iter().cloned().chain([format!("-Cllvm-args={}", clif_module::FLAG)]).collect(),
-        llvm_for: fork.llvm_for.clone(),
     };
     let plan = Plan::new(&read, &units, &keeping, call, jobs);
     jobs::execute(&plan, jobs::Report { quiet: false, announced: None }).map_err(|why| format!("spore could not build the standard library: {why}"))?;

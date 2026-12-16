@@ -266,7 +266,7 @@ pub struct LowerCtx<'a> {
     pub rt: &'a HashMap<&'static str, FuncId>,
     pub fn_ids: &'a HashMap<String, FuncId>,
     pub crate_ids: &'a HashMap<String, FuncId>,
-    pub crate_flat_ids: &'a HashMap<String, (FuncId, super::crate_shim::FlatSignature)>,
+    pub crate_flat_ids: &'a HashMap<String, (FuncId, acord_scion::crate_shim::FlatSignature)>,
     pub fn_ret: &'a HashMap<String, Kind>,
     pub typed: &'a HashSet<String>,
     pub lent: &'a HashMap<String, Vec<bool>>,
@@ -563,7 +563,7 @@ struct Lower<'a, 'b> {
     libm_ids: &'b HashMap<&'static str, FuncId>,
     rt_ids: &'b HashMap<&'static str, FuncId>,
     crate_ids: &'b HashMap<String, FuncId>,
-    crate_flat_ids: &'b HashMap<String, (FuncId, super::crate_shim::FlatSignature)>,
+    crate_flat_ids: &'b HashMap<String, (FuncId, acord_scion::crate_shim::FlatSignature)>,
     ptr_type: types::Type,
     ret_kind: Kind,
     exit: Block,
@@ -3708,7 +3708,7 @@ impl Lower<'_, '_> {
             Expr::Path { segments, type_args, args: Some(args) }
                 if segments.first().map(|s| s.as_str()) == Some("crate") =>
             {
-                let mangled = super::crate_shim::mangle_with(&segments[1..], type_args);
+                let mangled = acord_scion::crate_shim::mangle_with(&segments[1..], type_args);
                 let id = *self.crate_ids.get(&mangled).ok_or_else(|| format!("crate call {mangled} not declared"))?;
                 let fref = self.import(id);
                 let ret = *self.fn_ret.get(&mangled).ok_or_else(|| format!("{mangled}'s return kind is not known"))?;
@@ -3759,7 +3759,7 @@ impl Lower<'_, '_> {
     }
 
     fn called_crate(&mut self, fref: FuncRef, mangled: &str, arg_vals: &[(Value, Kind)], ret: Kind) -> Value {
-        use super::crate_shim::FlatPart;
+        use acord_scion::crate_shim::FlatPart;
         let carries = |part: FlatPart, k: Kind| match part {
             FlatPart::Number => matches!(k, Kind::Num | Kind::Bool),
             FlatPart::Text => k == Kind::Str,
@@ -4397,7 +4397,7 @@ impl Lower<'_, '_> {
     }
 
     fn crate_slot(&mut self) -> StackSlot {
-        use super::crate_shim::{ABI_ALIGN_SHIFT, ABI_OFF_TAG, ABI_SIZE};
+        use acord_scion::crate_shim::{ABI_ALIGN_SHIFT, ABI_OFF_TAG, ABI_SIZE};
         let slot = self.fb.create_sized_stack_slot(StackSlotData::new(
             StackSlotKind::ExplicitSlot,
             ABI_SIZE,
@@ -4409,7 +4409,7 @@ impl Lower<'_, '_> {
     }
 
     fn guard_crate_result(&mut self, slot: StackSlot) {
-        use super::crate_shim::{ABI_OFF_LEN, ABI_OFF_PTR, ABI_OFF_TAG, TAG_ERR};
+        use acord_scion::crate_shim::{ABI_OFF_LEN, ABI_OFF_PTR, ABI_OFF_TAG, TAG_ERR};
         let tag = self.fb.ins().stack_load(self.ptr_type, types::I8, slot, ABI_OFF_TAG);
         let failed = self.fb.ins().icmp_imm_s(IntCC::Equal, tag, TAG_ERR as i64);
         let fail_b = self.fb.create_block();
@@ -4428,7 +4428,7 @@ impl Lower<'_, '_> {
     }
 
     fn call_crate_shim(&mut self, fref: FuncRef, arg_vals: &[(Value, Kind)], ret: Kind) -> Value {
-        use super::crate_shim::{
+        use acord_scion::crate_shim::{
             ABI_ALIGN_SHIFT, ABI_OFF_HANDLE, ABI_OFF_LEN, ABI_OFF_NUM, ABI_OFF_PTR, ABI_OFF_TAG,
             ABI_SIZE,
         };

@@ -15,7 +15,7 @@ use cargo::workspace::{Package as CargoPackage, PackageId, TargetKind, Workspace
 use cargo_platform::Cfg as CargoCfg;
 
 use crate::call::Call;
-use crate::workspace::{self, Compiler, Scope, Settings, failed};
+use crate::workspace::{self, Compiler, Scope, Settings, Task, failed};
 
 #[derive(Debug)]
 pub struct Read {
@@ -23,12 +23,12 @@ pub struct Read {
     pub root: PathBuf,
     pub target_dir: PathBuf,
     pub profile: String,
-    pub standard: bool,
     pub host: String,
     pub cfg: Vec<Cfg>,
     pub env: Vec<(String, OsString)>,
     pub packages: Vec<Package>,
     pub selected: Vec<usize>,
+    pub standard: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -79,6 +79,7 @@ pub struct Target {
 pub enum Kind {
     Lib { crate_types: Vec<String>, proc_macro: bool },
     Bin,
+    Bench { harness: bool },
     Script,
 }
 
@@ -115,6 +116,7 @@ pub struct Roles<T> {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Profile {
     pub release: bool,
+    pub opt_level: String,
     pub lto: Lto,
     pub codegen_units: Option<u32>,
     pub debuginfo: Option<String>,
@@ -174,11 +176,11 @@ pub fn lockfile(root: &Path, target_dir: &Path) -> Result<PathBuf, String> {
     Ok(ours)
 }
 
-pub fn read(scope: &Scope, compiler: &Compiler, settings: &Settings) -> Result<Read, String> {
+pub fn read(scope: &Scope, compiler: &Compiler, settings: &Settings, task: Task) -> Result<Read, String> {
     let gctx = workspace::context(scope.place(), compiler, settings)?;
     let ws = workspace::opened(scope, &gctx, settings)?;
     let features = CliFeatures::from_command_line(&[], false, true).map_err(failed)?;
-    resolved(&gctx, ws, &scope.packages(), &features, settings, false)
+    resolved(&gctx, ws, &scope.packages(), &features, settings, task, false)
 }
 
 pub const STANDARD_CRATES: [&str; 8] =
@@ -191,7 +193,7 @@ pub fn read_standard_library(source: &Path, compiler: &Compiler, settings: &Sett
     let packages = Packages::Packages(STANDARD_CRATES.map(str::to_string).to_vec());
     let features = ["panic-unwind", "backtrace", "default"].map(str::to_string);
     let features = CliFeatures::from_command_line(&features, false, false).map_err(failed)?;
-    resolved(&gctx, ws, &packages, &features, settings, true)
+    resolved(&gctx, ws, &packages, &features, settings, Task::Build, true)
 }
 
 fn resolved(
@@ -200,8 +202,13 @@ fn resolved(
     packages: &Packages,
     features: &CliFeatures,
     settings: &Settings,
+    task: Task,
     standard: bool,
 ) -> Result<Read, String> {
+    let dev_units = match task {
+        Task::Bench => HasDevUnits::Yes,
+        Task::Build | Task::Run => HasDevUnits::No,
+    };
     let target_dir = ws.target_dir().into_path_unlocked();
     let lock = locked(&target_dir, &settings.call)?;
     ws.set_requested_lockfile_path(Some(lockfile(ws.root(), &target_dir)?));
@@ -215,7 +222,7 @@ fn resolved(
         &kinds,
         features,
         &specs,
-        HasDevUnits::No,
+        dev_units,
         ForceAllTargets::No,
         false,
     )
@@ -230,9 +237,9 @@ fn resolved(
     let activated = &feature_set.resolved_features;
     resolved
         .pkg_set
-        .download_accessible(resolve, &selected_ids, HasDevUnits::No, &kinds, &target_data, ForceAllTargets::No)
+        .download_accessible(resolve, &selected_ids, dev_units, &kinds, &target_data, ForceAllTargets::No)
         .map_err(failed)?;
-    let reached = reachable(&selected_ids, resolve, activated, &target_data);
+    let reached = reachable(&selected_ids, dev_units == HasDevUnits::Yes, resolve, activated, &target_data);
     let index: HashMap<PackageId, usize> = reached.iter().enumerate().map(|(at, id)| (*id, at)).collect();
     let profiles = Profiles::new(&ws, InternedString::new(settings.profile)).map_err(failed)?;
     let mut packages = Vec::with_capacity(reached.len());
@@ -246,12 +253,12 @@ fn resolved(
         root: ws.root().to_path_buf(),
         target_dir,
         profile: settings.profile.to_string(),
-        standard,
         host: target_data.short_name(&CompileKind::Host).to_string(),
         cfg: target_data.cfg(CompileKind::Host).iter().map(cfg).collect(),
         env: gctx.env_config().map_err(failed)?.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
         packages,
         selected: selected_ids.iter().map(|id| index[id]).collect(),
+        standard,
     })
 }
 
@@ -264,6 +271,7 @@ fn cfg(cfg: &CargoCfg) -> Cfg {
 
 fn reachable(
     roots: &[PackageId],
+    roots_dev: bool,
     resolve: &Resolve,
     activated: &ResolvedFeatures,
     target_data: &RustcTargetData<'_>,
@@ -279,7 +287,8 @@ fn reachable(
         for (dep_id, deps) in resolve.deps(id) {
             let used = deps.iter().any(|dep| {
                 let facts = edge(id, dep, activated, target_data);
-                facts.transitive && facts.platform && (facts.active.normal || facts.active.host)
+                let reaches = facts.transitive || (roots_dev && roots.contains(&id));
+                reaches && facts.platform && (facts.active.normal || facts.active.host)
             });
             if used {
                 work.push(dep_id);
@@ -393,6 +402,7 @@ fn target(target: &cargo::workspace::Target) -> Result<Option<Target>, String> {
             proc_macro: target.proc_macro(),
         },
         TargetKind::Bin => Kind::Bin,
+        TargetKind::Bench => Kind::Bench { harness: target.harness() },
         TargetKind::CustomBuild => Kind::Script,
         _ => return Ok(None),
     };
@@ -415,6 +425,7 @@ fn profile(profile: &profiles::Profile) -> Profile {
     let strip = profile.strip.into_inner();
     Profile {
         release: profile.root == profiles::ProfileRoot::Release,
+        opt_level: profile.opt_level.to_string(),
         lto: match &profile.lto {
             profiles::Lto::Bool(false) => Lto::No,
             profiles::Lto::Bool(true) => Lto::Yes,

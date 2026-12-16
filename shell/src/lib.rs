@@ -63,6 +63,7 @@ pub enum Wake {
     Dialog,
     Disk(disk::Checked),
     Output,
+    Compiled(winit::window::WindowId),
     #[cfg(target_os = "macos")]
     Associated(winit::window::WindowId, Result<usize, String>),
 }

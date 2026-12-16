@@ -26,13 +26,6 @@ use super::helpers::*;
     }
 
     #[test]
-    fn a_push_into_its_own_array_goes_to_a_host_push_when_there_is_one() {
-        let mut i = crate::interp::Interpreter::new();
-        i.register_builtin("push", |_, _| Ok(crate::interp::Value::Str("hosted".into())));
-        assert_eq!(ran(&mut i, "let a = [7]\na = push(a, 8)", "a"), Ok("hosted".to_string()));
-    }
-
-    #[test]
     fn a_push_into_what_is_not_an_array_still_refuses() {
         let mut i = crate::interp::Interpreter::new();
         assert_eq!(ran(&mut i, "let a = 5\na = push(a, 8)", "a"), Err("push() expects an array or a ring as first argument".to_string()));

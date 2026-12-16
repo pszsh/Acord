@@ -6,11 +6,10 @@ pub(crate) use floats::Floats;
 mod stmt;
 
 use std::collections::HashSet;
-use std::rc::Rc;
 
 use super::ast::{Expr, Stmt};
 use super::diagnostic::{Diagnostic, Span};
-use super::hooks::InterpreterHook;
+use super::extension::Grammar;
 use super::token::{lex_source, InlineDoc, Lexicon, Token, TokenKind};
 
 static EOF_KIND: TokenKind = TokenKind::Eof;
@@ -20,7 +19,7 @@ pub struct Parser {
     pub(super) pos: usize,
     pub(super) group_depth: usize,
     pub(super) rust_line: bool,
-    pub(super) hooks: Vec<Rc<dyn InterpreterHook>>,
+    pub(super) syntax: Vec<Grammar>,
     pub(super) inline_docs: Vec<InlineDoc>,
     pub(super) body_docs: Vec<BodyDocs>,
     consts: HashSet<String>,
@@ -35,17 +34,17 @@ pub(super) struct BodyDocs {
 
 impl Parser {
     pub fn new(tokens: Vec<Token>) -> Self {
-        Parser::with_hooks(tokens, Vec::new())
+        Parser::with_syntax(tokens, Vec::new())
     }
 
-    pub fn with_hooks(tokens: Vec<Token>, hooks: Vec<Rc<dyn InterpreterHook>>) -> Self {
+    pub(crate) fn with_syntax(tokens: Vec<Token>, syntax: Vec<Grammar>) -> Self {
         Parser {
             floats: floats::Floats::declared_in(&tokens),
             tokens,
             pos: 0,
             group_depth: 0,
             rust_line: false,
-            hooks,
+            syntax,
             inline_docs: Vec::new(),
             body_docs: Vec::new(),
             consts: HashSet::new(),

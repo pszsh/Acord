@@ -66,7 +66,7 @@ pub fn found(command: &str, args: &[String], call: &Call, home: &Path) -> Result
     if let Some(alias) = aliases.iter().find(|alias| alias.name == command) {
         return Ok(Found::Alias(alias.clone(), args.to_vec()));
     }
-    let (root, target) = crate::workspace::located(&crate::plain_compiler(call)?, &crate::workspace::Settings::spore(call.clone()))?;
+    let (root, target) = crate::workspace::located(&crate::compiler(call)?, &crate::workspace::Settings::spore(call.clone()))?;
     match crate::templates::prepared(home, &root, &target, command, args, call)? {
         crate::templates::Fit::One(bash) => Ok(Found::Bash(bash)),
         crate::templates::Fit::None(why) => {

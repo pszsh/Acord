@@ -54,7 +54,7 @@ pub use acord_core::*;
 
 pub use crate::block::{Block, BlockCommand, LayeredView, ViewCtx};
 pub use crate::browser::BrowserHandle;
-pub use crate::editor::{EditorState, Message, Notice, RenderMode, ShellAction, Spore};
+pub use crate::editor::{EditorState, Message, Notice, RenderMode, ShellAction};
 pub use crate::handle::ViewportHandle;
 pub use crate::palette::{Palette, current as current_palette, set_theme as set_palette_theme};
 pub use crate::pane_handle::PanesHandle;

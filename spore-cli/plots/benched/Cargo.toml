@@ -1,0 +1,13 @@
+[package]
+name = "benched"
+version = "0.1.0"
+edition = "2024"
+
+[dev-dependencies]
+measure = { path = "measure" }
+
+[[bench]]
+name = "halves"
+harness = false
+
+[workspace]

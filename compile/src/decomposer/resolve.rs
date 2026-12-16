@@ -584,7 +584,7 @@ fn kind_of_expr(e: &Expr, vars: &HashMap<String, Kind>, ctx: &Ctx) -> Option<Kin
             for a in args {
                 expr_kind(a, vars, ctx)?;
             }
-            let m = super::crate_shim::mangle_with(&segments[1..], type_args);
+            let m = acord_scion::crate_shim::mangle_with(&segments[1..], type_args);
             ctx.fn_ret.get(&m).copied()
         }
         _ => settled(e, vars, ctx).then_some(Kind::Value),

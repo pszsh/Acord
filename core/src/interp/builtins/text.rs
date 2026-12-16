@@ -1,5 +1,5 @@
 use crate::interp::ast::Expr;
-use crate::interp::hooks::DisplayFormat;
+use crate::interp::extension::DisplayFormat;
 use crate::interp::value::Value;
 use crate::interp::Interpreter;
 

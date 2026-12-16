@@ -55,6 +55,9 @@ impl Interpreter {
             let equal = self.equal(&l_raw, &r_raw, depth)?;
             return Ok(Value::Bool(equal == matches!(op, Op::Eq)));
         }
+        if let (Op::Eq | Op::Neq, Value::Object(a), Value::Object(b)) = (op, &l_raw, &r_raw) {
+            return Ok(Value::Bool(a.equal(b) == matches!(op, Op::Eq)));
+        }
 
         let (l, l_unit) = unwrap_spice(&l_raw);
         let (r, r_unit) = unwrap_spice(&r_raw);
@@ -238,7 +241,6 @@ impl Interpreter {
         past_exact.then(|| exact_whole(op, a, b)).flatten().unwrap_or(Value::Number(rounded))
     }
 
-    /// dispatches a binary operator to a typed operand's impl method or an extern hook.
     fn try_binop_overload(&mut self, op: Op, left: &Value, right: &Value, depth: u32)
         -> Option<Result<Value, String>>
     {
@@ -253,18 +255,18 @@ impl Interpreter {
                 return Some(self.call_method(&tag, method, &fndef, &[left.clone(), right.clone()], 0, depth));
             }
         }
-        if matches!(left, Value::Extern(_)) || matches!(right, Value::Extern(_)) {
-            let hooks = self.hooks.hooks.clone();
-            for h in &hooks {
-                if let Some(res) = h.extern_binop(self, op, left, right, depth) {
-                    return Some(res);
-                }
+        let operators = [left, right].into_iter().filter_map(|side| match side {
+            Value::Object(object) => object.operator(),
+            _ => None,
+        });
+        for operator in operators.collect::<Vec<_>>() {
+            if let Some(result) = operator(self, op, left, right, depth) {
+                return Some(result);
             }
         }
         None
     }
 
-    /// dispatches a unary operator to a typed operand's impl method or an extern hook.
     pub(crate) fn try_unop_overload(&mut self, op: Op, operand: &Value, depth: u32)
         -> Option<Result<Value, String>>
     {
@@ -279,14 +281,9 @@ impl Interpreter {
                 return Some(self.call_method(&tag, method, &fndef, std::slice::from_ref(operand), 0, depth));
             }
         }
-        if matches!(operand, Value::Extern(_)) {
-            let hooks = self.hooks.hooks.clone();
-            for h in &hooks {
-                if let Some(res) = h.extern_unop(self, op, operand, depth) {
-                    return Some(res);
-                }
-            }
+        match operand {
+            Value::Object(object) => object.clone().unary(self, op, depth),
+            _ => None,
         }
-        None
     }
 }

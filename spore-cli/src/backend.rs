@@ -22,10 +22,10 @@ pub fn provide(call: &Call, spore_home: &Path) -> Result<String, String> {
     let dir = home.join("build");
     let built = dir.join("release").join(file_name());
     let libraries = toolchain::libraries(call)?;
-    let compiler = Compiler { rustc: toolchain::rustc(call)?, rustflags: rustflags(&libraries), libraries, sysroot: None, llvm_for: None };
+    let compiler = Compiler { rustc: toolchain::rustc(call)?, rustflags: rustflags(&libraries), libraries, sysroot: None };
     let settings = Settings {
         profile: "release",
-        locked: true,
+        locked: false,
         offline: false,
         quiet: false,
         announced: Some("Building its code generator"),
@@ -38,6 +38,8 @@ pub fn provide(call: &Call, spore_home: &Path) -> Result<String, String> {
     crate::sysroot::hold(&staged)?;
     staged.into_os_string().into_string().map_err(|path| format!("{} is not UTF-8", Path::new(&path).display()))
 }
+
+const RESOLVED: &str = "Cargo.lock";
 
 pub fn written(archive: &[u8], root: &Path) -> Result<(), String> {
     let unreadable = |e: std::io::Error| format!("spore could not read the code generator it carries: {e}");
@@ -58,7 +60,7 @@ pub fn written(archive: &[u8], root: &Path) -> Result<(), String> {
         carried.insert(path);
     }
     for file in fresh::files_under(root) {
-        if !carried.contains(&file) {
+        if !carried.contains(&file) && file.file_name() != Some(RESOLVED.as_ref()) {
             std::fs::remove_file(&file).map_err(|e| format!("{}: {e}", file.display()))?;
         }
     }

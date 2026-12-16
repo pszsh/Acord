@@ -12,8 +12,8 @@ pub mod enables;
 pub mod errors;
 pub(crate) mod eval;
 pub(crate) mod formulas;
-pub(crate) mod hooks;
-pub(crate) mod jit;
+pub(crate) mod extension;
+pub(crate) mod compiled;
 pub mod limits;
 pub(crate) mod methods;
 pub(crate) mod module_paths;
@@ -39,8 +39,11 @@ pub use docs::inner_doc;
 pub use types::{held_annotation, is_known_type, value_is_kind};
 pub use value_tower::{big_integer, integer_of, make_complex, whole_number};
 pub use formulas::{parse_formula, parse_formula_with, FormulaRef, ParsedFormula};
-pub use hooks::{DisplayFormat, InterpreterHook};
-pub use jit::{
+pub use extension::{
+    DisplayFormat, Extension, Form, FromValue, Function, IntoResult, IntoValue, Kind, KindBuilder, Names, Native, Object, ObjectKind,
+    Syntax,
+};
+pub use compiled::{
     definition_fingerprints, definition_hash, definition_name, dirty_definitions, fn_identity,
     is_pure_numeric_body, typed_higher, CompiledDispatch, CompiledTypes, TypedHigher, DISPATCH_BUILTINS, PURE_BUILTINS, VALUE_BUILTINS,
 };
@@ -52,13 +55,12 @@ pub use ring::RingBuf;
 pub use tables::{display_addr, parse_cell_address};
 pub use token::{lex_source, tokenize, InlineDoc, Lexed, Lexicon, Token, TokenKind};
 pub use tree::{Act, Lead, NodeAction, Role, Tree, TreeNode};
-pub use value::{builtin_constant, display_value_with_type, format_number, ExternHandle, Notation, Value, Vars, TYPE_TAG};
+pub use value::{builtin_constant, display_value_with_type, format_number, type_name, Notation, Value, Vars, TYPE_TAG};
 
 pub fn value_source(v: &Value) -> Option<String> {
     unparse::value_source(v).ok()
 }
 
-use hooks::HookList;
 use tables::{coerce_cell_value, rows_to_value};
 
 #[derive(Clone, Debug)]
@@ -71,7 +73,7 @@ pub struct FnDef {
 
 impl FnDef {
     pub(crate) fn new(params: Vec<(String, Option<String>)>, return_type: Option<String>, body: Vec<Stmt>) -> FnDef {
-        let identity = jit::fn_identity(&params, return_type.as_deref(), &body);
+        let identity = compiled::fn_identity(&params, return_type.as_deref(), &body);
         FnDef { params, return_type, body, identity }
     }
 }
@@ -92,8 +94,6 @@ pub struct TableWrite {
 
 pub(crate) type VarTypes = value::Shared<String>;
 
-pub(crate) type CustomBuiltin = Rc<dyn Fn(&mut Interpreter, &[Value]) -> Result<Value, String>>;
-
 pub type StructFields = Vec<(String, Option<String>)>;
 
 pub type EnumVariants = Vec<String>;
@@ -106,7 +106,6 @@ pub struct Interpreter {
     pub(crate) return_slot: Option<Value>,
     pub(crate) globals: Option<Frame>,
     pub(crate) nested_fns: Vec<(String, Option<FnDef>)>,
-    pub(crate) custom_builtins: HashMap<String, CustomBuiltin>,
     pub(crate) tables: HashMap<String, Vec<Vec<String>>>,
     pub(crate) current_table: Option<String>,
     pub(crate) current_block: Option<String>,
@@ -116,11 +115,12 @@ pub struct Interpreter {
     pub(crate) enums: HashMap<String, EnumVariants>,
     pub(crate) traits: HashMap<String, Vec<String>>,
     pub(crate) trait_impls: HashMap<String, Vec<String>>,
-    pub(crate) hooks: HookList,
+    pub(crate) extended: extension::Extended,
     pub(crate) shared: RefCell<HashMap<TypeId, Rc<dyn Any>>>,
     pub(crate) module_paths: Rc<RefCell<ModuleRegistry>>,
-    pub(crate) compiled: Option<Rc<dyn jit::CompiledDispatch>>,
+    pub(crate) compiled: Option<Rc<dyn compiled::CompiledDispatch>>,
     pub(crate) crate_aliases: HashMap<String, Vec<String>>,
+    pub(crate) definitions: Rc<std::cell::Cell<u64>>,
     pub(crate) docs: HashMap<String, ast::Doc>,
     pub(crate) public: std::collections::HashSet<String>,
     pub(crate) module_docs: HashMap<String, crate::docgen::ModuleDoc>,
@@ -148,7 +148,6 @@ impl Interpreter {
             return_slot: None,
             globals: None,
             nested_fns: Vec::new(),
-            custom_builtins: HashMap::new(),
             tables: HashMap::new(),
             current_table: None,
             current_block: None,
@@ -158,11 +157,12 @@ impl Interpreter {
             enums: HashMap::new(),
             traits: HashMap::new(),
             trait_impls: HashMap::new(),
-            hooks: HookList::new(),
+            extended: extension::Extended::default(),
             shared: RefCell::new(HashMap::new()),
             module_paths: Rc::new(RefCell::new(ModuleRegistry::new())),
             compiled: None,
             crate_aliases: HashMap::new(),
+            definitions: Rc::new(std::cell::Cell::new(0)),
             docs: HashMap::new(),
             public: std::collections::HashSet::new(),
             module_docs: HashMap::new(),
@@ -193,7 +193,7 @@ impl Interpreter {
         enables::set(&mut self.enables, at, on);
     }
 
-    pub(crate) fn on(&self, at: usize) -> bool {
+    pub fn on(&self, at: usize) -> bool {
         self.enables[at]
     }
 
@@ -203,16 +203,15 @@ impl Interpreter {
         Some(enables::page(at, self.enables[at]))
     }
 
-    pub fn has_custom_builtin(&self, name: &str) -> bool {
-        self.custom_builtins.contains_key(name)
-    }
-
     pub fn reaches_builtin(&self, name: &str) -> bool {
-        !self.custom_builtins.contains_key(name)
-            && !self.fns.contains_key(name)
+        !self.fns.contains_key(name)
             && !self.solved_fns.contains_key(name)
             && !self.crate_aliases.contains_key(name)
-            && !self.hooks.hooks.iter().any(|hook| hook.takes_call(name))
+            && !self.extended.functions.contains_key(name)
+    }
+
+    pub fn reaches_variable(&self, name: &str) -> bool {
+        self.reaches_builtin(name) && !builtins::builtin_claims(name)
     }
 
     pub fn definition_identity(&self, name: &str) -> Option<u64> {
@@ -226,6 +225,24 @@ impl Interpreter {
 
     pub fn limits(&self) -> limits::Limits {
         self.limits
+    }
+
+    pub fn function_definitions(&self) -> Vec<Stmt> {
+        self.fns
+            .iter()
+            .map(|(name, def)| Stmt::FnDef {
+                name: name.clone(),
+                params: def.params.clone(),
+                return_type: def.return_type.clone(),
+                body: def.body.clone(),
+                doc: Doc::default(),
+                public: false,
+            })
+            .collect()
+    }
+
+    pub fn defined_identity(&self, name: &str) -> Option<u64> {
+        self.fns.get(name).map(|def| def.identity)
     }
 
     pub(crate) fn check_ring(&self, slots: u64) -> Result<(), String> {
@@ -243,30 +260,26 @@ impl Interpreter {
         }
     }
 
-    /// parses with this interpreter's lexicon and hooks, the way `exec` does. A host that adds
-    /// syntax through `try_parse_stmt` or `rewrite_tokens` needs this rather than the free
-    /// `parse_program`, which knows only the base language.
-    pub fn parse_program_with_hooks(&self, source: &str) -> Result<Vec<Stmt>, Diagnostic> {
+    pub fn parse_program_extended(&self, source: &str) -> Result<Vec<Stmt>, Diagnostic> {
         let lexed = lex_source(source, self.program_lexicon(source))?;
         let inline_docs = lexed.inline_docs;
         let mut tokens = lexed.tokens;
-        let hooks_snapshot = self.hooks.hooks.clone();
-        for hook in &hooks_snapshot {
-            hook.rewrite_tokens(&mut tokens);
+        let syntax = self.extended.syntax.clone();
+        for grammar in &syntax {
+            grammar.syntax.rewrite(&mut tokens);
         }
-        Parser::with_hooks(tokens, hooks_snapshot).with_inline_docs(inline_docs).parse_program()
+        Parser::with_syntax(tokens, syntax).with_inline_docs(inline_docs).parse_program()
     }
 
-    /// parses for compilation: same lexicon and hooks, but each hook's compile-context rewrite.
     pub fn parse_program_for_compile(&self, source: &str) -> Result<Vec<Stmt>, Diagnostic> {
         let lexed = lex_source(source, self.program_lexicon(source))?;
         let inline_docs = lexed.inline_docs;
         let mut tokens = lexed.tokens;
-        let hooks_snapshot = self.hooks.hooks.clone();
-        for hook in &hooks_snapshot {
-            hook.rewrite_tokens_compiled(&mut tokens);
+        let syntax = self.extended.syntax.clone();
+        for grammar in &syntax {
+            grammar.syntax.rewrite_compiled(&mut tokens);
         }
-        Parser::with_hooks(tokens, hooks_snapshot).with_inline_docs(inline_docs).parse_program()
+        Parser::with_syntax(tokens, syntax).with_inline_docs(inline_docs).parse_program()
     }
 
     fn program_lexicon(&self, source: &str) -> token::Lexicon {
@@ -278,32 +291,31 @@ impl Interpreter {
         }
     }
 
-    /// the registered hooks, in resolved order.
-    pub fn hooks_snapshot(&self) -> Vec<Rc<dyn InterpreterHook>> {
-        self.hooks.hooks.clone()
-    }
-
     pub fn add_crate_alias(&mut self, name: &str, path: Vec<String>) {
         self.crate_aliases.insert(name.to_string(), path);
+        self.redefined();
+    }
+
+    pub fn definitions(&self) -> Rc<std::cell::Cell<u64>> {
+        self.definitions.clone()
+    }
+
+    pub(crate) fn redefined(&self) {
+        self.definitions.set(self.definitions.get() + 1);
     }
 
     pub fn name_already_taken(&self, name: &str) -> Option<String> {
         if builtins::is_builtin(name) {
             return Some(format!("cord::{}", name));
         }
-        for hook in &self.hooks.hooks {
-            if hook.provides().contains(&name) {
-                return Some(hook.name().to_string());
-            }
-        }
-        None
+        self.extended.functions.get(name).map(|registered| registered.owner.to_string())
     }
 
     pub fn crate_alias(&self, name: &str) -> Option<&[String]> {
         self.crate_aliases.get(name).map(|v| v.as_slice())
     }
 
-    pub fn set_compiled_dispatch(&mut self, dispatch: Rc<dyn jit::CompiledDispatch>) {
+    pub fn set_compiled_dispatch(&mut self, dispatch: Rc<dyn compiled::CompiledDispatch>) {
         self.compiled = Some(dispatch);
     }
 
@@ -344,12 +356,10 @@ impl Interpreter {
         self.module_paths.borrow_mut().scan_dir(dir)
     }
 
-    /// registers a plugin-defined hook.
-    pub fn register_hook(&mut self, hook: Rc<dyn InterpreterHook>) -> Result<(), String> {
-        self.hooks.register(hook)
+    pub fn extend(&mut self, extension: Extension) -> Result<(), String> {
+        self.extended.add(extension, builtins::is_builtin)
     }
 
-    /// publishes a typed value into the cross-hook shared-state map.
     pub fn provide<T: Any + 'static>(&self, val: Rc<T>) {
         self.shared.borrow_mut().insert(TypeId::of::<T>(), val);
     }
@@ -360,30 +370,18 @@ impl Interpreter {
         any.downcast::<T>().ok()
     }
 
-    /// hook (name, priority) pairs in resolved order.
-    pub fn list_hooks(&self) -> Vec<(String, i32)> {
-        self.hooks.hooks.iter()
-            .map(|h| (h.name().to_string(), h.priority()))
-            .collect()
+    pub fn extensions(&self) -> Vec<String> {
+        self.extended.names_in_order.iter().map(|name| name.to_string()).collect()
     }
 
-    /// first hook with a line-classification verdict.
-    pub fn hook_classify_line(&self, trimmed: &str) -> Option<bool> {
-        for h in &self.hooks.hooks {
-            if let Some(v) = h.classify_line(trimmed) { return Some(v); }
-        }
-        None
+    pub fn classify_line(&self, trimmed: &str) -> Option<bool> {
+        self.extended.syntax.iter().find_map(|grammar| grammar.syntax.classify_line(trimmed))
     }
 
-    /// first hook to name a custom binding line.
-    pub fn hook_eval_binding_name(&self, trimmed: &str) -> Option<String> {
-        for h in &self.hooks.hooks {
-            if let Some(v) = h.eval_binding_name(trimmed) { return Some(v); }
-        }
-        None
+    pub fn binding_name(&self, trimmed: &str) -> Option<String> {
+        self.extended.syntax.iter().find_map(|grammar| grammar.syntax.binding_name(trimmed))
     }
 
-    /// hook-aware Value rendering for inline/table/tree formats.
     pub fn page_parts_of(&self, v: &Value) -> Option<Vec<crate::docgen::PageSpan>> {
         match v {
             Value::Fn(f) => match f.as_ref() {
@@ -408,12 +406,10 @@ impl Interpreter {
         if let Some(page) = self.page_of(v) {
             return Value::Str(page);
         }
-        if let Value::Extern(h) = v {
-            for hook in &self.hooks.hooks {
-                if let Some(rendered) = hook.display_extern(h, fmt) {
-                    return rendered;
-                }
-            }
+        if let Value::Object(object) = v
+            && let Some(rendered) = object.displayed(fmt)
+        {
+            return rendered;
         }
         v.clone()
     }
@@ -427,15 +423,13 @@ impl Interpreter {
     }
 
     pub fn render_tree(&self, v: &Value) -> Tree {
-        if let Value::Extern(h) = v {
-            for hook in &self.hooks.hooks {
-                if let Some(mut built) = hook.build_tree(h) {
-                    built.refuse_undeclared(hook.acts());
-                    return built;
-                }
-                if let Some(rendered) = hook.display_extern(h, DisplayFormat::Tree) {
-                    return tree::shape(&rendered);
-                }
+        if let Value::Object(object) = v {
+            if let Some(mut built) = object.tree() {
+                built.refuse_undeclared(object.kind().acts());
+                return built;
+            }
+            if let Some(rendered) = object.displayed(DisplayFormat::Tree) {
+                return tree::shape(&rendered);
             }
         }
         tree::shape(v)
@@ -445,16 +439,11 @@ impl Interpreter {
         self.render_value(v, fmt).shown(self.notation())
     }
 
-    /// hook-aware Value materialization for variable binding.
     pub fn clone_value(&self, v: &Value) -> Value {
-        if let Value::Extern(h) = v {
-            for hook in &self.hooks.hooks {
-                if let Some(cloned) = hook.clone_extern(h) {
-                    return cloned;
-                }
-            }
+        match v {
+            Value::Object(object) => object.copied(),
+            other => other.clone(),
         }
-        v.clone()
     }
 
     /// registers a table's contents under name (lowercased).
@@ -582,11 +571,11 @@ impl Interpreter {
         let lexed = lex_source(trimmed, self.lexicon())?;
         let inline_docs = lexed.inline_docs;
         let mut tokens = lexed.tokens;
-        let hooks_snapshot = self.hooks.hooks.clone();
-        for hook in &hooks_snapshot {
-            hook.rewrite_tokens(&mut tokens);
+        let syntax = self.extended.syntax.clone();
+        for grammar in &syntax {
+            grammar.syntax.rewrite(&mut tokens);
         }
-        let mut parser = Parser::with_hooks(tokens, hooks_snapshot)
+        let mut parser = Parser::with_syntax(tokens, syntax)
             .with_inline_docs(inline_docs)
             .with_consts(self.consts.clone())
             .with_floats(self.floats.clone());
@@ -615,11 +604,11 @@ impl Interpreter {
         let lexed = lex_source(trimmed, self.lexicon())?;
         let inline_docs = lexed.inline_docs;
         let mut tokens = lexed.tokens;
-        let hooks_snapshot = self.hooks.hooks.clone();
-        for hook in &hooks_snapshot {
-            hook.rewrite_tokens(&mut tokens);
+        let syntax = self.extended.syntax.clone();
+        for grammar in &syntax {
+            grammar.syntax.rewrite(&mut tokens);
         }
-        let mut parser = Parser::with_hooks(tokens, hooks_snapshot).with_inline_docs(inline_docs).with_floats(self.floats.clone());
+        let mut parser = Parser::with_syntax(tokens, syntax).with_inline_docs(inline_docs).with_floats(self.floats.clone());
         let e = parser.parse_line_expr()?;
         self.eval_expr(&e, 0).map_err(|msg| Diagnostic::spanned(msg, Span::new(0, trimmed.len())))
     }
@@ -642,19 +631,6 @@ impl Interpreter {
 
     pub fn enum_variants(&self, name: &str) -> Option<&EnumVariants> {
         self.enums.get(name)
-    }
-
-    /// installs an embedder-side builtin.
-    pub fn register_builtin<F>(&mut self, name: &str, handler: F)
-    where
-        F: Fn(&mut Interpreter, &[Value]) -> Result<Value, String> + 'static,
-    {
-        self.custom_builtins.insert(name.to_string(), Rc::new(handler));
-    }
-
-    /// removes a registered builtin.
-    pub fn unregister_builtin(&mut self, name: &str) {
-        self.custom_builtins.remove(name);
     }
 
     /// binds a value to a name.

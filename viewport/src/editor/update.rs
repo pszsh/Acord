@@ -606,7 +606,7 @@ impl super::EditorState {
                 if line_idx < lines.len() {
                     let line = lines[line_idx].trim();
                     let varname = self.new_setup_interpreter()
-                        .hook_eval_binding_name(line)
+                        .binding_name(line)
                         .or_else(|| parse_let_binding(line));
                     if let Some(varname) = varname {
                         let insert = format!("\n/= {varname}");

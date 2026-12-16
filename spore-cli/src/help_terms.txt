@@ -1,6 +1,6 @@
 ## spore
 
-`spore` is the build tool in the package `spore-cli`. It builds Rust and Cordial through our fork, on the code generator it carries, with rustc's front end only. No cargo is started, and none has to be installed: spore plans the build and runs rustc itself, every crate and the standard library through our fork.
+`spore` is the build tool in the package `spore-cli`. It builds Rust with rustc and LLVM. No cargo is started, and none has to be installed: spore plans the build and runs rustc itself.
 
 ## token
 
@@ -8,7 +8,7 @@ A `token` is the root term of a command or of a Cordial form: the word that does
 
 ## rust
 
-`rust` is the language spore's front end reads. Its borrow checker and its error messages come with it, and the code it reaches goes through the fork, never through LLVM unless a package is named with `--llvm`.
+`rust` is the language spore builds. Its borrow checker and its error messages come with it, and the code it reaches goes through LLVM.
 
 ## cordial
 

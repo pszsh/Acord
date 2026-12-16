@@ -17,10 +17,6 @@ impl super::EditorState {
         }
     }
 
-    pub fn has_edits(&self) -> bool {
-        !self.undo_stack.is_empty()
-    }
-
     pub fn forget_history(&mut self) {
         self.undo_stack.clear();
         self.redo_stack.clear();

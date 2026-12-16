@@ -46,7 +46,7 @@ pub fn dispatched(args: &[String], call: &Call) -> Result<u8, String> {
     match args.first().map(String::as_str) {
         Some(toolchain) if toolchain.starts_with('+') => handed(args, call),
         Some("build") => cargo_build(&args[1..], call),
-        Some("run") => crate::dispatch(args, call, None, &mut Vec::new()),
+        Some("run" | "bench") => crate::dispatch(args, call, None, &mut Vec::new()),
         Some("metadata") => crate::dispatch(args, call, None, &mut Vec::new()),
         Some("install") if args.iter().any(|arg| arg == "--path" || arg.starts_with("--path=")) => install(&args[1..], call),
         Some(command) => match crate::aliases::read(call)?.into_iter().find(|alias| alias.name == command) {
@@ -70,7 +70,7 @@ pub fn cargo_build(args: &[String], call: &Call) -> Result<u8, String> {
     let Input::Scope(scope) = named_input(&named, &call.here, None, "build", BUILD_TAKES)? else {
         return Err(format!("`cargo build` takes a package, and {} is a file", named.word.unwrap_or_default()));
     };
-    let built = workspace::build(Task::Build, &scope, &crate::spore_compiler(call)?, &named.settings(call))?;
+    let built = workspace::build(Task::Build, &scope, &crate::compiler(call)?, &named.settings(call))?;
     let profile = if named.release { "release" } else { "debug" };
     placed(&built, &built.target_dir.join(profile))?;
     Ok(0)
@@ -79,7 +79,7 @@ pub fn cargo_build(args: &[String], call: &Call) -> Result<u8, String> {
 fn install(args: &[String], call: &Call) -> Result<u8, String> {
     let named = named("install", args, RUN_TAKES)?;
     let path = named.path.clone().ok_or("`cargo install` needs `--path`")?;
-    let built = workspace::build(Task::Build, &Scope::Directory(path), &crate::spore_compiler(call)?, &named.settings(call))?;
+    let built = workspace::build(Task::Build, &Scope::Directory(path), &crate::compiler(call)?, &named.settings(call))?;
     let root = match (&named.root, call.var("CARGO_INSTALL_ROOT")) {
         (Some(root), _) => root.clone(),
         (None, Some(root)) => PathBuf::from(root),

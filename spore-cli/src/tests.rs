@@ -11,7 +11,7 @@ fn is<T: PartialEq + std::fmt::Debug>(got: T, wanted: T, what: &str) -> Result<(
 }
 
 const SQUARES: &str = "fn sq(x) {\n    return x * x\n}\n/= sq(3)\n/= sq";
-const COMPILED_PAGE: &str = "fn sq(x) -> value\n\nArguments\n  x  a64\n\nReturns\n  a64";
+const COMPILED_PAGE: &str = "fn sq(x) -> value\n\nCompiled by Cranelift.\n\nArguments\n  x  a64\n\nReturns\n  a64";
 
 #[test]
 fn spore_run_compiles_the_cord_before_it_runs() {
@@ -116,12 +116,6 @@ fn finished(cargo: &mut Command, dir: &Path) -> Result<(String, String), String>
     }
 }
 
-fn backend_of(log: &str, name: &str) -> Option<String> {
-    let line = log.lines().find(|l| l.contains(&format!("--crate-name {name} ")))?;
-    let at = line.find("codegen-backend=")? + "codegen-backend=".len();
-    Some(line[at..].split_whitespace().next()?.to_string())
-}
-
 fn terminal() -> Call {
     Call::terminal().expect("spore reads where it runs")
 }
@@ -130,105 +124,10 @@ fn spore_settings(dir: &Path) -> Settings<'static> {
     Settings { quiet: true, target_dir: Some(dir.join("target")), ..Settings::spore(terminal()) }
 }
 
-fn staged_backend(compiler: &Compiler) -> String {
-    let flag = compiler.rustflags.iter().find_map(|flag| flag.strip_prefix("-Zcodegen-backend="));
-    flag.expect("spore's compiler names its code generator").to_string()
-}
-
 fn nightly_cargo(task: &str, dir: &Path) -> Command {
     let mut cargo = Command::new("cargo");
     cargo.arg(format!("+{}", toolchain::TOOLCHAIN)).args([task, "--release", "--manifest-path"]).arg(dir.join("Cargo.toml"));
     cargo
-}
-
-#[test]
-fn spore_build_compiles_the_package_through_spores_own_code_generator() {
-    let compiler = spore_compiler(&terminal()).expect("spore provides its toolchain and builds its code generator");
-    let backend = staged_backend(&compiler);
-    let dir = scratch_package("built", "fn main() {}\n");
-    let built = workspace::build(Task::Build, &Scope::Directory(dir.clone()), &compiler, &spore_settings(&dir))
-        .expect("spore builds the scratch package");
-    is(backend_of(&built.compiles.join("\n"), "built"), Some(backend.clone()), "the code generator rustc was given")
-        .expect("spore build hands the package to rustc with the code generator spore built");
-
-    let mut cargo = nightly_cargo("build", &dir);
-    let (_, log) = finished(cargo.arg("-v"), &dir).expect("cargo builds the scratch package");
-    is(backend_of(&log, "built"), Some(backend), "the code generator under cargo build --release")
-        .expect_err("cargo's own release build leaves the package to LLVM");
-    std::fs::remove_dir_all(&dir).ok();
-}
-
-mod from_spore_build_compiles_the_package_through_spores_own_code_generator {
-    use super::*;
-
-    fn sysroot_of(log: &str, name: &str) -> Option<String> {
-        let line = log.lines().find(|l| l.contains(&format!("--crate-name {name} ")))?;
-        let at = line.find("--sysroot ")? + "--sysroot ".len();
-        Some(line[at..].split_whitespace().next()?.to_string())
-    }
-
-    #[test]
-    fn the_package_links_the_standard_library_spore_built_through_the_same_code_generator() {
-        let compiler = spore_compiler(&terminal()).expect("spore provides its toolchain, its code generator and its standard library");
-        let ours = compiler.sysroot.clone().expect("spore's compiler names spore's standard library").display().to_string();
-        let staged = PathBuf::from(staged_backend(&compiler));
-        let dir = scratch_package("linked", "fn main() {}\n");
-        let built = workspace::build(Task::Build, &Scope::Directory(dir.clone()), &compiler, &spore_settings(&dir))
-            .expect("spore builds the scratch package");
-        is(
-            (sysroot_of(&built.compiles.join("\n"), "linked"), PathBuf::from(&ours).file_name().map(|n| n.to_owned())),
-            (Some(ours.clone()), staged.parent().and_then(Path::file_name).map(|n| n.to_owned())),
-            "the standard library rustc was given, and the code generator it is named after",
-        )
-        .expect("spore build hands the package to rustc with the standard library spore built through the code generator it compiles with");
-
-        let mut cargo = nightly_cargo("build", &dir);
-        let (_, log) = finished(cargo.arg("-v"), &dir).expect("cargo builds the scratch package");
-        is(sysroot_of(&log, "linked"), Some(ours), "the standard library under cargo build --release")
-            .expect_err("cargo's own release build links the toolchain's standard library, which LLVM compiled");
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    const GLUE_MAIN: &str = "fn checked(x: f64) -> f64 {\n    std::panic::catch_unwind(|| inner::root(x)).unwrap_or(-1.0)\n}\n\nfn main() {\n    std::panic::set_hook(Box::new(|_| {}));\n    println!(\"{} {} {}\", checked(9.0), checked(-9.0), inner::dropped());\n}\n";
-    const INNER_LIB: &str = "use std::sync::atomic::{AtomicUsize, Ordering};\n\nstatic DROPPED: AtomicUsize = AtomicUsize::new(0);\n\nstruct Kept;\n\nimpl Drop for Kept {\n    fn drop(&mut self) {\n        DROPPED.fetch_add(1, Ordering::SeqCst);\n    }\n}\n\npub fn dropped() -> usize {\n    DROPPED.load(Ordering::SeqCst)\n}\n\npub fn root(x: f64) -> f64 {\n    let _kept = Kept;\n    if x < 0.0 {\n        panic!(\"no root of {x}\")\n    }\n    x.sqrt()\n}\n";
-
-    fn split(name: &str) -> PathBuf {
-        let dir = scratch_dir(name);
-        written(
-            &dir,
-            &[
-                ("Cargo.toml", "[package]\nname = \"glue\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n[dependencies]\ninner = { path = \"inner\" }\n\n[workspace]\n"),
-                ("src/main.rs", GLUE_MAIN),
-                ("inner/Cargo.toml", "[package]\nname = \"inner\"\nversion = \"0.0.0\"\nedition = \"2021\"\n"),
-                ("inner/src/lib.rs", INNER_LIB),
-            ],
-        );
-        dir
-    }
-
-    fn split_run(dir: &Path, compiler: &Compiler) -> (Option<String>, Option<String>, bool, String) {
-        let built = workspace::build(Task::Run, &Scope::Directory(dir.to_path_buf()), compiler, &spore_settings(dir))
-            .expect("spore builds the split workspace");
-        let log = built.compiles.join("\n");
-        let ran = workspace::process(&built, &[]).expect("spore made one binary").output().expect("the binary starts");
-        (backend_of(&log, "inner"), backend_of(&log, "glue"), ran.status.success(), String::from_utf8_lossy(&ran.stdout).into_owned())
-    }
-
-    #[test]
-    fn a_panic_raised_in_code_the_fork_compiled_drops_what_its_frames_held_and_is_caught_by_either_code_generator() {
-        let compiler = spore_compiler(&terminal()).expect("spore provides its toolchain, its code generator and its standard library");
-        let backend = staged_backend(&compiler);
-        let dir = split("split");
-        let glue = Compiler { llvm_for: Some("glue".to_string()), ..spore_compiler(&terminal()).expect("spore provides its compiler again") };
-        is(split_run(&dir, &glue), (Some(backend.clone()), None, true, "3 -1 2\n".to_string()), "the split build with glue on LLVM")
-            .expect("inner compiles through the fork and glue through LLVM, inner drops what it held on the way out, and glue's catch_unwind catches the panic");
-        std::fs::remove_dir_all(&dir).ok();
-
-        let dir = split("whole");
-        is(split_run(&dir, &compiler), (Some(backend.clone()), Some(backend), true, "3 -1 2\n".to_string()), "the same program built wholly through the fork")
-            .expect("the fork's own catch_unwind catches the panic, after inner drops what it held");
-        std::fs::remove_dir_all(&dir).ok();
-    }
 }
 
 #[test]
@@ -353,9 +252,21 @@ fn locals_never_live_together_share_a_slot_and_locals_live_together_do_not() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+const NIGHTLY_COMPONENTS: &str = "cargo-aarch64-apple-darwin\nclippy-aarch64-apple-darwin\nrust-docs-aarch64-apple-darwin\nrust-std-aarch64-apple-darwin\nrustc-aarch64-apple-darwin\nrustc-codegen-cranelift-aarch64-apple-darwin\nrustc-dev-aarch64-apple-darwin\nrustfmt-aarch64-apple-darwin\n";
+
+#[test]
+fn rustc_dev_is_found_under_the_name_rustup_lists_it_by() {
+    is(toolchain::listed(NIGHTLY_COMPONENTS, "rustc-dev"), true, "whether nightly's installed components hold rustc-dev")
+        .expect("rustup lists rustc-dev as rustc-dev-<host>, and spore recognises it");
+
+    let without = NIGHTLY_COMPONENTS.replace("rustc-dev-aarch64-apple-darwin\n", "");
+    is(toolchain::listed(&without, "rustc-dev"), true, "whether the same listing without that line holds rustc-dev")
+        .expect_err("with the component's line gone, rustc's own line does not count, and spore has rustc-dev added");
+}
+
 #[test]
 fn spore_clean_removes_what_spore_built_and_leaves_what_cargo_built() {
-    let compiler = spore_compiler(&terminal()).expect("spore provides its toolchain and builds its code generator");
+    let compiler = crate::compiler(&terminal()).expect("spore provides its toolchain");
     let dir = scratch_package("cleaned", "fn main() {}\n");
     workspace::build(Task::Build, &Scope::Directory(dir.clone()), &compiler, &spore_settings(&dir))
         .expect("spore builds the scratch package");
@@ -378,7 +289,7 @@ const SAYS_WHERE_IT_RUNS: &str = "fn main() {\n    let exe = std::env::current_e
 
 #[test]
 fn spore_run_runs_what_spore_built_with_the_arguments_after_the_dashes() {
-    let compiler = spore_compiler(&terminal()).expect("spore provides its toolchain and builds its code generator");
+    let compiler = crate::compiler(&terminal()).expect("spore provides its toolchain");
     let dir = scratch_package("ran", SAYS_WHERE_IT_RUNS);
     let args = ["fib".to_string(), "30".to_string()];
     let built = workspace::build(Task::Run, &Scope::Directory(dir.clone()), &compiler, &spore_settings(&dir))
@@ -393,22 +304,6 @@ fn spore_run_runs_what_spore_built_with_the_arguments_after_the_dashes() {
     is(out.as_str(), "spore fib 30\n", "what the package prints when cargo runs it")
         .expect_err("cargo run --release runs the binary LLVM built, from the release directory");
     std::fs::remove_dir_all(&dir).ok();
-}
-
-const NIGHTLY_COMPONENTS: &str = "cargo-aarch64-apple-darwin\nclippy-aarch64-apple-darwin\nrust-docs-aarch64-apple-darwin\nrust-std-aarch64-apple-darwin\nrustc-aarch64-apple-darwin\nrustc-codegen-cranelift-aarch64-apple-darwin\nrustc-dev-aarch64-apple-darwin\nrustfmt-aarch64-apple-darwin\n";
-
-#[test]
-fn rustc_dev_is_found_under_the_name_rustup_lists_it_by() {
-    is(toolchain::missing(NIGHTLY_COMPONENTS), vec!["rust-src"], "what nightly's installed components lack")
-        .expect("rustup lists rustc-dev as rustc-dev-<host>, and spore recognises it, so only rust-src is missing");
-
-    let without = NIGHTLY_COMPONENTS.replace("rustc-dev-aarch64-apple-darwin\n", "");
-    is(toolchain::missing(&without), vec!["rust-src"], "what the same listing without that line lacks")
-        .expect_err("with the component's line gone, rustc's own line does not count, and spore has rustc-dev added");
-
-    let with_source = format!("{NIGHTLY_COMPONENTS}rust-src\n");
-    is(toolchain::missing(&with_source), Vec::<&str>::new(), "what the listing with rust-src lacks")
-        .expect("rustup lists rust-src under its own name, with no host after it, and spore recognises that too");
 }
 
 fn template(home: &Path, name: &str, detect: &str, install: &str) {
@@ -573,7 +468,7 @@ fn manifest_line(dir: &Path, name: &str) -> Option<String> {
 
 #[test]
 fn spore_add_writes_the_version_spore_resolved_and_remove_takes_it_out() {
-    let compiler = plain_compiler(&terminal()).expect("spore provides its toolchain");
+    let compiler = crate::compiler(&terminal()).expect("spore provides its toolchain");
     let dir = scratch_package("adds", "fn main() {}\n");
     workspace::add(&Scope::Directory(dir.clone()), &["itoa".to_string()], &compiler, &spore_settings(&dir)).expect("spore adds itoa");
     let locked = locked_version(&dir, "itoa").expect("spore's lockfile holds itoa");
@@ -649,7 +544,7 @@ fn plain_edge(build: bool) -> read::Edge {
 #[test]
 fn a_workspace_is_read_as_cargo_resolves_it() {
     let dir = read_workspace("read");
-    let read = read::read(&Scope::Directory(dir.clone()), &plain_compiler(&terminal()).expect("spore provides its toolchain"), &spore_settings(&dir))
+    let read = read::read(&Scope::Directory(dir.clone()), &crate::compiler(&terminal()).expect("spore provides its toolchain"), &spore_settings(&dir), Task::Build)
         .expect("spore reads the scratch workspace");
     let (present, absent) = if cfg!(unix) { ("near", "far") } else { ("far", "near") };
     let mut names: Vec<&str> = read.packages.iter().map(|p| p.name.as_str()).collect();
@@ -710,7 +605,7 @@ mod from_a_workspace_is_read_as_cargo_resolves_it {
     #[test]
     fn every_unit_takes_the_role_cargo_gives_it() {
         let dir = read_workspace("units");
-        let read = read::read(&Scope::Directory(dir.clone()), &plain_compiler(&terminal()).expect("spore provides its toolchain"), &spore_settings(&dir))
+        let read = read::read(&Scope::Directory(dir.clone()), &crate::compiler(&terminal()).expect("spore provides its toolchain"), &spore_settings(&dir), Task::Build)
             .expect("spore reads the scratch workspace");
         let units = crate::units::units(&read, workspace::Task::Build).expect("spore plans the scratch workspace");
         let present = if cfg!(unix) { "near" } else { "far" };
@@ -755,53 +650,6 @@ mod from_a_workspace_is_read_as_cargo_resolves_it {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    #[test]
-    fn only_a_unit_whose_functions_are_loaded_is_asked_to_keep_them() {
-        let dir = read_workspace("kept-by-role");
-        let call = terminal();
-        let plain = plain_compiler(&call).expect("spore provides its toolchain");
-        let keep = format!("-Cllvm-args={}", clif_module::FLAG);
-        let keeping = Compiler { rustflags: vec![keep.clone()], ..plain_compiler(&call).expect("spore provides its toolchain") };
-        let settings = spore_settings(&dir);
-        let read = read::read(&Scope::Directory(dir.clone()), &plain, &settings).expect("spore reads the scratch workspace");
-        let units = crate::units::units(&read, workspace::Task::Build).expect("spore plans the scratch workspace");
-        let plan = crate::command::Plan::new(&read, &units, &keeping, &call, 1);
-        let asked = |keeping: bool| {
-            let mut asked: Vec<Described> =
-                (0..units.units.len()).filter(|&at| plan.rustflags(&units.units[at]).contains(&keep) == keeping).map(|at| described(&read, &units, at)).collect();
-            asked.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
-            asked
-        };
-        let present = if cfg!(unix) { "near" } else { "far" };
-        let sorted = |mut list: Vec<Described>| {
-            list.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
-            list
-        };
-        is(
-            asked(true),
-            sorted(vec![
-                unit_of("app", "app", false, Role::Normal, &[]),
-                unit_of("helper", "helper", false, Role::Normal, &["fast"]),
-                unit_of("other", "other", false, Role::Normal, &[]),
-                unit_of(present, present, false, Role::Normal, &[]),
-            ]),
-            "the units asked to keep their functions",
-        )
-        .expect("every library and binary built for the target keeps its functions");
-        is(
-            asked(false),
-            sorted(vec![
-                unit_of("app", "build-script-build", true, Role::Script, &[]),
-                unit_of("app", "build-script-build", false, Role::Script, &[]),
-                unit_of("helper", "helper", false, Role::Host, &[]),
-                unit_of("macros", "macros", false, Role::Host, &[]),
-            ]),
-            "the units not asked",
-        )
-        .expect("the build script, the proc macro and helper built for the host keep nothing, since nothing loads them");
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
     mod from_every_unit_takes_the_role_cargo_gives_it {
         use super::*;
 
@@ -830,7 +678,7 @@ mod from_a_workspace_is_read_as_cargo_resolves_it {
         }
 
         fn printed_by_spore(dir: &Path) -> String {
-            let compiler = spore_compiler(&terminal()).expect("spore provides its toolchain and builds its code generator");
+            let compiler = crate::compiler(&terminal()).expect("spore provides its toolchain");
             let built = workspace::build(workspace::Task::Run, &Scope::Directory(dir.to_path_buf()), &compiler, &spore_settings(dir))
                 .expect("spore builds the scratch workspace");
             let ran = workspace::process(&built, &[]).expect("spore made one binary").output().expect("the binary runs");
@@ -876,7 +724,7 @@ mod from_a_workspace_is_read_as_cargo_resolves_it {
 
             #[test]
             fn a_second_build_runs_nothing_and_an_edited_file_reruns_only_what_stands_on_it() {
-                let compiler = spore_compiler(&terminal()).expect("spore provides its toolchain and builds its code generator");
+                let compiler = crate::compiler(&terminal()).expect("spore provides its toolchain");
                 let dir = built_workspace("fresh", "fast");
                 let (first, _) = rebuilt(&dir, &compiler);
                 let (second, _) = rebuilt(&dir, &compiler);

@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use crate::interp::ast::{CellRefTarget, Expr, Op};
+use crate::interp::ast::{CellRefTarget, Expr, Op, Stmt};
 use crate::interp::tables::parse_cell_address;
 use crate::interp::types::value_is_kind;
 use crate::interp::value::{builtin_constant, type_name, Value};
@@ -103,11 +103,9 @@ impl Interpreter {
                         variant: Rc::from(segment.as_str()),
                     });
                 }
-                let hooks_snapshot = self.hooks.hooks.clone();
-                for hook in &hooks_snapshot {
-                    if let Some(r) = hook.resolve_qualified(self, base, segment) {
-                        return r;
-                    }
+                let names = self.extended.names.clone();
+                if let Some(found) = names.iter().find_map(|names| names.qualified(self, base, segment)) {
+                    return found;
                 }
                 Err(format!("unresolved path '{}::{}'", base, segment))
             }
@@ -119,11 +117,9 @@ impl Interpreter {
                     };
                 }
                 let seg_refs: Vec<&str> = segments.iter().map(|s| s.as_str()).collect();
-                let hooks_snapshot = self.hooks.hooks.clone();
-                for hook in &hooks_snapshot {
-                    if let Some(r) = hook.resolve_path(self, &seg_refs) {
-                        return r;
-                    }
+                let names = self.extended.names.clone();
+                if let Some(found) = names.iter().find_map(|names| names.path(self, &seg_refs)) {
+                    return found;
                 }
                 Err(format!("unresolved path {}", segments.join("::")))
             }
@@ -201,12 +197,9 @@ impl Interpreter {
                 }
                 let fndef = self.methods.get(&(type_name_str.clone(), method.clone())).cloned();
                 let Some(fndef) = fndef else {
-                    if let Some(handler) = self.custom_builtins.get(&format!("{type_name_str}::{method}")).cloned() {
-                        let mut eval_args = Vec::with_capacity(args.len());
-                        for a in args {
-                            eval_args.push(self.eval_expr(a, depth)?);
-                        }
-                        return handler(self, &eval_args);
+                    let qualified = format!("{type_name_str}::{method}");
+                    if self.extended.functions.contains_key(&qualified) {
+                        return self.call_extension(&qualified, args, depth);
                     }
                     if self.crate_aliases.contains_key(type_name_str) {
                         let segments = vec![type_name_str.clone(), method.clone()];
@@ -233,6 +226,14 @@ impl Interpreter {
     }
 
     pub fn eval_with_lent(&mut self, expr: &Expr, locals: Vec<(String, Value)>, depth: u32) -> (Result<Value, String>, Vec<Value>) {
+        self.lent_to(locals, |interp| interp.eval_expr(expr, depth))
+    }
+
+    pub fn exec_with_locals(&mut self, stmt: &Stmt, locals: Vec<(String, Value)>, depth: u32) -> Result<Value, String> {
+        self.lent_to(locals, |interp| interp.exec_stmt(stmt, depth)).0
+    }
+
+    fn lent_to(&mut self, locals: Vec<(String, Value)>, run: impl FnOnce(&mut Self) -> Result<Value, String>) -> (Result<Value, String>, Vec<Value>) {
         let shadowed: Vec<(String, Option<Value>)> = locals
             .into_iter()
             .map(|(name, v)| {
@@ -240,7 +241,7 @@ impl Interpreter {
                 (name, previous)
             })
             .collect();
-        let result = self.eval_expr(expr, depth);
+        let result = run(self);
         let mut returned: Vec<Value> = shadowed
             .into_iter()
             .rev()
@@ -290,15 +291,13 @@ impl Interpreter {
         if self.on(crate::interp::enables::SI) && let Some(v) = crate::interp::spice::si_unit(name) {
             return Ok(v);
         }
-        let hooks_snapshot = self.hooks.hooks.clone();
-        for hook in &hooks_snapshot {
-            if let Some(r) = hook.resolve_ident(self, name) {
-                return r;
-            }
+        let names = self.extended.names.clone();
+        if let Some(found) = names.iter().find_map(|names| names.ident(self, name)) {
+            return found;
         }
         if self.fns.contains_key(name)
             || self.solved_fns.contains_key(name)
-            || self.custom_builtins.contains_key(name)
+            || self.extended.functions.contains_key(name)
             || crate::interp::builtins::is_builtin(name)
         {
             return Ok(Value::Fn(std::rc::Rc::new(crate::interp::value::FnRef::Named(name.to_string()))));
@@ -389,15 +388,7 @@ impl Interpreter {
             Value::Struct(s) => s.get(name).cloned().ok_or_else(||
                 format!("struct has no field '{}'", name)
             ),
-            Value::Extern(h) => {
-                let hooks_snapshot = self.hooks.hooks.clone();
-                for hook in &hooks_snapshot {
-                    if let Some(v) = hook.extern_field_get(&h, name) {
-                        return Ok(v);
-                    }
-                }
-                Err(format!("no field '{}' on extern '{}'", name, h.kind))
-            }
+            Value::Object(object) => object.field(name).ok_or_else(|| super::stmt::no_field(name, &object)),
             other => Err(format!("cannot read field '{}' on {}", name, type_name(&other))),
         }
     }

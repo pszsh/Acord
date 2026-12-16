@@ -1,5 +1,3 @@
-use std::rc::Rc;
-
 use crate::interp::*;
 
 fn parse_one(src: &str) -> Expr {
@@ -58,10 +56,8 @@ fn static_call_still_parses_as_static_call() {
 
 struct ResolveHook;
 
-impl InterpreterHook for ResolveHook {
-    fn name(&self) -> &str { "resolve_hook" }
-
-    fn resolve_ident(&self, _i: &Interpreter, name: &str) -> Option<Result<Value, String>> {
+impl Names for ResolveHook {
+    fn ident(&self, _i: &Interpreter, name: &str) -> Option<Result<Value, String>> {
         match name {
             "u0" => Some(Ok(Value::Number(7.0))),
             "amb" => Some(Err("`amb` is ambiguous: use amb::Kind".into())),
@@ -69,7 +65,7 @@ impl InterpreterHook for ResolveHook {
         }
     }
 
-    fn resolve_qualified(&self, _i: &Interpreter, base: &str, segment: &str)
+    fn qualified(&self, _i: &Interpreter, base: &str, segment: &str)
         -> Option<Result<Value, String>>
     {
         if base == "u0" && segment == "SinSensor" {
@@ -79,7 +75,7 @@ impl InterpreterHook for ResolveHook {
         }
     }
 
-    fn resolve_path(&self, _i: &Interpreter, segments: &[&str]) -> Option<Result<Value, String>> {
+    fn path(&self, _i: &Interpreter, segments: &[&str]) -> Option<Result<Value, String>> {
         match segments {
             ["sitter", module, item] => Some(Ok(Value::Str(format!("{}/{}", module, item)))),
             _ => None,
@@ -90,7 +86,7 @@ impl InterpreterHook for ResolveHook {
 #[test]
 fn resolve_ident_hook_is_honored() {
     let mut i = Interpreter::new();
-    i.register_hook(Rc::new(ResolveHook)).unwrap();
+    i.extend(Extension::new("resolve").names(ResolveHook)).unwrap();
     let v = i.eval("u0").unwrap();
     assert!(matches!(v, Value::Number(n) if n == 7.0));
 }
@@ -98,7 +94,7 @@ fn resolve_ident_hook_is_honored() {
 #[test]
 fn resolve_qualified_hook_is_honored() {
     let mut i = Interpreter::new();
-    i.register_hook(Rc::new(ResolveHook)).unwrap();
+    i.extend(Extension::new("resolve").names(ResolveHook)).unwrap();
     let v = i.eval("u0::SinSensor").unwrap();
     assert!(matches!(v, Value::Str(ref s) if s == "sin-sensor"));
 }
@@ -106,7 +102,7 @@ fn resolve_qualified_hook_is_honored() {
 #[test]
 fn resolve_ident_hook_err_surfaces() {
     let mut i = Interpreter::new();
-    i.register_hook(Rc::new(ResolveHook)).unwrap();
+    i.extend(Extension::new("resolve").names(ResolveHook)).unwrap();
     let e = i.eval("amb").unwrap_err().to_string();
     assert!(e.contains("ambiguous"));
 }
@@ -114,7 +110,7 @@ fn resolve_ident_hook_err_surfaces() {
 #[test]
 fn resolve_qualified_hook_err_surfaces() {
     let mut i = Interpreter::new();
-    i.register_hook(Rc::new(ResolveHook)).unwrap();
+    i.extend(Extension::new("resolve").names(ResolveHook)).unwrap();
     let e = i.eval("u0::Missing").unwrap_err().to_string();
     assert!(e.contains("no Missing under u0"));
 }
@@ -122,7 +118,7 @@ fn resolve_qualified_hook_err_surfaces() {
 #[test]
 fn vars_win_over_resolve_ident_hook() {
     let mut i = Interpreter::new();
-    i.register_hook(Rc::new(ResolveHook)).unwrap();
+    i.extend(Extension::new("resolve").names(ResolveHook)).unwrap();
     i.exec("let u0 = 99").unwrap();
     let v = i.eval("u0").unwrap();
     assert!(matches!(v, Value::Number(n) if n == 99.0));
@@ -175,7 +171,7 @@ fn parses_path_with_call_args() {
 #[test]
 fn resolve_path_routes_by_segments() {
     let mut i = Interpreter::new();
-    i.register_hook(Rc::new(ResolveHook)).unwrap();
+    i.extend(Extension::new("resolve").names(ResolveHook)).unwrap();
     let v = i.eval("sitter::guitar::formations").unwrap();
     assert!(matches!(v, Value::Str(ref s) if s == "guitar/formations"));
 }
@@ -202,16 +198,14 @@ fn two_segment_stays_qualified_and_static() {
 #[test]
 fn call_on_path_errors_without_a_claiming_hook() {
     let mut i = Interpreter::new();
-    i.register_hook(Rc::new(ResolveHook)).unwrap();
+    i.extend(Extension::new("resolve").names(ResolveHook)).unwrap();
     let e = i.eval("sitter::guitar::formations(1)").unwrap_err().to_string();
     assert!(e.contains("call-on-path"));
 }
 
 struct CratePathHook;
 
-impl InterpreterHook for CratePathHook {
-    fn name(&self) -> &str { "crate_path_hook" }
-
+impl Names for CratePathHook {
     fn call_path(&self, _i: &mut Interpreter, segments: &[&str], args: &[Value], _depth: u32)
         -> Option<Result<Value, String>>
     {
@@ -224,7 +218,7 @@ impl InterpreterHook for CratePathHook {
 
 fn crate_interp() -> Interpreter {
     let mut i = Interpreter::new();
-    i.register_hook(Rc::new(CratePathHook)).unwrap();
+    i.extend(Extension::new("crate_path").names(CratePathHook)).unwrap();
     i
 }
 
@@ -308,16 +302,11 @@ fn a_non_colliding_use_needs_no_rename() {
 }
 
 #[test]
-fn a_hook_can_reserve_its_own_names() {
-    struct Reserving;
-    impl InterpreterHook for Reserving {
-        fn name(&self) -> &str { "reserving_hook" }
-        fn provides(&self) -> &[&str] { &["plot"] }
-    }
+fn an_extension_function_name_is_refused_to_a_use() {
     let mut i = crate_interp();
-    i.register_hook(Rc::new(Reserving)).unwrap();
+    i.extend(Extension::new("reserving").function("plot", |n: f64| n)).unwrap();
     let e = i.exec("use crate::plotters::plot").unwrap_err().to_string();
-    assert!(e.contains("reserving_hook"), "the error must name the holder: {e}");
+    assert!(e.contains("reserving"), "the error must name the holder: {e}");
     i.exec("use crate::plotters::plot as cplot").unwrap();
     assert_eq!(dispatched(&mut i, "cplot(1)"), "crate::plotters::plot/1");
 }

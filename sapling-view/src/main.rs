@@ -16,7 +16,7 @@ use acord_viewport::{
 use iced_wgpu::core::mouse;
 
 use acord_viewport::interp::Tree;
-use sapling_cli::hook::{sequence, SaplingHook, CENTRE, SINGLE};
+use sapling_cli::hook::{over, sequence, CENTRE, SINGLE};
 use sapling_cli::seeding::{self, PLANT};
 use sapling_cli::stage::Stage;
 use sapling_cli::session::Walked;
@@ -215,7 +215,7 @@ impl Bench {
             let plot = plot.clone();
             let ed = &mut handle.panes.editors[DOCS[k]];
             ed.set_interpreter_setup(move |interp| {
-                SaplingHook::over(interp, walking.clone(), plot.clone(), Vec::new(), Tree::default())
+                over(interp, walking.clone(), plot.clone(), Vec::new(), Tree::default())
                     .expect("a fresh interpreter has no sapling hook yet");
             });
             ed.load_doc(&text);
@@ -230,7 +230,7 @@ impl Bench {
         let map = self.map.clone();
         let tree = &mut handle.panes.editors[TREE];
         tree.set_interpreter_setup(move |interp| {
-            SaplingHook::over(interp, Vec::new(), plot.clone(), open.clone(), map.clone())
+            over(interp, Vec::new(), plot.clone(), open.clone(), map.clone())
                 .expect("a fresh interpreter has no sapling hook yet");
         });
         let page = match self.scope {

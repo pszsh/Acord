@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use super::ast::{Doc, Stmt};
-use super::jit::CompiledTypes;
+use super::compiled::CompiledTypes;
 use super::value::Value;
 use super::Interpreter;
 use crate::docgen::{implementations_spans, FnShape, ItemDoc, ItemKind, MemberDoc, ModuleDoc, PageSpan};
@@ -88,7 +88,6 @@ impl Interpreter {
         }
     }
 
-    /// joins builtin and hook text for a term with no user definition
     pub fn doc(&self, term: &str) -> Option<String> {
         if let Some(page) = self.enable_page(term) {
             return Some(page);
@@ -102,7 +101,7 @@ impl Interpreter {
         let parts: Vec<String> = builtin_doc(term)
             .map(str::to_string)
             .into_iter()
-            .chain(self.hooks.hooks.iter().filter_map(|h| h.doc(term)))
+            .chain(self.extended.docs.get(term).into_iter().flatten().cloned())
             .collect();
         match parts.is_empty() {
             false => Some(parts.join("\n\n")),
@@ -137,7 +136,11 @@ impl Interpreter {
         if let Some(f) = self.fns.get(term) {
             let shape =
                 FnShape { params: &f.params, return_type: f.return_type.as_deref(), body: &f.body, doc, public, owner: None };
-            return Some(ItemDoc::function(ItemKind::Function, term, term, shape, &compiled));
+            let mut item = ItemDoc::function(ItemKind::Function, term, term, shape, &compiled);
+            if let Some(runs) = self.compiled.as_ref().map(|dispatch| dispatch.runs(self, term)) {
+                item.doc = Some(item.doc.map_or(runs.clone(), |text| format!("{text}\n\n{runs}")));
+            }
+            return Some(item);
         }
         if self.solved_fns.contains_key(term) {
             let form = self.solved_form(term).ok()?;
@@ -176,7 +179,7 @@ impl Interpreter {
     }
 
     fn compiled_types(&self, name: &str) -> Vec<CompiledTypes> {
-        self.compiled.as_ref().map(|jit| jit.compiled_types(self, name)).unwrap_or_default()
+        self.compiled.as_ref().map(|dispatch| dispatch.compiled_types(self, name)).unwrap_or_default()
     }
 }
 
@@ -462,7 +465,7 @@ fn builtin_fn_doc(name: &str) -> Option<&'static str> {
         "sort_by" => "Sorted copy, ordered by the key f gives: `sort_by(xs, |x| x.age)`",
         "rand" => "Random number: `rand()` in [0, 1), `rand(n)` a whole number below n, `rand(lo, hi)`, `rand(xs)` an element",
         "seed" => "Seeds the random generator so `rand` repeats: `seed(42)`",
-        "hooks" => "Registered interpreter hooks and their priorities: `hooks()`",
+        "extensions" => "The extensions added to this interpreter, in the order they were added: `extensions()`",
         "module_paths" => "Registered module paths: `module_paths()`",
         "module_subpaths" => "Registered sub-module paths: `module_subpaths()`",
         _ => return None,

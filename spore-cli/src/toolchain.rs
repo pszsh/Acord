@@ -31,35 +31,45 @@ pub fn sysroot(call: &Call) -> Result<PathBuf, String> {
 pub fn libraries(call: &Call) -> Result<PathBuf, String> {
     Ok(sysroot(call)?.join("lib"))
 }
-pub const COMPONENTS: [&str; 2] = ["rustc-dev", "rust-src"];
 
 pub fn provide(call: &Call) -> Result<(), String> {
-    if !nightly_installed(call)? {
-        call.line(&call.style().line("Installing", &format!("the {TOOLCHAIN} toolchain with {}", COMPONENTS.join(" and "))));
-        let mut args = vec!["toolchain", "install", TOOLCHAIN, "--profile", "minimal"];
-        for component in COMPONENTS {
-            args.extend(["--component", component]);
-        }
-        args.push("--no-self-update");
-        return install(call, &args, TOOLCHAIN);
+    if nightly_installed(call)? {
+        return Ok(());
     }
-    for component in missing(&installed_components(call)?) {
-        call.line(&call.style().line("Adding", &format!("{component} to the {TOOLCHAIN} toolchain")));
-        install(call, &["component", "add", component, "--toolchain", TOOLCHAIN], component)?;
-    }
-    Ok(())
+    call.line(&call.style().line("Installing", &format!("the {TOOLCHAIN} toolchain")));
+    install(call, &["toolchain", "install", TOOLCHAIN, "--profile", "minimal", "--no-self-update"], TOOLCHAIN)
 }
 
-pub fn missing(listed: &str) -> Vec<&'static str> {
-    let present = |component: &str| listed.lines().any(|line| line == component || line.starts_with(&format!("{component}-")));
-    COMPONENTS.into_iter().filter(|component| !present(component)).collect()
-}
+pub const COMPONENTS: [&str; 2] = ["rustc-dev", "rust-src"];
 
 pub fn library_source(call: &Call) -> Result<PathBuf, String> {
     let source = sysroot(call)?.join("lib").join("rustlib").join("src").join("rust").join("library");
     match source.join("Cargo.toml").is_file() {
         true => Ok(source),
         false => Err(format!("spore builds the standard library from {}, and it is not there", source.display())),
+    }
+}
+
+pub fn provide_component(call: &Call, component: &str) -> Result<(), String> {
+    provide(call)?;
+    if listed(&installed_components(call)?, component) {
+        return Ok(());
+    }
+    call.line(&call.style().line("Adding", &format!("{component} to the {TOOLCHAIN} toolchain")));
+    install(call, &["component", "add", component, "--toolchain", TOOLCHAIN], component)
+}
+
+pub fn listed(installed: &str, component: &str) -> bool {
+    installed.lines().any(|line| line == component || line.starts_with(&format!("{component}-")))
+}
+
+fn installed_components(call: &Call) -> Result<String, String> {
+    let mut list = rustup(call)?;
+    list.args(["component", "list", "--installed", "--toolchain", TOOLCHAIN]);
+    let out = call.captured(&mut list).map_err(|e| not_started(&list, e))?;
+    match out.status.success() {
+        true => Ok(String::from_utf8_lossy(&out.stdout).into_owned()),
+        false => Err(format!("rustup could not list the {TOOLCHAIN} toolchain's components")),
     }
 }
 
@@ -72,16 +82,6 @@ fn nightly_installed(call: &Call) -> Result<bool, String> {
         .stderr(Stdio::null());
     let status = which.status().map_err(|e| not_started(&which, e))?;
     Ok(status.success())
-}
-
-fn installed_components(call: &Call) -> Result<String, String> {
-    let mut list = rustup(call)?;
-    list.args(["component", "list", "--installed", "--toolchain", TOOLCHAIN]);
-    let out = call.captured(&mut list).map_err(|e| not_started(&list, e))?;
-    match out.status.success() {
-        true => Ok(String::from_utf8_lossy(&out.stdout).into_owned()),
-        false => Err(format!("rustup could not list the {TOOLCHAIN} toolchain's components")),
-    }
 }
 
 fn install(call: &Call, args: &[&str], what: &str) -> Result<(), String> {

@@ -1,5 +1,3 @@
-use std::rc::Rc;
-
 use crate::interp::*;
 
 #[allow(unused_imports)]
@@ -89,71 +87,59 @@ fn an_eq_method_decides_equality_of_its_type_inside_an_array() {
     assert_eq!(i.eval("[Tag::new(7, \"x\")] == [Tag::new(8, \"x\")]").map(|v| v.display()), Ok("false".to_string()));
 }
 
-struct VecExtern;
-
-impl InterpreterHook for VecExtern {
-    fn name(&self) -> &str { "vec_extern" }
-    fn extern_binop(&self, _i: &mut Interpreter, op: Op, left: &Value, right: &Value, _depth: u32)
-        -> Option<Result<Value, String>>
-    {
-        let (a, b) = match (left, right) {
-            (Value::Extern(a), Value::Extern(b)) if a.kind == "vec" && b.kind == "vec" => (a.id, b.id),
-            _ => return None,
-        };
-        match op {
-            Op::Add => Some(Ok(Value::Number((a + b) as f64))),
-            Op::Eq => Some(Ok(Value::Bool(a == b))),
+fn vectors() -> Kind<u64> {
+    KindBuilder::<u64>::new("vec")
+        .operator(|_, op, left, right, _| {
+            let id = |v: &Value| match v {
+                Value::Object(object) => object.borrow::<u64>().map(|id| *id),
+                _ => None,
+            };
+            let (a, b) = (id(left)?, id(right)?);
+            match op {
+                Op::Add => Some(Ok(Value::Number((a + b) as f64))),
+                Op::Eq => Some(Ok(Value::Bool(a == b))),
+                _ => None,
+            }
+        })
+        .unary(|_, op, object, _| match op {
+            Op::Neg => Some(Ok(Value::Number(-(*object.borrow::<u64>()? as f64)))),
             _ => None,
-        }
-    }
-    fn extern_unop(&self, _i: &mut Interpreter, op: Op, operand: &Value, _depth: u32)
-        -> Option<Result<Value, String>>
-    {
-        let id = match operand { Value::Extern(h) if h.kind == "vec" => h.id, _ => return None };
-        match op {
-            Op::Neg => Some(Ok(Value::Number(-(id as f64)))),
-            _ => None,
-        }
-    }
+        })
+        .build()
+}
+
+fn evaluated(i: &mut Interpreter, source: &str) -> Result<String, String> {
+    i.eval(source).map(|v| v.display()).map_err(|e| e.to_string())
 }
 
 #[test]
-fn extern_binop_hook_handles_addition() {
+fn an_object_kind_handles_addition_and_a_kind_without_operators_is_refused() {
     let mut i = Interpreter::new();
-    i.register_hook(Rc::new(VecExtern)).unwrap();
-    i.set_var("u", Value::Extern(ExternHandle { kind: "vec".into(), id: 3 }));
-    i.set_var("v", Value::Extern(ExternHandle { kind: "vec".into(), id: 4 }));
-    let r = i.eval("u + v").unwrap();
-    assert!(matches!(r, Value::Number(n) if n == 7.0));
+    i.set_var("u", vectors().make(3));
+    i.set_var("v", vectors().make(4));
+    let other = KindBuilder::<u64>::new("other").build();
+    i.set_var("p", other.make(1));
+    i.set_var("q", other.make(2));
+    assert_eq!(
+        [evaluated(&mut i, "u + v"), evaluated(&mut i, "p + q")],
+        [Ok("7".to_string()), Err("type error: cannot apply Add to \"object\" and \"object\"".to_string())],
+    );
 }
 
 #[test]
-fn extern_binop_hook_handles_equality() {
+fn an_object_kind_decides_equality() {
     let mut i = Interpreter::new();
-    i.register_hook(Rc::new(VecExtern)).unwrap();
-    i.set_var("u", Value::Extern(ExternHandle { kind: "vec".into(), id: 5 }));
-    i.set_var("v", Value::Extern(ExternHandle { kind: "vec".into(), id: 5 }));
-    let r = i.eval("u == v").unwrap();
-    assert!(matches!(r, Value::Bool(true)));
+    i.set_var("u", vectors().make(5));
+    i.set_var("v", vectors().make(5));
+    i.set_var("w", vectors().make(6));
+    assert_eq!([evaluated(&mut i, "u == v"), evaluated(&mut i, "u == w")], [Ok("true".to_string()), Ok("false".to_string())]);
 }
 
 #[test]
-fn extern_unop_hook_handles_negation() {
+fn an_object_kind_handles_negation() {
     let mut i = Interpreter::new();
-    i.register_hook(Rc::new(VecExtern)).unwrap();
-    i.set_var("u", Value::Extern(ExternHandle { kind: "vec".into(), id: 9 }));
-    let r = i.eval("-u").unwrap();
-    assert!(matches!(r, Value::Number(n) if n == -9.0));
-}
-
-#[test]
-fn extern_binop_falls_through_when_hook_declines() {
-    let mut i = Interpreter::new();
-    i.register_hook(Rc::new(VecExtern)).unwrap();
-    i.set_var("u", Value::Extern(ExternHandle { kind: "other".into(), id: 1 }));
-    i.set_var("v", Value::Extern(ExternHandle { kind: "other".into(), id: 2 }));
-    let r = i.eval("u + v");
-    assert!(r.is_err());
+    i.set_var("u", vectors().make(9));
+    assert_eq!(evaluated(&mut i, "-u"), Ok("-9".to_string()));
 }
 
 #[test]

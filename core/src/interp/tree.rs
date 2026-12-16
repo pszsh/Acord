@@ -275,7 +275,7 @@ fn node(v: &Value) -> TreeNode {
         }
         Value::Void => TreeNode::new("null").role(Role::Muted),
         Value::Error(_) => TreeNode::new(v.display()).role(Role::Bad),
-        Value::Bool(_) | Value::Ring(_) | Value::Fn(_) | Value::Extern(_) => {
+        Value::Bool(_) | Value::Ring(_) | Value::Fn(_) | Value::Object(_) => {
             TreeNode::new(v.display())
         }
     }

@@ -1,15 +1,12 @@
 pub mod cli;
-pub mod adoption;
 pub mod building;
 pub mod codes;
 pub mod connecting;
 pub mod hook;
 pub mod growing;
 pub mod ignore;
-pub mod machine;
 pub mod manifest;
 pub mod marks;
-pub mod native;
 pub mod ordinary;
 pub mod paths;
 pub mod prepare;

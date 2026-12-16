@@ -5,11 +5,9 @@ mod stmt;
 
 pub use stmt::{index_slot, is_complex_annotation, iteration_items, write_path, write_through, Frame, Step};
 
-use std::rc::Rc;
 
 use crate::interp::ast::Expr;
 use crate::interp::builtins;
-use crate::interp::hooks::InterpreterHook;
 use crate::interp::value::Value;
 use crate::interp::Interpreter;
 
@@ -54,11 +52,9 @@ impl Interpreter {
         let expanded = self.expand_crate_alias(segments);
         let path: &[String] = expanded.as_deref().unwrap_or(segments);
         let seg_refs: Vec<&str> = path.iter().map(|s| s.as_str()).collect();
-        let hooks_snapshot: Vec<Rc<dyn InterpreterHook>> = self.hooks.hooks.clone();
-        for hook in &hooks_snapshot {
-            if let Some(result) = hook.call_path(self, &seg_refs, &args, depth) {
-                return result;
-            }
+        let names = self.extended.names.clone();
+        if let Some(result) = names.iter().find_map(|names| names.call_path(self, &seg_refs, &args, depth)) {
+            return result;
         }
         Err(format!(
             "call-on-path '{}(...)' is not supported",
@@ -66,17 +62,23 @@ impl Interpreter {
         ))
     }
 
+    pub(crate) fn call_extension(&mut self, name: &str, args: &[Expr], depth: u32) -> Result<Value, String> {
+        let registered = self.extended.functions.get(name).cloned().expect("the caller found the function");
+        match registered.callable {
+            crate::interp::extension::Callable::Form(form) => form(self, args, depth),
+            crate::interp::extension::Callable::Values(function) => {
+                let mut values = Vec::with_capacity(args.len());
+                for arg in args {
+                    values.push(self.eval_expr(arg, depth)?);
+                }
+                function(self, &values, depth)
+            }
+        }
+    }
+
     fn eval_call_inner(&mut self, name: &str, args: &[Expr], depth: u32) -> Result<Value, String> {
         if self.limits.call_depth.is_some_and(|max| depth >= max) {
             return Err(crate::interp::errors::call_depth_exceeded());
-        }
-
-        if let Some(handler) = self.custom_builtins.get(name).cloned() {
-            let mut arg_vals = Vec::with_capacity(args.len());
-            for a in args {
-                arg_vals.push(self.eval_expr(a, depth)?);
-            }
-            return handler(self, &arg_vals);
         }
 
         if self.fns.contains_key(name) {
@@ -91,11 +93,8 @@ impl Interpreter {
             return self.call_path(&segments, args, depth);
         }
 
-        let hooks_snapshot: Vec<Rc<dyn InterpreterHook>> = self.hooks.hooks.clone();
-        for hook in hooks_snapshot.iter().filter(|hook| hook.takes_call(name)) {
-            if let Some(result) = hook.try_call(self, name, args, depth) {
-                return result;
-            }
+        if self.extended.functions.contains_key(name) {
+            return self.call_extension(name, args, depth);
         }
 
         let canon = name.to_ascii_lowercase();

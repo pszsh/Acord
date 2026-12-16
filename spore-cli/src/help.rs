@@ -60,7 +60,7 @@ mod checks {
 
     #[test]
     fn the_page_names_every_command_under_their_usage() {
-        for command in ["run", "build", "check", "clean", "add", "remove", "metadata", "code-generator", "learn", "help"] {
+        for command in ["run", "build", "bench", "check", "clean", "add", "remove", "metadata", "learn", "help"] {
             assert!(PAGE.contains(&format!("Usage: spore {command}")), "no usage block for {command}");
         }
     }

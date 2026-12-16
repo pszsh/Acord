@@ -18,14 +18,20 @@ Examples:
     - "spore run primes.cord": Compiles and runs one Cord.
 `spore` ***run***: \\ The program is fully compiled and then ran, as it is with cargo. \\
 
-Usage: spore build [*--llvm package*] [*--units*] [*input*]
+Usage: spore build [*input*]
     - input: The directory, package or crate to build.
-    - --llvm package: Compiles that one package with LLVM.
-    - --units: Keeps every crate's compiled units and prints the files that belong to this build.
 Examples:
     - "spore build": Builds the entire workspace.
     - "spore build ./geometry": Builds only the package in ./geometry.
 `spore` ***build***: \\ Just builds. When not pointed at a directory, package or crate, builds the entire workspace, if in one.  \\
+
+Usage: spore bench [*input*] [-- *arguments*]
+    - input: The directory, package or crate whose benches to run.
+    - arguments: Passed to every bench, after "--bench".
+Examples:
+    - "spore bench": Builds and runs every bench of the package you are in.
+    - "spore bench -p acord-benchmarks -- avg": Runs acord-benchmarks' benches on the program avg alone.
+`spore` ***bench***: \\ Builds every bench at the bench profile, as "cargo bench" does, and runs each in turn. \\
 
 Usage: spore check [*input*]
     - input: The directory, package or crate to check.

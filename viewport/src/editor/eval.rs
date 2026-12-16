@@ -52,65 +52,9 @@ fn cargo_path() -> PathBuf {
     PathBuf::from(CARGO_BIN)
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub enum Spore {
-    #[cfg(all(not(target_os = "ios"), feature = "spore"))]
-    #[default]
-    Library,
-    #[cfg_attr(any(target_os = "ios", not(feature = "spore")), default)]
-    Packaged,
-    Global,
-    At(PathBuf),
-}
-
-const SPORE_BIN: &str = if cfg!(windows) { "spore.exe" } else { "spore" };
-
-const UNSET_FOR_SPORE: [&str; 1] = ["CARGO_TARGET_DIR"];
-
-impl Spore {
-    fn asked(&self, dir: &std::path::Path, args: &[&str]) -> Result<(bool, String), String> {
-        let program = match self {
-            #[cfg(all(not(target_os = "ios"), feature = "spore"))]
-            Spore::Library => {
-                let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
-                let called = spore_cli::called(dir, &args, &UNSET_FOR_SPORE);
-                return Ok((called.succeeded, called.said));
-            }
-            Spore::Packaged => {
-                let exe = std::env::current_exe().map_err(|e| format!("the program cannot find its own executable: {e}"))?;
-                let dir = exe.parent().ok_or_else(|| format!("{} sits in no directory", exe.display()))?;
-                dir.join(SPORE_BIN)
-            }
-            Spore::Global => PathBuf::from(SPORE_BIN),
-            Spore::At(path) => path.clone(),
-        };
-        let mut command = std::process::Command::new(&program);
-        command.current_dir(dir).args(args);
-        for name in UNSET_FOR_SPORE {
-            command.env_remove(name);
-        }
-        let out = command.output().map_err(|e| format!("spore could not start from {}: {e}", program.display()))?;
-        let mut said = String::from_utf8_lossy(&out.stdout).into_owned();
-        said.push_str(&String::from_utf8_lossy(&out.stderr));
-        Ok((out.status.success(), said))
-    }
-}
-
-fn run_spore(spore: &Spore, dir: &std::path::Path, args: &[&str]) -> (bool, String) {
-    let shown = format!("spore {}", args.join(" "));
-    match spore.asked(dir, args) {
-        Ok((succeeded, said)) => {
-            let said = said.trim_end().to_string();
-            let text = if said.is_empty() { format!("$ {shown} — ok") } else { said };
-            (succeeded, text)
-        }
-        Err(e) => (false, format!("$ {shown} — {e}")),
-    }
-}
-
 fn run_cargo(dir: &std::path::Path, cmd: &str) -> (bool, String) {
     let args: Vec<&str> = cmd.split_whitespace().skip(1).collect();
-    match acord_compile::crate_shim::shim_cargo(cargo_path(), dir).args(&args).output() {
+    match acord_scion::crate_shim::shim_cargo(cargo_path(), dir).args(&args).output() {
         Ok(o) => {
             let mut s = String::new();
             s.push_str(&String::from_utf8_lossy(&o.stdout));
@@ -131,14 +75,6 @@ const CRATE_POLL_MS: u128 = 100;
 const CRATE_READY: &str = "✓";
 const CRATE_WORKING: &str = "…";
 
-
-const SHIM_LIB: &str = if cfg!(target_os = "windows") {
-    "acord_compilercache.dll"
-} else if cfg!(target_os = "macos") {
-    "libacord_compilercache.dylib"
-} else {
-    "libacord_compilercache.so"
-};
 
 const SHIM_STAGE_PREFIX: &str = "acord_shim_";
 
@@ -247,14 +183,14 @@ pub(super) enum ShimPhase {
 
 pub(super) struct CrateJob {
     handle: std::thread::JoinHandle<Result<PathBuf, String>>,
-    calls: Vec<acord_compile::crate_shim::CrateCall>,
+    calls: Vec<acord_scion::crate_shim::CrateCall>,
     stmts: Vec<acord_core::interp::Stmt>,
     calls_key: u64,
     failure_key: u64,
     phase: ShimPhase,
 }
 
-fn crate_calls_key(calls: &[acord_compile::crate_shim::CrateCall]) -> u64 {
+fn crate_calls_key(calls: &[acord_scion::crate_shim::CrateCall]) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     for c in calls {
@@ -935,7 +871,7 @@ impl super::EditorState {
         for &bid in &module.block_ids {
             if let Some(block) = self.registry.get(&bid) && block.kind_tag() == "text" {
                 out.push(acord_core::doc::cordial_source_with(&block.to_md(), |line| {
-                    interp.hook_classify_line(line)
+                    interp.classify_line(line)
                 }));
             }
         }
@@ -972,7 +908,7 @@ impl super::EditorState {
     fn crate_call_stmts(&self, body: &[acord_core::interp::Stmt]) -> Vec<acord_core::interp::Stmt> {
         let mut stmts = body.to_vec();
         stmts.extend(self.display_line_stmts());
-        acord_compile::crate_shim::resolve_crate_aliases(&mut stmts);
+        acord_scion::crate_shim::resolve_crate_aliases(&mut stmts);
         stmts
     }
 
@@ -1005,7 +941,7 @@ impl super::EditorState {
         };
 
         let call_stmts = self.crate_call_stmts(&stmts);
-        let calls = acord_compile::crate_shim::collect_crate_calls(&call_stmts);
+        let calls = acord_scion::crate_shim::collect_crate_calls(&call_stmts);
         if calls.is_empty() {
             self.set_crate_error(None);
             self.crate_failed_key = None;
@@ -1018,39 +954,28 @@ impl super::EditorState {
         if !shim_ready {
             self.trigger_shim_build(&call_stmts, &calls, calls_key);
         }
-        // every interpreter the editor builds reads this one layer, so it is rebuilt here and
-        // nowhere else. Building the JIT itself waits for the first interpreter that wants it.
         let shim = self.crate_shim.as_ref().filter(|(_, sk)| *sk == calls_key).map(|(s, _)| s);
         self.doc_layer = Some(acord_compile::DocumentLayer::new(&src, shim));
     }
 
-    fn spawn_shim_build(spore: Spore, build_dir: PathBuf) -> std::thread::JoinHandle<Result<PathBuf, String>> {
+    fn spawn_shim_build(build_dir: PathBuf) -> std::thread::JoinHandle<Result<PathBuf, String>> {
         std::thread::spawn(move || -> Result<PathBuf, String> {
-            let (succeeded, said) = spore.asked(&build_dir, &["build"])?;
-            if !succeeded {
-                return Err(said);
-            }
-            let debug = build_dir.join("target").join("spore");
-            let built = debug.join(SHIM_LIB);
-            if !built.exists() {
-                return Err("no dynamic library produced".to_string());
-            }
-            // dyld keys a loaded image by path and dlclose rarely unloads, so a second build at the
-            // same path hands back the first build's image. One path per distinct shim source.
-            stage_shim(&debug, &built)
+            let built = acord_scion::crate_shim::shim_library(&cargo_path(), &build_dir)?;
+            let debug = built.parent().ok_or_else(|| format!("{} sits in no directory", built.display()))?;
+            stage_shim(debug, &built)
         })
     }
 
     fn trigger_shim_build(
         &mut self,
         stmts: &[acord_core::interp::Stmt],
-        calls: &[acord_compile::crate_shim::CrateCall],
+        calls: &[acord_scion::crate_shim::CrateCall],
         calls_key: u64,
     ) {
         if self.crate_job.is_some() {
             return;
         }
-        let deps = acord_compile::crate_shim::crate_deps(stmts);
+        let deps = acord_scion::crate_shim::crate_deps(stmts);
         if deps.is_empty() {
             return;
         }
@@ -1067,14 +992,14 @@ impl super::EditorState {
         if !deps.iter().all(|d| present.contains(d)) {
             return;
         }
-        let probe_src = acord_compile::crate_shim::emit_probe_shim(calls);
+        let probe_src = acord_scion::crate_shim::emit_probe_shim(calls);
         if let Err(e) = std::fs::write(dir.join("src").join("lib.rs"), &probe_src) {
             self.set_crate_error(Some(e.to_string()));
             self.crate_failed_key = Some(failure_key);
             return;
         }
         self.set_crate_error(None);
-        let handle = Self::spawn_shim_build(self.spore.clone(), dir);
+        let handle = Self::spawn_shim_build(dir);
         self.crate_job = Some(CrateJob {
             handle,
             calls: calls.to_vec(),
@@ -1117,19 +1042,19 @@ impl super::EditorState {
         match job.phase {
             ShimPhase::Probe => {
                 let mut calls = job.calls;
-                acord_compile::crate_shim::classify_arg_kinds_from_path(&lib_path, &mut calls);
-                let rettypes = acord_compile::crate_shim::query_rettypenames_from_path(&lib_path, &calls);
+                acord_scion::crate_shim::classify_arg_kinds_from_path(&lib_path, &mut calls);
+                let rettypes = acord_scion::crate_shim::query_rettypenames_from_path(&lib_path, &calls);
                 let methods =
-                    acord_compile::crate_shim::collect_method_wrappers(&job.stmts, &rettypes);
+                    acord_scion::crate_shim::collect_method_wrappers(&job.stmts, &rettypes);
                 calls.extend(methods);
-                let real_src = acord_compile::crate_shim::emit_shim(&calls);
+                let real_src = acord_scion::crate_shim::emit_shim(&calls);
                 let dir = self.compilercache_dir();
                 if let Err(e) = std::fs::write(dir.join("src").join("lib.rs"), &real_src) {
                     self.set_crate_error(Some(e.to_string()));
                     self.crate_failed_key = Some(job.failure_key);
                     return;
                 }
-                let handle = Self::spawn_shim_build(self.spore.clone(), dir);
+                let handle = Self::spawn_shim_build(dir);
                 self.crate_job = Some(CrateJob {
                     handle,
                     calls,
@@ -1141,7 +1066,7 @@ impl super::EditorState {
             }
             ShimPhase::Real => {
                 let mangled: Vec<String> = job.calls.iter().map(|c| c.mangled.clone()).collect();
-                match acord_compile::LoadedShim::load(&lib_path, &mangled) {
+                match acord_scion::LoadedShim::load(&lib_path, &mangled) {
                     Ok(shim) => {
                         self.crate_shim = Some((shim, job.calls_key));
                             self.crate_error = None;
@@ -1223,6 +1148,7 @@ impl super::EditorState {
         self.evaluate_cell_formulas(&mut interp, &table_keys);
 
         let doc = crate::eval::evaluate_document_with_interp(&mut interp, &source);
+        self.jit_learned();
 
         let writes = interp.drain_table_writes();
         self.apply_table_writes(writes, &table_keys);
@@ -1360,7 +1286,7 @@ impl super::EditorState {
                 let entry = if crate_in_manifest(&cache_dir, name) {
                     (true, CRATE_READY.to_string())
                 } else {
-                    let (ok, out) = run_spore(&self.spore, &cache_dir, &["add", name]);
+                    let (ok, out) = run_cargo(&cache_dir, &format!("cargo add {name}"));
                     // the manifest just gained a crate, so the shim build that declined to start
                     // without it gets another go.
                     if ok {
@@ -1403,13 +1329,18 @@ impl super::EditorState {
             if crate_uses.iter().any(|(_, name)| *name == stale) {
                 continue;
             }
-            let _ = run_spore(&self.spore, cache_dir, &["clean", &stale]);
-            let (ok, _) = run_spore(&self.spore, cache_dir, &["remove", &stale]);
+            let (ok, _) = run_cargo(cache_dir, &format!("cargo remove {stale}"));
             if ok {
                 self.cargo_output.remove(&format!("crate:{}", stale));
                 self.crate_failed_key = None;
                 self.crate_error = None;
             }
+        }
+    }
+
+    fn jit_learned(&self) {
+        if let (Some(jit), Some(layer)) = (&self.jit, &self.doc_layer) {
+            jit.learned(layer);
         }
     }
 
@@ -1639,22 +1570,6 @@ pub(super) fn parse_let_binding(line: &str) -> Option<String> {
     Some(name.to_string())
 }
 
-#[cfg(all(test, unix))]
-mod spore_tests {
-    use super::*;
-
-    #[test]
-    fn a_spore_that_is_not_where_the_program_said_is_reported_by_its_path() {
-        let missing = std::env::temp_dir().join("no-spore-here").join("spore");
-        let ran = run_spore(&Spore::At(missing.clone()), &std::env::temp_dir(), &["add", "libm"]);
-        assert_eq!(
-            ran,
-            (false, format!("$ spore add libm — spore could not start from {}: No such file or directory (os error 2)", missing.display())),
-            "the note shows what it asked spore for and the path nothing answered at"
-        );
-    }
-}
-
 #[cfg(test)]
 mod staged_shims {
     use super::*;
@@ -1664,7 +1579,7 @@ mod staged_shims {
         let debug = std::env::temp_dir().join(format!("acord-staged-shims-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&debug);
         std::fs::create_dir_all(&debug).expect("a scratch build folder");
-        let built = debug.join(SHIM_LIB);
+        let built = debug.join(format!("libacord_compilercache.{SHIM_EXT}"));
         let stage = |bytes: &[u8]| {
             std::fs::write(&built, bytes).expect("a library is built");
             stage_shim(&debug, &built).expect("the library is staged")

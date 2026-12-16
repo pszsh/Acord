@@ -32,6 +32,7 @@ pub struct Editor {
     clean: Option<String>,
     clean_layout: Layout,
     autosaved: Option<u64>,
+    offered: Option<u64>,
     checking: bool,
     #[cfg(target_os = "macos")]
     pub title: crate::macos::title::TitleBar,
@@ -57,6 +58,7 @@ impl Editor {
             clean: None,
             clean_layout: Layout::default(),
             autosaved: None,
+            offered: None,
             checking: false,
             #[cfg(target_os = "macos")]
             title,
@@ -140,6 +142,7 @@ impl Editor {
         self.doc_id = persist::new_document_id();
         let text = self.text();
         self.autosaved = Some(hash(&text));
+        self.offered = self.autosaved;
         self.clean = Some(text);
         self.clean_layout = loaded.layout;
         self.show_title();
@@ -187,6 +190,7 @@ impl Editor {
         self.disk.record(path, files::is_note(path, notes_dir), layout);
         let _ = persist::record_save(&self.doc_id, &text);
         self.autosaved = Some(hash(&text));
+        self.offered = self.autosaved;
         self.clean = Some(text);
         self.clean_layout = layout;
         self.show_title();
@@ -199,8 +203,12 @@ impl Editor {
         relaid || counts_as_unsaved(self.file.as_deref(), &text, self.clean.as_deref(), notes_dir)
     }
 
-    pub fn is_edited(&self) -> bool {
-        self.viewport.state().has_edits()
+    pub fn loses_nothing_when_replaced(&mut self) -> bool {
+        let text = self.text();
+        match self.clean.as_deref() {
+            Some(clean) => unchanged_since_load(&text, clean, self.layout() != self.clean_layout),
+            None => is_effectively_blank(&text),
+        }
     }
 
     fn layout(&self) -> Layout {
@@ -268,6 +276,7 @@ impl Editor {
         }
         let hashed = hash(&text);
         if Some(hashed) == self.autosaved {
+            self.offer(text, hashed);
             return None;
         }
         let _ = persist::record_autosave(&self.doc_id, &text);
@@ -285,6 +294,15 @@ impl Editor {
             watch: self.disk.clone(),
             open: text,
         })
+    }
+
+    fn offer(&mut self, text: String, hashed: u64) {
+        let Some(path) = self.file.clone() else { return };
+        if self.offered == Some(hashed) {
+            return;
+        }
+        self.offered = Some(hashed);
+        acord_viewport::editor::offered(path, text);
     }
 
     pub fn checked(&mut self, checked: Checked) {
@@ -380,6 +398,10 @@ fn is_effectively_blank(text: &str) -> bool {
         let default_header = cells.iter().enumerate().all(|(i, c)| *c == format!("Header {}", i + 1));
         separator || default_header || cells.iter().all(|c| c.is_empty())
     })
+}
+
+fn unchanged_since_load(text: &str, clean: &str, relaid: bool) -> bool {
+    !relaid && text == clean
 }
 
 fn counts_as_unsaved(file: Option<&Path>, text: &str, clean: Option<&str>, notes_dir: &Path) -> bool {

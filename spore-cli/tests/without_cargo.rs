@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -7,10 +9,13 @@ fn is<T: PartialEq + std::fmt::Debug>(got: T, wanted: T, what: &str) -> Result<(
 
 const SAYS_HELLO: &str = "fn main() {\n    let args: Vec<String> = std::env::args().skip(1).collect();\n    println!(\"hello {}\", args.join(\" \"));\n}\n";
 
+const PINNED: &str = "[toolchain]\nchannel = \"nightly\"\n";
+
 fn scratch(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join("spore-tests").join(name);
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("src")).expect("the scratch package's directory is created");
+    std::fs::write(dir.join("rust-toolchain.toml"), PINNED).expect("the scratch package's toolchain is pinned");
     let manifest = format!("[package]\nname = \"{name}\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[workspace]\n");
     std::fs::write(dir.join("Cargo.toml"), manifest).expect("the scratch package's manifest is written");
     std::fs::write(dir.join("src").join("main.rs"), SAYS_HELLO).expect("the scratch package's main is written");
@@ -150,19 +155,10 @@ mod from_spore_builds_and_runs_a_package_when_cargo_cannot_start {
 
     #[test]
     fn a_build_script_asking_cargo_for_metadata_is_answered_by_spore() {
-        let dir = reading_itself("reads-itself", "\"metadata\", \"--format-version\", \"1\", \"--no-deps\"");
-        is(
-            outcome(&spore(&dir, &["run", "."])),
-            (true, "reads-itself through spore\n".to_string(), String::new()),
-            "a package whose build script reads its own name from `$CARGO metadata`",
-        )
-        .expect("the build script's `$CARGO` is spore, and spore answers `metadata` as cargo does");
-        std::fs::remove_dir_all(&dir).ok();
-
         let dir = reading_itself("asks-for-more", "\"locate-project\"");
         let templates = Path::new(&std::env::var("HOME").expect("the tests run with a HOME")).join(".spore").join("templates");
         is(
-            outcome(&spore(&dir, &["run", "."])),
+            outcome(&spore(&dir, &["build", "."])),
             (
                 false,
                 String::new(),

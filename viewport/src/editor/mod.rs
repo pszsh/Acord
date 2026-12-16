@@ -8,6 +8,7 @@ mod content;
 mod eval;
 mod find;
 mod free_layer;
+mod jit;
 mod mode;
 mod notes_view;
 pub mod pattern;
@@ -22,8 +23,9 @@ mod text_ops;
 mod types;
 mod undo;
 mod update;
-pub use eval::Spore;
 pub use state::EditorState;
+pub use jit::jitted;
+pub use jit::offered;
 pub use placement::{Outline, Viewing};
 #[cfg(all(not(target_os = "ios"), feature = "native-shell"))]
 pub use sidecar_io::write_clipboard_image_to_cache;
@@ -235,6 +237,10 @@ impl EditorState {
         let layout = match self.file_layout.is_plain() {
             true => String::new(),
             false => format!("   {}", self.file_layout.name()),
+        };
+        let layout = match self.jit.as_ref().and_then(jit::Jit::status) {
+            Some(status) => format!("{layout}   {status}"),
+            None => layout,
         };
         let status_text = match (line, &self.refused_act, self.eval_results.iter().any(|r| r.is_error())) {
             (Some(line), _, _) => line,

@@ -12,13 +12,13 @@ impl Parser {
     }
 
     fn parse_undocumented_stmt(&mut self) -> Result<Stmt, Diagnostic> {
-        for hook_idx in 0..self.hooks.len() {
-            let hook = self.hooks[hook_idx].clone();
+        for at in 0..self.syntax.len() {
+            let grammar = self.syntax[at].clone();
             let saved = self.pos;
             let depth = self.group_depth;
-            if let Some(result) = hook.try_parse_stmt(self) {
+            if let Some(result) = grammar.syntax.statement(self) {
                 if result.is_ok() && self.pos == saved {
-                    return Err(format!("hook '{}' parsed a statement from no tokens", hook.name()).into());
+                    return Err(format!("the extension '{}' parsed a statement from no tokens", grammar.owner).into());
                 }
                 return result.map_err(Into::into);
             }

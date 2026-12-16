@@ -29,7 +29,7 @@ mod constants;
 mod tower;
 mod impl_trait;
 mod embedding;
-mod hooks;
+mod extensions;
 mod qualified;
 mod loader;
 mod module_paths;

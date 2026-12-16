@@ -58,6 +58,7 @@ impl Interpreter {
 
     /// imports every binding from exports into the current scope.
     pub fn import_all(&mut self, exports: &ModuleExports) {
+        self.redefined();
         for (name, val) in &exports.vars {
             self.vars.insert(name.clone(), val.clone());
         }
@@ -90,6 +91,7 @@ impl Interpreter {
     }
 
     pub fn import_item(&mut self, exports: &ModuleExports, item: &str) -> bool {
+        self.redefined();
         let mut found = false;
         if let Some(val) = exports.vars.get(item) {
             self.vars.insert(item.to_string(), val.clone());
@@ -188,9 +190,8 @@ impl Interpreter {
     fn exec_in_subinterp(&self, source: &str) -> Result<ModuleExports, String> {
         let mut sub = Interpreter::new();
         sub.module_paths = self.module_paths.clone();
-        sub.hooks.hooks = self.hooks.hooks.clone();
+        sub.extended = self.extended.clone();
         sub.shared = std::cell::RefCell::new(self.shared.borrow().clone());
-        sub.custom_builtins = self.custom_builtins.clone();
         sub.limits = self.limits;
         sub.exec(source).map_err(|d| d.to_string())?;
         Ok(sub.exports())

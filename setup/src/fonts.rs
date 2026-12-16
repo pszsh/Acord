@@ -11,7 +11,7 @@ pub fn install(faces: &[(String, Vec<u8>)]) -> Result<(), String> {
     let mut written = Vec::new();
     for (file, sfnt) in faces {
         let path = dir.join(format!("{file}.ttf"));
-        places::replace(&path, sfnt)?;
+        places::replace(&path, sfnt, places::Made::Data)?;
         written.push((file.as_str(), path));
     }
     register(&dir, &written)?;

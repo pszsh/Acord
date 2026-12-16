@@ -222,10 +222,10 @@ impl<'a> Plan<'a> {
         self.rustflags(unit).iter().any(|flag| flag.starts_with("-Zcodegen-backend="))
     }
 
-    fn opt_level(&self, unit: &Unit) -> &'static str {
+    fn opt_level(&self, unit: &Unit) -> String {
         match self.through_cranelift(unit) {
-            true => crate::OPT_LEVEL,
-            false => crate::LLVM_OPT_LEVEL,
+            true => crate::OPT_LEVEL.to_string(),
+            false => unit.profile.opt_level.clone(),
         }
     }
 
@@ -243,7 +243,6 @@ impl<'a> Plan<'a> {
     }
 
     pub fn rustflags(&self, unit: &Unit) -> Vec<String> {
-        let package = &self.read.packages[unit.package];
         let mut flags = self.compiler.flags();
         if !self.keeps(unit) {
             flags.retain(|flag| flag.strip_prefix("-Cllvm-args=") != Some(clif_module::FLAG));
@@ -251,12 +250,7 @@ impl<'a> Plan<'a> {
         if self.standard_unit(unit) {
             flags.push("--sysroot=/dev/null".to_string());
         }
-        match &self.compiler.llvm_for {
-            Some(glue) if *glue == package.name => {
-                flags.into_iter().filter(|f| !f.starts_with("-Zcodegen-backend=") && f != crate::RUSTC_UNOPTIMIZED).collect()
-            }
-            _ => flags,
-        }
+        flags
     }
 
     pub fn out_dir(&self, at: usize) -> PathBuf {
@@ -308,7 +302,7 @@ impl<'a> Plan<'a> {
                     true => (format!("{stem}.lib"), Flavor::Plain, uplift(format!("{}.lib", target.crate_name))),
                     false => (format!("lib{stem}.a"), Flavor::Plain, uplift(format!("lib{}.a", target.crate_name))),
                 },
-                _ if target.kind == Kind::Script => (format!("{stem}{exe}"), Flavor::Plain, None),
+                _ if matches!(target.kind, Kind::Script | Kind::Bench { .. }) => (format!("{stem}{exe}"), Flavor::Plain, None),
                 _ => (format!("{stem}{exe}"), Flavor::Plain, uplift(format!("{}{exe}", target.name))),
             };
             produced.push(Produced { path: dir.join(file), crate_type, flavor, uplifted });
@@ -331,14 +325,32 @@ impl<'a> Plan<'a> {
         }
     }
 
+    pub fn bench(&self, at: usize, outputs: &HashMap<usize, script::Output>) -> Result<Invocation, String> {
+        let package = &self.read.packages[self.units.units[at].package];
+        let path = self
+            .produced(at)
+            .into_iter()
+            .find(|p| p.flavor == Flavor::Plain)
+            .map(|p| p.path)
+            .ok_or_else(|| format!("{} made no bench to run", package.name))?;
+        let mut invocation = self.launched(at, path, outputs)?;
+        invocation.cwd = package.root.clone();
+        Ok(invocation)
+    }
+
     pub fn program(&self, at: usize, outputs: &HashMap<usize, script::Output>) -> Result<Invocation, String> {
-        let unit = &self.units.units[at];
-        let package = &self.read.packages[unit.package];
+        let package = &self.read.packages[self.units.units[at].package];
         let path = self
             .produced(at)
             .into_iter()
             .find_map(|p| p.uplifted)
             .ok_or_else(|| format!("{} made nothing to run", package.name))?;
+        self.launched(at, path, outputs)
+    }
+
+    fn launched(&self, at: usize, path: PathBuf, outputs: &HashMap<usize, script::Output>) -> Result<Invocation, String> {
+        let unit = &self.units.units[at];
+        let package = &self.read.packages[unit.package];
         let mut search = vec![self.layout.dir.clone()];
         for output in outputs.values() {
             for library in &output.library_paths {
@@ -460,9 +472,14 @@ impl<'a> Plan<'a> {
             false => arg(RENDERED_PLAINLY),
         }
         let crate_types = units::crate_types(target);
-        for crate_type in &crate_types {
-            arg("--crate-type");
-            arg(crate_type);
+        match units::under_libtest(target) {
+            true => arg("--test"),
+            false => {
+                for crate_type in &crate_types {
+                    arg("--crate-type");
+                    arg(crate_type);
+                }
+            }
         }
         match emits_metadata(target) {
             true => arg("--emit=dep-info,metadata,link"),
@@ -687,7 +704,7 @@ impl<'a> Plan<'a> {
         invocation.set("TARGET", self.read.host.clone());
         invocation.set("HOST", self.read.host.clone());
         invocation.set("DEBUG", profile.debuginfo.is_some().to_string());
-        invocation.set("OPT_LEVEL", crate::LLVM_OPT_LEVEL);
+        invocation.set("OPT_LEVEL", profile.opt_level.clone());
         invocation.set("PROFILE", if profile.release { "release" } else { "debug" });
         invocation.set("RUSTC", self.compiler.rustc.clone());
         invocation.set("RUSTDOC", self.compiler.rustc.with_file_name(format!("rustdoc{}", std::env::consts::EXE_SUFFIX)));
@@ -733,7 +750,8 @@ fn applies(link_target: &LinkTarget, target: &Target) -> bool {
         LinkTarget::Cdylib => cdylib,
         LinkTarget::Bins => target.kind == Kind::Bin,
         LinkTarget::Bin(name) => target.kind == Kind::Bin && target.name == *name,
-        LinkTarget::Tests | LinkTarget::Benches | LinkTarget::Examples => false,
+        LinkTarget::Benches => matches!(target.kind, Kind::Bench { .. }),
+        LinkTarget::Tests | LinkTarget::Examples => false,
     }
 }
 

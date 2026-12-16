@@ -106,9 +106,9 @@ pub struct EditorState {
     pub(super) in_eval_all: bool,
     pub(super) crate_polled: Instant,
     pub(super) crate_cache_dir: Option<std::path::PathBuf>,
-    pub(super) spore: super::eval::Spore,
     pub(super) doc_layer: Option<acord_compile::DocumentLayer>,
-    pub(super) crate_shim: Option<(acord_compile::LoadedShim, u64)>,
+    pub(super) jit: Option<super::jit::Jit>,
+    pub(super) crate_shim: Option<(acord_scion::LoadedShim, u64)>,
     pub(super) crate_job: Option<super::eval::CrateJob>,
     pub diagnostics: Vec<LineDiagnostic>,
     pub computed_tables: Vec<ComputedTable>,
@@ -254,8 +254,8 @@ impl EditorState {
             in_eval_all: false,
             crate_polled: Instant::now(),
             crate_cache_dir: None,
-            spore: super::eval::Spore::default(),
             doc_layer: None,
+            jit: None,
             crate_shim: None,
             crate_job: None,
             diagnostics: Vec::new(),
@@ -312,6 +312,19 @@ impl EditorState {
         self.doc_dir.as_deref()
     }
 
+    pub fn start_jit(&mut self, finished: impl Fn() + Send + 'static) {
+        self.jit.get_or_insert_with(|| super::jit::Jit::started(finished));
+    }
+
+    pub fn compiled_arrived(&mut self) {
+        if let Some(jit) = &self.jit {
+            jit.release();
+        }
+        if self.render_mode == RenderMode::Live {
+            self.run_eval();
+        }
+    }
+
     pub fn set_doc_dir(&mut self, dir: Option<std::path::PathBuf>) {
         self.doc_dir = dir;
     }
@@ -329,12 +342,6 @@ impl EditorState {
         }
     }
 
-    pub fn set_spore(&mut self, spore: super::eval::Spore) {
-        self.spore = spore;
-    }
-
-    /// installs a routine run on each fresh eval interpreter — register hooks,
-    /// provide shared state, seed vars, add module paths.
     pub fn set_interpreter_setup<F>(&mut self, setup: F)
     where
         F: Fn(&mut acord_core::interp::Interpreter) + 'static,
@@ -343,7 +350,7 @@ impl EditorState {
     }
 
     /// the loaded crate shim, absent until a shim build completes.
-    pub fn crate_layer(&self) -> Option<acord_compile::CrateLayer> {
+    pub fn crate_layer(&self) -> Option<acord_scion::CrateLayer> {
         self.crate_shim.as_ref().map(|(shim, _)| shim.layer())
     }
 
@@ -362,7 +369,10 @@ impl EditorState {
     pub fn new_eval_interpreter(&self) -> acord_core::interp::Interpreter {
         let mut i = self.new_setup_interpreter();
         if let Some(layer) = &self.doc_layer {
-            let _ = layer.apply(&mut i);
+            let _ = layer.apply_crates(&mut i);
+        }
+        if let Some(jit) = &self.jit {
+            jit.attached(&mut i);
         }
         i
     }

@@ -2,7 +2,6 @@ use std::collections::HashSet;
 use std::rc::Rc;
 
 use crate::interp::ast::{path_links, path_root, Expr, PathLink, Stmt};
-use crate::interp::hooks::InterpreterHook;
 use crate::interp::builtins::collection::pushed;
 use crate::interp::value::{type_name, Mag, Num, Value};
 use crate::interp::value_tower::{check_complex, complex_at, complex_len, complex_set};
@@ -35,7 +34,7 @@ pub enum Step {
     Index(i64),
 }
 
-pub fn write_path(target: &mut Value, steps: &[Step], value: Value, hooks: &[Rc<dyn InterpreterHook>]) -> Result<(), String> {
+pub fn write_path(target: &mut Value, steps: &[Step], value: Value) -> Result<(), String> {
     let Some((step, rest)) = steps.split_first() else {
         *target = value;
         return Ok(());
@@ -43,10 +42,10 @@ pub fn write_path(target: &mut Value, steps: &[Step], value: Value, hooks: &[Rc<
     match (step, target) {
         (Step::Index(i), Value::Array(items)) => {
             let at = super::expr::element_at(*i, items.len()).ok_or_else(|| crate::interp::errors::index_out_of_bounds(*i, items.len()))?;
-            write_path(&mut items[at], rest, value, hooks)
+            write_path(&mut items[at], rest, value)
         }
-        (Step::Index(i), Value::Big(Num::Complex(re, im))) => write_complex(re, im, *i, rest, value, hooks),
-        (Step::Index(i), Value::Spice(Mag::Exact(Num::Complex(re, im)), unit)) => write_complex(re, im, *i, rest, in_unit(value, unit)?, hooks),
+        (Step::Index(i), Value::Big(Num::Complex(re, im))) => write_complex(re, im, *i, rest, value),
+        (Step::Index(i), Value::Spice(Mag::Exact(Num::Complex(re, im)), unit)) => write_complex(re, im, *i, rest, in_unit(value, unit)?),
         (Step::Index(_), other) => Err(format!("cannot index into {}", type_name(other))),
         (Step::Field(name), Value::Struct(fields)) => {
             let fields = Rc::make_mut(fields);
@@ -55,44 +54,42 @@ pub fn write_path(target: &mut Value, steps: &[Step], value: Value, hooks: &[Rc<
                 return Ok(());
             }
             let held = fields.get_mut(name).ok_or_else(|| format!("struct has no field '{}'", name))?;
-            write_path(held, rest, value, hooks)
+            write_path(held, rest, value)
         }
-        (Step::Field(name), Value::Extern(h)) => {
+        (Step::Field(name), Value::Object(object)) => {
             let set = match rest.is_empty() {
                 true => value,
                 false => {
-                    let mut inner = hooks
-                        .iter()
-                        .find_map(|hook| hook.extern_field_get(h, name))
-                        .ok_or_else(|| format!("no field '{}' on extern '{}'", name, h.kind))?;
-                    write_path(&mut inner, rest, value, hooks)?;
-                    if let Value::Extern(_) = inner {
+                    let mut inner = object.field(name).ok_or_else(|| no_field(name, object))?;
+                    write_path(&mut inner, rest, value)?;
+                    if let Value::Object(_) = inner {
                         return Ok(());
                     }
                     inner
                 }
             };
-            hooks
-                .iter()
-                .find_map(|hook| hook.extern_field_set(h, name, set.clone()))
-                .unwrap_or_else(|| Err(format!("no field '{}' on extern '{}'", name, h.kind)))
+            object.set_field(name, set).unwrap_or_else(|| Err(no_field(name, object)))
         }
         (Step::Field(name), other) => Err(format!("cannot assign field '{}' on {}", name, type_name(other))),
     }
 }
 
-fn write_complex(re: &mut Value, im: &mut Value, i: i64, rest: &[Step], value: Value, hooks: &[Rc<dyn InterpreterHook>]) -> Result<(), String> {
+pub(crate) fn no_field(name: &str, object: &crate::interp::Object) -> String {
+    format!("no field '{name}' on {}", object.name())
+}
+
+fn write_complex(re: &mut Value, im: &mut Value, i: i64, rest: &[Step], value: Value) -> Result<(), String> {
     match complex_len(re, im) {
         Some(len) => {
             let at = super::expr::element_at(i, len).ok_or_else(|| crate::interp::errors::index_out_of_bounds(i, len))?;
             let mut element = complex_at(re, im, at);
-            write_path(&mut element, rest, value, hooks)?;
+            write_path(&mut element, rest, value)?;
             complex_set(re, im, len, at, &element)
         }
         None => {
             super::expr::element_at(i, 1).ok_or_else(|| crate::interp::errors::index_out_of_bounds(i, 1))?;
             let mut pair = Value::Array(vec![re.clone(), im.clone()]);
-            write_path(&mut pair, rest, value, hooks)?;
+            write_path(&mut pair, rest, value)?;
             let (new_re, new_im) = complex_pair(pair)?;
             check_complex(&new_re, &new_im)?;
             *re = new_re;
@@ -124,7 +121,7 @@ fn complex_pair_error() -> String {
 
 pub fn reference(target: Value) -> Result<Value, String> {
     match target {
-        handle @ Value::Extern(_) => Ok(handle),
+        handle @ Value::Object(_) => Ok(handle),
         _ => Err("assignment must start at a variable".into()),
     }
 }
@@ -154,8 +151,8 @@ fn bound_in(stmts: &[Stmt], out: &mut HashSet<String>) {
     }
 }
 
-pub fn write_through(target: Value, steps: &[Step], value: Value, hooks: &[Rc<dyn InterpreterHook>]) -> Result<(), String> {
-    write_path(&mut reference(target)?, steps, value, hooks)
+pub fn write_through(target: Value, steps: &[Step], value: Value) -> Result<(), String> {
+    write_path(&mut reference(target)?, steps, value)
 }
 
 impl Interpreter {
@@ -216,6 +213,7 @@ impl Interpreter {
         let out = run(self);
         while self.nested_fns.len() > made {
             let (name, shadowed) = self.nested_fns.pop().expect("the loop runs while one is left");
+            self.redefined();
             match shadowed {
                 Some(def) => self.fns.insert(name, def),
                 None => self.fns.remove(&name),
@@ -316,6 +314,7 @@ impl Interpreter {
                 self.var_types.remove(name);
                 self.vars.remove(name);
                 self.solved_fns.insert(name.clone(), def);
+                self.redefined();
                 Ok(Value::Void)
             }
             Stmt::SolveDef { name, params, target_var, source_fn, source_args, result_var } => {
@@ -334,6 +333,7 @@ impl Interpreter {
                 self.var_types.remove(name);
                 self.vars.remove(name);
                 self.solved_fns.insert(name.clone(), def);
+                self.redefined();
                 Ok(Value::Void)
             }
             Stmt::Let(name, type_ann, expr) => self.bind(name, type_ann.as_ref(), expr, depth),
@@ -425,6 +425,7 @@ impl Interpreter {
                 }
                 self.solved_fns.remove(name);
                 let shadowed = self.fns.insert(name.clone(), FnDef::new(params.clone(), return_type.clone(), body.clone()));
+                self.redefined();
                 if self.globals.is_some() {
                     self.nested_fns.push((name.clone(), shadowed));
                 }
@@ -461,6 +462,7 @@ impl Interpreter {
                             ));
                         }
                         self.crate_aliases.insert(bound, segments.clone());
+                        self.redefined();
                     }
                     return Ok(Value::Void);
                 }
@@ -554,18 +556,17 @@ impl Interpreter {
                 PathLink::Index(index) => Step::Index(index_slot(&self.eval_expr(index, depth)?)?),
             });
         }
-        let hooks = self.hooks.hooks.clone();
         match path_root(lhs) {
             Expr::Ident(name) if steps.is_empty() => {
                 self.vars.insert(name.clone(), value);
                 Ok(())
             }
             Expr::Ident(name) => match self.vars.get_mut(name) {
-                Some(held) => write_path(held, &steps, value, &hooks),
-                None => write_through(self.ident_value(name)?, &steps, value, &hooks),
+                Some(held) => write_path(held, &steps, value),
+                None => write_through(self.ident_value(name)?, &steps, value),
             },
             _ if steps.is_empty() => Err("invalid assignment target".into()),
-            temporary => write_through(self.eval_expr(temporary, depth)?, &steps, value, &hooks),
+            temporary => write_through(self.eval_expr(temporary, depth)?, &steps, value),
         }
     }
 }

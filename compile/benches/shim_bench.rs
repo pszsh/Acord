@@ -3,7 +3,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-use acord_compile::{crate_shim, Decomposer, LoadedShim};
+use acord_compile::Decomposer;
+use acord_scion::{crate_shim, LoadedShim};
 use acord_core::interp::{parse_program, CompiledDispatch, Value};
 
 #[inline(always)]
@@ -65,7 +66,7 @@ fn build_lib(dir: &PathBuf, name: &str, shim: &str) -> Option<PathBuf> {
     } else {
         format!("lib{name}.so")
     });
-    let build = acord_compile::crate_shim::shim_rustc()
+    let build = acord_scion::crate_shim::shim_rustc()
         .args(["--crate-name", name, "--crate-type", "cdylib", "--edition", "2021", "-O"])
         .arg(&src)
         .arg("-o")

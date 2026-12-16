@@ -13,21 +13,15 @@ pub(crate) fn try_call(
     _depth: u32,
 ) -> Option<Result<Value, String>> {
     match name {
-        "hooks" if args.is_empty() => Some(Ok(introspect_hooks(interp))),
+        "extensions" if args.is_empty() => Some(Ok(introspect_extensions(interp))),
         "module_paths" if args.is_empty() => Some(Ok(introspect_module_paths(interp))),
         "module_subpaths" if args.is_empty() => Some(Ok(introspect_module_subpaths(interp))),
         _ => None,
     }
 }
 
-fn introspect_hooks(interp: &Interpreter) -> Value {
-    let entries: Vec<Value> = interp.hooks.hooks.iter().map(|h| {
-        let mut map: BTreeMap<String, Value> = BTreeMap::new();
-        map.insert("name".to_string(), Value::Str(h.name().to_string()));
-        map.insert("priority".to_string(), Value::Number(h.priority() as f64));
-        Value::Struct(Rc::new(map))
-    }).collect();
-    Value::Array(entries)
+fn introspect_extensions(interp: &Interpreter) -> Value {
+    Value::Array(interp.extensions().into_iter().map(Value::Str).collect())
 }
 
 fn introspect_module_paths(interp: &Interpreter) -> Value {

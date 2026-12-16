@@ -17,26 +17,71 @@ pub enum Words {
 }
 
 #[derive(Clone)]
-pub enum CodeGenerator {
-    Carried,
-    Installed(PathBuf),
-}
-
-#[derive(Clone)]
 pub struct Call {
     pub here: PathBuf,
     pub words: Words,
     pub spore: PathBuf,
     pub unset: Vec<String>,
     pub added: Vec<(String, OsString)>,
-    pub code_generator: CodeGenerator,
 }
 
 pub fn own_executable() -> Result<PathBuf, String> {
     std::env::current_exe().map_err(|e| format!("spore could not find its own executable: {e}"))
 }
 
-pub fn installed_spore() -> Result<PathBuf, String> {
+pub fn answering_spore() -> Result<PathBuf, String> {
+    match image::holds_main() {
+        true => own_executable(),
+        false => installed_spore(),
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod image {
+    unsafe extern "C" {
+        fn _dyld_get_image_header(image_index: u32) -> *const libc::c_void;
+    }
+
+    pub fn holds_main() -> bool {
+        let mut found: libc::Dl_info = unsafe { std::mem::zeroed() };
+        let here = holds_main as *const libc::c_void;
+        let read = unsafe { libc::dladdr(here, &mut found) };
+        assert!(read != 0, "dladdr finds the image holding spore's own code");
+        found.dli_fbase.cast_const() == unsafe { _dyld_get_image_header(0) }
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod image {
+    fn base_of(address: *const libc::c_void) -> *mut libc::c_void {
+        let mut found: libc::Dl_info = unsafe { std::mem::zeroed() };
+        let read = unsafe { libc::dladdr(address, &mut found) };
+        assert!(read != 0, "dladdr finds the image holding {address:?}");
+        found.dli_fbase
+    }
+
+    pub fn holds_main() -> bool {
+        let entry = unsafe { libc::getauxval(libc::AT_ENTRY) } as *const libc::c_void;
+        base_of(holds_main as *const libc::c_void) == base_of(entry)
+    }
+}
+
+#[cfg(windows)]
+mod image {
+    use windows_sys::Win32::System::LibraryLoader::{
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleHandleExW, GetModuleHandleW,
+    };
+
+    pub fn holds_main() -> bool {
+        let mut module = std::ptr::null_mut();
+        let flags = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
+        let read = unsafe { GetModuleHandleExW(flags, holds_main as *const u16, &mut module) };
+        assert!(read != 0, "GetModuleHandleExW finds the module holding spore's own code");
+        module == unsafe { GetModuleHandleW(std::ptr::null()) }
+    }
+}
+
+fn installed_spore() -> Result<PathBuf, String> {
     let own = own_executable()?;
     if own.file_stem().and_then(|name| name.to_str()) == Some("spore") {
         return Ok(own);
@@ -52,13 +97,13 @@ pub fn installed_spore() -> Result<PathBuf, String> {
 impl Call {
     pub fn terminal() -> Result<Call, String> {
         let here = std::env::current_dir().map_err(|e| format!("spore could not read its working directory: {e}"))?;
-        Ok(Call { here, words: Words::Terminal, spore: own_executable()?, unset: Vec::new(), added: Vec::new(), code_generator: CodeGenerator::Carried })
+        Ok(Call { here, words: Words::Terminal, spore: answering_spore()?, unset: Vec::new(), added: Vec::new() })
     }
 
     pub fn kept(here: &Path, unset: &[&str]) -> Result<Call, String> {
         let words = Words::Kept(Arc::new(Mutex::new(Vec::new())));
         let unset = unset.iter().map(|name| name.to_string()).collect();
-        Ok(Call { here: here.to_path_buf(), words, spore: own_executable()?, unset, added: Vec::new(), code_generator: CodeGenerator::Carried })
+        Ok(Call { here: here.to_path_buf(), words, spore: answering_spore()?, unset, added: Vec::new() })
     }
 
     pub fn said(&self) -> String {

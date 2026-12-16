@@ -245,7 +245,7 @@ pub fn evaluate_modules(sources: &[ModuleSource]) -> Vec<ModuleResult> {
 pub fn evaluate_document_with_interp(interp: &mut interp::Interpreter, text: &str) -> DocumentResult {
     let classified = {
         let interp_ref: &interp::Interpreter = interp;
-        crate::doc::classify_document_with(text, |line| interp_ref.hook_classify_line(line))
+        crate::doc::classify_document_with(text, |line| interp_ref.classify_line(line))
     };
     let mut results = Vec::new();
     let mut errors = Vec::new();
@@ -294,45 +294,31 @@ pub fn evaluate_document_with_interp(interp: &mut interp::Interpreter, text: &st
 mod tests {
     use super::*;
 
-    struct DeckHook;
-
-    impl interp::InterpreterHook for DeckHook {
-        fn name(&self) -> &str { "deck_hook" }
-
-        fn try_call(&self, _i: &mut interp::Interpreter, name: &str, _args: &[interp::Expr], _depth: u32)
-            -> Option<Result<interp::Value, String>>
-        {
-            (name == "deck").then(|| {
-                Ok(interp::Value::Extern(interp::ExternHandle { kind: "Deck".into(), id: 1 }))
+    fn decks() -> interp::Extension {
+        let deck = interp::KindBuilder::<()>::new("Deck")
+            .display(|_, fmt| {
+                let cell = |s: &str| interp::Value::Str(s.to_string());
+                match fmt {
+                    interp::DisplayFormat::Table => interp::Value::Array(vec![
+                        interp::Value::Array(vec![cell("pin"), cell("net")]),
+                        interp::Value::Array(vec![cell("1"), cell("gnd")]),
+                    ]),
+                    interp::DisplayFormat::Tree => interp::Value::Array(vec![cell("pin"), cell("net")]),
+                    interp::DisplayFormat::Inline => cell("deck of 1"),
+                }
             })
-        }
-
-        fn display_extern(&self, h: &interp::ExternHandle, fmt: interp::DisplayFormat)
-            -> Option<interp::Value>
-        {
-            if h.kind != "Deck" {
-                return None;
-            }
-            let cell = |s: &str| interp::Value::Str(s.to_string());
-            match fmt {
-                interp::DisplayFormat::Table => Some(interp::Value::Array(vec![
-                    interp::Value::Array(vec![cell("pin"), cell("net")]),
-                    interp::Value::Array(vec![cell("1"), cell("gnd")]),
-                ])),
-                interp::DisplayFormat::Tree => Some(interp::Value::Array(vec![cell("pin"), cell("net")])),
-                interp::DisplayFormat::Inline => Some(cell("deck of 1")),
-            }
-        }
+            .build();
+        interp::Extension::new("decks").function("deck", move || deck.make(()))
     }
 
     fn deck_document(src: &str) -> DocumentResult {
         let mut interp = interp::Interpreter::new();
-        interp.register_hook(std::rc::Rc::new(DeckHook)).unwrap();
+        interp.extend(decks()).unwrap();
         evaluate_document_with_interp(&mut interp, src)
     }
 
     #[test]
-    fn a_host_object_prints_through_its_hook_inline() {
+    fn a_host_object_prints_through_its_kind_inline() {
         let doc = deck_document("/= deck()");
         assert_eq!(doc.results[0].format, "inline");
         assert_eq!(doc.results[0].result, "deck of 1");
@@ -353,7 +339,7 @@ mod tests {
     }
 
     #[test]
-    fn a_hookless_document_still_prints_a_handle_as_itself() {
+    fn a_document_without_extensions_still_prints_a_value_as_itself() {
         let doc = evaluate_document("/= 1 + 1");
         assert_eq!(doc.results[0].result, "2");
     }

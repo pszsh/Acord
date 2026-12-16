@@ -1,7 +1,7 @@
 cargo-features = ["profile-rustflags"]
 
 [workspace]
-members = ["core", "viewport", "shell", "quicklook", "xtask", "setup", "compile", "awoff2", "foundry", "svgprose", "sapling-cli", "sapling-view", "spore-cli", "clif-optimize", "count-ir", "clif-module", "graft", "benchmarks", "benchmarks/natives", "benchmarks/natives-scalar"]
+members = ["core", "viewport", "shell", "quicklook", "xtask", "setup", "scion", "compile", "awoff2", "foundry", "svgprose", "sapling-cli", "sapling-view", "spore-cli", "spore", "clif-optimize", "count-ir", "clif-module", "graft", "benchmarks", "benchmarks/natives", "benchmarks/natives-scalar"]
 default-members = ["core", "viewport", "shell", "awoff2", "svgprose", "spore-cli"]
 resolver = "2"
 exclude = ["vendor"]

@@ -1,7 +1,5 @@
-use std::rc::Rc;
 
 use crate::interp::ast::Expr;
-use crate::interp::hooks::InterpreterHook;
 use crate::interp::value::Value;
 use crate::interp::Interpreter;
 
@@ -27,16 +25,10 @@ impl Interpreter {
 
     pub fn method_values(&mut self, recv: Value, method: &str, args: Vec<Value>, depth: u32) -> Result<Value, String> {
         match &recv {
-            Value::Extern(h) => {
-                let h = h.clone();
-                let hooks_snapshot: Vec<Rc<dyn InterpreterHook>> = self.hooks.hooks.clone();
-                for hook in &hooks_snapshot {
-                    if let Some(result) = hook.extern_method_call(self, &h, method, &args, depth) {
-                        return result;
-                    }
-                }
-                self.invoke_free_fn_with_values(method, recv, args, depth)
-            }
+            Value::Object(object) => match object.clone().call(self, method, &args, depth) {
+                Some(result) => result,
+                None => self.invoke_free_fn_with_values(method, recv, args, depth),
+            },
             Value::Struct(s) => {
                 let type_tag = s.get(crate::interp::value::TYPE_TAG).and_then(|v| match v {
                     Value::Str(s) => Some(s.clone()),

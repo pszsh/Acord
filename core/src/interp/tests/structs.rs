@@ -245,40 +245,49 @@ fn an_index_after_a_field_writes_the_array_the_field_holds() {
         .expect("a field holding a number takes no index");
 }
 
+type Store = Rc<std::cell::RefCell<std::collections::BTreeMap<(u64, String), Value>>>;
+
+fn stored(kind: &str, store: &Store, inner: Option<Kind<u64>>) -> Kind<u64> {
+    let read = store.clone();
+    let write = store.clone();
+    KindBuilder::<u64>::new(kind)
+        .any_field(move |object, field| {
+            let id = *object.borrow::<u64>()?;
+            match (&inner, field) {
+                (Some(mesh), "mesh") => Some(mesh.make(id + 10)),
+                _ => read.borrow().get(&(id, field.to_string())).cloned(),
+            }
+        })
+        .any_set(move |object, field, value| {
+            if field == "mesh" {
+                return Some(Err("mesh is not writable".to_string()));
+            }
+            let id = *object.borrow::<u64>()?;
+            write.borrow_mut().insert((id, field.to_string()), value);
+            Some(Ok(()))
+        })
+        .build()
+}
+
 struct Scene {
-    fields: std::cell::RefCell<std::collections::BTreeMap<(u64, String), Value>>,
+    body: Kind<u64>,
 }
 
-fn object(kind: &str, id: u64) -> Value {
-    Value::Extern(ExternHandle { kind: kind.into(), id })
-}
-
-impl InterpreterHook for Scene {
-    fn name(&self) -> &str { "scene" }
-    fn resolve_ident(&self, _i: &Interpreter, name: &str) -> Option<Result<Value, String>> {
-        (name == "ctl").then(|| Ok(object("body", 3)))
+impl Names for Scene {
+    fn ident(&self, _i: &Interpreter, name: &str) -> Option<Result<Value, String>> {
+        (name == "ctl").then(|| Ok(self.body.make(3)))
     }
-    fn resolve_qualified(&self, _i: &Interpreter, base: &str, segment: &str) -> Option<Result<Value, String>> {
-        (base == "scene" && segment == "body").then(|| Ok(object("body", 1)))
-    }
-    fn extern_field_get(&self, h: &ExternHandle, field: &str) -> Option<Value> {
-        match (h.kind.as_str(), field) {
-            ("body", "mesh") => Some(object("mesh", h.id + 10)),
-            _ => self.fields.borrow().get(&(h.id, field.to_string())).cloned(),
-        }
-    }
-    fn extern_field_set(&self, h: &ExternHandle, field: &str, v: Value) -> Option<Result<(), String>> {
-        if field == "mesh" {
-            return Some(Err("mesh is not writable".to_string()));
-        }
-        self.fields.borrow_mut().insert((h.id, field.to_string()), v);
-        Some(Ok(()))
+    fn qualified(&self, _i: &Interpreter, base: &str, segment: &str) -> Option<Result<Value, String>> {
+        (base == "scene" && segment == "body").then(|| Ok(self.body.make(1)))
     }
 }
 
 fn scene() -> Interpreter {
+    let store = Store::default();
+    let mesh = stored("mesh", &store, None);
+    let body = stored("body", &store, Some(mesh));
     let mut i = Interpreter::new();
-    i.register_hook(Rc::new(Scene { fields: Default::default() })).expect("the scene hook registers");
+    i.extend(Extension::new("scene").names(Scene { body })).expect("the scene extension is added");
     i
 }
 
@@ -292,7 +301,7 @@ fn a_scene_object_is_written_through_its_path_and_through_a_second_name() {
 }
 
 #[test]
-fn a_name_a_hook_declares_is_written_through_and_a_name_nothing_declares_is_not() {
+fn a_name_an_extension_declares_is_written_through_and_a_name_nothing_declares_is_not() {
     let mut i = scene();
     i.exec("ctl.n = 1\nfn bump() {\n    ctl.n = ctl.n + 1\n}\nbump()").expect("writes through a declared name run");
     assert_eq!(i.eval("ctl.n").map(|v| v.display()), Ok("2".to_string()));

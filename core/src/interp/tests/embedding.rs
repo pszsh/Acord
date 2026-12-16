@@ -3,55 +3,56 @@ use crate::interp::*;
 #[allow(unused_imports)]
 use super::helpers::*;
 
-    #[test]
-    fn extern_handle_round_trips() {
-        let mut i = Interpreter::new();
-        let h = Value::Extern(ExternHandle { kind: "toroid".into(), id: 42 });
-        i.set_var("t", h);
-        let back = i.eval("t").unwrap();
-        match back {
-            Value::Extern(h) => {
-                assert_eq!(h.kind, "toroid");
-                assert_eq!(h.id, 42);
-            }
-            _ => panic!("expected Extern"),
+    struct Node {
+        id: u64,
+    }
+
+    fn nodes() -> Kind<Node> {
+        KindBuilder::<Node>::new("node").field("id", |n| n.id as f64).build()
+    }
+
+    fn node_id(v: &Value) -> Option<u64> {
+        match v {
+            Value::Object(object) => object.borrow::<Node>().map(|n| n.id),
+            _ => None,
         }
     }
 
     #[test]
-    fn custom_builtin_invoked_from_cordial() {
+    fn an_object_round_trips_as_the_same_object() {
+        let made = nodes().object(Node { id: 42 });
+        let mut i = Interpreter::new();
+        i.set_var("t", Value::Object(made.clone()));
+        let back = i.eval("t").unwrap();
+        let other = nodes().object(Node { id: 42 });
+        assert_eq!(
+            match back {
+                Value::Object(object) => (object.same(&made), object.same(&other)),
+                _ => panic!("expected an object"),
+            },
+            (true, false),
+        );
+    }
+
+    #[test]
+    fn an_extension_function_is_called_from_cordial_with_an_object() {
         use std::cell::Cell;
         use std::rc::Rc;
         let calls = Rc::new(Cell::new(0));
         let calls_h = Rc::clone(&calls);
         let mut i = Interpreter::new();
-        i.register_builtin("scene_update", move |_interp, args| {
+        i.extend(Extension::new("scene").values("scene_update", move |_interp, args, _depth| {
             calls_h.set(calls_h.get() + 1);
-            match args {
-                [Value::Extern(h)] => Ok(Value::Str(format!("updated {}#{}", h.kind, h.id))),
-                _ => Err("scene_update(extern)".into()),
+            match args.first().and_then(node_id) {
+                Some(id) => Ok(Value::Str(format!("updated node#{id}"))),
+                None => Err("scene_update(node)".into()),
             }
-        });
-        i.set_var("t1", Value::Extern(ExternHandle { kind: "node".into(), id: 7 }));
-        let r = i.eval("scene_update(t1)").unwrap();
-        assert_eq!(r.display(), "updated node#7");
-        assert_eq!(calls.get(), 1);
-    }
-
-    #[test]
-    fn custom_builtin_overrides_hardcoded() {
-        let mut i = Interpreter::new();
-        i.register_builtin("sin", |_interp, _args| Ok(Value::Number(42.0)));
-        assert_eq!(i.eval("sin(0)").unwrap().display(), "42");
-    }
-
-    #[test]
-    fn unregister_restores_hardcoded() {
-        let mut i = Interpreter::new();
-        i.register_builtin("sin", |_interp, _args| Ok(Value::Number(42.0)));
-        i.unregister_builtin("sin");
-        let r = i.eval("sin(0)").unwrap();
-        assert!(matches!(r, Value::Number(n) if n.abs() < 1e-9));
+        }))
+        .unwrap();
+        i.set_var("t1", nodes().make(Node { id: 7 }));
+        let r = i.eval("scene_update(t1)").map(|v| v.display());
+        let refused = i.eval("scene_update(7)").map(|v| v.display()).map_err(|e| e.to_string());
+        assert_eq!((r, refused, calls.get()), (Ok("updated node#7".to_string()), Err("scene_update(node)".to_string()), 2));
     }
 
     #[test]
@@ -73,15 +74,11 @@ use super::helpers::*;
     }
 
     #[test]
-    fn call_passes_extern_through_user_fn() {
+    fn call_passes_an_object_through_a_user_fn() {
         let mut i = Interpreter::new();
         i.exec("fn pass(x) {\n    return x\n}").unwrap();
-        let h = Value::Extern(ExternHandle { kind: "anchor".into(), id: 9 });
-        let r = i.call("pass", &[h]).unwrap();
-        match r {
-            Value::Extern(h) => { assert_eq!(h.kind, "anchor"); assert_eq!(h.id, 9); }
-            _ => panic!("expected Extern back"),
-        }
+        let r = i.call("pass", &[nodes().make(Node { id: 9 })]).unwrap();
+        assert_eq!(node_id(&r), Some(9));
     }
 
     #[test]
@@ -91,18 +88,17 @@ use super::helpers::*;
         let scene_log: Rc<RefCell<Vec<u64>>> = Rc::new(RefCell::new(Vec::new()));
         let log_h = Rc::clone(&scene_log);
         let mut i = Interpreter::new();
-        i.register_builtin("emit", move |_interp, args| {
-            if let [Value::Extern(h)] = args {
-                log_h.borrow_mut().push(h.id);
+        i.extend(Extension::new("scene").values("emit", move |_interp, args, _depth| match args.first().and_then(node_id) {
+            Some(id) => {
+                log_h.borrow_mut().push(id);
                 Ok(Value::Void)
-            } else {
-                Err("emit(extern)".into())
             }
-        });
+            None => Err("emit(node)".into()),
+        }))
+        .unwrap();
         i.exec("fn step(handle) {\n    emit(handle)\n    return handle\n}").unwrap();
         for id in 0..3u64 {
-            let h = Value::Extern(ExternHandle { kind: "node".into(), id });
-            i.call("step", &[h]).unwrap();
+            i.call("step", &[nodes().make(Node { id })]).unwrap();
         }
         assert_eq!(*scene_log.borrow(), vec![0, 1, 2]);
     }

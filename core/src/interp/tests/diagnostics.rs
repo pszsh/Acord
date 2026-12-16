@@ -65,20 +65,10 @@ fn runtime_error_attributes_to_the_failing_statement() {
     assert_eq!(span.end, 31);
 }
 
-struct ErrHook;
-impl InterpreterHook for ErrHook {
-    fn name(&self) -> &str { "err_hook" }
-    fn try_call(&self, _i: &mut Interpreter, name: &str, _args: &[Expr], _depth: u32)
-        -> Option<Result<Value, String>>
-    {
-        if name == "kaboom" { Some(Err("hook boom".into())) } else { None }
-    }
-}
-
 #[test]
-fn hook_error_carries_span() {
+fn an_extension_error_carries_span() {
     let mut i = Interpreter::new();
-    i.register_hook(std::rc::Rc::new(ErrHook)).unwrap();
+    i.extend(Extension::new("errors").values("kaboom", |_, _, _| Err("extension boom".into()))).unwrap();
     let err = i.eval("kaboom()").unwrap_err();
     assert_eq!(err.span, Some(Span::new(0, 8)));
     assert!(err.message.contains("boom"));
@@ -130,10 +120,8 @@ impl ContainerHook {
     }
 }
 
-impl InterpreterHook for ContainerHook {
-    fn name(&self) -> &str { "container_hook" }
-
-    fn rewrite_tokens(&self, toks: &mut Vec<Token>) {
+impl Syntax for ContainerHook {
+    fn rewrite(&self, toks: &mut Vec<Token>) {
         let Some((path, close)) = Self::head_and_close(toks) else { return; };
         let leaving = [
             TokenKind::Newline,
@@ -160,29 +148,26 @@ impl InterpreterHook for ContainerHook {
         }
     }
 
-    fn try_call(&self, i: &mut Interpreter, name: &str, args: &[Expr], depth: u32)
-        -> Option<Result<Value, String>>
-    {
-        match name {
-            "enter" => match i.eval_expr(&args[0], depth) {
-                Ok(Value::Str(path)) if path == "Nowhere" => Some(Err("no such layer".into())),
-                Ok(_) => Some(Ok(Value::Void)),
-                Err(e) => Some(Err(e)),
-            },
-            "leave" => Some(Ok(Value::Void)),
-            _ => None,
-        }
-    }
+}
+
+fn containers(stamped: bool) -> Extension {
+    Extension::new("containers")
+        .syntax(ContainerHook { stamped })
+        .function("enter", |path: String| match path.as_str() {
+            "Nowhere" => Err("no such layer".to_string()),
+            _ => Ok(()),
+        })
+        .function("leave", || ())
 }
 
 fn exec_with_container_hook(stamped: bool, src: &str) -> Diagnostic {
     let mut i = Interpreter::new();
-    i.register_hook(std::rc::Rc::new(ContainerHook { stamped })).unwrap();
+    i.extend(containers(stamped)).unwrap();
     i.exec(src).unwrap_err()
 }
 
 #[test]
-fn hook_error_in_a_rewritten_statement_lands_on_the_replaced_source() {
+fn an_extension_error_in_a_rewritten_statement_lands_on_the_replaced_source() {
     let err = exec_with_container_hook(true, "Nowhere {\n    let t = 1\n}");
     assert_eq!(err.span, Some(Span::new(0, 9)));
     assert_eq!(err.message, "no such layer");

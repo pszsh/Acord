@@ -13,11 +13,13 @@ use crate::read::{self, Kind};
 use crate::{jobs, units};
 
 pub const PROFILE: &str = "spore";
+pub const BENCH_PROFILE: &str = "bench";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Task {
     Build,
     Run,
+    Bench,
 }
 
 #[derive(Debug, PartialEq)]
@@ -50,7 +52,6 @@ pub struct Compiler {
     pub libraries: PathBuf,
     pub sysroot: Option<PathBuf>,
     pub rustflags: Vec<String>,
-    pub llvm_for: Option<String>,
 }
 
 impl Compiler {
@@ -91,20 +92,14 @@ pub struct Asked {
 }
 
 #[derive(Default)]
-pub struct Native {
-    pub searched: Vec<String>,
-    pub linked: Vec<String>,
-}
-
 pub struct Built {
     pub compiles: Vec<String>,
     pub binaries: Vec<PathBuf>,
     pub cdylibs: Vec<PathBuf>,
-    pub units: Vec<PathBuf>,
-    pub native: Native,
     pub ran: usize,
     pub target_dir: PathBuf,
     run: Option<Invocation>,
+    benches: Vec<Invocation>,
 }
 
 fn quoted(text: &str) -> String {
@@ -180,7 +175,7 @@ pub(crate) fn kept_units(units: &units::Units, plan: &Plan, with_allocator: bool
 }
 
 pub fn build(task: Task, scope: &Scope, compiler: &Compiler, settings: &Settings) -> Result<Built, String> {
-    let read = read::read(scope, compiler, settings)?;
+    let read = read::read(scope, compiler, settings, task)?;
     let units = units::units(&read, task)?;
     let jobs = crate::memory::jobs();
     let plan = Plan::new(&read, &units, compiler, &settings.call, jobs);
@@ -200,7 +195,7 @@ pub fn build(task: Task, scope: &Scope, compiler: &Compiler, settings: &Settings
         }
     }
     let run = match task {
-        Task::Build => None,
+        Task::Build | Task::Bench => None,
         Task::Run => {
             let [root] = units.roots[..] else {
                 return Err(format!("`spore run` runs one binary, and this build made {}", units.roots.len()));
@@ -208,16 +203,19 @@ pub fn build(task: Task, scope: &Scope, compiler: &Compiler, settings: &Settings
             Some(plan.program(root, &executed.outputs)?)
         }
     };
-    let kept = kept_units(&units, &plan, false);
-    let mut native = Native::default();
-    for (&run, output) in &executed.outputs {
-        if units.units[run].role != units::Role::Script {
-            continue;
-        }
-        native.searched.extend(output.library_paths.iter().map(|path| path.flag.clone()));
-        native.linked.extend(output.library_links.iter().cloned());
-    }
-    Ok(Built { compiles: executed.compiles, binaries, cdylibs, units: kept, native, ran: executed.ran.iter().filter(|r| **r).count(), target_dir: read.target_dir.clone(), run })
+    let benches = match task {
+        Task::Bench => units.roots.iter().map(|&root| plan.bench(root, &executed.outputs)).collect::<Result<_, _>>()?,
+        Task::Build | Task::Run => Vec::new(),
+    };
+    Ok(Built {
+        compiles: executed.compiles,
+        binaries,
+        cdylibs,
+        ran: executed.ran.iter().filter(|r| **r).count(),
+        target_dir: read.target_dir.clone(),
+        run,
+        benches,
+    })
 }
 
 pub fn process(built: &Built, program_args: &[String]) -> Result<Command, String> {
@@ -232,10 +230,28 @@ pub fn run(built: &Built, program_args: &[String], call: &Call) -> Result<ExitSt
     call.shown(&mut process).map_err(|e| format!("spore could not start {}: {e}", Path::new(process.get_program()).display()))
 }
 
+pub fn bench(built: &Built, bench_args: &[String], call: &Call) -> Result<u8, String> {
+    if built.benches.is_empty() {
+        return Err("`spore bench` found no benches to run".to_string());
+    }
+    for invocation in &built.benches {
+        let mut process = invocation.command();
+        process.arg("--bench").args(bench_args);
+        process.envs(call.added.iter().map(|(name, value)| (name, value)));
+        let program = Path::new(process.get_program()).display().to_string();
+        call.line(&call.style().line("Running", &program));
+        let status = call.shown(&mut process).map_err(|e| format!("spore could not start {program}: {e}"))?;
+        if !status.success() {
+            return Ok(status.code().and_then(|c| u8::try_from(c).ok()).unwrap_or(1));
+        }
+    }
+    Ok(0)
+}
+
 pub fn clean(scope: &Scope, compiler: &Compiler, settings: &Settings) -> Result<(), String> {
     match scope {
         Scope::Package { names, .. } => {
-            let read = read::read(scope, compiler, settings)?;
+            let read = read::read(scope, compiler, settings, Task::Build)?;
             let layout = Layout::new(&read.target_dir, settings.profile);
             for name in names {
                 let package = read
@@ -257,6 +273,26 @@ pub fn clean(scope: &Scope, compiler: &Compiler, settings: &Settings) -> Result<
             }
         }
     }
+}
+
+pub struct Runnable {
+    pub manifest: PathBuf,
+    pub target_dir: PathBuf,
+    pub program: String,
+}
+
+pub fn runnable(scope: &Scope, compiler: &Compiler, settings: &Settings) -> Result<Runnable, String> {
+    let gctx = context(scope.place(), compiler, settings)?;
+    let ws = opened(scope, &gctx, settings)?;
+    let package = one_package(scope, &ws, "run")?;
+    let bins: Vec<&str> = package.targets().iter().filter(|target| target.is_bin()).map(|target| target.name()).collect();
+    let program = match (package.manifest().default_run(), &bins[..]) {
+        (Some(chosen), _) => chosen,
+        (None, [only]) => only,
+        (None, _) => return Err(format!("`spore run` runs one binary, and {} has {}", package.name(), bins.len())),
+    };
+    let target_dir = settings.target_dir.clone().unwrap_or_else(|| ws.target_dir().into_path_unlocked());
+    Ok(Runnable { manifest: ws.root_manifest().to_path_buf(), target_dir, program: program.to_owned() })
 }
 
 fn one_package<'w>(scope: &Scope, ws: &'w Workspace<'_>, command: &str) -> Result<&'w cargo::workspace::Package, String> {
