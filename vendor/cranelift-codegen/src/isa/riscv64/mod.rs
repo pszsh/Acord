@@ -6,7 +6,6 @@ use crate::isa::riscv64::settings as riscv_settings;
 use crate::isa::{
     Builder as IsaBuilder, FunctionAlignment, IsaFlagsHashKey, OwnedTargetIsa, TargetIsa,
 };
-#[cfg(feature = "unwind")]
 use crate::machinst::CompiledCode;
 use crate::machinst::{
     CompiledCodeStencil, MachInst, MachTextSectionBuilder, Reg, SigSet, TextSectionBuilder, VCode,
@@ -64,6 +63,18 @@ pub(crate) struct RiscvBackend<X: RiscvXlen> {
 }
 
 impl<X: RiscvXlen> RiscvBackend<X> {
+    fn supports_vector_element_type(&self, ty: Type) -> bool {
+        use ir::types::*;
+
+        match ty {
+            I8 | I16 | I32 | I64 => true,
+            F16 => self.isa_flags.has_f() && self.isa_flags.has_zvfh(),
+            F32 => self.isa_flags.has_f(),
+            F64 => self.isa_flags.has_d(),
+            _ => false,
+        }
+    }
+
     pub(crate) fn new_with_flags(
         triple: Triple,
         flags: shared_settings::Flags,
@@ -122,13 +133,13 @@ impl<X: RiscvXlen> TargetIsa for RiscvBackend<X> {
             log::debug!("disassembly:\n{disasm}");
         }
 
-        Ok(CompiledCodeStencil {
+        Ok(CompiledCodeStencil(CompiledCode {
             buffer,
             vcode: emit_result.disasm,
             value_labels_ranges,
             bb_starts: emit_result.bb_offsets,
             bb_edges: emit_result.bb_edges,
-        })
+        }))
     }
 
     fn name(&self) -> &'static str {
@@ -244,6 +255,12 @@ impl<X: RiscvXlen> TargetIsa for RiscvBackend<X> {
 
     fn has_native_fma(&self) -> bool {
         true
+    }
+
+    fn supports_vector_load_store(&self, ty: Type) -> bool {
+        ty.is_vector()
+            && u64::from(ty.bits()) <= self.isa_flags.min_vec_reg_size()
+            && self.supports_vector_element_type(ty.lane_type())
     }
 
     fn has_round(&self) -> bool {

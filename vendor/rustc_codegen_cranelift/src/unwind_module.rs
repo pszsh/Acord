@@ -30,8 +30,8 @@ struct Kept {
 }
 
 impl<T: Module> UnwindModule<T> {
-    pub(crate) fn new(mut module: T, pic_eh_frame: bool) -> Self {
-        let unwind_context = UnwindContext::new(&mut module, pic_eh_frame);
+    pub(crate) fn new(mut module: T, eh_personality: &str, pic_eh_frame: bool) -> Self {
+        let unwind_context = UnwindContext::new(&mut module, eh_personality, pic_eh_frame);
         UnwindModule { module, unwind_context, referenced: HashSet::new(), constants: clif_optimize::Constants::default(), kept: None }
     }
 

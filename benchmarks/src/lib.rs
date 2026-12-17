@@ -89,7 +89,7 @@ macro_rules! euler {
         Program {
             name: stringify!($name),
             title: $title,
-            cord: include_str!(concat!("../programs/", stringify!($name), ".cord")),
+            cord: include_str!(concat!("../programs/", stringify!($name), ".a")),
             size: 0,
             truth: Truth::Value($value),
             compare: Compare::Exact,
@@ -109,7 +109,7 @@ macro_rules! dav1d {
         Program {
             name: stringify!($name),
             title: $function,
-            cord: include_str!(concat!("../programs/", stringify!($name), ".cord")),
+            cord: include_str!(concat!("../programs/", stringify!($name), ".a")),
             size: $size,
             truth: Truth::Dav1d(Dav1d { function: $function, full: $full, c_ns: $c_ns, neon_ns: $neon_ns }),
             compare: Compare::Exact,
@@ -124,7 +124,7 @@ macro_rules! reference {
         Program {
             name: stringify!($name),
             title: $title,
-            cord: include_str!(concat!("../programs/", stringify!($name), ".cord")),
+            cord: include_str!(concat!("../programs/", stringify!($name), ".a")),
             size: $size,
             truth: Truth::Published($published),
             compare: $compare,

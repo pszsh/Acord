@@ -2182,8 +2182,9 @@ impl<M: ABIMachineSpec> Callee<M> {
         // after the register allocator has run and thus cannot have register allocator-inserted
         // references to SP offsets.)
 
-        let callee_pop_size = if callee_conv == isa::CallConv::Tail {
-            // The tail calling convention has callees pop stack arguments.
+        let callee_pop_size = if matches!(callee_conv, isa::CallConv::Tail | isa::CallConv::Winch) {
+            // The tail and Winch calling conventions have callees pop stack
+            // arguments.
             stack_arg_space
         } else {
             0
@@ -2256,6 +2257,18 @@ impl<M: ABIMachineSpec> Callee<M> {
         clobbered: Vec<Writable<RealReg>>,
         function_calls: FunctionCalls,
     ) -> CodegenResult<()> {
+        // Ensure that spillslot indices are in-range.
+        //
+        // In theory, RA2 should return an error when using spillslot
+        // indices over its own maximum; however it only has a
+        // debug-assert, so as a patch that we can deploy within the
+        // Wasmtime/Cranelift repo and its security process, find the
+        // issue here. Note that RA2 also uses the top half of the
+        // spillslot space as temporary indices during cyclic move
+        // resolution, hence the `/ 2`.
+        if spillslots > SpillSlot::MAX / 2 {
+            return Err(CodegenError::ImplLimitExceeded);
+        }
         let bytes = M::word_bytes();
         let total_stacksize = self.stackslots_size + bytes * spillslots as u32;
         let mask = M::stack_align(self.call_conv) - 1;
@@ -2461,7 +2474,7 @@ impl<M: ABIMachineSpec> Callee<M> {
     /// Generate a spill.
     pub fn gen_spill(&self, to_slot: SpillSlot, from_reg: RealReg) -> M::I {
         let ty = M::I::canonical_type_for_rc(from_reg.class());
-        debug_assert_eq!(<M>::I::rc_for_type(ty).unwrap().1, &[ty]);
+        debug_assert_eq!(<M>::I::rc_for_type(&ty).unwrap().1, &[ty]);
 
         let sp_off = self.get_spillslot_offset(to_slot);
         trace!("gen_spill: {from_reg:?} into slot {to_slot:?} at offset {sp_off}");
@@ -2473,7 +2486,7 @@ impl<M: ABIMachineSpec> Callee<M> {
     /// Generate a reload (fill).
     pub fn gen_reload(&self, to_reg: Writable<RealReg>, from_slot: SpillSlot) -> M::I {
         let ty = M::I::canonical_type_for_rc(to_reg.to_reg().class());
-        debug_assert_eq!(<M>::I::rc_for_type(ty).unwrap().1, &[ty]);
+        debug_assert_eq!(<M>::I::rc_for_type(&ty).unwrap().1, &[ty]);
 
         let sp_off = self.get_spillslot_offset(from_slot);
         trace!("gen_reload: {to_reg:?} from slot {from_slot:?} at offset {sp_off}");
@@ -2634,8 +2647,8 @@ impl TryCallInfo {
         layout: &FrameLayout,
     ) -> impl Iterator<Item = MachExceptionHandler> {
         self.exception_handlers.iter().map(|handler| match handler {
-            TryCallHandler::Tag(tag, label) => MachExceptionHandler::Tag(*tag, *label),
-            TryCallHandler::Default(label) => MachExceptionHandler::Default(*label),
+            TryCallHandler::Tag(tag, label) => MachExceptionHandler::Tag(*tag, LabelOrOffset::from(*label)),
+            TryCallHandler::Default(label) => MachExceptionHandler::Default(LabelOrOffset::from(*label)),
             TryCallHandler::Context(reg) => {
                 let loc = if let Some(spillslot) = reg.to_spillslot() {
                     // The spillslot offset is relative to the "fixed

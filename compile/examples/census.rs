@@ -10,7 +10,7 @@ fn definitions(cord: &str) -> &str {
 fn main() {
     check_facts(true);
     let only: Vec<String> = std::env::args().skip(1).collect();
-    if let Some(path) = only.first().filter(|p| p.ends_with(".cord")) {
+    if let Some(path) = only.first().filter(|p| p.ends_with(".a")) {
         let source = std::fs::read_to_string(path).expect("the program reads");
         let started = std::time::Instant::now();
         let built = Decomposer::build(parse_program(&source).expect("the program parses"), Limits::default());

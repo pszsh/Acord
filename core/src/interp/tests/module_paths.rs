@@ -99,7 +99,7 @@ fn scan_dir_registers_folders_and_cord_files_by_name_and_nothing_hidden_or_of_an
     std::fs::create_dir_all(tmp.join("spice")).unwrap();
     std::fs::create_dir_all(tmp.join("ring")).unwrap();
     std::fs::create_dir_all(tmp.join(".hidden")).unwrap();
-    std::fs::write(tmp.join("notes.cord"), "pub fn cents(x) {\n    x\n}").unwrap();
+    std::fs::write(tmp.join("notes.a"), "pub fn cents(x) {\n    x\n}").unwrap();
     std::fs::write(tmp.join("readme.md"), "not a module").unwrap();
 
     let i = Interpreter::new();

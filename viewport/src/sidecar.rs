@@ -463,7 +463,7 @@ mod archive_bytes {
     fn identical_content_yields_identical_bytes() {
         let sc = Sidecar::default();
         let files = vec![BlockFile {
-            filename: "a.cord".into(),
+            filename: "a.a".into(),
             content: "let x = 1".into(),
         }];
         let first = build_archive_bytes(&sc, &files).expect("first");
@@ -476,11 +476,11 @@ mod archive_bytes {
     fn changed_content_yields_different_bytes() {
         let sc = Sidecar::default();
         let one = build_archive_bytes(&sc, &[BlockFile {
-            filename: "a.cord".into(),
+            filename: "a.a".into(),
             content: "let x = 1".into(),
         }]).expect("one");
         let two = build_archive_bytes(&sc, &[BlockFile {
-            filename: "a.cord".into(),
+            filename: "a.a".into(),
             content: "let x = 2".into(),
         }]).expect("two");
         assert_ne!(one, two);

@@ -1,7 +1,7 @@
 //! Support for egraphs represented in the DataFlowGraph.
 
 use crate::FxHashSet;
-use crate::alias_analysis::{AliasAnalysis, LastStores, OptResult, carry_checked};
+use crate::alias_analysis::{AliasAnalysis, MemoryState, OptResult, carry_checked};
 use crate::branch_to_trap::BranchToTrapAnalysis;
 use crate::ctxhash::{CtxEq, CtxHash, NullCtx};
 use crate::cursor::{Cursor, CursorPosition, FuncCursor};
@@ -126,6 +126,9 @@ pub struct EgraphPass<'a> {
     remat_values: FxHashSet<Value>,
     /// Stats collected while we run this pass.
     pub(crate) stats: Stats,
+    /// Whether to hoist loop-invariant computations out of loops during
+    /// elaboration.
+    enable_licm: bool,
 }
 
 /// The maximum number of rewrites we will take from a single call into ISLE.
@@ -159,7 +162,7 @@ where
     /// build a post-dominator tree for dead-store elimination.
     cfg: &'opt ControlFlowGraph,
     pub(crate) alias_analysis: &'opt mut AliasAnalysis<'analysis>,
-    pub(crate) alias_analysis_state: &'opt mut LastStores,
+    pub(crate) alias_analysis_state: &'opt mut MemoryState,
     flags: &'opt Flags,
     pub(crate) branch_to_trap_analysis: &'opt mut BranchToTrapAnalysis,
     ctrl_plane: &'opt mut ControlPlane,
@@ -794,8 +797,10 @@ impl<'a> EgraphPass<'a> {
         flags: &'a Flags,
         ctrl_plane: &'a mut ControlPlane,
         cfg: &'a mut ControlFlowGraph,
+        enable_licm: bool,
     ) -> Self {
         Self {
+            enable_licm,
             func,
             domtree,
             loop_analysis,
@@ -935,10 +940,13 @@ impl<'a> EgraphPass<'a> {
             {
                 gvn_map_blocks.pop();
                 gvn_map.decrement_depth();
+                self.alias_analysis.pop_scope();
             }
 
             gvn_map.increment_depth();
             gvn_map_blocks.push(block);
+
+            let mut alias_analysis_state = self.alias_analysis.push_scope(&*self.cfg, block);
 
             // Check that `gvn_map_blocks` is the path from this block up to the
             // root in the dominator tree.
@@ -956,8 +964,6 @@ impl<'a> EgraphPass<'a> {
 
             trace!("Processing block {}", block);
             cursor.set_position(CursorPosition::Before(block));
-
-            let mut alias_analysis_state = self.alias_analysis.block_starting_state(block);
 
             for &param in cursor.func.dfg.block_params(block) {
                 trace!("creating initial singleton eclass for blockparam {}", param);
@@ -1034,6 +1040,13 @@ impl<'a> EgraphPass<'a> {
                     }
                 }
             }
+
+            // Save this block's exit state, so that any of its successors for
+            // which it is the sole predecessor can inherit that exit state
+            // directly instead of falling back to the initial (and possibly
+            // outdated, after optimizations) initial block-input snapshot.
+            self.alias_analysis
+                .finish_scope(block, alias_analysis_state);
         }
         cfg_maybe_changed
     }
@@ -1259,6 +1272,7 @@ impl<'a> EgraphPass<'a> {
             &self.remat_values,
             &mut self.stats,
             self.ctrl_plane,
+            self.enable_licm,
         );
         elaborator.elaborate();
 

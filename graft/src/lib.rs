@@ -2,7 +2,7 @@ use cranelift_codegen::binemit::Reloc;
 use cranelift_codegen::control::ControlPlane;
 use cranelift_codegen::isa::{self, OwnedTargetIsa};
 use cranelift_codegen::settings::{self, Configurable};
-use cranelift_codegen::{Context, FinalizedRelocTarget};
+use cranelift_codegen::{Context, RelocTarget};
 use std::str::FromStr;
 use target_lexicon::Triple;
 
@@ -75,12 +75,12 @@ pub fn compile(clif: &str, board: Board) -> Result<Vec<Compiled>, String> {
         let mut relocations = Vec::new();
         for reloc in code.buffer.relocs() {
             let target = match &reloc.target {
-                FinalizedRelocTarget::ExternalName(target) => target
+                RelocTarget::ExternalName(target) => target
                     .display(Some(&params))
                     .to_string()
                     .trim_start_matches('%')
                     .to_string(),
-                FinalizedRelocTarget::Func(offset) => {
+                RelocTarget::Label(offset) => {
                     return Err(format!("{name}: relocation to its own offset {offset}"));
                 }
             };

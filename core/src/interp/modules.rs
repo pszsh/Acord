@@ -198,34 +198,43 @@ impl Interpreter {
     }
 }
 
-/// reads module source from a resolved registry path.
+pub const EXTENSION: &str = "a";
+
+const ARCHIVE_MAGIC: &[u8] = b"!<arch>\n";
+
+pub fn is_cord(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()) == Some(EXTENSION) && path.is_file() && !is_archive(path)
+}
+
+fn is_archive(path: &Path) -> bool {
+    use std::io::Read;
+    let mut start = [0u8; ARCHIVE_MAGIC.len()];
+    std::fs::File::open(path).and_then(|mut file| file.read_exact(&mut start)).is_ok() && start == ARCHIVE_MAGIC
+}
+
 pub fn read_module_source(path: &Path) -> std::io::Result<String> {
-    // direct .cord file
     if path.is_file() {
         return std::fs::read_to_string(path);
     }
-    // resolved-path.cord sibling
-    let cord_sibling = path.with_extension("cord");
-    if cord_sibling.is_file() {
-        return std::fs::read_to_string(&cord_sibling);
+    let sibling = path.with_extension(EXTENSION);
+    if is_cord(&sibling) {
+        return std::fs::read_to_string(&sibling);
     }
-    // dir/mod.cord
     if path.is_dir() {
-        let mod_file = path.join("mod.cord");
-        if mod_file.is_file() {
+        let mod_file = path.join("mod").with_extension(EXTENSION);
+        if is_cord(&mod_file) {
             return std::fs::read_to_string(&mod_file);
         }
-        // dir/*.cord concatenated in sorted order
         let mut entries: Vec<PathBuf> = std::fs::read_dir(path)?
             .filter_map(|e| e.ok())
             .map(|e| e.path())
-            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("cord"))
+            .filter(|p| is_cord(p))
             .collect();
         entries.sort();
         if entries.is_empty() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
-                format!("no .cord files under {}", path.display()),
+                format!("no .{EXTENSION} files under {}", path.display()),
             ));
         }
         let mut combined = String::new();

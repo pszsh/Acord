@@ -238,7 +238,7 @@ impl EditorState {
             true => String::new(),
             false => format!("   {}", self.file_layout.name()),
         };
-        let layout = match self.jit.as_ref().and_then(jit::Jit::status) {
+        let layout = match self.jit.as_ref().and_then(spore::cordial::Jit::status) {
             Some(status) => format!("{layout}   {status}"),
             None => layout,
         };
@@ -1878,7 +1878,7 @@ pub fn lang_from_extension(ext: &str) -> Option<String> {
 }
 
 pub fn is_source_extension(ext: &str) -> bool {
-    lang_from_extension(ext).is_some() || matches!(ext, "cord" | "cordial" | "b")
+    lang_from_extension(ext).is_some() || ext == acord_core::interp::EXTENSION || ext == "b"
 }
 
 

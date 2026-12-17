@@ -105,7 +105,7 @@ impl CrateLayer {
             Some((name, typed)) => {
                 let mut segments: Vec<String> = named.iter().map(|s| s.to_string()).collect();
                 segments.push(name.to_string());
-                let type_args = top_level_types(typed.strip_suffix('>').unwrap_or(typed));
+                let type_args = crate::crate_shim::in_shim(&top_level_types(typed.strip_suffix('>').unwrap_or(typed)));
                 crate::crate_shim::mangle_with(&segments, &type_args)
             }
             None => path_symbol(tail),
@@ -209,14 +209,7 @@ fn text(out: &ForeignAbi) -> String {
 }
 
 fn symbol(kind: &str, member: &str) -> String {
-    let mut s = String::from("acord");
-    for seg in kind.split("::") {
-        s.push_str("__");
-        s.push_str(&seg.replace('-', "_"));
-    }
-    s.push_str("__");
-    s.push_str(member);
-    s
+    crate::crate_shim::method_symbol(kind, member)
 }
 
 fn marshal(v: &Value) -> Option<ForeignAbi> {
@@ -330,6 +323,8 @@ mod tests {
             arg_tags: Vec::new(),
             ret_tag: 0,
             member: Member::Path,
+            fallible: false,
+            receiver: None,
         };
         let shout = CrateCall {
             mangled: "acord__shimlib__shout".into(),
@@ -339,6 +334,8 @@ mod tests {
             arg_tags: Vec::new(),
             ret_tag: 0,
             member: Member::Path,
+            fallible: false,
+            receiver: None,
         };
         let calls = [double, shout];
         let shim = emit_shim(&calls);
@@ -406,6 +403,8 @@ mod tests {
             arg_tags: Vec::new(),
             ret_tag: 0,
             member: Member::Path,
+            fallible: false,
+            receiver: None,
         };
         let calls = [path_call("checked"), path_call("strict"), path_call("total"), path_call("halves")];
         let shim = emit_shim(&calls);
@@ -478,6 +477,8 @@ mod tests {
             arg_tags: Vec::new(),
             ret_tag: 0,
             member: Member::Path,
+            fallible: false,
+            receiver: None,
         };
         let measure = CrateCall {
             mangled: "acord__shimlib__Thing__measure".into(),
@@ -487,6 +488,8 @@ mod tests {
             arg_tags: Vec::new(),
             ret_tag: 0,
             member: Member::Method,
+            fallible: false,
+            receiver: None,
         };
         let calls = [make, measure];
         let shim = emit_shim(&calls);
@@ -558,6 +561,8 @@ mod tests {
             arg_tags: Vec::new(),
             ret_tag: 0,
             member: Member::Path,
+            fallible: false,
+            receiver: None,
         };
         let method = |name: &str| CrateCall {
             member: Member::Method,
@@ -620,6 +625,8 @@ mod tests {
             arg_tags: Vec::new(),
             ret_tag: 0,
             member: Member::Path,
+            fallible: false,
+            receiver: None,
         };
         let measure = CrateCall {
             mangled: "acord__shimlib__Thing__measure".into(),
@@ -629,6 +636,8 @@ mod tests {
             arg_tags: Vec::new(),
             ret_tag: 0,
             member: Member::Method,
+            fallible: false,
+            receiver: None,
         };
         let calls = [make, measure];
         let shim = emit_shim(&calls);
@@ -688,6 +697,8 @@ mod tests {
             arg_tags: Vec::new(),
             ret_tag: 0,
             member: Member::Path,
+            fallible: false,
+            receiver: None,
         };
         let calls = [double];
         let shim = emit_shim(&calls);

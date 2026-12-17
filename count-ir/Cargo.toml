@@ -10,5 +10,5 @@ license-file = "../LICENCE"
 crate-type = ["rlib"]
 
 [dependencies]
-cranelift-codegen = "0.135.0"
-cranelift-reader = "0.135.0"
+cranelift-codegen = "0.137.4"
+cranelift-reader = "0.137.4"

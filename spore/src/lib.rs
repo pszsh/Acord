@@ -2,6 +2,8 @@
 mod agent;
 mod baseline;
 mod built;
+pub mod crates;
+pub mod cordial;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod channel;
 mod driver;
@@ -26,6 +28,7 @@ use std::path::{Path, PathBuf};
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub use agent::{Placement, Running};
 pub use baseline::Call;
+pub use built::{built_library, shim_library};
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub use channel::{Listening, Offer, offered};
 pub use driver::{Compiled, Request};

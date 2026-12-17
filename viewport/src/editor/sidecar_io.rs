@@ -166,7 +166,6 @@ impl super::EditorState {
         }
     }
 
-    /// builds the per-block .cord source files included in the sidecar archive
     pub fn build_block_files(&self) -> Vec<sidecar::BlockFile> {
         use std::collections::HashSet;
         let mut files = Vec::with_capacity(self.modules.len());
@@ -211,10 +210,11 @@ impl super::EditorState {
         } else {
             module_name.to_string()
         };
-        let mut candidate = format!("{}.cord", base);
+        let extension = acord_core::interp::EXTENSION;
+        let mut candidate = format!("{base}.{extension}");
         let mut n = 2;
         while used.contains(&candidate) {
-            candidate = format!("{}_{}.cord", base, n);
+            candidate = format!("{base}_{n}.{extension}");
             n += 1;
         }
         used.insert(candidate.clone());

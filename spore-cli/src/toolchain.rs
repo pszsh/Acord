@@ -3,7 +3,7 @@ use std::process::{Command, Stdio};
 
 use crate::call::Call;
 
-pub const TOOLCHAIN: &str = "nightly-2026-10-07";
+pub const TOOLCHAIN: &str = "nightly";
 
 pub fn rustc(call: &Call) -> Result<PathBuf, String> {
     let mut which = rustup(call)?;

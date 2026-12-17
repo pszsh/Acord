@@ -148,7 +148,7 @@ fn module_reload_picks_up_changed_file_without_restart() {
     let dir = std::env::temp_dir().join(format!("acord-reload-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
-    let file = dir.join("conf.cord");
+    let file = dir.join("conf.a");
 
     let mut i = Interpreter::new();
     i.add_module_path("conf", &file);

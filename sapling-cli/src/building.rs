@@ -13,5 +13,5 @@ pub fn library(asked: &Asked) -> Result<PathBuf, String> {
         carried.onto(&mut cargo);
     }
     cargo.current_dir(asked.workspace).env("CARGO_TARGET_DIR", asked.into).env_remove("CARGO_BUILD_TARGET_DIR");
-    acord_scion::crate_shim::built_library(cargo, asked.manifest, spore::profile::Profile::Tested)
+    spore::built_library(cargo, asked.manifest, spore::profile::Profile::Tested)
 }

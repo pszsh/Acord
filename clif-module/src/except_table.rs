@@ -1,4 +1,4 @@
-use cranelift_codegen::{CompiledCode, FinalizedMachExceptionHandler};
+use cranelift_codegen::{CompiledCode, MachExceptionHandler};
 use gimli::write::{Address, EndianVec, Writer};
 use gimli::{DW_EH_PE_omit, DW_EH_PE_uleb128, Encoding, Format, LittleEndian};
 
@@ -20,7 +20,7 @@ pub fn exception_table(code: &CompiledCode, address_size: u8) -> Vec<u8> {
             table.call_sites.0.push(CallSite { start, length: 1, landing_pad: 0, action_entry: None });
         }
         for &handler in call_site.exception_handlers {
-            let FinalizedMachExceptionHandler::Tag(tag, landing_pad) = handler else {
+            let MachExceptionHandler::Tag(tag, landing_pad) = handler else {
                 unreachable!("the fork tags every exception handler")
             };
             let action_entry = match tag.as_u32() {
@@ -28,7 +28,7 @@ pub fn exception_table(code: &CompiledCode, address_size: u8) -> Vec<u8> {
                 EXCEPTION_HANDLER_CATCH => Some(catch_action),
                 other => unreachable!("the fork tags handlers as cleanup or catch, not {other}"),
             };
-            table.call_sites.0.push(CallSite { start, length: 1, landing_pad: u64::from(landing_pad), action_entry });
+            table.call_sites.0.push(CallSite { start, length: 1, landing_pad: u64::from(landing_pad.as_offset()), action_entry });
         }
     }
     let mut written = EndianVec::new(LittleEndian);

@@ -893,8 +893,8 @@ impl<X: RiscvXlen> MachInst for InstAndKind<X> {
         vec![vec![0x13, 0x00, 0x00, 0x00]]
     }
 
-    fn rc_for_type(ty: Type) -> CodegenResult<(&'static [RegClass], &'static [Type])> {
-        Inst::rc_for_type(ty, X::BITS)
+    fn rc_for_type(ty: &Type) -> CodegenResult<(&[RegClass], &[Type])> {
+        Inst::rc_for_type(*ty, X::BITS)
     }
 
     fn gen_jump(target: MachLabel) -> Self {

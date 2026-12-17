@@ -16,10 +16,10 @@ fn tmp_dir(tag: &str) -> PathBuf {
 #[test]
 fn load_single_cord_file() {
     let dir = tmp_dir("single");
-    fs::write(dir.join("mathy.cord"), "let pi_squared = 9.8696\nfn double(x) { x * 2 }").unwrap();
+    fs::write(dir.join("mathy.a"), "let pi_squared = 9.8696\nfn double(x) { x * 2 }").unwrap();
 
     let mut i = Interpreter::new();
-    i.add_module_path("mathy", dir.join("mathy.cord"));
+    i.add_module_path("mathy", dir.join("mathy.a"));
     i.exec("use mathy").unwrap();
 
     assert!(matches!(i.get_var("pi_squared"), Some(Value::Number(n)) if (n - 9.8696).abs() < 1e-9));
@@ -34,8 +34,8 @@ fn load_dir_with_mod_cord() {
     let dir = tmp_dir("withmod");
     let lib = dir.join("lib");
     fs::create_dir_all(&lib).unwrap();
-    fs::write(lib.join("mod.cord"), "fn shout(s) { s + \"!\" }").unwrap();
-    fs::write(lib.join("other.cord"), "// ignored when mod.cord present").unwrap();
+    fs::write(lib.join("mod.a"), "fn shout(s) { s + \"!\" }").unwrap();
+    fs::write(lib.join("other.a"), "// ignored when mod.a present").unwrap();
 
     let mut i = Interpreter::new();
     i.add_module_path("lib", &lib);
@@ -52,8 +52,8 @@ fn load_dir_concats_cord_files_alphabetically() {
     let dir = tmp_dir("concat");
     let lib = dir.join("lib");
     fs::create_dir_all(&lib).unwrap();
-    fs::write(lib.join("a.cord"), "let a_val = 1").unwrap();
-    fs::write(lib.join("b.cord"), "let b_val = 2").unwrap();
+    fs::write(lib.join("a.a"), "let a_val = 1").unwrap();
+    fs::write(lib.join("b.a"), "let b_val = 2").unwrap();
 
     let mut i = Interpreter::new();
     i.add_module_path("lib", &lib);
@@ -68,10 +68,10 @@ fn load_dir_concats_cord_files_alphabetically() {
 #[test]
 fn use_item_imports_only_named_binding() {
     let dir = tmp_dir("filter");
-    fs::write(dir.join("utils.cord"), "let alpha = 1\nlet beta = 2\nlet gamma = 3").unwrap();
+    fs::write(dir.join("utils.a"), "let alpha = 1\nlet beta = 2\nlet gamma = 3").unwrap();
 
     let mut i = Interpreter::new();
-    i.add_module_path("utils", dir.join("utils.cord"));
+    i.add_module_path("utils", dir.join("utils.a"));
     i.exec("use utils::beta").unwrap();
 
     assert!(i.get_var("alpha").is_none());
@@ -84,10 +84,10 @@ fn use_item_imports_only_named_binding() {
 #[test]
 fn use_wildcard_imports_everything() {
     let dir = tmp_dir("wildcard");
-    fs::write(dir.join("utils.cord"), "let alpha = 1\nlet beta = 2").unwrap();
+    fs::write(dir.join("utils.a"), "let alpha = 1\nlet beta = 2").unwrap();
 
     let mut i = Interpreter::new();
-    i.add_module_path("utils", dir.join("utils.cord"));
+    i.add_module_path("utils", dir.join("utils.a"));
     i.exec("use utils::*").unwrap();
 
     assert!(matches!(i.get_var("alpha"), Some(Value::Number(n)) if n == 1.0));
@@ -100,8 +100,8 @@ fn use_wildcard_imports_everything() {
 fn use_module_colon_submodule_loads_sibling_cord_file() {
     let dir = tmp_dir("sibling");
     fs::create_dir_all(&dir).unwrap();
-    fs::write(dir.join("primitives.cord"), "let standard_outer = 9.8\nfn make_toroid() { 42 }").unwrap();
-    fs::write(dir.join("coils.cord"), "let standard_turns = 100").unwrap();
+    fs::write(dir.join("primitives.a"), "let standard_outer = 9.8\nfn make_toroid() { 42 }").unwrap();
+    fs::write(dir.join("coils.a"), "let standard_turns = 100").unwrap();
 
     let mut i = Interpreter::new();
     i.add_module_path("sitter", &dir);
@@ -118,10 +118,10 @@ fn use_module_colon_submodule_loads_sibling_cord_file() {
 #[test]
 fn use_falls_back_to_item_filter_when_no_submodule_on_disk() {
     let dir = tmp_dir("itemfilter");
-    fs::write(dir.join("utils.cord"), "let alpha = 1\nlet beta = 2").unwrap();
+    fs::write(dir.join("utils.a"), "let alpha = 1\nlet beta = 2").unwrap();
 
     let mut i = Interpreter::new();
-    i.add_module_path("utils", dir.join("utils.cord"));
+    i.add_module_path("utils", dir.join("utils.a"));
     i.exec("use utils::beta").unwrap();
 
     assert!(matches!(i.get_var("beta"), Some(Value::Number(n)) if n == 2.0));
@@ -133,12 +133,12 @@ fn use_falls_back_to_item_filter_when_no_submodule_on_disk() {
 #[test]
 fn sub_namespace_override_loads_distinct_source() {
     let dir = tmp_dir("subns");
-    fs::write(dir.join("main.cord"), "let from_main = true").unwrap();
-    fs::write(dir.join("sub.cord"), "let from_sub = true").unwrap();
+    fs::write(dir.join("main.a"), "let from_main = true").unwrap();
+    fs::write(dir.join("sub.a"), "let from_sub = true").unwrap();
 
     let mut i = Interpreter::new();
-    i.add_module_path("lib", dir.join("main.cord"));
-    i.add_module_subpath("lib", "extra", dir.join("sub.cord"));
+    i.add_module_path("lib", dir.join("main.a"));
+    i.add_module_subpath("lib", "extra", dir.join("sub.a"));
     i.exec("use lib::extra").unwrap();
 
     assert!(matches!(i.get_var("from_sub"), Some(Value::Bool(true))));
@@ -152,7 +152,7 @@ fn use_three_segment_path_loads_nested_submodule() {
     let dir = tmp_dir("ndepth3");
     let scene = dir.join("scene");
     fs::create_dir_all(&scene).unwrap();
-    fs::write(scene.join("primitives.cord"), "let toroid_outer = 12.5").unwrap();
+    fs::write(scene.join("primitives.a"), "let toroid_outer = 12.5").unwrap();
 
     let mut i = Interpreter::new();
     i.add_module_path("sitter", &dir);
@@ -168,7 +168,7 @@ fn use_four_segment_path_walks_hierarchy() {
     let dir = tmp_dir("ndepth4");
     let nested = dir.join("a").join("b").join("c");
     fs::create_dir_all(&nested).unwrap();
-    fs::write(nested.join("d.cord"), "let final_value = 7").unwrap();
+    fs::write(nested.join("d.a"), "let final_value = 7").unwrap();
 
     let mut i = Interpreter::new();
     i.add_module_path("a", dir.join("a"));
@@ -184,8 +184,8 @@ fn use_wildcard_at_depth_imports_all() {
     let dir = tmp_dir("wilddepth");
     let scene = dir.join("scene");
     fs::create_dir_all(&scene).unwrap();
-    fs::write(scene.join("a.cord"), "let alpha = 1").unwrap();
-    fs::write(scene.join("b.cord"), "let beta = 2").unwrap();
+    fs::write(scene.join("a.a"), "let alpha = 1").unwrap();
+    fs::write(scene.join("b.a"), "let beta = 2").unwrap();
 
     let mut i = Interpreter::new();
     i.add_module_path("sitter", &dir);
@@ -208,10 +208,10 @@ fn unregistered_module_no_ops() {
 #[test]
 fn unknown_item_errors() {
     let dir = tmp_dir("missing");
-    fs::write(dir.join("mod.cord"), "let present = 1").unwrap();
+    fs::write(dir.join("mod.a"), "let present = 1").unwrap();
 
     let mut i = Interpreter::new();
-    i.add_module_path("mod", dir.join("mod.cord"));
+    i.add_module_path("mod", dir.join("mod.a"));
     let err = i.exec("use mod::absent").unwrap_err().to_string();
     assert!(err.contains("absent"));
 
@@ -239,11 +239,11 @@ fn exports_carry_methods_and_traits() {
 #[test]
 fn load_module_extensions_inherit_into_subinterp() {
     let dir = tmp_dir("hookinherit");
-    fs::write(dir.join("lib.cord"), "let secret = magic()").unwrap();
+    fs::write(dir.join("lib.a"), "let secret = magic()").unwrap();
 
     let mut i = Interpreter::new();
     i.extend(Extension::new("constants").function("magic", || 99.0)).unwrap();
-    i.add_module_path("lib", dir.join("lib.cord"));
+    i.add_module_path("lib", dir.join("lib.a"));
     i.exec("use lib").unwrap();
 
     assert!(matches!(i.get_var("secret"), Some(Value::Number(n)) if n == 99.0));
@@ -255,10 +255,10 @@ fn load_module_extensions_inherit_into_subinterp() {
 fn a_module_runs_under_the_limits_of_the_interpreter_that_uses_it() {
     let loaded = |passes: u32| {
         let dir = tmp_dir(&format!("limited-{passes}"));
-        fs::write(dir.join("looping.cord"), format!("let k = 0\nwhile (k < {passes}) {{\n    k = k + 1\n}}")).expect("the module is written");
+        fs::write(dir.join("looping.a"), format!("let k = 0\nwhile (k < {passes}) {{\n    k = k + 1\n}}")).expect("the module is written");
         let mut i = Interpreter::new();
         i.set_limits(crate::interp::limits::Limits { call_depth: None, iterations: Some(10), number_digits: None });
-        i.add_module_path("looping", dir.join("looping.cord"));
+        i.add_module_path("looping", dir.join("looping.a"));
         let ran = i.exec("use looping").map(|_| ()).map_err(|e| e.to_string());
         fs::remove_dir_all(&dir).ok();
         ran

@@ -16,10 +16,10 @@ const COMPILED_PAGE: &str = "fn sq(x) -> value\n\nCompiled by Cranelift.\n\nArgu
 #[test]
 fn spore_run_compiles_the_cord_before_it_runs() {
     let compiled = Printed { out: format!("9\n{COMPILED_PAGE}\n"), err: String::new() };
-    is(run_text("squares.cord", SQUARES), Ok(compiled), "the eval lines of squares.cord")
+    is(run_text("squares.a", SQUARES), Ok(compiled), "the eval lines of squares.a")
         .expect("spore compiles sq before the eval lines run, so its page says a64");
 
-    let interpreted = printed("squares.cord", &evaluate_document(SQUARES));
+    let interpreted = printed("squares.a", &evaluate_document(SQUARES));
     let compiled = Printed { out: format!("9\n{COMPILED_PAGE}\n"), err: String::new() };
     is(interpreted, compiled, "the same Cord through the interpreter alone")
         .expect_err("nothing is compiled when the interpreter runs the Cord alone, so sq's page says any");
@@ -30,12 +30,12 @@ const MENDED: &str = "fn sq(x) {\n    return x * x\n}\n/= sq(3)\n/= sq(2)";
 
 #[test]
 fn an_error_goes_to_stderr_with_its_file_and_line() {
-    let broken = Printed { out: "9\n".to_string(), err: "broken.cord:5: undefined function 'nope'\n".to_string() };
-    is(run_text("broken.cord", BROKEN), Ok(broken), "a Cord calling a function it never defines")
+    let broken = Printed { out: "9\n".to_string(), err: "broken.a:5: undefined function 'nope'\n".to_string() };
+    is(run_text("broken.a", BROKEN), Ok(broken), "a Cord calling a function it never defines")
         .expect("the result still prints, and the error names the file and the line it is on, counted from 1");
 
-    let broken = Printed { out: "9\n".to_string(), err: "broken.cord:5: undefined function 'nope'\n".to_string() };
-    is(run_text("broken.cord", MENDED), Ok(broken), "the same Cord calling sq instead")
+    let broken = Printed { out: "9\n".to_string(), err: "broken.a:5: undefined function 'nope'\n".to_string() };
+    is(run_text("broken.a", MENDED), Ok(broken), "the same Cord calling sq instead")
         .expect_err("call a function the Cord defines and nothing reaches stderr");
 }
 
@@ -45,41 +45,41 @@ const USES_NOTES: &str = "use notes::cents\n/= cents(3)";
 #[test]
 fn a_cord_uses_a_cord_beside_it_by_name_and_one_with_nothing_beside_it_does_not_find_it() {
     let dir = scratch_dir("cord-beside");
-    std::fs::write(dir.join("notes.cord"), NOTES).expect("notes.cord is written");
-    std::fs::write(dir.join("main.cord"), USES_NOTES).expect("main.cord is written");
+    std::fs::write(dir.join("notes.a"), NOTES).expect("notes.a is written");
+    std::fs::write(dir.join("main.a"), USES_NOTES).expect("main.a is written");
     let found = Printed { out: "6\n".to_string(), err: String::new() };
-    let main = dir.join("main.cord");
-    is(run_file(&main), Ok(found), "main.cord using cents from notes.cord").expect("a Cord beside it is a module by its name");
+    let main = dir.join("main.a");
+    is(run_file(&main), Ok(found), "main.a using cents from notes.a").expect("a Cord beside it is a module by its name");
 
-    std::fs::remove_file(dir.join("notes.cord")).expect("notes.cord is removed");
+    std::fs::remove_file(dir.join("notes.a")).expect("notes.a is removed");
     let missing = Printed { out: String::new(), err: format!("{}:2: undefined function 'cents'\n", main.display()) };
-    is(run_file(&main), Ok(missing), "main.cord with nothing beside it").expect("with no notes.cord there is no cents");
+    is(run_file(&main), Ok(missing), "main.a with nothing beside it").expect("with no notes.a there is no cents");
 }
 
 const FAILS_FIRST: &str = "fn sq(x) {\n    return x * x\n}\n/= nope(2)\n/= sq(3)";
 
 #[test]
 fn a_run_stops_at_its_first_failing_line_and_one_with_no_failure_runs_every_line() {
-    let stopped = Printed { out: String::new(), err: "first.cord:4: undefined function 'nope'\n".to_string() };
-    is(run_text("first.cord", FAILS_FIRST), Ok(stopped), "a Cord whose first eval line fails").expect("nothing after the failing line runs");
+    let stopped = Printed { out: String::new(), err: "first.a:4: undefined function 'nope'\n".to_string() };
+    is(run_text("first.a", FAILS_FIRST), Ok(stopped), "a Cord whose first eval line fails").expect("nothing after the failing line runs");
     let mended = FAILS_FIRST.replace("nope(2)", "sq(2)");
     let every = Printed { out: "4\n9\n".to_string(), err: String::new() };
-    is(run_text("first.cord", &mended), Ok(every), "the same Cord with nothing failing").expect("every line runs when none fails");
+    is(run_text("first.a", &mended), Ok(every), "the same Cord with nothing failing").expect("every line runs when none fails");
 }
 
 #[test]
 fn a_cord_reads_a_file_beside_it_as_text_or_bytes_and_a_missing_one_names_the_path() {
     let dir = scratch_dir("cord-reads");
     std::fs::write(dir.join("data.txt"), "hi").expect("data.txt is written");
-    std::fs::write(dir.join("main.cord"), "/= read_to_string(\"data.txt\")\n/= read(\"data.txt\")").expect("main.cord is written");
+    std::fs::write(dir.join("main.a"), "/= read_to_string(\"data.txt\")\n/= read(\"data.txt\")").expect("main.a is written");
     let read = Printed { out: "hi\n[104, 105]\n".to_string(), err: String::new() };
-    is(run_file(&dir.join("main.cord")), Ok(read), "main.cord reading data.txt").expect("a path is read from beside the Cord");
+    is(run_file(&dir.join("main.a")), Ok(read), "main.a reading data.txt").expect("a path is read from beside the Cord");
 
     std::fs::remove_file(dir.join("data.txt")).expect("data.txt is removed");
-    let main = dir.join("main.cord");
+    let main = dir.join("main.a");
     let wanted = format!("{}:1: {}: No such file or directory (os error 2)\n", main.display(), dir.join("data.txt").display());
     let missing = Printed { out: String::new(), err: wanted };
-    is(run_file(&main), Ok(missing), "main.cord with no data.txt").expect("a missing file is an error naming where it was looked for");
+    is(run_file(&main), Ok(missing), "main.a with no data.txt").expect("a missing file is an error naming where it was looked for");
 }
 
 #[test]
@@ -87,7 +87,7 @@ fn a_name_that_is_not_on_disk_is_a_package_unless_it_is_spelled_like_a_file() {
     is(input(Some("geometry"), Path::new(".")), Input::Scope(Scope::Package { at: PathBuf::from("."), names: vec!["geometry".to_string()] }), "what `geometry` names")
         .expect("a bare name with nothing on disk by that name is a package");
 
-    is(input(Some("geometry.cord"), Path::new(".")), Input::Scope(Scope::Package { at: PathBuf::from("."), names: vec!["geometry.cord".to_string()] }), "what `geometry.cord` names")
+    is(input(Some("geometry.a"), Path::new(".")), Input::Scope(Scope::Package { at: PathBuf::from("."), names: vec!["geometry.a".to_string()] }), "what `geometry.a` names")
         .expect_err("a name with an extension is a Cord, so a missing one is reported as a missing file");
 }
 

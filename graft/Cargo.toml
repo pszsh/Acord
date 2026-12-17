@@ -7,6 +7,6 @@ repository = "https://git.else-if.org/jess/Acord"
 license-file = "../LICENCE"
 
 [dependencies]
-cranelift-codegen = { version = "0.135.0", default-features = false, features = ["std", "riscv64"] }
-cranelift-reader = "0.135.0"
+cranelift-codegen = { version = "0.137.4", default-features = false, features = ["std", "riscv64"] }
+cranelift-reader = "0.137.4"
 target-lexicon = "0.13"

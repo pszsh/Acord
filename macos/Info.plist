@@ -39,7 +39,7 @@
             <string>Owner</string>
             <key>LSItemContentTypes</key>
             <array>
-                <string>org.else-if.acord.cord</string>
+                <string>org.else-if.acord.a</string>
             </array>
         </dict>
         <dict>
@@ -476,7 +476,7 @@
     <array>
         <dict>
             <key>UTTypeIdentifier</key>
-            <string>org.else-if.acord.cord</string>
+            <string>org.else-if.acord.a</string>
             <key>UTTypeDescription</key>
             <string>Cord</string>
             <key>UTTypeIconFile</key>
@@ -490,8 +490,6 @@
                 <key>public.filename-extension</key>
                 <array>
                     <string>a</string>
-                    <string>cord</string>
-                    <string>cordial</string>
                 </array>
             </dict>
         </dict>

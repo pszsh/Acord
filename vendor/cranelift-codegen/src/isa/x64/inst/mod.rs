@@ -1407,16 +1407,14 @@ impl MachInst for Inst {
         ]
     }
 
-    fn rc_for_type(ty: Type) -> CodegenResult<(&'static [RegClass], &'static [Type])> {
-        match ty {
-            types::I8 => Ok((&[RegClass::Int], &[types::I8])),
-            types::I16 => Ok((&[RegClass::Int], &[types::I16])),
-            types::I32 => Ok((&[RegClass::Int], &[types::I32])),
-            types::I64 => Ok((&[RegClass::Int], &[types::I64])),
-            types::F16 => Ok((&[RegClass::Float], &[types::F16])),
-            types::F32 => Ok((&[RegClass::Float], &[types::F32])),
-            types::F64 => Ok((&[RegClass::Float], &[types::F64])),
-            types::F128 => Ok((&[RegClass::Float], &[types::F128])),
+    fn rc_for_type(ty: &Type) -> CodegenResult<(&[RegClass], &[Type])> {
+        match *ty {
+            types::I8 | types::I16 | types::I32 | types::I64 => {
+                Ok((&[RegClass::Int], core::slice::from_ref(ty)))
+            }
+            types::F16 | types::F32 | types::F64 | types::F128 => {
+                Ok((&[RegClass::Float], core::slice::from_ref(ty)))
+            }
             types::I128 => Ok((&[RegClass::Int, RegClass::Int], &[types::I64, types::I64])),
             _ if ty.is_vector() && ty.bits() <= 128 => {
                 let types = &[types::I8X2, types::I8X4, types::I8X8, types::I8X16];
@@ -1469,7 +1467,9 @@ impl MachInst for Inst {
 
     fn is_safepoint(&self) -> bool {
         match self {
-            Inst::CallKnown { .. } | Inst::CallUnknown { .. } => true,
+            Inst::CallKnown { .. } | Inst::CallUnknown { .. } | Inst::StackSwitchBasic { .. } => {
+                true
+            }
             _ => false,
         }
     }
@@ -1597,6 +1597,10 @@ impl asm::AvailableFeatures for &EmitInfo {
     fn avx512vnni(&self) -> bool {
         self.isa_flags.has_avx512vnni()
     }
+
+    fn apx(&self) -> bool {
+        self.isa_flags.has_apx()
+    }
 }
 
 impl MachInstEmit for Inst {
@@ -1636,7 +1640,12 @@ impl MachInstLabelUse for LabelUse {
 
     fn max_neg_range(self) -> CodeOffset {
         match self {
-            LabelUse::JmpRel32 | LabelUse::PCRel32 => 0x8000_0000,
+            // `JmpRel32` subtracts 4 from the label distance when patching
+            // (the displacement is relative to the end of the 4-byte field),
+            // so the most negative distance that still fits in an `i32` is
+            // 4 bytes smaller than for `PCRel32`.
+            LabelUse::JmpRel32 => 0x8000_0000 - 4,
+            LabelUse::PCRel32 => 0x8000_0000,
         }
     }
 
@@ -1647,22 +1656,26 @@ impl MachInstLabelUse for LabelUse {
     }
 
     fn patch(self, buffer: &mut [u8], use_offset: CodeOffset, label_offset: CodeOffset) {
-        let pc_rel = (label_offset as i64) - (use_offset as i64);
-        debug_assert!(pc_rel <= self.max_pos_range() as i64);
-        debug_assert!(pc_rel >= -(self.max_neg_range() as i64));
-        let pc_rel = pc_rel as u32;
-        match self {
-            LabelUse::JmpRel32 => {
-                let addend = u32::from_le_bytes([buffer[0], buffer[1], buffer[2], buffer[3]]);
-                let value = pc_rel.wrapping_add(addend).wrapping_sub(4);
-                buffer.copy_from_slice(&value.to_le_bytes()[..]);
-            }
-            LabelUse::PCRel32 => {
-                let addend = u32::from_le_bytes([buffer[0], buffer[1], buffer[2], buffer[3]]);
-                let value = pc_rel.wrapping_add(addend);
-                buffer.copy_from_slice(&value.to_le_bytes()[..]);
-            }
-        }
+        let pc_rel = i64::from(label_offset) - i64::from(use_offset);
+        debug_assert!(pc_rel <= i64::from(self.max_pos_range()));
+        debug_assert!(pc_rel >= -i64::from(self.max_neg_range()));
+        let addend = i64::from(i32::from_le_bytes([
+            buffer[0], buffer[1], buffer[2], buffer[3],
+        ]));
+        let value = match self {
+            LabelUse::JmpRel32 => pc_rel + addend - 4,
+            LabelUse::PCRel32 => pc_rel + addend,
+        };
+        // The range checks above only consider the label distance, not the
+        // addend already present in the buffer, so check that the final
+        // value actually fits rather than silently wrapping.
+        let value = i32::try_from(value).unwrap_or_else(|_| {
+            panic!(
+                "{self:?} displacement out of range: use_offset={use_offset:#x} \
+                 label_offset={label_offset:#x} addend={addend:#x}"
+            )
+        });
+        buffer.copy_from_slice(&value.to_le_bytes()[..]);
     }
 
     fn supports_veneer(self) -> bool {
@@ -1691,7 +1704,7 @@ impl MachInstLabelUse for LabelUse {
 
     fn from_reloc(reloc: Reloc, addend: Addend) -> Option<Self> {
         match (reloc, addend) {
-            (Reloc::X86CallPCRel4, -4) => Some(LabelUse::JmpRel32),
+            (Reloc::X86PCRel4 | Reloc::X86CallPCRel4, -4) => Some(LabelUse::JmpRel32),
             _ => None,
         }
     }

@@ -48,7 +48,7 @@ pub use compiled::{
     is_pure_numeric_body, typed_higher, CompiledDispatch, CompiledTypes, TypedHigher, DISPATCH_BUILTINS, PURE_BUILTINS, VALUE_BUILTINS,
 };
 pub use module_paths::ModuleRegistry;
-pub use modules::{extract_use_declarations, read_module_source, ModuleExports, UseDecl};
+pub use modules::{extract_use_declarations, is_cord, read_module_source, ModuleExports, UseDecl, EXTENSION};
 pub use parse::{parse_program, Parser};
 pub use powi::pow_f64;
 pub use ring::RingBuf;

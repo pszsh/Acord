@@ -714,7 +714,7 @@ mod a_module_documents_itself {
         let dir = std::env::temp_dir().join(format!("acord-docs-{}-{}", tag, std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("the temp dir is writable");
-        let file = dir.join("geometry.cord");
+        let file = dir.join("geometry.a");
         fs::write(&file, source).expect("the module file is writable");
         file
     }

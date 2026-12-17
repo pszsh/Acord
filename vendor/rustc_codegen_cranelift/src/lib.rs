@@ -158,8 +158,8 @@ impl CodegenBackend for CraneliftCodegenBackend {
 
         CodegenBackendInit {
             global_backend_features: vec![],
-            replaced_intrinsics: vec![],
-            fallback_intrinsics: vec![sym::type_id_eq],
+            replaced_rustc_intrinsics: vec![sym::fma],
+            fallback_rustc_intrinsics: vec![sym::type_id_eq],
             thin_lto_supported: false,
         }
     }
@@ -175,9 +175,9 @@ impl CodegenBackend for CraneliftCodegenBackend {
                 Os::None => vec![],
                 // On macOS the aes, sha2 and sha3 features are enabled by default and ring
                 // fails to compile on macOS when they are not present.
-                Os::MacOs => vec![sym::neon, sym::aes, sym::sha2, sym::sha3],
+                Os::MacOs => vec![sym::neon, Symbol::intern("fp-armv8"), sym::aes, sym::sha2, sym::sha3],
                 // AArch64 mandates Neon support
-                _ => vec![sym::neon],
+                _ => vec![sym::neon, Symbol::intern("fp-armv8")],
             },
             _ => vec![],
         };

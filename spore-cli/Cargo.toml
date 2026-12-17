@@ -13,7 +13,7 @@ path = "src/lib.rs"
 
 [dependencies]
 acord-core = { path = "../core" }
-acord-compile = { path = "../compile" }
+spore = { path = "../spore" }
 anyhow = "1"
 cargo = { version = "0.100", features = ["all-static"] }
 cargo-platform = "0.3.3"
@@ -33,7 +33,6 @@ libc = "0.2"
 
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
 notify = "8"
-spore = { path = "../spore" }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_System_SystemInformation", "Win32_System_LibraryLoader"] }
@@ -44,8 +43,8 @@ tar = "0.4.46"
 
 [dev-dependencies]
 clif-optimize = { path = "../clif-optimize" }
-cranelift-codegen = "0.135.0"
-cranelift-frontend = "0.135.0"
-cranelift-jit = "0.135.0"
-cranelift-module = "0.135.0"
-cranelift-native = "0.135.0"
+cranelift-codegen = "0.137.4"
+cranelift-frontend = "0.137.4"
+cranelift-jit = "0.137.4"
+cranelift-module = "0.137.4"
+cranelift-native = "0.137.4"

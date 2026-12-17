@@ -1224,17 +1224,14 @@ impl MachInst for Inst {
         vec![vec![0x07, 0x07]]
     }
 
-    fn rc_for_type(ty: Type) -> CodegenResult<(&'static [RegClass], &'static [Type])> {
-        match ty {
-            types::I8 => Ok((&[RegClass::Int], &[types::I8])),
-            types::I16 => Ok((&[RegClass::Int], &[types::I16])),
-            types::I32 => Ok((&[RegClass::Int], &[types::I32])),
-            types::I64 => Ok((&[RegClass::Int], &[types::I64])),
-            types::F16 => Ok((&[RegClass::Float], &[types::F16])),
-            types::F32 => Ok((&[RegClass::Float], &[types::F32])),
-            types::F64 => Ok((&[RegClass::Float], &[types::F64])),
-            types::F128 => Ok((&[RegClass::Float], &[types::F128])),
-            types::I128 => Ok((&[RegClass::Float], &[types::I128])),
+    fn rc_for_type(ty: &Type) -> CodegenResult<(&[RegClass], &[Type])> {
+        match *ty {
+            types::I8 | types::I16 | types::I32 | types::I64 => {
+                Ok((&[RegClass::Int], core::slice::from_ref(ty)))
+            }
+            types::F16 | types::F32 | types::F64 | types::F128 | types::I128 => {
+                Ok((&[RegClass::Float], core::slice::from_ref(ty)))
+            }
             _ if ty.is_vector() && ty.bits() == 128 => Ok((&[RegClass::Float], &[types::I8X16])),
             _ => Err(CodegenError::Unsupported(format!(
                 "Unexpected SSA-value type: {ty}"
@@ -3697,15 +3694,30 @@ impl MachInstLabelUse for LabelUse {
             LabelUse::BranchRIL => {
                 buffer[2..6].clone_from_slice(&u32::to_be_bytes(pc_rel_shifted as u32));
             }
+            // For the following two cases, the range checks above only
+            // consider the label distance, not the addend already in the
+            // buffer, so check that the final value actually fits rather than
+            // silently wrapping.
             LabelUse::PCRel32 => {
-                let insn_word = u32::from_be_bytes([buffer[0], buffer[1], buffer[2], buffer[3]]);
-                let insn_word = insn_word.wrapping_add(pc_rel as u32);
-                buffer[0..4].clone_from_slice(&u32::to_be_bytes(insn_word));
+                let addend = i32::from_be_bytes([buffer[0], buffer[1], buffer[2], buffer[3]]);
+                let value = i32::try_from(pc_rel + i64::from(addend)).unwrap_or_else(|_| {
+                    panic!(
+                        "{self:?} displacement out of range: use_offset={use_offset:#x} \
+                         label_offset={label_offset:#x} addend={addend:#x}"
+                    )
+                });
+                buffer[0..4].clone_from_slice(&i32::to_be_bytes(value));
             }
             LabelUse::PCRel32Dbl => {
-                let insn_word = u32::from_be_bytes([buffer[0], buffer[1], buffer[2], buffer[3]]);
-                let insn_word = insn_word.wrapping_add((pc_rel_shifted + 1) as u32);
-                buffer[0..4].clone_from_slice(&u32::to_be_bytes(insn_word));
+                let addend = i32::from_be_bytes([buffer[0], buffer[1], buffer[2], buffer[3]]);
+                let value =
+                    i32::try_from(pc_rel_shifted + 1 + i64::from(addend)).unwrap_or_else(|_| {
+                        panic!(
+                            "{self:?} displacement out of range: use_offset={use_offset:#x} \
+                             label_offset={label_offset:#x} addend={addend:#x}"
+                        )
+                    });
+                buffer[0..4].clone_from_slice(&i32::to_be_bytes(value));
             }
         }
     }

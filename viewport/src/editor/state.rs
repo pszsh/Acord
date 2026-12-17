@@ -106,8 +106,8 @@ pub struct EditorState {
     pub(super) in_eval_all: bool,
     pub(super) crate_polled: Instant,
     pub(super) crate_cache_dir: Option<std::path::PathBuf>,
-    pub(super) doc_layer: Option<acord_compile::DocumentLayer>,
-    pub(super) jit: Option<super::jit::Jit>,
+    pub(super) doc_layer: Option<spore::cordial::DocumentLayer>,
+    pub(super) jit: Option<spore::cordial::Jit>,
     pub(super) crate_shim: Option<(acord_scion::LoadedShim, u64)>,
     pub(super) crate_job: Option<super::eval::CrateJob>,
     pub diagnostics: Vec<LineDiagnostic>,
@@ -313,7 +313,7 @@ impl EditorState {
     }
 
     pub fn start_jit(&mut self, finished: impl Fn() + Send + 'static) {
-        self.jit.get_or_insert_with(|| super::jit::Jit::started(finished));
+        self.jit.get_or_insert_with(|| spore::cordial::Jit::started(finished));
     }
 
     pub fn compiled_arrived(&mut self) {

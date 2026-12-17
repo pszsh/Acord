@@ -10,7 +10,6 @@ Every extension listed below opens in Acord. Edit the list, save it, then press 
 - markdown
 - txt
 - a
-- cord
 - toml
 - rs
 ";

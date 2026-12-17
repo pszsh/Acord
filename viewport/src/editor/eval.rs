@@ -29,44 +29,6 @@ fn parse_cargo_eval(line: &str) -> Option<String> {
     }
 }
 
-const CARGO_BIN: &str = if cfg!(windows) { "cargo.exe" } else { "cargo" };
-
-fn cargo_home() -> Option<PathBuf> {
-    if let Some(explicit) = std::env::var_os("CARGO_HOME") {
-        return Some(PathBuf::from(explicit));
-    }
-    let user = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
-    Some(PathBuf::from(user).join(".cargo"))
-}
-
-fn cargo_path() -> PathBuf {
-    if let Some(shim) = cargo_home().map(|h| h.join("bin").join(CARGO_BIN)) && shim.exists() {
-        return shim;
-    }
-    if let Some(explicit) = std::env::var_os("CARGO") {
-        return PathBuf::from(explicit);
-    }
-    if let Some(built_with) = option_env!("CARGO").map(PathBuf::from) && built_with.exists() {
-        return built_with;
-    }
-    PathBuf::from(CARGO_BIN)
-}
-
-fn run_cargo(dir: &std::path::Path, cmd: &str) -> (bool, String) {
-    let args: Vec<&str> = cmd.split_whitespace().skip(1).collect();
-    match acord_scion::crate_shim::shim_cargo(cargo_path(), dir).args(&args).output() {
-        Ok(o) => {
-            let mut s = String::new();
-            s.push_str(&String::from_utf8_lossy(&o.stdout));
-            s.push_str(&String::from_utf8_lossy(&o.stderr));
-            let s = s.trim_end().to_string();
-            let text = if s.is_empty() { format!("$ {} — ok", cmd) } else { s };
-            (o.status.success(), text)
-        }
-        Err(e) => (false, format!("$ {} — cargo unavailable: {}", cmd, e)),
-    }
-}
-
 const CRATE_WARNING: &str =
     "⚠ external crate added — this note now depends on it and is no longer self-contained. cargo output:";
 
@@ -74,48 +36,6 @@ const CRATE_OUTPUT_LINES: usize = 12;
 const CRATE_POLL_MS: u128 = 100;
 const CRATE_READY: &str = "✓";
 const CRATE_WORKING: &str = "…";
-
-
-const SHIM_STAGE_PREFIX: &str = "acord_shim_";
-
-const SHIM_EXT: &str = if cfg!(target_os = "windows") {
-    "dll"
-} else if cfg!(target_os = "macos") {
-    "dylib"
-} else {
-    "so"
-};
-
-fn stage_shim(debug: &std::path::Path, built: &std::path::Path) -> Result<PathBuf, String> {
-    use std::hash::Hasher;
-    let bytes = std::fs::read(built).map_err(|e| format!("{}: {e}", built.display()))?;
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    h.write(&bytes);
-    let staged = debug.join(format!("{}{:016x}.{}", SHIM_STAGE_PREFIX, h.finish(), SHIM_EXT));
-    if !staged.is_file() {
-        let partial = staged.with_extension("partial");
-        std::fs::write(&partial, &bytes).map_err(|e| format!("{}: {e}", partial.display()))?;
-        std::fs::rename(&partial, &staged).map_err(|e| format!("{}: {e}", staged.display()))?;
-    }
-    prune_staged_shims(debug, &staged);
-    Ok(staged)
-}
-
-fn prune_staged_shims(debug: &std::path::Path, keep: &std::path::Path) {
-    let Ok(entries) = std::fs::read_dir(debug) else { return };
-    for path in entries.filter_map(|e| e.ok().map(|e| e.path())) {
-        if path == keep {
-            continue;
-        }
-        let is_stage = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.starts_with(SHIM_STAGE_PREFIX));
-        if is_stage {
-            let _ = std::fs::remove_file(&path);
-        }
-    }
-}
 
 fn tail_lines(text: &str, n: usize) -> String {
     let lines: Vec<&str> = text.lines().collect();
@@ -132,52 +52,10 @@ fn parse_crate_use(line: &str) -> Option<String> {
     if name.is_empty() { None } else { Some(name) }
 }
 
-fn ensure_compilercache(dir: &std::path::Path) {
-    let _ = std::fs::create_dir_all(dir.join("src"));
-    let _ = std::fs::remove_file(dir.join("rust-toolchain.toml"));
-    let _ = std::fs::remove_file(dir.join(".cargo").join("config.toml"));
-    let manifest = dir.join("Cargo.toml");
-    if !manifest.exists() {
-        let _ = std::fs::write(
-            &manifest,
-            "[package]\nname = \"acord_compilercache\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n\n[dependencies]\n",
-        );
-    }
-    let lib_rs = dir.join("src").join("lib.rs");
-    if !lib_rs.exists() {
-        let _ = std::fs::write(&lib_rs, "\n");
-    }
-}
-
-fn crate_in_manifest(dir: &std::path::Path, name: &str) -> bool {
-    manifest_deps(dir).iter().any(|d| d == name)
-}
-
-fn manifest_deps(dir: &std::path::Path) -> Vec<String> {
-    let Ok(toml) = std::fs::read_to_string(dir.join("Cargo.toml")) else { return Vec::new() };
-    let mut out: Vec<String> = Vec::new();
-    let mut in_deps = false;
-    for line in toml.lines() {
-        let line = line.trim();
-        if line.starts_with('[') {
-            in_deps = line == "[dependencies]";
-            continue;
-        }
-        if !in_deps || line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if let Some((name, _)) = line.split_once('=') {
-            let name = name.trim();
-            if !name.is_empty() {
-                out.push(name.to_string());
-            }
-        }
-    }
-    out
-}
 
 pub(super) enum ShimPhase {
     Probe,
+    Methods,
     Real,
 }
 
@@ -859,7 +737,7 @@ impl super::EditorState {
 
     /// everything the editor gives its own interpreters, for one an embedder builds itself:
     /// crate calls, compiled dispatch, and the transition between them.
-    pub fn document_layer(&self) -> Option<acord_compile::DocumentLayer> {
+    pub fn document_layer(&self) -> Option<spore::cordial::DocumentLayer> {
         self.doc_layer.clone()
     }
 
@@ -955,15 +833,11 @@ impl super::EditorState {
             self.trigger_shim_build(&call_stmts, &calls, calls_key);
         }
         let shim = self.crate_shim.as_ref().filter(|(_, sk)| *sk == calls_key).map(|(s, _)| s);
-        self.doc_layer = Some(acord_compile::DocumentLayer::new(&src, shim));
+        self.doc_layer = Some(spore::cordial::DocumentLayer::new(&src, shim));
     }
 
     fn spawn_shim_build(build_dir: PathBuf) -> std::thread::JoinHandle<Result<PathBuf, String>> {
-        std::thread::spawn(move || -> Result<PathBuf, String> {
-            let built = acord_scion::crate_shim::shim_library(&cargo_path(), &build_dir)?;
-            let debug = built.parent().ok_or_else(|| format!("{} sits in no directory", built.display()))?;
-            stage_shim(debug, &built)
-        })
+        std::thread::spawn(move || spore::crates::build(&build_dir))
     }
 
     fn trigger_shim_build(
@@ -984,17 +858,16 @@ impl super::EditorState {
             return;
         }
         let dir = self.compilercache_dir();
-        ensure_compilercache(&dir);
+        spore::crates::prepare(&dir);
         // the manifest is synced during evaluation, which runs after this on the same tick. Building
         // before the crate is declared fails with a resolution error that has nothing to do with the
         // note, so wait for the dependency to actually be there.
-        let present = manifest_deps(&dir);
+        let present = spore::crates::declared(&dir);
         if !deps.iter().all(|d| present.contains(d)) {
             return;
         }
-        let probe_src = acord_scion::crate_shim::emit_probe_shim(calls);
-        if let Err(e) = std::fs::write(dir.join("src").join("lib.rs"), &probe_src) {
-            self.set_crate_error(Some(e.to_string()));
+        if let Err(e) = spore::crates::write_source(&dir, &acord_scion::crate_shim::emit_probe_shim(calls)) {
+            self.set_crate_error(Some(e));
             self.crate_failed_key = Some(failure_key);
             return;
         }
@@ -1041,35 +914,23 @@ impl super::EditorState {
         };
         match job.phase {
             ShimPhase::Probe => {
-                let mut calls = job.calls;
-                acord_scion::crate_shim::classify_arg_kinds_from_path(&lib_path, &mut calls);
-                let rettypes = acord_scion::crate_shim::query_rettypenames_from_path(&lib_path, &calls);
-                let methods =
-                    acord_scion::crate_shim::collect_method_wrappers(&job.stmts, &rettypes);
-                calls.extend(methods);
-                let real_src = acord_scion::crate_shim::emit_shim(&calls);
-                let dir = self.compilercache_dir();
-                if let Err(e) = std::fs::write(dir.join("src").join("lib.rs"), &real_src) {
-                    self.set_crate_error(Some(e.to_string()));
-                    self.crate_failed_key = Some(job.failure_key);
-                    return;
-                }
-                let handle = Self::spawn_shim_build(dir);
-                self.crate_job = Some(CrateJob {
-                    handle,
-                    calls,
-                    stmts: job.stmts,
-                    calls_key: job.calls_key,
-                    failure_key: job.failure_key,
-                    phase: ShimPhase::Real,
-                });
+                let calls = spore::crates::probed(job.calls, &job.stmts, &lib_path);
+                let (source, phase) = match spore::crates::has_methods(&calls) {
+                    true => (acord_scion::crate_shim::emit_probe_shim(&calls), ShimPhase::Methods),
+                    false => (acord_scion::crate_shim::emit_shim(&calls), ShimPhase::Real),
+                };
+                self.next_shim_phase(job.stmts, calls, job.calls_key, job.failure_key, &source, phase);
+            }
+            ShimPhase::Methods => {
+                let calls = spore::crates::classified(job.calls, &lib_path).0;
+                let source = acord_scion::crate_shim::emit_shim(&calls);
+                self.next_shim_phase(job.stmts, calls, job.calls_key, job.failure_key, &source, ShimPhase::Real);
             }
             ShimPhase::Real => {
-                let mangled: Vec<String> = job.calls.iter().map(|c| c.mangled.clone()).collect();
-                match acord_scion::LoadedShim::load(&lib_path, &mangled) {
+                match spore::crates::load(&lib_path, &job.calls) {
                     Ok(shim) => {
                         self.crate_shim = Some((shim, job.calls_key));
-                            self.crate_error = None;
+                        self.crate_error = None;
                         self.crate_failed_key = None;
                         self.heavy_pending = true;
                         self.eval_dirty = true;
@@ -1081,6 +942,25 @@ impl super::EditorState {
                 }
             }
         }
+    }
+
+    fn next_shim_phase(
+        &mut self,
+        stmts: Vec<acord_core::interp::Stmt>,
+        calls: Vec<acord_scion::crate_shim::CrateCall>,
+        calls_key: u64,
+        failure_key: u64,
+        source: &str,
+        phase: ShimPhase,
+    ) {
+        let dir = self.compilercache_dir();
+        if let Err(e) = spore::crates::write_source(&dir, source) {
+            self.set_crate_error(Some(e));
+            self.crate_failed_key = Some(failure_key);
+            return;
+        }
+        let handle = Self::spawn_shim_build(dir);
+        self.crate_job = Some(CrateJob { handle, calls, stmts, calls_key, failure_key, phase });
     }
 
     pub(super) fn run_eval(&mut self) {
@@ -1245,12 +1125,12 @@ impl super::EditorState {
 
         let cache_dir = self.compilercache_dir();
         if !cargo_lines.is_empty() || !crate_uses.is_empty() {
-            ensure_compilercache(&cache_dir);
+            spore::crates::prepare(&cache_dir);
         }
 
         for (line, cmd) in cargo_lines {
             if !self.cargo_output.contains_key(&cmd) {
-                let (ok, out) = run_cargo(&cache_dir, &cmd);
+                let (ok, out) = spore::crates::cargo(&cache_dir, &cmd);
                 self.cargo_output.insert(cmd.clone(), (ok, tail_lines(&out, CRATE_OUTPUT_LINES)));
             }
             let (ok, output) = self.cargo_output.get(&cmd).cloned().unwrap_or((true, String::new()));
@@ -1283,10 +1163,10 @@ impl super::EditorState {
         for (idx, (line, name)) in crate_uses.iter().enumerate() {
             let key = format!("crate:{}", name);
             if !self.cargo_output.contains_key(&key) {
-                let entry = if crate_in_manifest(&cache_dir, name) {
+                let entry = if spore::crates::declared(&cache_dir).iter().any(|d| d == name) {
                     (true, CRATE_READY.to_string())
                 } else {
-                    let (ok, out) = run_cargo(&cache_dir, &format!("cargo add {name}"));
+                    let (ok, out) = spore::crates::cargo(&cache_dir, &format!("cargo add {name}"));
                     // the manifest just gained a crate, so the shim build that declined to start
                     // without it gets another go.
                     if ok {
@@ -1325,11 +1205,11 @@ impl super::EditorState {
     }
 
     fn prune_undeclared_crates(&mut self, cache_dir: &std::path::Path, crate_uses: &[(usize, String)]) {
-        for stale in manifest_deps(cache_dir) {
+        for stale in spore::crates::declared(cache_dir) {
             if crate_uses.iter().any(|(_, name)| *name == stale) {
                 continue;
             }
-            let (ok, _) = run_cargo(cache_dir, &format!("cargo remove {stale}"));
+            let (ok, _) = spore::crates::cargo(cache_dir, &format!("cargo remove {stale}"));
             if ok {
                 self.cargo_output.remove(&format!("crate:{}", stale));
                 self.crate_failed_key = None;
@@ -1568,26 +1448,4 @@ pub(super) fn parse_let_binding(line: &str) -> Option<String> {
         return None;
     }
     Some(name.to_string())
-}
-
-#[cfg(test)]
-mod staged_shims {
-    use super::*;
-
-    #[test]
-    fn a_shim_rebuilt_into_other_bytes_is_staged_at_a_path_of_its_own_and_the_same_bytes_at_the_same_path() {
-        let debug = std::env::temp_dir().join(format!("acord-staged-shims-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&debug);
-        std::fs::create_dir_all(&debug).expect("a scratch build folder");
-        let built = debug.join(format!("libacord_compilercache.{SHIM_EXT}"));
-        let stage = |bytes: &[u8]| {
-            std::fs::write(&built, bytes).expect("a library is built");
-            stage_shim(&debug, &built).expect("the library is staged")
-        };
-        let (first, again, rebuilt) = (stage(b"first build"), stage(b"first build"), stage(b"rebuilt against new dependencies"));
-        let held = std::fs::read(&rebuilt).expect("the staged library is there");
-        let kept = std::fs::read_dir(&debug).expect("the build folder lists").filter(|e| e.as_ref().is_ok_and(|e| e.path() != built)).count();
-        std::fs::remove_dir_all(&debug).ok();
-        assert_eq!((first == again, first == rebuilt, held, kept), (true, false, b"rebuilt against new dependencies".to_vec(), 1));
-    }
 }

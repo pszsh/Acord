@@ -66,6 +66,7 @@ pub use crate::ir::memflags::{
 pub use crate::ir::memtype::{MemoryTypeData, MemoryTypeField};
 pub use crate::ir::pcc::{ArrayLayout, Expr, Fact};
 pub use crate::ir::progpoint::ProgramPoint;
+pub use crate::ir::sourceloc::MaybeRelSourceLoc;
 pub use crate::ir::sourceloc::RelSourceLoc;
 pub use crate::ir::sourceloc::SourceLoc;
 pub use crate::ir::stackslot::{

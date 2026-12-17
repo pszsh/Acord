@@ -33,4 +33,4 @@ mod widert;
 
 pub use engine::{check_facts, Decomposer, WITHIN_PAGE_REACH};
 pub use document_layer::DocumentLayer;
-pub use program::run_cord;
+pub use program::{run_cord, run_with_shim};

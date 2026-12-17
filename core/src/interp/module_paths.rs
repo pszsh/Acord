@@ -69,8 +69,7 @@ impl ModuleRegistry {
         for entry in std::fs::read_dir(dir)? {
             let entry = entry?;
             let path = entry.path();
-            let is_cord = path.extension().and_then(|e| e.to_str()) == Some("cord");
-            if !entry.file_type()?.is_dir() && !is_cord { continue; }
+            if !entry.file_type()?.is_dir() && !crate::interp::modules::is_cord(&path) { continue; }
             let Some(name) = path.file_stem().and_then(|n| n.to_str()) else { continue };
             if name.starts_with('.') { continue; }
             self.add(name, dir.join(name));

@@ -15,7 +15,7 @@ Usage: spore run [*input*]
     - input: Filepath or workspace path. The Cord to run, or the directory, package or crate that holds it. Without one, runs the workspace you are in.
 Examples:
     - "spore run": Compiles and runs the workspace you are in.
-    - "spore run primes.cord": Compiles and runs one Cord.
+    - "spore run primes.a": Compiles and runs one Cord.
 `spore` ***run***: \\ The program is fully compiled and then ran, as it is with cargo. \\
 
 Usage: spore build [*input*]

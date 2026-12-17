@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 
-use acord_compile::run_cord;
+use spore::cordial::run_cord;
 use acord_core::eval::DocumentResult;
 use acord_core::interp::Interpreter;
 
@@ -211,7 +211,7 @@ pub(crate) const BUILD_TAKES: &str = "directory, package or crate";
 
 fn run_command(args: &[String], call: &Call, base: Option<&Path>) -> Result<u8, String> {
     let named = named("run", args, RUN_TAKES)?;
-    acord_compile::check_facts(named.check);
+    spore::cordial::check_facts(named.check);
     let settings = named.settings(call);
     match named_input(&named, &call.here, base, "run", RUN_TAKES)? {
         Input::Cord(path) if named.program_args.is_empty() => Ok(shown(run_file(&path)?, call)),
@@ -256,13 +256,13 @@ fn bench_command(args: &[String], call: &Call, base: Option<&Path>) -> Result<u8
 
 fn check_command(args: &[String], call: &Call, base: Option<&Path>) -> Result<u8, String> {
     let named = named("check", args, RUN_TAKES)?;
-    acord_compile::check_facts(true);
+    spore::cordial::check_facts(true);
     let settings = named.settings(call);
     match named_input(&named, &call.here, base, "check", RUN_TAKES)? {
         Input::Cord(path) => {
             let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
             let stmts = acord_core::interp::parse_program(&acord_core::doc::cordial_source(&text)).map_err(|e| format!("{}: {e}", path.display()))?;
-            acord_compile::Decomposer::build(stmts, acord_core::interp::limits::Limits::default()).map_err(|why| format!("{}: {why}", path.display()))?;
+            spore::cordial::Decomposer::build(stmts, acord_core::interp::limits::Limits::default()).map_err(|why| format!("{}: {why}", path.display()))?;
             call.line(&call.style().line("Checked", &path.display().to_string()));
             Ok(0)
         }
@@ -453,16 +453,16 @@ pub fn run_file(path: &Path) -> Result<Printed, String> {
     let beside = path.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
     interp.scan_module_dir(beside).map_err(|e| format!("{}: {e}", beside.display()))?;
     interp.set_document_dir(beside);
-    run_in(&mut interp, &path.display().to_string(), &text)
+    run_in(&mut interp, &path.display().to_string(), &text, &spore::crates::cache_for(path)?)
 }
 
 pub fn run_text(name: &str, text: &str) -> Result<Printed, String> {
-    run_in(&mut Interpreter::new(), name, text)
+    run_in(&mut Interpreter::new(), name, text, &spore::crates::cache_named(name)?)
 }
 
-fn run_in(interp: &mut Interpreter, name: &str, text: &str) -> Result<Printed, String> {
+fn run_in(interp: &mut Interpreter, name: &str, text: &str, crates: &Path) -> Result<Printed, String> {
     interp.stop_at_first_error();
-    let ran = run_cord(interp, text).map_err(|e| format!("{name}: {e}"))?;
+    let ran = run_cord(interp, text, crates).map_err(|e| format!("{name}: {e}"))?;
     Ok(printed(name, &ran))
 }
 

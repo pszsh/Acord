@@ -1,11 +1,16 @@
 use acord_core::eval::{evaluate_document_with_interp, DocumentResult};
 use acord_core::interp::Interpreter;
+use acord_scion::LoadedShim;
 
 use super::DocumentLayer;
 
 pub fn run_cord(interp: &mut Interpreter, text: &str) -> Result<DocumentResult, String> {
+    run_with_shim(interp, text, None)
+}
+
+pub fn run_with_shim(interp: &mut Interpreter, text: &str, shim: Option<&LoadedShim>) -> Result<DocumentResult, String> {
     let source = acord_core::doc::cordial_source_with(text, |line| interp.classify_line(line));
-    DocumentLayer::new(&source, None).apply(interp)?;
+    DocumentLayer::new(&source, shim).apply(interp)?;
     Ok(evaluate_document_with_interp(interp, text))
 }
 
