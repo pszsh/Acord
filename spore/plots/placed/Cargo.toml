@@ -1,9 +1,0 @@
-[package]
-name = "placed"
-version = "0.0.0"
-edition = "2024"
-
-[lib]
-crate-type = ["cdylib"]
-
-[workspace]

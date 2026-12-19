@@ -1,3 +1,0 @@
-[workspace]
-members = ["shared", "middle", "app"]
-resolver = "3"

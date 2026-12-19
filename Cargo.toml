@@ -1,24 +1,18 @@
 cargo-features = ["profile-rustflags"]
 
 [workspace]
-members = ["core", "viewport", "shell", "quicklook", "xtask", "setup", "scion", "compile", "awoff2", "foundry", "svgprose", "sapling-cli", "sapling-view", "spore-cli", "spore", "clif-optimize", "count-ir", "clif-module", "graft", "benchmarks", "benchmarks/natives", "benchmarks/natives-scalar"]
-default-members = ["core", "viewport", "shell", "awoff2", "svgprose", "spore-cli"]
+members = ["core", "viewport", "shell", "quicklook", "xtask", "setup", "scion", "awoff2", "foundry", "svgprose", "sapling-cli", "sapling-view", "benchmarks", "benchmarks/natives", "benchmarks/natives-scalar"]
+default-members = ["core", "viewport", "shell", "awoff2", "svgprose"]
 resolver = "2"
-exclude = ["vendor"]
+exclude = ["vendor", "cordial", "spore"]
 
 [patch.crates-io]
 cosmic-text = { path = "vendor/cosmic-text" }
-cranelift-assembler-x64 = { path = "vendor/cranelift-assembler-x64" }
-cranelift-assembler-x64-meta = { path = "vendor/cranelift-assembler-x64-meta" }
-cranelift-codegen = { path = "vendor/cranelift-codegen" }
-cranelift-codegen-meta = { path = "vendor/cranelift-codegen-meta" }
-cranelift-reader = { path = "vendor/cranelift-reader" }
 cryoglyph = { path = "vendor/cryoglyph" }
 iced_core = { path = "vendor/iced_core" }
 iced_graphics = { path = "vendor/iced_graphics" }
 iced_wgpu = { path = "vendor/iced_wgpu" }
 pathfinder_simd = { git = "https://github.com/servo/pathfinder", rev = "cf7c9987729ebeaa3f9fa5f84dd3c9d824befb24" }
-regalloc2 = { path = "vendor/regalloc2" }
 skrifa = { path = "vendor/skrifa" }
 swash = { path = "vendor/swash" }
 

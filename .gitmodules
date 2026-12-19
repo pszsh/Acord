@@ -1,3 +1,6 @@
-[submodule "libraries/Cord"]
-	path = libraries/Cord
-	url = git@ssh-git.else-if.org:jess/Cord.git
+[submodule "cordial"]
+	path = cordial
+	url = https://github.com/rust-lang/rust.git
+[submodule "spore"]
+	path = spore
+	url = https://github.com/rust-lang/cargo.git
