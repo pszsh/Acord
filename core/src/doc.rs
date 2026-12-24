@@ -15,6 +15,7 @@ pub struct ClassifiedLine {
     pub index: usize,
     pub kind: LineKind,
     pub content: String,
+    pub nested: bool,
 }
 
 pub fn classify_line(index: usize, raw: &str) -> ClassifiedLine {
@@ -36,6 +37,7 @@ pub fn classify_line(index: usize, raw: &str) -> ClassifiedLine {
         index,
         kind,
         content: raw.to_string(),
+        nested: false,
     }
 }
 
@@ -226,8 +228,9 @@ pub fn classify_document_with(
     let styles = crate::markup::style_blocks(&lines);
 
     for (i, line) in lines.iter().copied().enumerate() {
+        let nested = brace_depth > 0 || paren_depth > 0 || in_inline_doc;
         if styles.iter().any(|block| block.contains(&i)) {
-            result.push(ClassifiedLine { index: i, kind: LineKind::Style, content: line.to_string() });
+            result.push(ClassifiedLine { index: i, kind: LineKind::Style, content: line.to_string(), nested });
             continue;
         }
         let was_in_comment = comment_depth > 0;
@@ -238,22 +241,22 @@ pub fn classify_document_with(
         let trimmed = line.trim();
 
         if was_in_comment || trimmed.starts_with("/*") {
-            result.push(ClassifiedLine { index: i, kind: LineKind::Comment, content: line.to_string() });
+            result.push(ClassifiedLine { index: i, kind: LineKind::Comment, content: line.to_string(), nested });
         } else if was_in_doc || trimmed.starts_with("//*") {
-            result.push(ClassifiedLine { index: i, kind: LineKind::Doc, content: line.to_string() });
+            result.push(ClassifiedLine { index: i, kind: LineKind::Doc, content: line.to_string(), nested });
         } else if brace_depth > 0 || paren_depth > 0 || was_in_inline_doc || in_inline_doc {
             let (braces, parens) = delimiter_delta(line, was_in_inline_doc);
             brace_depth = (brace_depth + braces).max(0);
             paren_depth = (paren_depth + parens).max(0);
-            result.push(ClassifiedLine { index: i, kind: LineKind::Cordial, content: line.to_string() });
+            result.push(ClassifiedLine { index: i, kind: LineKind::Cordial, content: line.to_string(), nested });
         } else {
-            let base = classify_line(i, line);
+            let base = ClassifiedLine { nested, ..classify_line(i, line) };
             let cl = if base.kind == LineKind::Eval {
                 base
             } else {
                 match classify_override(line.trim()) {
-                    Some(true) => ClassifiedLine { index: i, kind: LineKind::Cordial, content: line.to_string() },
-                    Some(false) => ClassifiedLine { index: i, kind: LineKind::Markdown, content: line.to_string() },
+                    Some(true) => ClassifiedLine { index: i, kind: LineKind::Cordial, content: line.to_string(), nested },
+                    Some(false) => ClassifiedLine { index: i, kind: LineKind::Markdown, content: line.to_string(), nested },
                     None => base,
                 }
             };

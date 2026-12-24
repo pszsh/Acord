@@ -109,10 +109,10 @@ impl super::EditorState {
                 match (&tb.highlights, refresh) {
                     (Some(have), Refresh::Missing) if have.lang == lang => None,
                     (Some(have), Refresh::Changed) if have.lang == lang && have.pick_generation == generation => {
-                        let text = tb.content.text();
+                        let text = self.note_text(tb);
                         (have.source != text).then_some((id, text))
                     }
-                    _ => Some((id, tb.content.text())),
+                    _ => Some((id, self.note_text(tb))),
                 }
             })
             .collect();

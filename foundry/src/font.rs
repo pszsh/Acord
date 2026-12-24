@@ -221,6 +221,7 @@ pub fn font(style: &Style, metrics: &Metrics, glyphs: &[Glyph], version: &str, c
     loca = loca.u32(glyf.len() as u32);
     font.set(*b"glyf", glyf);
     font.set(*b"loca", loca.0);
+    font.set(*b"GPOS", crate::kern::table(glyphs, style.monospace));
 
     let mac_style = u16::from(style.bold) | (u16::from(style.italic()) << 1);
     let head = Table::new()

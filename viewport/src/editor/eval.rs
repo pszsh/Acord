@@ -11,82 +11,14 @@ use crate::text_block::TextBlock;
 use crate::text_widget::{self, Action, Cursor, Position};
 
 use super::types::{
-    Anchor, ComputedTable, ComputedTree, InlineResult, LineDiagnostic, ResultKind, TableIndex,
+    Anchor, LineDiagnostic, ResultKind, TableIndex,
     EVAL_DEBOUNCE_MS, LONG_PRESS_MS,
 };
-use super::types::{resolve_ref_key, ERROR_PREFIX, RESULT_PREFIX};
+use super::types::{resolve_ref_key, RESULT_PREFIX};
 use super::{block_editor_id, RenderMode};
 
 const BINDING_LEAD: &str = "\n\n";
 const BINDING_PREFIX: &str = "let ";
-
-fn parse_cargo_eval(line: &str) -> Option<String> {
-    let body = line.trim_start().strip_prefix("/=")?.trim_start();
-    if body == "cargo" || body.starts_with("cargo ") {
-        Some(body.to_string())
-    } else {
-        None
-    }
-}
-
-const CRATE_WARNING: &str =
-    "⚠ external crate added — this note now depends on it and is no longer self-contained. cargo output:";
-
-const CRATE_OUTPUT_LINES: usize = 12;
-const CRATE_POLL_MS: u128 = 100;
-const CRATE_READY: &str = "✓";
-const CRATE_WORKING: &str = "…";
-
-fn tail_lines(text: &str, n: usize) -> String {
-    let lines: Vec<&str> = text.lines().collect();
-    let start = lines.len().saturating_sub(n);
-    lines[start..].join("\n")
-}
-
-fn parse_crate_use(line: &str) -> Option<String> {
-    let rest = line.trim().strip_prefix("use ")?.trim_start().strip_prefix("crate::")?;
-    let name: String = rest
-        .chars()
-        .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '-')
-        .collect();
-    if name.is_empty() { None } else { Some(name) }
-}
-
-
-pub(super) enum ShimPhase {
-    Probe,
-    Methods,
-    Real,
-}
-
-pub(super) struct CrateJob {
-    handle: std::thread::JoinHandle<Result<PathBuf, String>>,
-    calls: Vec<acord_scion::crate_shim::CrateCall>,
-    stmts: Vec<acord_core::interp::Stmt>,
-    calls_key: u64,
-    failure_key: u64,
-    phase: ShimPhase,
-}
-
-fn crate_calls_key(calls: &[acord_scion::crate_shim::CrateCall]) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    for c in calls {
-        c.mangled.hash(&mut h);
-        c.arity.hash(&mut h);
-    }
-    h.finish()
-}
-
-fn shim_failure_key(calls_key: u64, deps: &[String]) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    calls_key.hash(&mut h);
-    for d in deps {
-        d.hash(&mut h);
-    }
-    h.finish()
-}
 
 fn resolve_span_in_text(text: &str, span: Option<acord_core::interp::Span>) -> Option<(usize, usize, usize)> {
     let s = span?;
@@ -172,12 +104,6 @@ impl super::EditorState {
         if self.heavy_pending && self.last_edit.elapsed().as_millis() >= 300 {
             self.refresh_highlights(super::sections::Refresh::Changed);
             self.heavy_pending = false;
-            self.maybe_trigger_compile();
-        }
-        self.poll_crate_compile();
-        if self.crate_job.is_some() && self.crate_polled.elapsed().as_millis() >= CRATE_POLL_MS {
-            self.crate_polled = Instant::now();
-            self.eval_dirty = true;
         }
         if self.render_mode != RenderMode::Live { return; }
         if self.eval_dirty && self.last_edit.elapsed().as_millis() >= EVAL_DEBOUNCE_MS {
@@ -220,9 +146,13 @@ impl super::EditorState {
     pub(super) fn reparse(&mut self) {
         let text = self.get_clean_text();
         self.parsed = markdown::parse(&text).collect();
-        self.markup = acord_core::markup::compute(&text);
         self.markup_starts = self.block_line_starts();
         self.rebuild_modules();
+        self.recognize_written(&text);
+        self.markup = acord_core::markup::compute(&super::written::blanked(&text, &self.written));
+        for &line in &self.written {
+            self.markup.lines[line].collapse = true;
+        }
         self.refresh_text_caches();
         self.heavy_pending = true;
     }
@@ -511,8 +441,7 @@ impl super::EditorState {
         {
             self.set_focused_block(bi);
         }
-        self.rebuild_modules();
-        self.refresh_text_caches();
+        self.reparse();
         // re-targets focus to the focused block after the id-minting rebuild
         if let Some(&id) = self.layout.get(self.focused_block)
             && self.registry.get(&id).map(|b| b.kind_tag() == "text").unwrap_or(false)
@@ -536,7 +465,7 @@ impl super::EditorState {
     pub(super) fn build_eval_interpreter(&self, block_idx: usize) -> acord_core::interp::Interpreter {
         use acord_core::interp;
 
-        let mut eval_interp = self.new_eval_interpreter();
+        let mut eval_interp = self.new_setup_interpreter();
         let block_id = match self.layout.get(block_idx) {
             Some(&id) => id,
             None => return eval_interp,
@@ -590,7 +519,7 @@ impl super::EditorState {
             return hit.clone();
         }
 
-        let mut interp = self.new_eval_interpreter();
+        let mut interp = self.new_setup_interpreter();
 
         if !module.is_root
             && let Some(root) = self.modules.iter().find(|m| m.is_root)
@@ -668,11 +597,9 @@ impl super::EditorState {
         let dir = self.notes_dir();
         let path = dir.join(format!("{}.md", root));
         let Ok(bytes) = std::fs::read(&path) else { return };
-        let (text_bytes, _archive) = crate::sidecar::extract_from_md(&bytes);
-        let Ok(raw) = String::from_utf8(text_bytes) else { return };
+        let Ok(raw) = String::from_utf8(bytes) else { return };
 
-        let loaded = crate::sidecar::extract_archive(&raw);
-        let clean = super::strip_result_lines(&loaded.markdown);
+        let clean = super::strip_result_lines(&raw);
 
         let lang = self.lang_str();
         let ext_blocks = blocks::parse_blocks(&clean, &lang);
@@ -692,7 +619,7 @@ impl super::EditorState {
         });
 
         if let Some(submod) = submodule_match {
-            let mut nested = self.new_eval_interpreter();
+            let mut nested = self.new_setup_interpreter();
             for d in interp::extract_use_declarations(&clean) {
                 self.apply_use_decl(&d, visited, &mut nested);
             }
@@ -706,7 +633,7 @@ impl super::EditorState {
             return;
         }
 
-        let mut nested = self.new_eval_interpreter();
+        let mut nested = self.new_setup_interpreter();
         for d in interp::extract_use_declarations(&clean) {
             self.apply_use_decl(&d, visited, &mut nested);
         }
@@ -728,246 +655,14 @@ impl super::EditorState {
         acord_core::persist::acord_dir().join("notes")
     }
 
-    pub(super) fn compilercache_dir(&self) -> PathBuf {
-        match &self.crate_cache_dir {
-            Some(dir) => dir.clone(),
-            None => self.notes_dir().join("compilercache"),
-        }
-    }
-
-    /// everything the editor gives its own interpreters, for one an embedder builds itself:
-    /// crate calls, compiled dispatch, and the transition between them.
-    pub fn document_layer(&self) -> Option<spore::cordial::DocumentLayer> {
-        self.doc_layer.clone()
-    }
-
-    fn compilable_source(&self) -> Option<String> {
-        let focused_id = *self.layout.get(self.focused_block)?;
-        let module = self.modules.iter().find(|m| m.block_ids.contains(&focused_id))?;
-        let interp = self.new_setup_interpreter();
-        let mut out: Vec<String> = Vec::new();
-        for &bid in &module.block_ids {
-            if let Some(block) = self.registry.get(&bid) && block.kind_tag() == "text" {
-                out.push(acord_core::doc::cordial_source_with(&block.to_md(), |line| {
-                    interp.classify_line(line)
-                }));
-            }
-        }
-        Some(out.join("\n"))
-    }
-
-    fn display_line_stmts(&self) -> Vec<acord_core::interp::Stmt> {
-        let Some(&focused_id) = self.layout.get(self.focused_block) else { return Vec::new() };
-        let Some(module) = self.modules.iter().find(|m| m.block_ids.contains(&focused_id)) else {
-            return Vec::new();
-        };
-        let interp = self.new_setup_interpreter();
-        let mut out: Vec<acord_core::interp::Stmt> = Vec::new();
-        for &bid in &module.block_ids {
-            let Some(block) = self.registry.get(&bid) else { continue };
-            if block.kind_tag() != "text" {
-                continue;
-            }
-            for line in block.to_md().lines() {
-                let trimmed = line.trim_start();
-                let Some(body) = trimmed.strip_prefix("/=") else { continue };
-                let body = body.trim();
-                if body.is_empty() || parse_cargo_eval(trimmed).is_some() {
-                    continue;
-                }
-                if let Ok(stmts) = interp.parse_program_for_compile(body) {
-                    out.extend(stmts);
-                }
-            }
-        }
-        out
-    }
-
-    fn crate_call_stmts(&self, body: &[acord_core::interp::Stmt]) -> Vec<acord_core::interp::Stmt> {
-        let mut stmts = body.to_vec();
-        stmts.extend(self.display_line_stmts());
-        acord_scion::crate_shim::resolve_crate_aliases(&mut stmts);
-        stmts
-    }
-
-    fn set_parse_error(&mut self, message: Option<String>) {
-        if self.parse_error != message {
-            self.parse_error = message;
-            self.eval_dirty = true;
-        }
-    }
-
-    fn set_crate_error(&mut self, message: Option<String>) {
-        if self.crate_error != message {
-            self.crate_error = message;
-            self.eval_dirty = true;
-        }
-    }
-
-    pub(super) fn maybe_trigger_compile(&mut self) {
-        let Some(src) = self.compilable_source() else { return };
-        let interp = self.new_setup_interpreter();
-        let stmts = match interp.parse_program_for_compile(&src) {
-            Ok(stmts) => {
-                self.set_parse_error(None);
-                stmts
-            }
-            Err(e) => {
-                self.set_parse_error(Some(format!("compile parse: {}", e.message)));
-                return;
-            }
-        };
-
-        let call_stmts = self.crate_call_stmts(&stmts);
-        let calls = acord_scion::crate_shim::collect_crate_calls(&call_stmts);
-        if calls.is_empty() {
-            self.set_crate_error(None);
-            self.crate_failed_key = None;
-        }
-        let calls_key = crate_calls_key(&calls);
-        let shim_ready = match &self.crate_shim {
-            Some((_, sk)) => *sk == calls_key,
-            None => calls.is_empty(),
-        };
-        if !shim_ready {
-            self.trigger_shim_build(&call_stmts, &calls, calls_key);
-        }
-        let shim = self.crate_shim.as_ref().filter(|(_, sk)| *sk == calls_key).map(|(s, _)| s);
-        self.doc_layer = Some(spore::cordial::DocumentLayer::new(&src, shim));
-    }
-
-    fn spawn_shim_build(build_dir: PathBuf) -> std::thread::JoinHandle<Result<PathBuf, String>> {
-        std::thread::spawn(move || spore::crates::build(&build_dir))
-    }
-
-    fn trigger_shim_build(
-        &mut self,
-        stmts: &[acord_core::interp::Stmt],
-        calls: &[acord_scion::crate_shim::CrateCall],
-        calls_key: u64,
-    ) {
-        if self.crate_job.is_some() {
-            return;
-        }
-        let deps = acord_scion::crate_shim::crate_deps(stmts);
-        if deps.is_empty() {
-            return;
-        }
-        let failure_key = shim_failure_key(calls_key, &deps);
-        if self.crate_failed_key == Some(failure_key) {
-            return;
-        }
-        let dir = self.compilercache_dir();
-        spore::crates::prepare(&dir);
-        // the manifest is synced during evaluation, which runs after this on the same tick. Building
-        // before the crate is declared fails with a resolution error that has nothing to do with the
-        // note, so wait for the dependency to actually be there.
-        let present = spore::crates::declared(&dir);
-        if !deps.iter().all(|d| present.contains(d)) {
-            return;
-        }
-        if let Err(e) = spore::crates::write_source(&dir, &acord_scion::crate_shim::emit_probe_shim(calls)) {
-            self.set_crate_error(Some(e));
-            self.crate_failed_key = Some(failure_key);
-            return;
-        }
-        self.set_crate_error(None);
-        let handle = Self::spawn_shim_build(dir);
-        self.crate_job = Some(CrateJob {
-            handle,
-            calls: calls.to_vec(),
-            stmts: stmts.to_vec(),
-            calls_key,
-            failure_key,
-            phase: ShimPhase::Probe,
-        });
-    }
-
-    pub(super) fn poll_crate_compile(&mut self) {
-        let done = self.crate_job.as_ref().is_some_and(|j| j.handle.is_finished());
-        if !done {
-            return;
-        }
-        let job = self.crate_job.take().unwrap();
-        let built = match job.handle.join() {
-            Ok(built) => built,
-            Err(payload) => {
-                // a panic carries its own message; every panic this thread can raise is a &str or
-                // a String, and the debug form covers a payload no panic! macro produces.
-                let message = payload
-                    .downcast_ref::<&str>()
-                    .map(|s| (*s).to_string())
-                    .or_else(|| payload.downcast_ref::<String>().cloned())
-                    .unwrap_or_else(|| format!("{payload:?}"));
-                self.set_crate_error(Some(message));
-                self.crate_failed_key = Some(job.failure_key);
-                return;
-            }
-        };
-        let lib_path = match built {
-            Ok(path) => path,
-            Err(message) => {
-                self.set_crate_error(Some(message));
-                self.crate_failed_key = Some(job.failure_key);
-                return;
-            }
-        };
-        match job.phase {
-            ShimPhase::Probe => {
-                let calls = spore::crates::probed(job.calls, &job.stmts, &lib_path);
-                let (source, phase) = match spore::crates::has_methods(&calls) {
-                    true => (acord_scion::crate_shim::emit_probe_shim(&calls), ShimPhase::Methods),
-                    false => (acord_scion::crate_shim::emit_shim(&calls), ShimPhase::Real),
-                };
-                self.next_shim_phase(job.stmts, calls, job.calls_key, job.failure_key, &source, phase);
-            }
-            ShimPhase::Methods => {
-                let calls = spore::crates::classified(job.calls, &lib_path).0;
-                let source = acord_scion::crate_shim::emit_shim(&calls);
-                self.next_shim_phase(job.stmts, calls, job.calls_key, job.failure_key, &source, ShimPhase::Real);
-            }
-            ShimPhase::Real => {
-                match spore::crates::load(&lib_path, &job.calls) {
-                    Ok(shim) => {
-                        self.crate_shim = Some((shim, job.calls_key));
-                        self.crate_error = None;
-                        self.crate_failed_key = None;
-                        self.heavy_pending = true;
-                        self.eval_dirty = true;
-                    }
-                    Err(message) => {
-                        self.set_crate_error(Some(message));
-                        self.crate_failed_key = Some(job.failure_key);
-                    }
-                }
-            }
-        }
-    }
-
-    fn next_shim_phase(
-        &mut self,
-        stmts: Vec<acord_core::interp::Stmt>,
-        calls: Vec<acord_scion::crate_shim::CrateCall>,
-        calls_key: u64,
-        failure_key: u64,
-        source: &str,
-        phase: ShimPhase,
-    ) {
-        let dir = self.compilercache_dir();
-        if let Err(e) = spore::crates::write_source(&dir, source) {
-            self.set_crate_error(Some(e));
-            self.crate_failed_key = Some(failure_key);
-            return;
-        }
-        let handle = Self::spawn_shim_build(dir);
-        self.crate_job = Some(CrateJob { handle, calls, stmts, calls_key, failure_key, phase });
-    }
-
     pub(super) fn run_eval(&mut self) {
         if !self.in_eval_all {
             self.module_exports_cache.borrow_mut().clear();
         }
         self.rebuild_modules();
+        if !self.in_eval_all {
+            self.maintain_mains();
+        }
 
         let focused_id = match self.layout.get(self.focused_block) {
             Some(&id) => id,
@@ -978,35 +673,8 @@ impl super::EditorState {
             None => return,
         };
 
-        let mut source_parts: Vec<String> = Vec::new();
-        let mut boundaries: Vec<(usize, crate::selection::BlockId)> = Vec::new();
-        let mut cumulative = 0usize;
-        let mut block_ids: Vec<crate::selection::BlockId> = Vec::new();
-        let mut cargo_lines: Vec<(usize, String)> = Vec::new();
-        let mut crate_uses: Vec<(usize, String)> = Vec::new();
-        for &bid in &module.block_ids {
-            if let Some(block) = self.registry.get(&bid) && block.kind_tag() == "text" {
-                boundaries.push((cumulative, bid));
-                block_ids.push(bid);
-                let text = block.to_md();
-                let mut kept: Vec<String> = Vec::new();
-                for (li, line) in text.lines().enumerate() {
-                    if let Some(cmd) = parse_cargo_eval(line) {
-                        cargo_lines.push((cumulative + li, cmd));
-                        kept.push(String::new());
-                    } else if let Some(name) = parse_crate_use(line) {
-                        crate_uses.push((cumulative + li, name));
-                        kept.push(line.to_string());
-                    } else {
-                        kept.push(line.to_string());
-                    }
-                }
-                let lc = kept.len().max(1);
-                source_parts.push(kept.join("\n"));
-                cumulative += lc;
-            }
-        }
-        let source = source_parts.join("\n");
+        let (code, boundaries) = self.module_code(&module);
+        let block_ids: Vec<crate::selection::BlockId> = boundaries.iter().map(|&(_, id)| id).collect();
 
         self.scan_images(&boundaries, &block_ids);
         if self.settle_pages() {
@@ -1014,9 +682,9 @@ impl super::EditorState {
         }
         self.scan_math(&boundaries, &block_ids);
 
-        let has_text_eval = source.lines().any(|l| l.trim_start().starts_with("/="));
+        let has_text_eval = code.lines().any(|l| l.trim_start().starts_with("/="));
         let has_cell_formulas = self.any_visible_cell_formulas();
-        if !has_text_eval && !has_cell_formulas && cargo_lines.is_empty() && crate_uses.is_empty() {
+        if !has_text_eval && !has_cell_formulas {
             self.clear_layers_for_blocks(&block_ids);
             self.computed_cells.clear();
             return;
@@ -1027,207 +695,18 @@ impl super::EditorState {
 
         self.evaluate_cell_formulas(&mut interp, &table_keys);
 
-        let doc = crate::eval::evaluate_document_with_interp(&mut interp, &source);
-        self.jit_learned();
-
         let writes = interp.drain_table_writes();
         self.apply_table_writes(writes, &table_keys);
 
         self.clear_layers_for_blocks(&block_ids);
 
-        for r in &doc.results {
-            let anchor = Self::map_line_to_anchor(&boundaries, r.line);
-            if r.format == "table" {
-                match serde_json::from_str::<Vec<Vec<String>>>(&r.result) {
-                    Ok(rows) if !rows.is_empty() => {
-                        let col_count = rows.iter().map(|r| r.len()).max().unwrap_or(0);
-                        let mut col_widths = vec![120.0f32; col_count];
-                        for row in &rows {
-                            for (ci, cell) in row.iter().enumerate() {
-                                let w = cell.len() as f32 * 8.0 + 16.0;
-                                if ci < col_widths.len() && w > col_widths[ci] {
-                                    col_widths[ci] = w;
-                                }
-                            }
-                        }
-                        self.computed_tables.push(ComputedTable {
-                            anchor,
-                            rows,
-                            col_widths,
-                        });
-                        continue;
-                    }
-                    _ => {}
-                }
-                self.eval_results.push(InlineResult {
-                    anchor,
-                    text: format!("{}{}", RESULT_PREFIX, r.result),
-                    source: r.source.clone(),
-                    kind: ResultKind::Value,
-                    page: None,
-                });
-            } else if r.format == "tree" {
-                match serde_json::from_str::<acord_core::interp::Tree>(&r.result) {
-                    Ok(mut tree) => {
-                        self.apply_tree_folds(&anchor, &mut tree);
-                        self.frame_if_reshaped(&anchor, &tree);
-                        self.computed_trees.push(ComputedTree { anchor, tree });
-                    }
-                    Err(_) => {
-                        self.eval_results.push(InlineResult {
-                            anchor,
-                            text: format!("{}{}", RESULT_PREFIX, r.result),
-                            source: r.source.clone(),
-                            kind: ResultKind::Value,
-                            page: None,
-                        });
-                    }
-                }
-            } else {
-                let kind = match r.format.as_str() {
-                    "doc" => ResultKind::Doc,
-                    _ => ResultKind::Value,
-                };
-                self.eval_results.push(InlineResult {
-                    anchor,
-                    text: format!("{}{}", RESULT_PREFIX, r.result),
-                    source: r.source.clone(),
-                    kind,
-                    page: r.page.clone(),
-                });
-            }
-        }
-        for e in &doc.errors {
-            let anchor = Self::map_line_to_anchor(&boundaries, e.line);
-            if let Some(span) = e.span {
-                self.diagnostics.push(LineDiagnostic {
-                    block_id: anchor.block_id,
-                    line: anchor.after_line,
-                    col_start: span.start,
-                    col_end: span.end,
-                    message: e.error.clone(),
-                    label: None,
-                });
-            }
-            let detail = self.detail_at(e.line);
-            let text = match self.expanded_errors.contains(&(anchor.block_id, anchor.after_line)) {
-                true => self.error_in_full(&anchor, &e.error, e.span, detail.as_deref()),
-                false => format!("{}{}", ERROR_PREFIX, e.error),
-            };
-            self.eval_results.push(InlineResult {
-                anchor,
-                text,
-                source: detail,
-                kind: ResultKind::Error,
-                page: None,
-            });
-        }
-
-        let cache_dir = self.compilercache_dir();
-        if !cargo_lines.is_empty() || !crate_uses.is_empty() {
-            spore::crates::prepare(&cache_dir);
-        }
-
-        for (line, cmd) in cargo_lines {
-            if !self.cargo_output.contains_key(&cmd) {
-                let (ok, out) = spore::crates::cargo(&cache_dir, &cmd);
-                self.cargo_output.insert(cmd.clone(), (ok, tail_lines(&out, CRATE_OUTPUT_LINES)));
-            }
-            let (ok, output) = self.cargo_output.get(&cmd).cloned().unwrap_or((true, String::new()));
-            let anchor = Self::map_line_to_anchor(&boundaries, line);
-            self.eval_results.push(InlineResult {
-                anchor,
-                text: output,
-                source: None,
-                kind: match ok {
-                    true => ResultKind::Warning,
-                    false => ResultKind::Error,
-                },
-                page: None,
-            });
-        }
-
-        if !crate_uses.is_empty() {
-            self.prune_undeclared_crates(&cache_dir, &crate_uses);
-        }
-
-        let declared: Vec<String> = crate_uses.iter().map(|(_, n)| n.clone()).collect();
-        if declared != self.declared_crates {
-            self.declared_crates = declared;
-            self.crate_failed_key = None;
-            self.crate_error = None;
-        }
-
-        let building = self.crate_job.is_some();
-        let layer_error = self.parse_error.clone().or_else(|| self.crate_error.clone());
-        for (idx, (line, name)) in crate_uses.iter().enumerate() {
-            let key = format!("crate:{}", name);
-            if !self.cargo_output.contains_key(&key) {
-                let entry = if spore::crates::declared(&cache_dir).iter().any(|d| d == name) {
-                    (true, CRATE_READY.to_string())
-                } else {
-                    let (ok, out) = spore::crates::cargo(&cache_dir, &format!("cargo add {name}"));
-                    // the manifest just gained a crate, so the shim build that declined to start
-                    // without it gets another go.
-                    if ok {
-                        self.heavy_pending = true;
-                    }
-                    if !ok {
-                        (false, tail_lines(&out, CRATE_OUTPUT_LINES))
-                    } else if self.crate_warning_shown {
-                        (true, CRATE_READY.to_string())
-                    } else {
-                        self.crate_warning_shown = true;
-                        (true, format!("{}\n{}", CRATE_WARNING, CRATE_READY))
-                    }
-                };
-                self.cargo_output.insert(key.clone(), entry);
-            }
-            let (ok, output) = self.cargo_output.get(&key).cloned().unwrap_or((true, String::new()));
-            let (text, is_error) = match &layer_error {
-                _ if !ok => (output, true),
-                _ if building => (CRATE_WORKING.to_string(), false),
-                Some(message) if idx == 0 => (tail_lines(message, CRATE_OUTPUT_LINES), true),
-                _ => (output, false),
-            };
-            let anchor = Self::map_line_to_anchor(&boundaries, *line);
-            self.eval_results.push(InlineResult {
-                anchor,
-                text,
-                source: None,
-                kind: match is_error {
-                    true => ResultKind::Error,
-                    false => ResultKind::Value,
-                },
-                page: None,
-            });
-        }
+        self.place_compiled(&module.name, &code, &boundaries);
     }
-
-    fn prune_undeclared_crates(&mut self, cache_dir: &std::path::Path, crate_uses: &[(usize, String)]) {
-        for stale in spore::crates::declared(cache_dir) {
-            if crate_uses.iter().any(|(_, name)| *name == stale) {
-                continue;
-            }
-            let (ok, _) = spore::crates::cargo(cache_dir, &format!("cargo remove {stale}"));
-            if ok {
-                self.cargo_output.remove(&format!("crate:{}", stale));
-                self.crate_failed_key = None;
-                self.crate_error = None;
-            }
-        }
-    }
-
-    fn jit_learned(&self) {
-        if let (Some(jit), Some(layer)) = (&self.jit, &self.doc_layer) {
-            jit.learned(layer);
-        }
-    }
-
     pub(super) fn run_eval_all(&mut self) {
         self.module_exports_cache.borrow_mut().clear();
         self.in_eval_all = true;
         self.rebuild_modules();
+        self.maintain_mains();
         self.eval_results.clear();
         self.computed_tables.clear();
         self.computed_trees.clear();
@@ -1261,17 +740,6 @@ impl super::EditorState {
         })?.source.clone()
     }
 
-    pub(super) fn apply_tree_folds(&self, anchor: &Anchor, tree: &mut acord_core::interp::Tree) {
-        for ((block_id, after_line, path), folded) in &self.tree_folds {
-            if *block_id == anchor.block_id
-                && *after_line == anchor.after_line
-                && let Some(node) = tree.at_mut(path)
-            {
-                node.folded = *folded;
-            }
-        }
-    }
-
     pub(super) fn toggle_tree_fold(
         &mut self,
         block_id: crate::selection::BlockId,
@@ -1293,39 +761,6 @@ impl super::EditorState {
     pub fn set_notices(&mut self, notices: Vec<crate::editor::types::Notice>) {
         self.notices = notices;
         self.eval_dirty = true;
-    }
-
-    fn detail_at(&self, line: usize) -> Option<String> {
-        self.notices.iter().find(|n| n.line == line).map(|n| n.detail.clone())
-    }
-
-    pub(super) fn error_in_full(
-        &self,
-        anchor: &Anchor,
-        message: &str,
-        span: Option<acord_core::interp::Span>,
-        detail: Option<&str>,
-    ) -> String {
-        let mut out = format!("{}{}", ERROR_PREFIX, message);
-        if let Some(detail) = detail {
-            out.push('\n');
-            out.push_str(detail.trim_end());
-            return out;
-        }
-        let Some(line) = self.read_line_at(anchor.block_id, anchor.after_line) else {
-            return out;
-        };
-        out.push('\n');
-        out.push_str(&line);
-        let Some(span) = span else { return out };
-        let start = span.start.min(line.len());
-        let end = span.end.clamp(start, line.len());
-        let lead: usize = line[..start].chars().count();
-        let under: usize = line[start..end].chars().count().max(1);
-        out.push('\n');
-        out.push_str(&" ".repeat(lead));
-        out.push_str(&"^".repeat(under));
-        out
     }
 
     pub(super) fn toggle_error_in_full(&mut self, block_id: crate::selection::BlockId, after_line: usize) {

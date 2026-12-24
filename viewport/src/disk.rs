@@ -22,14 +22,10 @@ pub struct DiskWatch {
     baseline: Option<DiskCopy>,
 }
 
-fn read(path: &Path, in_library: bool, layout: Layout) -> Option<DiskCopy> {
+fn read(path: &Path, layout: Layout) -> Option<DiskCopy> {
     let bytes = std::fs::read(path).ok()?;
     let modified = std::fs::metadata(path).ok()?.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_secs_f64();
-    let text = match in_library {
-        true => crate::sidecar::extract_from_md(&bytes).0,
-        false => bytes,
-    };
-    let text = encoding::shown(&text, layout);
+    let text = encoding::shown(&bytes, layout);
     let csv = path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("csv"));
     let text = match csv && matches!(layout, Layout::Text(_)) {
         true => csv_to_table(&text),
@@ -113,23 +109,29 @@ fn csv_field(field: &str) -> String {
 }
 
 impl DiskWatch {
-    pub fn record(&mut self, path: &Path, in_library: bool, layout: Layout) {
-        self.baseline = read(path, in_library, layout);
+    pub fn record(&mut self, path: &Path, layout: Layout) {
+        self.baseline = read(path, layout);
     }
 
     pub fn forget(&mut self) {
         self.baseline = None;
     }
 
-    pub fn conflict(&self, path: &Path, in_library: bool, open: &str) -> Option<Conflict> {
+    pub fn conflict(&self, path: &Path, open: &str) -> Option<Conflict> {
         let base = self.baseline.as_ref()?;
-        let disk = read(path, in_library, base.layout)?;
+        let disk = read(path, base.layout)?;
         merge::needs_merge(base.modified, &base.text, disk.modified, &disk.text, open)
             .then(|| Conflict { base: base.text.clone(), disk: disk.text })
     }
 }
 
-pub fn keep_both(path: &Path) -> Result<PathBuf, String> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeptBoth {
+    pub acord: PathBuf,
+    pub disk: PathBuf,
+}
+
+pub fn keep_both(path: &Path) -> Result<KeptBoth, String> {
     let acord = merge::sibling(path, merge::ACORD_TAG);
     let disk = merge::sibling(path, merge::DISK_TAG);
     for taken in [&acord, &disk] {
@@ -139,7 +141,7 @@ pub fn keep_both(path: &Path) -> Result<PathBuf, String> {
         }
     }
     std::fs::rename(path, &disk).map_err(|e| e.to_string())?;
-    Ok(acord)
+    Ok(KeptBoth { acord, disk })
 }
 
 #[cfg(test)]
@@ -166,13 +168,13 @@ mod tests {
         let file = dir.join("plan.md");
         std::fs::write(&file, "opened").expect("the file is written");
         let mut watch = DiskWatch::default();
-        watch.record(&file, false, Layout::default());
-        is(watch.conflict(&file, false, "edited in acord"), None, "nothing has touched the file since it was read")
+        watch.record(&file, Layout::default());
+        is(watch.conflict(&file, "edited in acord"), None, "nothing has touched the file since it was read")
             .expect("the file still holds what Acord read, so Acord's copy can be written");
 
         std::fs::write(&file, "edited outside").expect("the file is rewritten");
         is(
-            watch.conflict(&file, false, "edited in acord"),
+            watch.conflict(&file, "edited in acord"),
             Some(Conflict { base: "opened".to_string(), disk: "edited outside".to_string() }),
             "something else rewrote the file",
         )
@@ -199,7 +201,7 @@ mod tests {
         let dir = scratch("both");
         let file = dir.join("plan.md");
         std::fs::write(&file, "on disk").expect("the file is written");
-        is(keep_both(&file), Ok(dir.join("plan_acord.md")), "a file with both sibling names free")
+        is(keep_both(&file), Ok(KeptBoth { acord: dir.join("plan_acord.md"), disk: dir.join("plan_fs.md") }), "a file with both sibling names free")
             .expect("the name Acord's copy goes to is handed back");
         is(std::fs::read_to_string(dir.join("plan_fs.md")).ok(), Some("on disk".to_string()), "the file after keeping both")
             .expect("the disk's copy now lives under the disk's name, unchanged");

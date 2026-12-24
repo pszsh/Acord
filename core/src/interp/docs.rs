@@ -88,6 +88,7 @@ impl Interpreter {
         }
     }
 
+    /// help page for a term from an enable, a user item, a module, or builtin and extension text.
     pub fn doc(&self, term: &str) -> Option<String> {
         if let Some(page) = self.enable_page(term) {
             return Some(page);

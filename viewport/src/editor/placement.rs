@@ -56,6 +56,12 @@ pub(super) struct CursorPlace {
     y: Option<f32>,
 }
 
+impl CursorPlace {
+    pub(super) fn moved(self, to: impl Fn(Position) -> Position) -> CursorPlace {
+        CursorPlace { caret: to(self.caret), anchor: self.anchor.map(&to), y: self.y }
+    }
+}
+
 #[derive(Default)]
 struct Survey {
     scroll: Option<(Rectangle, Rectangle, f32)>,
@@ -396,7 +402,7 @@ mod feel {
         fn open(source: &str, mode: RenderMode) -> Window {
             let mut ed = EditorState::new();
             ed.viewport_size = (SIZE.width, SIZE.height);
-            ed.load_doc(source);
+            ed.load_doc(source, None);
             ed.update(Message::SetRenderMode(mode));
             let mut window = Window { ed, renderer: renderer(), cache: None };
             window.frames(3);

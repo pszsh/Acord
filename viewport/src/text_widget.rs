@@ -289,8 +289,9 @@ pub struct LineMetric {
 /// translates cosmic-reported y into widget-y for cursor/selection rendering.
 fn cosmic_y_to_widget_y(metrics: &[LineMetric], cosmic_y: f32, line_h: f32) -> f32 {
     if metrics.is_empty() { return cosmic_y; }
+    let row_middle = cosmic_y + line_h / 2.0;
     for i in (0..metrics.len() - 1).rev() {
-        if metrics[i].viewport_y <= cosmic_y {
+        if metrics[i].viewport_y <= row_middle {
             let m = &metrics[i];
             let room = (m.visual_rows as f32 * line_h - m.shift).max(0.0);
             let within = (cosmic_y - m.viewport_y).min(room);
@@ -298,6 +299,14 @@ fn cosmic_y_to_widget_y(metrics: &[LineMetric], cosmic_y: f32, line_h: f32) -> f
         }
     }
     metrics[0].widget_y + (cosmic_y - metrics[0].viewport_y)
+}
+
+pub fn drawn_row(laid_and_drawn_tops: &[(f32, f32)], laid_y: f32, line_h: f32) -> f32 {
+    let metrics: Vec<LineMetric> = laid_and_drawn_tops
+        .iter()
+        .map(|&(viewport_y, widget_y)| LineMetric { widget_y, viewport_y, visual_rows: 1, shift: 0.0 })
+        .collect();
+    cosmic_y_to_widget_y(&metrics, laid_y, line_h)
 }
 
 fn collapsed_at(metrics: &[LineMetric], cosmic_y: f32) -> bool {
@@ -3675,6 +3684,7 @@ mod concealment {
         let syntax = SyntaxHighlighter::new(&SyntaxSettings {
             lang: String::new(),
             source: source.to_string(),
+            written: Vec::new(),
             user_idents: Default::default(),
             rules: SyntaxRules::cordial(),
             highlights: crate::syntax::BlockHighlights::none(),

@@ -212,6 +212,7 @@ fn is_archive(path: &Path) -> bool {
     std::fs::File::open(path).and_then(|mut file| file.read_exact(&mut start)).is_ok() && start == ARCHIVE_MAGIC
 }
 
+/// reads a resolved module path as itself, its `.a` sibling, or its directory's `mod.a`.
 pub fn read_module_source(path: &Path) -> std::io::Result<String> {
     if path.is_file() {
         return std::fs::read_to_string(path);

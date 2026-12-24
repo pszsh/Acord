@@ -29,6 +29,14 @@ fn runnable(_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+pub fn spore_toolchain() -> Result<PathBuf, String> {
+    let spore = match std::env::var_os("SPORE_HOME") {
+        Some(home) if !home.is_empty() => PathBuf::from(home),
+        _ => std::env::home_dir().ok_or("there is no home folder for ~/.spore")?.join(".spore"),
+    };
+    Ok(spore.join("toolchain"))
+}
+
 pub fn made(dir: PathBuf) -> Result<PathBuf, String> {
     fs::create_dir_all(&dir).map_err(|why| format!("{}: {why}", dir.display()))?;
     Ok(dir)

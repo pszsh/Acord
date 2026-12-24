@@ -4,6 +4,7 @@ use std::time::SystemTime;
 use serde::{Deserialize, Serialize};
 
 use super::preview::{highlight_preview, PreviewLine};
+use crate::companion;
 
 const SUPPORTED_EXTS: &[&str] = &["md", "txt", "markdown", "mdown"];
 const PREVIEW_LINES: usize = 16;
@@ -97,10 +98,8 @@ pub fn file_preview(path: &Path) -> String {
     let mut probe = vec![0u8; PROBE_LIMIT];
     let read = file.read(&mut probe).unwrap_or(0);
     probe.truncate(read);
-    let (text_bytes, _) = crate::sidecar::extract_from_md(&probe);
-    let text = String::from_utf8_lossy(&text_bytes);
-    let body = strip_sidecar_archive(&text);
-    if body_looks_blank(body) {
+    let body = String::from_utf8_lossy(&probe);
+    if body_looks_blank(&body) {
         return "(empty note)".to_string();
     }
     body.lines()
@@ -256,13 +255,6 @@ pub fn save_cache_entry(file: &Path, dir: &Path, items: &[BrowserItem]) {
     }
 }
 
-fn strip_sidecar_archive(text: &str) -> &str {
-    match text.find("<!-- acord-archive") {
-        Some(idx) => &text[..idx],
-        None => text,
-    }
-}
-
 /// detects bodies containing only whitespace, separator rows, or default-header tables.
 fn body_looks_blank(body: &str) -> bool {
     let trimmed = body.trim();
@@ -286,7 +278,7 @@ fn body_looks_blank(body: &str) -> bool {
     true
 }
 
-pub fn rename(item_path: &Path, new_name: &str, is_file: bool) -> std::io::Result<PathBuf> {
+pub fn rename(item_path: &Path, new_name: &str, is_file: bool, library: &Path) -> std::io::Result<PathBuf> {
     let trimmed = new_name.trim();
     if trimmed.is_empty() {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "empty name"));
@@ -309,6 +301,7 @@ pub fn rename(item_path: &Path, new_name: &str, is_file: bool) -> std::io::Resul
         return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "destination exists"));
     }
     std::fs::rename(item_path, &dest)?;
+    companion::moved(item_path, &dest, library)?;
     Ok(dest)
 }
 
@@ -316,19 +309,22 @@ pub fn is_document(path: &Path) -> bool {
     path.extension().and_then(|e| e.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
 }
 
-pub fn create_document(parent: &Path) -> std::io::Result<PathBuf> {
+pub fn create_document(parent: &Path, library: &Path) -> std::io::Result<PathBuf> {
     let dest = acord_core::persist::new_document_path(parent, "");
     let title = dest.file_stem().and_then(|s| s.to_str()).expect("a new document's name is its title");
     std::fs::write(&dest, format!("# {title}\n"))?;
+    companion::write(&dest, None, library)?;
     Ok(dest)
 }
 
-pub fn rename_document(document: &Path, title: &str) -> std::io::Result<PathBuf> {
+pub fn rename_document(document: &Path, title: &str, library: &Path) -> std::io::Result<PathBuf> {
     if title.trim().is_empty() {
         return Ok(document.to_path_buf());
     }
     retitle(document, title)?;
-    acord_core::persist::follow_title(document, title)
+    let followed = acord_core::persist::follow_title(document, title)?;
+    companion::moved(document, &followed, library)?;
+    Ok(followed)
 }
 
 pub fn followed(path: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
@@ -345,7 +341,7 @@ fn retitle(document: &Path, title: &str) -> std::io::Result<()> {
 }
 
 /// copies the file to a sibling with a name N.ext suffix, picking the lowest free N.
-pub fn duplicate(item_path: &Path) -> std::io::Result<PathBuf> {
+pub fn duplicate(item_path: &Path, library: &Path) -> std::io::Result<PathBuf> {
     let parent = item_path.parent().unwrap_or_else(|| Path::new(""));
     let stem = item_path.file_stem().and_then(|s| s.to_str()).unwrap_or("copy");
     let ext = item_path.extension().and_then(|e| e.to_str()).unwrap_or("");
@@ -360,10 +356,11 @@ pub fn duplicate(item_path: &Path) -> std::io::Result<PathBuf> {
         n += 1;
     };
     std::fs::copy(item_path, &dest)?;
+    companion::copied(item_path, &dest, library)?;
     Ok(dest)
 }
 
-pub fn move_into(item_path: &Path, folder: &Path) -> std::io::Result<PathBuf> {
+pub fn move_into(item_path: &Path, folder: &Path, library: &Path) -> std::io::Result<PathBuf> {
     let name = item_path.file_name().ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "no file name")
     })?;
@@ -372,6 +369,7 @@ pub fn move_into(item_path: &Path, folder: &Path) -> std::io::Result<PathBuf> {
         return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "destination exists"));
     }
     std::fs::rename(item_path, &dest)?;
+    companion::moved(item_path, &dest, library)?;
     Ok(dest)
 }
 
@@ -425,11 +423,11 @@ pub fn create_folder(parent: &Path) -> std::io::Result<PathBuf> {
 }
 
 /// creates a fresh folder in parent and moves each item inside, skipping same-directory paths.
-pub fn create_folder_with_items(parent: &Path, items: &[PathBuf]) -> std::io::Result<PathBuf> {
+pub fn create_folder_with_items(parent: &Path, items: &[PathBuf], library: &Path) -> std::io::Result<PathBuf> {
     let folder = create_folder(parent)?;
     for item in items {
         if item.parent() == Some(folder.as_path()) { continue; }
-        let _ = move_into(item, &folder);
+        let _ = move_into(item, &folder, library);
     }
     Ok(folder)
 }
@@ -487,13 +485,6 @@ mod tests {
         assert!(!body_looks_blank("| a | b |\n| - | - |\n| 1 | 2 |"));
     }
 
-    #[test]
-    fn sidecar_strip() {
-        let text = "body line\n\n<!-- acord-archive\nABCDEF\n-->\n";
-        assert_eq!(strip_sidecar_archive(text), "body line\n\n");
-        assert_eq!(strip_sidecar_archive("plain"), "plain");
-    }
-
     fn is<T: PartialEq + std::fmt::Debug>(got: T, wanted: T, what: &str) -> Result<(), String> {
         if got == wanted { Ok(()) } else { Err(format!("{what}: got {got:?}, wanted {wanted:?}")) }
     }
@@ -533,8 +524,8 @@ mod tests {
     #[test]
     fn a_new_document_takes_the_first_free_untitled_name_and_is_titled_with_it() {
         let dir = scratch("new-document");
-        let first = create_document(&dir).expect("the first document is created");
-        let second = create_document(&dir).expect("the second document is created");
+        let first = create_document(&dir, &dir).expect("the first document is created");
+        let second = create_document(&dir, &dir).expect("the second document is created");
         let made = [&first, &second].map(|path| {
             (path.file_name().map(|n| n.to_string_lossy().into_owned()), std::fs::read_to_string(path).ok())
         });
@@ -571,8 +562,8 @@ mod tests {
         let note = dir.join("note.md");
         std::fs::write(&note, "# note\n").expect("the note is written");
         std::fs::write(dir.join("other.md"), "# other\n").expect("the other note is written");
-        let same = rename(&note, "note", true).map_err(|e| e.kind());
-        let taken = rename(&note, "other", true).map_err(|e| e.kind());
+        let same = rename(&note, "note", true, &dir).map_err(|e| e.kind());
+        let taken = rename(&note, "other", true, &dir).map_err(|e| e.kind());
         let _ = std::fs::remove_dir_all(&dir);
         is((same, taken), (Ok(note.clone()), Err(std::io::ErrorKind::AlreadyExists)), "renaming to its own name, then to a taken one")
             .expect("its own name commits as no change, and another note's name is refused");

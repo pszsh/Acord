@@ -205,7 +205,8 @@ impl super::EditorState {
         let line_idx = cursor.position.line;
         let col = cursor.position.column;
         let text = self.content().text();
-        let Some((_, marker)) = crate::syntax::task_markers(&text)
+        let Some(focused) = self.text_block_at(self.focused_block) else { return false };
+        let Some((_, marker)) = crate::syntax::task_markers(&self.note_text(focused))
             .into_iter()
             .find(|(li, _)| *li == line_idx)
         else {

@@ -1,6 +1,7 @@
 mod app;
 mod config;
 mod disk;
+mod docked;
 mod editor;
 mod files;
 mod prompt;
@@ -31,6 +32,7 @@ pub enum Action {
     SaveAs,
     Print,
     OpenStorage,
+    OpenLib,
     Settings,
     Quit,
     Bold,

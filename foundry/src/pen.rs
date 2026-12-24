@@ -37,6 +37,16 @@ impl Spine {
         self.curve(from.lerp(corner, fullness), to.lerp(corner, fullness), to)
     }
 
+    pub fn to_terminal(self, terminal: Point, lean: f64) -> Spine {
+        let (near_extreme, near_terminal) = arm(self.at, terminal, lean);
+        self.curve(near_extreme, near_terminal, terminal)
+    }
+
+    pub fn from_terminal(terminal: Point, lean: f64, extreme: Point) -> Spine {
+        let (near_extreme, near_terminal) = arm(extreme, terminal, lean);
+        Spine::from(terminal).curve(near_terminal, near_extreme, extreme)
+    }
+
     pub fn close(mut self) -> Spine {
         let start = self.curves.first().expect("a closed spine has a curve").0[0];
         if (self.at - start).length() > 1e-9 {
@@ -328,6 +338,16 @@ impl Stroke {
             }
         }
     }
+}
+
+pub const LEAN: f64 = 20.0;
+
+fn arm(extreme: Point, terminal: Point, lean: f64) -> (Point, Point) {
+    let (dx, dy) = (terminal.x - extreme.x, terminal.y - extreme.y);
+    let chord = dy.abs().atan2(dx.abs());
+    let angle = lean.to_radians().max(chord * 1.6).min(80f64.to_radians());
+    let corner = pt(terminal.x - dx.signum() * dy.abs() / angle.tan(), extreme.y);
+    (extreme.lerp(corner, 0.55), terminal.lerp(corner, 0.55))
 }
 
 fn along(length: f64, total: f64) -> f64 {

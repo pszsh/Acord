@@ -11,6 +11,7 @@ pub mod coverage;
 pub mod draw;
 pub mod font;
 pub mod geometry;
+pub mod kern;
 pub mod marks;
 pub mod merge;
 pub mod naming;
@@ -80,6 +81,22 @@ fn drawn_at(family: &str, weight: u16, italic: bool) -> Option<(Style, Metrics, 
 pub fn instance(family: &str, weight: u16, italic: bool, licence: &str) -> Option<Vec<u8>> {
     let (style, metrics, glyphs) = drawn_at(family, weight, italic)?;
     Some(awoff2::sfnt::write(&font::font(&style, &metrics, &glyphs, VERSION, COPYRIGHT_TEXT, licence)))
+}
+
+pub fn line_reach(family: &str, weight: u16, text: &str) -> f64 {
+    let (_, _, glyphs) = drawn_at(family, weight, false).unwrap_or_else(|| panic!("Foundry draws {family} at weight {weight}"));
+    let heights = glyphs
+        .iter()
+        .filter(|glyph| glyph.chars.iter().any(|&c| text.contains(c)))
+        .flat_map(|glyph| glyph.contours.iter().flat_map(|contour| contour.polygon()))
+        .map(|p| p.y);
+    let (low, high) = heights.fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), y| (low.min(y), high.max(y)));
+    high - low
+}
+
+pub fn kern(family: &str, weight: u16, before: char, after: char) -> i16 {
+    let (_, _, glyphs) = drawn_at(family, weight, false).unwrap_or_else(|| panic!("Foundry draws {family} at weight {weight}"));
+    kern::between(&glyphs, before, after)
 }
 
 pub fn ink(family: &str, weight: u16, italic: bool, text: &str) -> f64 {

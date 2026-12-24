@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use acord_viewport::editor::{OpenPlace, Opened};
 use acord_viewport::seeds::{SeedMark, Standing};
 use winit::event_loop::ActiveEventLoop;
 use winit::window::WindowId;
@@ -73,21 +74,22 @@ impl App {
     }
 
     pub(super) fn open_test(&mut self, event_loop: &ActiveEventLoop, id: WindowId, path: &Path, line: usize) {
-        match self.config.tests_open_in() {
-            "window" => {
-                self.open_path(event_loop, path, false);
-                if let Some(front) = self.front
-                    && let Some(editor) = self.editor(front)
-                {
-                    editor.viewport.edit().scroll_to_line(line.saturating_sub(1));
-                }
+        let opened = match self.config.open_in(Opened::Tests) {
+            OpenPlace::Pane => self.open_in_pane(event_loop, Some(id), path),
+            OpenPlace::Here | OpenPlace::Window => {
+                self.spawn(event_loop, Some(path), false);
+                true
             }
-            _ => {
-                let text = std::fs::read_to_string(path).unwrap_or_default();
-                let Some(editor) = self.editor(id) else { return };
-                editor.viewport.open_docked(path, &text, line);
+        };
+        let Some(editor) = self.front.filter(|_| opened).and_then(|front| self.editor(front)) else { return };
+        let line = line.saturating_sub(1);
+        if editor.docked_path() == Some(path) {
+            if let Some(docked) = editor.viewport.docked() {
+                docked.state.scroll_to_line(line);
             }
+            return editor.viewport.redraw();
         }
+        editor.viewport.edit().scroll_to_line(line);
     }
 
     pub(super) fn add_seed(&mut self, event_loop: &ActiveEventLoop, id: WindowId, line: usize) {

@@ -173,6 +173,7 @@ pub enum Value {
     Ring(Rc<RefCell<RingBuf>>),
     Fn(Rc<FnRef>),
     Object(super::extension::Object),
+    /// scalar paired with a unit label, produced by SPICE literals like `1nF`.
     Spice(Mag, String),
     Void,
     Error(String),

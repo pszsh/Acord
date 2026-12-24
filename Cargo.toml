@@ -1,10 +1,8 @@
-cargo-features = ["profile-rustflags"]
-
 [workspace]
-members = ["core", "viewport", "shell", "quicklook", "xtask", "setup", "scion", "awoff2", "foundry", "svgprose", "sapling-cli", "sapling-view", "benchmarks", "benchmarks/natives", "benchmarks/natives-scalar"]
+members = ["core", "viewport", "shell", "quicklook", "xtask", "setup", "compiler", "awoff2", "foundry", "svgprose", "sapling-cli", "sapling-view", "benchmarks", "benchmarks/natives", "benchmarks/natives-generic"]
 default-members = ["core", "viewport", "shell", "awoff2", "svgprose"]
 resolver = "2"
-exclude = ["vendor", "cordial", "spore"]
+exclude = ["vendor", "cordial", "spore", "benchmarks/cordial", "benchmarks/natives-cordial", "benchmarks/natives-generic-cordial"]
 
 [patch.crates-io]
 cosmic-text = { path = "vendor/cosmic-text" }
@@ -22,6 +20,5 @@ panic = "abort"
 [profile.release.package.acord-natives]
 codegen-units = 1
 
-[profile.release.package.acord-natives-scalar]
+[profile.release.package.acord-natives-generic]
 codegen-units = 1
-rustflags = ["-C", "no-vectorize-loops", "-C", "no-vectorize-slp"]

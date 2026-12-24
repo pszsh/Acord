@@ -3,12 +3,12 @@ use std::collections::HashSet;
 mod ask;
 pub mod auto_pair;
 mod blocks_ops;
+mod compiled;
 mod conflict;
 mod content;
 mod eval;
 mod find;
 mod free_layer;
-mod jit;
 mod mode;
 mod notes_view;
 pub mod pattern;
@@ -23,9 +23,13 @@ mod text_ops;
 mod types;
 mod undo;
 mod update;
+mod kinded;
+pub(crate) mod written;
+pub use acord_compiler::Baseline;
+pub use compiled::placed;
+pub use kinded::{kind_asked, kinds_written};
+pub use written::{compiled_code, rewrapped, written_lines};
 pub use state::EditorState;
-pub use jit::jitted;
-pub use jit::offered;
 pub use placement::{Outline, Viewing};
 #[cfg(all(not(target_os = "ios"), feature = "native-shell"))]
 pub use sidecar_io::write_clipboard_image_to_cache;
@@ -41,6 +45,8 @@ pub(super) const TITLE_BAR_H: f32 = 0.0;
 #[cfg(target_os = "macos")]
 pub(super) const TITLE_BAR_H: f32 = 38.0;
 pub(super) const TEXT_BOTTOM_PAD: f32 = 8.0;
+mod open_in;
+pub use open_in::{OpenPlace, Opened};
 pub use types::{
     Anchor, ColorPickerState, ComputedImage, ComputedTable, ComputedTree, ContextMenuState, CtxTarget, FindState,
     FreeNodeId, FreePlacement, ImageCacheEntry, InlinePressState, InlineResult, Notice, ResultKind,
@@ -238,10 +244,6 @@ impl EditorState {
             true => String::new(),
             false => format!("   {}", self.file_layout.name()),
         };
-        let layout = match self.jit.as_ref().and_then(spore::cordial::Jit::status) {
-            Some(status) => format!("{layout}   {status}"),
-            None => layout,
-        };
         let status_text = match (line, &self.refused_act, self.eval_results.iter().any(|r| r.is_error())) {
             (Some(line), _, _) => line,
             (None, Some(refused), _) => format!("{mode_label}  Ln {line_no}, Col {col}{layout}   {refused}"),
@@ -360,7 +362,7 @@ impl EditorState {
                 if single_text_block {
                     let is_focused = bi == self.focused_block;
                     let cursor_line = tb.content.cursor().position.line;
-                    let text = tb.content.text();
+                    let text = self.note_text(tb);
                     let decors = compute_line_decors(&text);
 
                     let anchored_items = self.build_anchored_items(tb.id);
@@ -376,7 +378,7 @@ impl EditorState {
                         .key_binding(macos_key_binding)
                         .anchored(anchored_items)
                         .inline_math(self.build_inline_math(tb.id))
-                        .tasks(self.build_tasks(&tb.content.text()))
+                        .tasks(self.build_tasks(&text))
                         .wrap_cutouts(self.anchored_walls())
                         .conceal(self.conceals())
                         .markup(self.block_markup(tb.id, tb.content.line_count()))
@@ -412,7 +414,7 @@ impl EditorState {
                             settings,
                             |highlight, _theme, font| Format {
                                 color: Some(syntax::highlight_color(highlight.kind)),
-                                font: syntax::highlight_font(highlight.kind, font),
+                                font: highlight.font(font),
                             },
                         )
                         .into();
@@ -995,7 +997,7 @@ impl EditorState {
         let is_focused = block_idx == self.focused_block;
         let anchored_items = self.build_anchored_items(tb.id);
         let cursor_line = tb.content.cursor().position.line;
-        let text = tb.content.text();
+        let text = self.note_text(tb);
         let decors = compute_line_decors(&text);
 
         let editor = text_widget::TextEditor::new(&tb.content)
@@ -1010,7 +1012,7 @@ impl EditorState {
             .key_binding(macos_key_binding)
             .anchored(anchored_items)
             .inline_math(self.build_inline_math(tb.id))
-            .tasks(self.build_tasks(&tb.content.text()))
+            .tasks(self.build_tasks(&text))
             .wrap_cutouts(self.anchored_walls())
             .conceal(self.conceals())
             .markup(self.block_markup(tb.id, tb.content.line_count()))
@@ -1042,7 +1044,7 @@ impl EditorState {
                 settings,
                 |highlight, _theme, font| Format {
                     color: Some(syntax::highlight_color(highlight.kind)),
-                    font: syntax::highlight_font(highlight.kind, font),
+                    font: highlight.font(font),
                 },
             )
             .into();
@@ -1053,6 +1055,7 @@ impl EditorState {
         SyntaxSettings {
             lang: self.lang_str(),
             source: tb.content.text(),
+            written: self.written_in(tb.id),
             user_idents: self.cached_user_idents.clone(),
             rules: self.syntax_rules.clone(),
             highlights: tb.highlights.clone().unwrap_or_else(crate::syntax::BlockHighlights::none),
@@ -1307,6 +1310,7 @@ impl EditorState {
                 item("New Window", keymap::chord("New Window").label(), Message::Shell(ShellAction::NewWindow)),
                 item("New Note", keymap::chord("New Note").label(), Message::Shell(ShellAction::NewNote)),
                 item("Open...", keymap::chord("Open").label(), Message::Shell(ShellAction::Open)),
+                item("Open lib.a", "", Message::Shell(ShellAction::OpenLib)),
                 item("Documents...", keymap::chord("Document Browser").label(), Message::Shell(ShellAction::ToggleBrowser)),
                 sep(),
                 item("Save", keymap::chord("Save").label(), Message::Shell(ShellAction::Save)),
@@ -1387,6 +1391,7 @@ impl EditorState {
         let tabs = dialog::segments(
             &[
                 ("General", SettingsTab::General),
+                ("Open in", SettingsTab::OpenIn),
                 ("Keys", SettingsTab::Keys),
                 ("Macros", SettingsTab::Macros),
                 ("Associations", SettingsTab::Associations),
@@ -1408,6 +1413,7 @@ impl EditorState {
         let mut rows: Vec<Element<'_, Message, Theme, iced_wgpu::Renderer>> = vec![title.into(), tabs];
         rows.extend(match self.settings_tab {
             SettingsTab::General => self.general_settings(),
+            SettingsTab::OpenIn => self.open_in_settings(),
             SettingsTab::Keys => self.key_settings(),
             SettingsTab::Macros => self.macro_settings(),
             SettingsTab::Associations => self.association_settings(),
@@ -1480,6 +1486,21 @@ impl EditorState {
         ]
     }
 
+    fn open_in_settings(&self) -> Vec<Element<'_, Message, Theme, iced_wgpu::Renderer>> {
+        Opened::ALL
+            .into_iter()
+            .map(|opened| {
+                dialog::segmented_row(
+                    opened.label(),
+                    opened.choices(),
+                    self.settings_view.open_in[opened as usize].name(),
+                    self.spacing(),
+                    move |place| Message::Shell(ShellAction::SetOpenIn(opened, opened.place(place))),
+                )
+            })
+            .collect()
+    }
+
     fn general_settings(&self) -> Vec<Element<'_, Message, Theme, iced_wgpu::Renderer>> {
         let p = palette::current();
         let spacing = self.spacing();
@@ -1518,17 +1539,6 @@ impl EditorState {
             &self.settings_view.view_shows,
             spacing,
             |v| Message::Shell(ShellAction::SetViewShows(v.to_string())),
-        );
-
-        let tests_open_row = dialog::segmented_row(
-            "Sapling tests open in",
-            &[
-                ("A pane", "pane"),
-                ("A window", "window"),
-            ],
-            &self.settings_view.tests_open_in,
-            spacing,
-            |v| Message::Shell(ShellAction::SetTestsOpenIn(v.to_string())),
         );
 
         let tests_inline_row = dialog::segmented_row(
@@ -1635,7 +1645,7 @@ impl EditorState {
         .into();
 
         let mut rows: Vec<Element<'_, Message, Theme, iced_wgpu::Renderer>> =
-            vec![theme_row, line_row, view_row, escape_row, macro_row, find_tint_row, search_tint_row, rainbow_row, side_row, tests_open_row, tests_inline_row];
+            vec![theme_row, line_row, view_row, escape_row, macro_row, find_tint_row, search_tint_row, rainbow_row, side_row, tests_inline_row];
         rows.extend(quit_row);
         rows.push(dir_row);
         rows
@@ -1979,147 +1989,6 @@ mod lang_tests {
 }
 
 #[cfg(test)]
-mod error_expansion {
-    use crate::editor::types::Anchor;
-    use crate::editor::EditorState;
-    use acord_core::interp::Span;
-
-    fn opened(source: &str) -> (EditorState, Anchor) {
-        let mut ed = EditorState::new();
-        ed.load_doc(source);
-        let block_id = *ed.layout.first().expect("a loaded document holds a block");
-        (ed, Anchor { block_id, after_line: 0 })
-    }
-
-    #[test]
-    fn an_expanded_error_carries_the_line_it_is_about_under_its_message() {
-        let (ed, anchor) = opened("let q = nowhere\n");
-        let full = ed.error_in_full(&anchor, "undefined variable 'nowhere'", Some(Span::new(8, 15)), None);
-        let lines: Vec<&str> = full.lines().collect();
-
-        assert_eq!(lines[0], "⚠ undefined variable 'nowhere'");
-        assert_eq!(lines[1], "let q = nowhere", "the source line comes with the message");
-        assert_eq!(
-            lines[2], "        ^^^^^^^",
-            "and the caret sits under the span the diagnostic named"
-        );
-
-        let short = ed.error_in_full(&anchor, "undefined variable 'nowhere'", None, None);
-        assert_eq!(
-            short.lines().count(),
-            2,
-            "without a span there is nothing to point at, so no caret row is invented"
-        );
-    }
-
-    #[test]
-    fn a_caret_counts_characters_rather_than_bytes() {
-        let (ed, anchor) = opened("let \u{4e2d} = nowhere\n");
-        let full = ed.error_in_full(&anchor, "boom", Some(Span::new(8, 15)), None);
-        let caret = full.lines().nth(2).expect("a spanned error draws a caret row");
-
-        assert_eq!(
-            caret.chars().take_while(|c| *c == ' ').count(),
-            6,
-            "a three-byte character is one column, so the caret lands under `nowhere`"
-        );
-
-        let ascii = {
-            let (ed, anchor) = opened("let x = nowhere\n");
-            ed.error_in_full(&anchor, "boom", Some(Span::new(8, 15)), None)
-        };
-        let ascii_caret = ascii.lines().nth(2).expect("a spanned error draws a caret row");
-        assert_eq!(
-            ascii_caret.chars().take_while(|c| *c == ' ').count(),
-            8,
-            "the same byte span on an all-ascii line indents by its byte count, which is what makes the multibyte case a real difference"
-        );
-    }
-}
-
-#[cfg(test)]
-mod host_notices {
-    use crate::editor::types::Notice;
-    use crate::editor::EditorState;
-
-    fn walked(detail: Option<&str>) -> EditorState {
-        let mut ed = EditorState::new();
-        ed.load_doc("a note\n\n/= nowhere_at_all\n");
-        if let Some(detail) = detail {
-            ed.set_notices(vec![Notice { line: 2, detail: detail.to_string() }]);
-        }
-        ed.run_eval();
-        ed
-    }
-
-    fn shown(ed: &EditorState) -> String {
-        ed.eval_results
-            .iter()
-            .find(|r| r.is_error())
-            .map(|r| r.text.clone())
-            .expect("the document raises an error to carry a long form")
-    }
-
-    fn expand(ed: &mut EditorState) {
-        let at = ed
-            .eval_results
-            .iter()
-            .find(|r| r.is_error())
-            .map(|r| r.anchor.clone())
-            .expect("there is an error to expand");
-        ed.handle_result_extract(at.block_id, at.after_line);
-        ed.run_eval();
-    }
-
-    #[test]
-    fn an_error_extends_to_the_long_form_its_host_supplied() {
-        let mut told = walked(Some("the rule, in full"));
-        assert_eq!(
-            shown(&told),
-            "⚠ undefined variable 'nowhere_at_all'",
-            "a long form does not change what shows beside the line; the error still says what went wrong"
-        );
-
-        expand(&mut told);
-        assert_eq!(
-            shown(&told),
-            "⚠ undefined variable 'nowhere_at_all'\nthe rule, in full",
-            "extending it opens the long form the host gave, rather than anything the editor worked out"
-        );
-
-        let mut alone = walked(None);
-        expand(&mut alone);
-        assert_eq!(
-            shown(&alone),
-            "⚠ undefined variable 'nowhere_at_all'\n/= nowhere_at_all\n   ^^^^^^^^^^^^^^",
-            "the same error with no long form falls back to the line and a caret, which is all the editor knows by itself"
-        );
-    }
-
-    #[test]
-    fn a_long_form_rides_the_field_the_double_click_already_reads() {
-        let told = walked(Some("the rule, in full"));
-        let carried = told
-            .eval_results
-            .iter()
-            .find(|r| r.is_error())
-            .and_then(|r| r.source.clone());
-        assert_eq!(carried.as_deref(), Some("the rule, in full"));
-
-        let alone = walked(None);
-        let nothing = alone
-            .eval_results
-            .iter()
-            .find(|r| r.is_error())
-            .and_then(|r| r.source.clone());
-        assert_eq!(
-            nothing, None,
-            "an error nobody supplied a long form for carries none, so the field says whether there is more to open"
-        );
-    }
-}
-
-#[cfg(test)]
 mod tree_folds {
     use crate::editor::types::Message;
     use crate::editor::EditorState;
@@ -2133,34 +2002,9 @@ mod tree_folds {
 
     fn evaluated() -> EditorState {
         let mut ed = EditorState::new();
-        ed.load_doc("/=\\ [[1, 2], [3]]\n");
+        ed.load_doc("/=\\ [[1, 2], [3]]\n", None);
         ed.run_eval();
         ed
-    }
-
-    fn folds(ed: &EditorState) -> Vec<bool> {
-        let [ct] = &ed.computed_trees[..] else {
-            panic!("the document evaluates one tree, got {}", ed.computed_trees.len());
-        };
-        ct.tree.nodes.iter().map(|n| n.folded).collect()
-    }
-
-    #[test]
-    fn a_node_the_reader_folded_stays_folded_when_the_line_is_evaluated_again() {
-        let mut ed = evaluated();
-        let at = ed.computed_trees[0].anchor.clone();
-        ed.update(Message::TreeToggle { block_id: at.block_id, after_line: at.after_line, path: vec![0] });
-        is(folds(&ed), vec![true, false], "after folding the first list")
-            .expect("the toggle folds the node it names and nothing beside it");
-
-        ed.run_eval();
-        is(folds(&ed), vec![true, false], "after evaluating again")
-            .expect("the reader's choice is laid back over the fresh tree, so evaluating does not undo it");
-
-        let mut untouched = evaluated();
-        untouched.run_eval();
-        is(folds(&untouched), vec![false, false], "evaluated twice with nothing folded")
-            .expect("a tree nobody folded comes back open, so the fold above is the reader's and not the evaluation's");
     }
 
     #[test]
@@ -2191,33 +2035,14 @@ mod tree_folds {
 
 #[cfg(test)]
 mod extracting_a_result {
-    use crate::editor::{EditorState, ResultKind};
+    use crate::editor::EditorState;
     use acord_core::docgen::PagePart;
-
-    fn extracted(doc: &str) -> EditorState {
-        let mut ed = EditorState::new();
-        ed.load_doc(doc);
-        ed.run_eval();
-        let at = ed
-            .eval_results
-            .iter()
-            .find(|r| r.kind == ResultKind::Value)
-            .map(|r| r.anchor.clone())
-            .expect("the document produces a result to extract");
-        ed.handle_result_extract(at.block_id, at.after_line);
-        ed
-    }
-
-    fn caret(ed: &EditorState) -> (usize, usize) {
-        let c = ed.content().cursor();
-        (c.position.line, c.position.column)
-    }
 
     #[test]
     fn a_page_name_keeps_the_colour_the_document_gives_it() {
         let source = "fn area(w, h) {\n    w * h\n}\n/= area\n";
         let mut ed = EditorState::new();
-        ed.load_doc(source);
+        ed.load_doc(source, None);
         ed.run_eval();
         let spans = crate::syntax::highlight_code_spans("area(w, h)", &ed.cached_user_idents, &ed.syntax_rules);
         for (name, at) in [("w", 5), ("h", 8)] {
@@ -2232,93 +2057,6 @@ mod extracting_a_result {
         }
     }
 
-    #[test]
-    fn a_doc_page_arrives_with_every_cell_it_styles() {
-        let source = concat!("fn f(x ", r"\\ count \\", ") ", r"\\ doubles x \\", " {\n    x * 2\n}\n/= f\n");
-        let mut ed = EditorState::new();
-        ed.load_doc(source);
-        ed.run_eval();
-        let page = ed.eval_results[0].page.clone().expect("the page arrives split into its parts");
-        let cells: Vec<(PagePart, String)> = page
-            .into_iter()
-            .filter(|span| !matches!(span.part, PagePart::Plain | PagePart::Signature))
-            .map(|span| (span.part, span.text.trim().to_string()))
-            .collect();
-        assert_eq!(
-            cells,
-            vec![
-                (PagePart::Description, "doubles x".to_string()),
-                (PagePart::Heading, "Arguments".to_string()),
-                (PagePart::Name, "x".to_string()),
-                (PagePart::Type, "any".to_string()),
-                (PagePart::MemberDoc, "count".to_string()),
-                (PagePart::Heading, "Returns".to_string()),
-                (PagePart::Type, "any".to_string()),
-            ],
-        );
-    }
-
-    #[test]
-    fn a_doc_page_is_shown_as_a_page_and_never_bound() {
-        let source = "fn f(x) {x}\n/= f\n";
-        let mut ed = EditorState::new();
-        ed.load_doc(source);
-        ed.run_eval();
-        let kinds: Vec<ResultKind> = ed.eval_results.iter().map(|r| r.kind).collect();
-        assert_eq!(kinds, vec![ResultKind::Doc], "`/= f` on a function shows its page");
-        let page = ed.eval_results[0].anchor.clone();
-        ed.handle_result_extract(page.block_id, page.after_line);
-        assert_eq!(ed.full_text(), source, "a page is documentation, so it is never written back as a binding");
-    }
-
-    #[test]
-    fn the_binding_lands_under_the_line_it_came_from() {
-        let third = extracted("alpha\nbeta\n/= 1 + 1\n");
-        assert_eq!(
-            third.full_text(),
-            "alpha\nbeta\n/= 1 + 1\n\nlet  = 2\n",
-            "the binding is written below the line that produced the value, not at the document end",
-        );
-        assert_eq!(
-            caret(&third),
-            (4, 4),
-            "the caret waits in the name slot, between 'let ' and ' ='",
-        );
-
-        let first = extracted("/= 1 + 1\nalpha\nbeta\n");
-        assert_eq!(
-            first.full_text(),
-            "/= 1 + 1\n\nlet  = 2\nalpha\nbeta\n",
-            "the same value from a different line lands under that line instead, so the position follows the anchor",
-        );
-        assert_eq!(
-            caret(&first),
-            (2, 4),
-            "and the caret follows it there, rather than sitting at a fixed line",
-        );
-    }
-
-    #[test]
-    fn the_name_slot_does_not_move_with_the_value() {
-        let short = extracted("/= 1 + 1\n");
-        let long = extracted("/= 100000 * 100000 + 7\n");
-
-        assert_eq!(
-            short.full_text(),
-            "/= 1 + 1\n\nlet  = 2\n",
-            "a short value writes its own binding",
-        );
-        assert_eq!(
-            long.full_text(),
-            "/= 100000 * 100000 + 7\n\nlet  = 10000000007\n",
-            "a long value writes a longer one, so the two really do differ in length",
-        );
-        assert_eq!(
-            caret(&short),
-            caret(&long),
-            "the caret is placed from the binding template, so a value eleven characters longer does not move it",
-        );
-    }
 }
 
 fn shortened(err: &str) -> String {

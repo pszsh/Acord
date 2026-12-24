@@ -1,4 +1,4 @@
 seed evaluate_document {
-    make map(evaluate_document("println!(\"hi\")").results, |r| format("{} {} {}", r.line, r.format, r.result)) when ["0 inline hi"]
-    break map(evaluate_document("print!(\"hi\")").results, |r| format("{} {} {}", r.line, r.format, r.result)) when ["0 inline hi"]
+    make evaluate_document("println!(\"hi\")").results.iter().map(|r| format!("{} {} {}", r.line, r.format, r.result)).collect::<Vec<_>>() when ["0 inline hi"]
+    break evaluate_document("print!(\"hi\")").results.iter().map(|r| format!("{} {} {}", r.line, r.format, r.result)).collect::<Vec<_>>() when ["0 inline hi"]
 }

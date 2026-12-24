@@ -6,16 +6,28 @@ use std::process::{Command, ExitCode, ExitStatus};
 
 const KNOWN_PLATFORMS: &[&str] = &["macos", "windows", "linux", "ios", "android"];
 
+enum Source {
+    Members(&'static [&'static str]),
+    Fork { dir: &'static str, target: &'static str },
+    Compiler { dir: &'static str, stage: &'static str },
+}
+
 struct Tool {
     var: &'static str,
     command: &'static str,
-    packages: &'static [&'static str],
+    source: Source,
     binaries: &'static [&'static str],
 }
 
 const TOOLS: &[Tool] = &[
-    Tool { var: "ACORD_SAPLING", command: "install-sapling", packages: &["sapling-cli", "sapling-view"], binaries: &["sapling", "cargo-sapling", "sapling-view"] },
-    Tool { var: "ACORD_SPORE", command: "install-spore", packages: &["spore-cli"], binaries: &["spore"] },
+    Tool { var: "ACORD_SAPLING", command: "install-sapling", source: Source::Members(&["sapling-cli", "sapling-view"]), binaries: &["sapling", "cargo-sapling", "sapling-view"] },
+    Tool { var: "ACORD_SPORE", command: "install-spore", source: Source::Fork { dir: "spore", target: "/tmp/spore/target" }, binaries: &["spore"] },
+    Tool {
+        var: "ACORD_SPORE",
+        command: "install-cordial",
+        source: Source::Compiler { dir: "cordial", stage: "/tmp/cordial/build/host/stage1" },
+        binaries: &[],
+    },
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -115,6 +127,10 @@ fn main() -> ExitCode {
     command.current_dir(&repo_root);
     command.env("ACORD_TOOL_PACKAGES", tool_packages(&tool_steps).join(" "));
 
+    if let Err(code) = build_forks(&repo_root, &tool_steps) {
+        return code;
+    }
+
     if let Err(code) = outcome(command.status(), &script.display().to_string()) {
         return code;
     }
@@ -201,32 +217,93 @@ fn step(action: &str, level: Level) -> Option<Step> {
 }
 
 fn tool_packages(tool_steps: &[(&Tool, Step)]) -> Vec<&'static str> {
-    tool_steps.iter().flat_map(|(tool, _)| tool.packages.iter().copied()).collect()
+    tool_steps
+        .iter()
+        .flat_map(|(tool, _)| match tool.source {
+            Source::Members(packages) => packages,
+            Source::Fork { .. } | Source::Compiler { .. } => &[],
+        })
+        .copied()
+        .collect()
 }
 
 fn build_tools(repo_root: &Path, tool_steps: &[(&Tool, Step)]) -> Result<(), ExitCode> {
-    let mut args = vec!["build".to_string(), "--release".to_string()];
-    for package in tool_packages(tool_steps) {
-        args.extend(["-p".to_string(), package.to_string()]);
+    let packages = tool_packages(tool_steps);
+    if !packages.is_empty() {
+        let mut args = vec!["build".to_string(), "--release".to_string()];
+        for package in packages {
+            args.extend(["-p".to_string(), package.to_string()]);
+        }
+        eprintln!("→ cargo {}", args.join(" "));
+        outcome(cargo(repo_root, &args).status(), "cargo")?;
     }
-    eprintln!("→ cargo {}", args.join(" "));
-    outcome(cargo(repo_root, &args).status(), "cargo")
+    build_forks(repo_root, tool_steps)
+}
+
+fn build_forks(repo_root: &Path, tool_steps: &[(&Tool, Step)]) -> Result<(), ExitCode> {
+    for (tool, _) in tool_steps {
+        match tool.source {
+            Source::Members(_) => {}
+            Source::Fork { dir, target } => {
+                eprintln!("→ cargo +nightly build --release --locked (in {dir}, into {target})");
+                let mut command = Command::new("cargo");
+                command.args(["+nightly", "build", "--release", "--locked"]).current_dir(repo_root.join(dir)).env("CARGO_TARGET_DIR", target);
+                outcome(command.status(), "cargo")?;
+            }
+            Source::Compiler { dir, .. } => {
+                eprintln!("→ ./x build --stage 1 library src/tools/cordial-driver (in {dir})");
+                let mut command = Command::new("./x");
+                command.args(["build", "--stage", "1", "library", "src/tools/cordial-driver"]).current_dir(repo_root.join(dir));
+                outcome(command.status(), "x")?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn install_tool(repo_root: &Path, tool: &Tool) -> Result<(), ExitCode> {
-    let placed = target_dir(repo_root).and_then(|built| {
-        let bin = acord_setup::places::made(cargo_bin()?)?;
-        for name in tool.binaries {
-            let file = format!("{name}{}", env::consts::EXE_SUFFIX);
-            install_binary(&built.join("release").join(&file), &bin.join(&file))?;
-            eprintln!("installed {}", bin.join(&file).display());
-        }
-        Ok(())
-    });
+    let placed = match tool.source {
+        Source::Members(_) => target_dir(repo_root).and_then(|built| install_binaries(&built, tool.binaries)),
+        Source::Fork { target, .. } => install_binaries(Path::new(target), tool.binaries),
+        Source::Compiler { stage, .. } => install_compiler(Path::new(stage)),
+    };
     placed.map_err(|why| {
         eprintln!("{why}");
         ExitCode::from(1)
     })
+}
+
+fn install_binaries(built: &Path, binaries: &[&str]) -> Result<(), String> {
+    let bin = acord_setup::places::made(cargo_bin()?)?;
+    for name in binaries {
+        let file = format!("{name}{}", env::consts::EXE_SUFFIX);
+        install_binary(&built.join("release").join(&file), &bin.join(&file))?;
+        eprintln!("installed {}", bin.join(&file).display());
+    }
+    Ok(())
+}
+
+fn install_compiler(stage: &Path) -> Result<(), String> {
+    let dest = acord_setup::places::spore_toolchain()?;
+    if dest.exists() {
+        std::fs::remove_dir_all(&dest).map_err(|why| format!("{}: {why}", dest.display()))?;
+    }
+    copy_tree(stage, &dest)?;
+    eprintln!("installed the cordial toolchain at {}", dest.display());
+    Ok(())
+}
+
+fn copy_tree(from: &Path, to: &Path) -> Result<(), String> {
+    let kind = std::fs::metadata(from).map_err(|why| format!("{}: {why}", from.display()))?;
+    if !kind.is_dir() {
+        return std::fs::copy(from, to).map(|_| ()).map_err(|why| format!("{} -> {}: {why}", from.display(), to.display()));
+    }
+    std::fs::create_dir_all(to).map_err(|why| format!("{}: {why}", to.display()))?;
+    for entry in std::fs::read_dir(from).map_err(|why| format!("{}: {why}", from.display()))? {
+        let entry = entry.map_err(|why| format!("{}: {why}", from.display()))?;
+        copy_tree(&entry.path(), &to.join(entry.file_name()))?;
+    }
+    Ok(())
 }
 
 fn install_binary(from: &Path, to: &Path) -> Result<(), String> {
@@ -325,6 +402,7 @@ fn print_help() {
     eprintln!("                     and the acord command with its shell completions");
     eprintln!("  install-sapling    release build + install of sapling alone");
     eprintln!("  install-spore      release build + install of spore alone");
+    eprintln!("  install-cordial    stage 1 build of the cordial compiler, installed as the cordial toolchain");
     eprintln!("  debug              debug build + foreground launch");
     eprintln!("  build-universal    universal binary for the current platform");
     eprintln!("  package            cross-compile + zip distributables");

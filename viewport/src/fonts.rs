@@ -232,7 +232,7 @@ mod tests {
         let mut system = bundled_only();
         let bars = [true, false].map(|hinted| soft(&middle_column(&mask(&mut system, "=", hinted))));
         let stems = [true, false].map(|hinted| row_below_the_middle(&mask(&mut system, "H", hinted)));
-        is((bars, stems[0] == stems[1]), ([0, 2], true), "soft pixels across the bars of =, hinted and not, and whether the stems of H are drawn alike")
+        is((bars, stems[0] == stems[1]), ([0, 4], true), "soft pixels across the bars of =, hinted and not, and whether the stems of H are drawn alike")
             .expect("hinting moves horizontal edges onto whole pixels and never moves a vertical edge");
     }
 
@@ -246,8 +246,8 @@ mod tests {
                 (physical.x, physical.cache_key.x_bin)
             })
             .collect();
-        use cosmic_text::SubpixelBin::{One, Three, Two, Zero};
-        is(places, vec![(0, Zero), (8, Two), (16, Three), (25, One)], "where four code-font zeros at 14 px start, and in which quarter of a pixel")
+        use cosmic_text::SubpixelBin::{Three, Two, Zero};
+        is(places, vec![(0, Zero), (7, Three), (15, Three), (23, Two)], "where four code-font zeros at 14 px start, and in which quarter of a pixel")
             .expect("a glyph is drawn a quarter pixel at a time where the layout puts it, so the gaps between glyphs stay even");
     }
 

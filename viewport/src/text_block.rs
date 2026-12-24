@@ -97,6 +97,7 @@ impl<Message: Clone + 'static> Block<Message> for TextBlock {
             user_idents: syntax::scan_user_idents_in(&source),
             rules: syntax::SyntaxRules::cordial(),
             source,
+            written: Vec::new(),
             highlights: self.highlights.clone().unwrap_or_else(BlockHighlights::none),
         };
         let editor_el: Element<'a, Message, Theme, iced_wgpu::Renderer> = editor
@@ -104,7 +105,7 @@ impl<Message: Clone + 'static> Block<Message> for TextBlock {
                 settings,
                 |highlight, _theme, font| Format {
                     color: Some(syntax::highlight_color(highlight.kind)),
-                    font: syntax::highlight_font(highlight.kind, font),
+                    font: highlight.font(font),
                 },
             )
             .into();

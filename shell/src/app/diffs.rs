@@ -93,7 +93,7 @@ impl App {
         for (pane, text) in [(ORIGINAL, &original), (CURRENT, &current)] {
             let editor = &mut handle.panes.editors[pane];
             editor.set_lang_from_ext(&ext);
-            editor.load_doc(text);
+            editor.load_doc(text, None);
         }
         handle.panes.set_link(vec![ORIGINAL, CURRENT]);
         let mut diff = Diff { window, handle, path: path.to_path_buf(), original, handed: current, compared: String::new(), scale, modifiers: ModifiersState::empty() };

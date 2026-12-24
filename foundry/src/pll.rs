@@ -1,13 +1,16 @@
 use std::f64::consts::{FRAC_PI_2, PI};
 
 use crate::{arrows, boxes, coverage, marks, symbols};
-use crate::draw::{Draw, Proportions, Weight, CUT_ACROSS, CUT_DOWN};
+use crate::draw::{Draw, Mark, Proportions, Weight, CUT_ACROSS, CUT_DOWN};
 use crate::font::{Glyph, Metrics, Style};
+use crate::kern;
 use crate::geometry::{pt, Point};
-use crate::pen::{Ease, End, Nib, Profile, Spine};
+use crate::pen::{Ease, End, Nib, Profile, Spine, LEAN};
 
 pub const FAMILY: &str = "pll";
 
+const CELL: f64 = 560.0;
+const LEAST_SIDE: f64 = 14.0;
 const ADVANCE: f64 = 600.0;
 const MIDDLE: f64 = ADVANCE / 2.0;
 const X: f64 = 530.0;
@@ -22,6 +25,8 @@ const SLANT: f64 = 0.176;
 const FENCE_CENTRE: f64 = (ASCENT + DESCENT) / 2.0;
 const ASTERISK_ARM: f64 = 175.0;
 const POINT: f64 = 140.0;
+const BOWL: f64 = 484.0;
+const BALANCED: f64 = 0.7;
 
 pub const METRICS: Metrics = Metrics { units_per_em: 1000, ascender: 900, descender: -240, line_gap: 0, x_height: X as i16, cap_height: CAP as i16, stroke: 70 };
 
@@ -37,10 +42,10 @@ pub const STYLES: [(Style, Weight); 4] = [
 
 pub const PROPORTIONS: Proportions = Proportions { x: X, cap: CAP, ascent: ASCENT, descent: DESCENT, over: OVER, full: FULL, regular: REGULAR.stem };
 
-fn tailed_stem(d: &mut Draw, stem: f64, top: f64) {
+fn tailed_stem(d: &mut Draw, stem: f64, top: f64, (left, right): (f64, f64)) {
     let bo = d.base_over();
-    d.add(Spine::from(pt(stem, top)).line(pt(stem, 200.0)).round(pt(stem, bo), pt(stem + 140.0, bo), FULL).line(pt(485.0, bo)), (CUT_DOWN, CUT_ACROSS));
-    d.bar(125.0, stem, top - d.h);
+    d.add(Spine::from(pt(stem, top)).line(pt(stem, 200.0)).round(pt(stem, bo), pt(stem + 140.0, bo), FULL).line(pt(right, bo)), (CUT_DOWN, CUT_ACROSS));
+    d.bar(left, stem, top - d.h);
 }
 
 fn arch(d: &mut Draw, nib: Nib, left: f64, right: f64, spring: f64) {
@@ -53,12 +58,12 @@ fn arch(d: &mut Draw, nib: Nib, left: f64, right: f64, spring: f64) {
     d.with(nib, spine, (End::Round, CUT_DOWN));
 }
 
-fn bowl_right(d: &mut Draw, stem: f64) {
+fn bowl_right(d: &mut Draw, stem: f64, right: f64) {
     let (top, bottom) = (d.x_over(), d.base_over());
     let spine = Spine::from(pt(stem, 400.0))
         .curve(pt(stem + 39.0, 470.0), pt(stem + 99.0, top), pt(310.0, top))
-        .round(pt(484.0, top), pt(484.0, X / 2.0), FULL)
-        .round(pt(484.0, bottom), pt(310.0, bottom), FULL)
+        .round(pt(right, top), pt(right, X / 2.0), FULL)
+        .round(pt(right, bottom), pt(310.0, bottom), FULL)
         .curve(pt(stem + 99.0, bottom), pt(stem + 39.0, 50.0), pt(stem, 120.0));
     let nib = d.pressed(Profile::constant(0.65).to(0.25, 1.0, Ease::Smooth).to(0.75, 1.0, Ease::Linear).to(1.0, 0.65, Ease::Smooth));
     d.with(nib, spine, (End::Round, End::Round));
@@ -77,13 +82,12 @@ fn comma(d: &mut Draw, x: f64, y: f64) {
 
 fn capital_s(d: &Draw) -> Spine {
     let (top, bottom) = (d.cap_over(), d.base_over());
-    Spine::from(pt(478.0, 595.0))
-        .curve(pt(445.0, 650.0), pt(385.0, top), pt(300.0, top))
+    Spine::from_terminal(pt(482.0, CAP * 0.9), LEAN, pt(300.0, top))
         .curve(pt(185.0, top), pt(122.0, 615.0), pt(122.0, 520.0))
         .curve(pt(122.0, 410.0), pt(205.0, 380.0), pt(300.0, 360.0))
         .curve(pt(420.0, 335.0), pt(485.0, 300.0), pt(485.0, 195.0))
         .curve(pt(485.0, 90.0), pt(400.0, bottom), pt(300.0, bottom))
-        .curve(pt(200.0, bottom), pt(140.0, 50.0), pt(112.0, 110.0))
+        .to_terminal(pt(114.0, CAP * 0.11), LEAN)
 }
 
 pub fn draw(c: char, d: &mut Draw) {
@@ -107,7 +111,7 @@ pub fn draw(c: char, d: &mut Draw) {
         ' ' => {}
         'a' => {
             d.add(
-                Spine::from(pt(462.0, 0.0)).line(pt(462.0, 340.0)).curve(pt(462.0, 455.0), pt(400.0, xo), pt(295.0, xo)).curve(pt(215.0, xo), pt(160.0, 485.0), pt(132.0, 440.0)),
+                Spine::from(pt(462.0, 0.0)).line(pt(462.0, 340.0)).curve(pt(462.0, 455.0), pt(400.0, xo), pt(295.0, xo)).to_terminal(pt(132.0, X * 0.87), LEAN),
                 (CUT_DOWN, CUT_ACROSS),
             );
             let nib = d.pressed(Profile::constant(1.0).to(0.75, 1.0, Ease::Linear).to(1.0, 0.62, Ease::Smooth));
@@ -119,64 +123,68 @@ pub fn draw(c: char, d: &mut Draw) {
         }
         'b' => {
             d.stem(LEFT, 0.0, ASCENT);
-            bowl_right(d, LEFT);
+            bowl_right(d, LEFT, BOWL);
         }
         'c' => d.add(
-            Spine::from(pt(478.0, 425.0)).curve(pt(445.0, 480.0), pt(385.0, xo), pt(305.0, xo)).round(pt(118.0, xo), pt(118.0, X / 2.0), FULL).round(pt(118.0, bo), pt(305.0, bo), FULL).curve(pt(385.0, bo), pt(447.0, 45.0), pt(482.0, 105.0)),
+            Spine::from_terminal(pt(482.0, X * 0.86), LEAN, pt(315.0, xo)).round(pt(118.0, xo), pt(118.0, X / 2.0), FULL).round(pt(118.0, bo), pt(315.0, bo), FULL).to_terminal(pt(486.0, X * 0.14), LEAN),
             (CUT_ACROSS, CUT_ACROSS),
         ),
         'd' => {
             let from = d.mark();
-            d.stem(LEFT, 0.0, ASCENT);
-            bowl_right(d, LEFT);
+            d.stem(LEFT + 5.0, 0.0, ASCENT);
+            bowl_right(d, LEFT + 5.0, BOWL - 7.0);
             d.mirrored(from);
         }
         'e' => {
-            d.bar(118.0, 525.0, 285.0);
+            d.bar(133.0, 469.0, 285.0);
             d.add(
-                Spine::from(pt(484.0, 285.0)).curve(pt(484.0, 420.0), pt(410.0, xo), pt(302.0, xo)).round(pt(118.0, xo), pt(118.0, X / 2.0), FULL).round(pt(118.0, bo), pt(305.0, bo), FULL).curve(pt(385.0, bo), pt(445.0, 45.0), pt(480.0, 100.0)),
+                Spine::from(pt(469.0, 285.0 - d.h)).curve(pt(469.0, 420.0), pt(402.0, xo), pt(302.0, xo)).round(pt(133.0, xo), pt(133.0, X / 2.0), FULL).round(pt(133.0, bo), pt(305.0, bo), FULL).to_terminal(pt(469.0, X * 0.13), LEAN),
                 (CUT_DOWN, CUT_ACROSS),
             );
         }
         'f' => {
             let top = ASCENT + OVER - d.h;
-            d.add(Spine::from(pt(255.0, 0.0)).line(pt(255.0, 540.0)).curve(pt(255.0, 650.0), pt(310.0, top), pt(390.0, top)).curve(pt(440.0, top), pt(480.0, 728.0), pt(510.0, 700.0)), (CUT_DOWN, CUT_ACROSS));
+            d.add(Spine::from(pt(255.0, 0.0)).line(pt(255.0, 540.0)).curve(pt(255.0, 650.0), pt(310.0, top), pt(390.0, top)).to_terminal(pt(510.0, top - 8.0), LEAN), (CUT_DOWN, CUT_ACROSS));
             d.bar(110.0, 480.0, xt);
         }
         'g' => {
             let from = d.mark();
-            bowl_right(d, LEFT);
+            bowl_right(d, LEFT + 5.0, BOWL - 7.0);
             d.mirrored(from);
             let tail = d.tail();
-            d.add(Spine::from(pt(RIGHT, X)).line(pt(RIGHT, -30.0)).round(pt(RIGHT, tail), pt(300.0, tail), FULL).curve(pt(220.0, tail), pt(160.0, -165.0), pt(128.0, -120.0)), (CUT_DOWN, CUT_ACROSS));
+            d.add(Spine::from(pt(RIGHT - 5.0, X)).line(pt(RIGHT - 5.0, -30.0)).round(pt(RIGHT - 5.0, tail), pt(300.0, tail), FULL).to_terminal(pt(133.0, tail + 55.0), LEAN), (CUT_DOWN, CUT_ACROSS));
         }
         'h' => {
-            d.stem(LEFT, 0.0, ASCENT);
+            d.stem(LEFT + 9.0, 0.0, ASCENT);
             let nib = d.springing();
-            arch(d, nib, LEFT, RIGHT, 380.0);
+            arch(d, nib, LEFT + 9.0, RIGHT - 9.0, 380.0);
         }
         'i' => {
-            tailed_stem(d, 285.0, X);
+            tailed_stem(d, 285.0, X, (108.0, 502.0));
             d.dot(285.0, 690.0, 112.0);
         }
         'j' => {
             let tail = d.tail();
-            d.add(Spine::from(pt(390.0, X)).line(pt(390.0, -40.0)).round(pt(390.0, tail), pt(250.0, tail), FULL).curve(pt(190.0, tail), pt(140.0, -170.0), pt(110.0, -140.0)), (CUT_DOWN, CUT_ACROSS));
+            d.add(Spine::from(pt(390.0, X)).line(pt(390.0, -40.0)).round(pt(390.0, tail), pt(250.0, tail), FULL).to_terminal(pt(110.0, tail + 30.0), LEAN), (CUT_DOWN, CUT_ACROSS));
             d.bar(170.0, 390.0, xt);
             d.dot(390.0, 690.0, 112.0);
         }
         'k' => {
             d.stem(LEFT, 0.0, ASCENT);
-            d.diagonal(pt(470.0, X), pt(150.0, 190.0));
-            d.diagonal(pt(270.0, 300.0), pt(490.0, 0.0));
+            let (arm, joint) = (pt(470.0, X), pt(LEFT, 175.0));
+            d.add(Spine::from(arm).line(joint), (CUT_DOWN, CUT_ACROSS));
+            let along = (arm.y - joint.y).atan2(arm.x - joint.x);
+            let leg = joint.lerp(arm, 0.42);
+            d.add(Spine::from(leg).line(pt(490.0, 0.0)), (End::Cut(along), CUT_DOWN));
         }
-        'l' => tailed_stem(d, 270.0, ASCENT),
+        'l' => tailed_stem(d, 280.0, ASCENT, (100.0, 512.0)),
         'm' => {
-            let k = 0.78;
+            let k = 0.82;
             d.thin_stem(k, 95.0, 0.0, X);
-            let nib = Nib { width: d.springing().width.scaled(k), ..d.springing() };
-            arch(d, nib.clone(), 95.0, 300.0, 390.0);
-            arch(d, nib, 300.0, 505.0, 390.0);
+            let joined = d.pressed(Profile::constant(0.84).to(0.4, 1.0, Ease::Smooth));
+            let nib = Nib { width: joined.width.scaled(k), ..joined };
+            arch(d, nib.clone(), 95.0, 300.0, 335.0);
+            arch(d, nib, 300.0, 505.0, 335.0);
         }
         'n' => {
             d.stem(LEFT, 0.0, X);
@@ -189,27 +197,26 @@ pub fn draw(c: char, d: &mut Draw) {
         }
         'p' => {
             d.stem(LEFT, DESCENT, X);
-            bowl_right(d, LEFT);
+            bowl_right(d, LEFT, BOWL);
         }
         'q' => {
             let from = d.mark();
             d.stem(LEFT, DESCENT, X);
-            bowl_right(d, LEFT);
+            bowl_right(d, LEFT, BOWL);
             d.mirrored(from);
         }
         'r' => {
             d.stem(170.0, 0.0, X);
             let nib = d.springing();
-            d.with(nib, Spine::from(pt(170.0, 380.0)).curve(pt(170.0, 455.0), pt(225.0, xo), pt(320.0, xo)).curve(pt(400.0, xo), pt(455.0, 495.0), pt(495.0, 450.0)), (End::Round, CUT_ACROSS));
+            d.with(nib, Spine::from(pt(170.0, 300.0)).curve(pt(170.0, 460.0), pt(200.0, xo), pt(318.0, xo)).to_terminal(pt(455.0, xo - 22.0), LEAN), (End::Round, CUT_ACROSS));
         }
         's' => d.add(
-            Spine::from(pt(470.0, 440.0))
-                .curve(pt(435.0, 485.0), pt(375.0, xo), pt(300.0, xo))
-                .curve(pt(195.0, xo), pt(128.0, 465.0), pt(128.0, 385.0))
-                .curve(pt(128.0, 300.0), pt(200.0, 280.0), pt(300.0, 262.0))
+            Spine::from_terminal(pt(470.0, X * 0.88), LEAN, pt(300.0, xo))
+                .curve(pt(203.0, xo), pt(139.0, 465.0), pt(139.0, 385.0))
+                .curve(pt(139.0, 300.0), pt(208.0, 280.0), pt(300.0, 262.0))
                 .curve(pt(410.0, 242.0), pt(478.0, 215.0), pt(478.0, 140.0))
                 .curve(pt(478.0, 60.0), pt(400.0, bo), pt(300.0, bo))
-                .curve(pt(210.0, bo), pt(150.0, 50.0), pt(120.0, 100.0)),
+                .to_terminal(pt(133.0, X * 0.12), LEAN),
             (CUT_ACROSS, CUT_ACROSS),
         ),
         't' => {
@@ -226,10 +233,10 @@ pub fn draw(c: char, d: &mut Draw) {
             d.diagonal(pt(505.0, X), pt(MIDDLE, 0.0));
         }
         'w' => {
-            d.thin_diagonal(0.8, pt(60.0, X), pt(165.0, 0.0));
-            d.thin_diagonal(0.8, pt(MIDDLE, 400.0), pt(165.0, 0.0));
-            d.thin_diagonal(0.8, pt(MIDDLE, 400.0), pt(435.0, 0.0));
-            d.thin_diagonal(0.8, pt(540.0, X), pt(435.0, 0.0));
+            d.thin_diagonal(0.8, pt(80.0, X), pt(176.0, 0.0));
+            d.thin_diagonal(0.8, pt(MIDDLE, 400.0), pt(176.0, 0.0));
+            d.thin_diagonal(0.8, pt(MIDDLE, 400.0), pt(424.0, 0.0));
+            d.thin_diagonal(0.8, pt(520.0, X), pt(424.0, 0.0));
         }
         'x' => {
             d.diagonal(pt(105.0, X), pt(495.0, 0.0));
@@ -237,13 +244,13 @@ pub fn draw(c: char, d: &mut Draw) {
         }
         'y' => {
             let tail = d.tail();
-            d.add(Spine::from(pt(505.0, X)).line(pt(250.0, -90.0)).curve(pt(228.0, -145.0), pt(195.0, tail), pt(130.0, tail)), (CUT_DOWN, CUT_ACROSS));
-            d.diagonal(pt(95.0, X), pt(287.0, 0.0));
+            d.add(Spine::from(pt(505.0, X)).line(pt(268.0, -84.0)).curve(pt(247.0, -140.0), pt(218.0, tail), pt(158.0, tail)), (CUT_DOWN, CUT_ACROSS));
+            d.diagonal(pt(95.0, X), pt(300.0, 0.0));
         }
         'z' => {
             d.bar(115.0, 485.0, xt);
             d.bar(110.0, 490.0, b);
-            d.diagonal(pt(450.0, xt), pt(150.0, b));
+            d.zed(112.0, 485.0, xt, b);
         }
         'A' => {
             d.diagonal(pt(MIDDLE, CAP), pt(75.0, 0.0));
@@ -256,7 +263,7 @@ pub fn draw(c: char, d: &mut Draw) {
             d.add(Spine::from(pt(LEFT, 375.0)).line(pt(310.0, 375.0)).round(pt(485.0, 375.0), pt(485.0, 205.0), FULL).round(pt(485.0, b), pt(310.0, b), FULL).line(pt(LEFT, b)), (CUT_ACROSS, CUT_ACROSS));
         }
         'C' => d.add(
-            Spine::from(pt(488.0, 575.0)).curve(pt(455.0, 645.0), pt(390.0, co), pt(310.0, co)).round(pt(110.0, co), pt(110.0, CAP / 2.0), FULL).round(pt(110.0, bo), pt(310.0, bo), FULL).curve(pt(390.0, bo), pt(455.0, 50.0), pt(492.0, 125.0)),
+            Spine::from_terminal(pt(490.0, CAP * 0.89), LEAN, pt(320.0, co)).round(pt(110.0, co), pt(110.0, CAP / 2.0), FULL).round(pt(110.0, bo), pt(320.0, bo), FULL).to_terminal(pt(492.0, CAP * 0.11), LEAN),
             (CUT_ACROSS, CUT_ACROSS),
         ),
         'D' => {
@@ -276,7 +283,7 @@ pub fn draw(c: char, d: &mut Draw) {
         }
         'G' => {
             d.add(
-                Spine::from(pt(486.0, 580.0)).curve(pt(455.0, 645.0), pt(390.0, co), pt(310.0, co)).round(pt(110.0, co), pt(110.0, CAP / 2.0), FULL).round(pt(110.0, bo), pt(310.0, bo), FULL).curve(pt(420.0, bo), pt(490.0, 60.0), pt(490.0, 180.0)).line(pt(490.0, 330.0)),
+                Spine::from_terminal(pt(488.0, CAP * 0.88), LEAN, pt(320.0, co)).round(pt(110.0, co), pt(110.0, CAP / 2.0), FULL).round(pt(110.0, bo), pt(310.0, bo), FULL).curve(pt(420.0, bo), pt(490.0, 60.0), pt(490.0, 180.0)).line(pt(490.0, 330.0)),
                 (CUT_ACROSS, CUT_DOWN),
             );
             d.bar(320.0, 490.0, 330.0 - d.h);
@@ -292,7 +299,7 @@ pub fn draw(c: char, d: &mut Draw) {
             d.bar(130.0, 470.0, b);
         }
         'J' => {
-            d.add(Spine::from(pt(445.0, CAP)).line(pt(445.0, 200.0)).curve(pt(445.0, 80.0), pt(380.0, bo), pt(285.0, bo)).curve(pt(200.0, bo), pt(140.0, 40.0), pt(110.0, 100.0)), (CUT_DOWN, CUT_ACROSS));
+            d.add(Spine::from(pt(445.0, CAP)).line(pt(445.0, 200.0)).curve(pt(445.0, 80.0), pt(380.0, bo), pt(285.0, bo)).to_terminal(pt(112.0, CAP * 0.12), LEAN), (CUT_DOWN, CUT_ACROSS));
             d.bar(210.0, 445.0, ct);
         }
         'K' => {
@@ -365,7 +372,7 @@ pub fn draw(c: char, d: &mut Draw) {
         'Z' => {
             d.bar(110.0, 490.0, ct);
             d.bar(105.0, 495.0, b);
-            d.diagonal(pt(455.0, ct), pt(145.0, b));
+            d.zed(107.0, 490.0, ct, b);
         }
         '0' => {
             let nib = d.nib.clone();
@@ -379,37 +386,51 @@ pub fn draw(c: char, d: &mut Draw) {
             d.bar(130.0, 490.0, b);
         }
         '2' => {
+            let turn = pt(310.0, 285.0);
+            let landing = pt(turn.x - (turn.y - 2.0 * d.h) * 0.81, 2.0 * d.h);
+            let across = d.across(turn, landing);
             d.add(
-                Spine::from(pt(122.0, 565.0))
-                    .curve(pt(150.0, 640.0), pt(220.0, co), pt(300.0, co))
+                Spine::from_terminal(pt(120.0, CAP * 0.88), LEAN, pt(300.0, co))
                     .curve(pt(410.0, co), pt(478.0, 610.0), pt(478.0, 515.0))
-                    .curve(pt(478.0, 420.0), pt(400.0, 355.0), pt(310.0, 285.0))
-                    .curve(pt(230.0, 220.0), pt(150.0, 120.0), pt(130.0, b)),
+                    .curve(pt(478.0, 440.0), pt(turn.x + 88.0, turn.y + 109.0), turn)
+                    .line(landing),
                 (CUT_ACROSS, CUT_DOWN),
             );
-            let foot = 130.0 - d.weight.stem / 2.0;
-            d.bar(foot, 492.0, b);
+            d.bar(landing.x - across, 492.0, b);
         }
         '3' => {
-            d.add(Spine::from(pt(125.0, 590.0)).curve(pt(155.0, 645.0), pt(220.0, co), pt(300.0, co)).curve(pt(400.0, co), pt(465.0, 620.0), pt(465.0, 535.0)).curve(pt(465.0, 445.0), pt(395.0, 390.0), pt(260.0, 390.0)), (CUT_ACROSS, CUT_ACROSS));
-            d.add(Spine::from(pt(260.0, 390.0)).curve(pt(420.0, 390.0), pt(490.0, 315.0), pt(490.0, 215.0)).curve(pt(490.0, 95.0), pt(400.0, bo), pt(295.0, bo)).curve(pt(210.0, bo), pt(145.0, 60.0), pt(115.0, 115.0)), (CUT_ACROSS, CUT_ACROSS));
+            d.add(Spine::from_terminal(pt(122.0, CAP * 0.91), LEAN, pt(300.0, co)).curve(pt(400.0, co), pt(465.0, 620.0), pt(465.0, 535.0)).curve(pt(465.0, 445.0), pt(395.0, 390.0), pt(260.0, 390.0)), (CUT_ACROSS, CUT_ACROSS));
+            d.add(Spine::from(pt(260.0, 390.0)).curve(pt(420.0, 390.0), pt(490.0, 315.0), pt(490.0, 215.0)).curve(pt(490.0, 95.0), pt(400.0, bo), pt(295.0, bo)).to_terminal(pt(114.0, CAP * 0.1), LEAN), (CUT_ACROSS, CUT_ACROSS));
         }
         '4' => {
-            d.stem(420.0, 0.0, CAP);
-            d.diagonal(pt(415.0, CAP), pt(100.0, 230.0));
-            let foot = 100.0 - d.weight.stem / 2.0;
-            d.bar(foot, 520.0, 230.0);
+            let (stem, low) = (420.0, 230.0 + d.h);
+            let across = d.across(pt(stem, CAP), pt(100.0, low));
+            d.stem(stem, 0.0, CAP);
+            d.diagonal(pt(stem + d.weight.stem / 2.0 - across, CAP), pt(100.0, low));
+            d.bar(100.0 - across, 520.0, 230.0);
         }
         '5' => {
-            d.bar(170.0, 480.0, ct);
-            d.add(Spine::from(pt(175.0, ct)).line(pt(160.0, 375.0)), (CUT_DOWN, End::Round));
-            d.add(Spine::from(pt(160.0, 375.0)).curve(pt(210.0, 415.0), pt(255.0, 430.0), pt(305.0, 430.0)).round(pt(488.0, 430.0), pt(488.0, 225.0), FULL).round(pt(488.0, bo), pt(300.0, bo), FULL).curve(pt(210.0, bo), pt(145.0, 50.0), pt(112.0, 110.0)), (End::Round, CUT_ACROSS));
+            let post = 168.0;
+            let left = post - d.weight.stem / 2.0;
+            let spring = pt(left, 390.0);
+            let first = pt(225.0, 428.0);
+            let rising = (first.y - spring.y).atan2(first.x - spring.x);
+            d.bar(left, 480.0, ct);
+            d.add(Spine::from(pt(post, ct)).line(pt(post, spring.y - d.h / rising.cos())), (CUT_DOWN, CUT_DOWN));
+            d.add(
+                Spine::from(spring)
+                    .curve(first, pt(255.0, 430.0), pt(305.0, 430.0))
+                    .round(pt(488.0, 430.0), pt(488.0, 225.0), FULL)
+                    .round(pt(488.0, bo), pt(300.0, bo), FULL)
+                    .to_terminal(pt(114.0, CAP * 0.09), LEAN),
+                (CUT_ACROSS, CUT_ACROSS),
+            );
         }
         '6' | '9' => {
             let from = d.mark();
             let nib = d.nib.clone();
             d.oval(nib, pt(MIDDLE, 225.0), 188.0, 225.0 - bo);
-            d.add(Spine::from(pt(112.0, 225.0)).curve(pt(112.0, 500.0), pt(200.0, co), pt(325.0, co)).curve(pt(400.0, co), pt(452.0, 655.0), pt(482.0, 615.0)), (End::Round, CUT_ACROSS));
+            d.add(Spine::from(pt(112.0, 225.0)).curve(pt(112.0, 500.0), pt(200.0, co), pt(325.0, co)).to_terminal(pt(482.0, CAP * 0.92), LEAN), (End::Round, CUT_ACROSS));
             if c == '9' {
                 d.turned(from);
             }
@@ -565,7 +586,7 @@ pub fn draw(c: char, d: &mut Draw) {
         '|' => d.stem(MIDDLE, -160.0, 770.0),
         '~' => d.add(Spine::from(pt(105.0, 265.0)).curve(pt(150.0, 370.0), pt(230.0, 375.0), pt(300.0, 320.0)).curve(pt(370.0, 265.0), pt(450.0, 270.0), pt(495.0, 375.0)), (End::Round, End::Round)),
         '\u{A0}' | '\u{2000}'..='\u{200A}' | '\u{202F}' | '\u{205F}' => {}
-        'ı' => tailed_stem(d, 285.0, X),
+        'ı' => tailed_stem(d, 285.0, X, (108.0, 502.0)),
         '¡' | '¿' => {
             let from = d.mark();
             draw(if c == '¡' { '!' } else { '?' }, d);
@@ -692,7 +713,7 @@ pub fn draw(c: char, d: &mut Draw) {
         }
         'þ' => {
             d.stem(LEFT, DESCENT, ASCENT);
-            bowl_right(d, LEFT);
+            bowl_right(d, LEFT, BOWL);
         }
         'ß' => {
             let ao = ASCENT + OVER - d.h;
@@ -1068,10 +1089,42 @@ pub fn characters() -> impl Iterator<Item = char> {
 }
 
 fn glyph(chars: Vec<char>, style: &Style, weight: Weight, drawing: impl FnOnce(&mut Draw)) -> Glyph {
-    let mut d = Draw::new(PROPORTIONS, weight, ADVANCE);
+    let fills_the_cell = chars.iter().any(|&c| boxes::draws(c));
+    let mut d = Draw::new(PROPORTIONS, weight, if fills_the_cell { CELL } else { ADVANCE });
+    let from = d.mark();
     drawing(&mut d);
-    let slant = if chars.iter().any(|&c| boxes::draws(c)) { 0.0 } else { style.slant };
-    d.finish(chars, ADVANCE, slant)
+    if !fills_the_cell {
+        fitted(&mut d, from);
+        let shift = chars.first().map_or(0.0, |&c| balance(c, weight));
+        d.mapped(from, |p| pt(p.x + shift, p.y), |a| a);
+    }
+    let slant = if fills_the_cell { 0.0 } else { style.slant };
+    d.finish(chars, CELL, slant)
+}
+
+fn balance(c: char, weight: Weight) -> f64 {
+    let base = match kern::base_of(c) {
+        'ı' => 'i',
+        base => base,
+    };
+    if !kern::CURVES_ASIDE.contains(&base) {
+        return 0.0;
+    }
+    let mut d = Draw::new(PROPORTIONS, weight, ADVANCE);
+    let from = d.mark();
+    draw(base, &mut d);
+    fitted(&mut d, from);
+    let (left, right) = d.ink().expect("a letter holds ink");
+    let upright = d.finish(vec![base], CELL, 0.0);
+    let wanted = kern::aside(&upright, X) * BALANCED;
+    wanted.clamp(LEAST_SIDE - left, CELL - LEAST_SIDE - right)
+}
+
+fn fitted(d: &mut Draw, from: Mark) {
+    let Some((left, right)) = d.ink() else { return };
+    let ink = right - left;
+    let k = if ink >= ADVANCE - 1.0 { CELL / ADVANCE } else { ((CELL - 2.0 * LEAST_SIDE) / ink).min(1.0) };
+    d.mapped(from, |p| pt(CELL / 2.0 + (p.x - MIDDLE) * k, p.y), |a| (a.sin()).atan2(a.cos() * k));
 }
 
 pub fn glyphs(style: &Style, weight: Weight) -> Vec<Glyph> {

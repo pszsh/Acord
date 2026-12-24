@@ -218,7 +218,7 @@ impl Bench {
                 over(interp, walking.clone(), plot.clone(), Vec::new(), Tree::default())
                     .expect("a fresh interpreter has no sapling hook yet");
             });
-            ed.load_doc(&text);
+            ed.load_doc(&text, None);
             ed.set_lang_from_ext("rs");
             ed.set_notices(notices);
             self.shown[k] = Some(*i);
@@ -240,7 +240,7 @@ impl Bench {
         match self.tree_page == Some(page) {
             true => tree.update(Message::EvalAll),
             false => {
-                tree.load_doc(page);
+                tree.load_doc(page, None);
                 self.tree_page = Some(page);
             }
         }

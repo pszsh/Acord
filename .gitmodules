@@ -1,6 +1,9 @@
 [submodule "cordial"]
 	path = cordial
-	url = https://github.com/rust-lang/rust.git
+	url = ../cordial.git
 [submodule "spore"]
 	path = spore
-	url = https://github.com/rust-lang/cargo.git
+	url = ../spore.git
+[submodule "benchmarks"]
+	path = benchmarks
+	url = ../cordial-benchmarks.git

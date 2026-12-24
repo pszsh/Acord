@@ -195,7 +195,7 @@ mod tests {
 
     fn merged_against(disk: &str) -> (String, Option<ShellAction>, bool) {
         let mut ed = EditorState::new();
-        ed.load_doc("one\nACORD\nthree\nfour");
+        ed.load_doc("one\nACORD\nthree\nfour", None);
         ed.open_conflict("one\ntwo\nthree\nfour", "one\nACORD\nthree\nfour", disk);
         ed.update(Message::Resolve(Choice::Merge));
         (ed.get_clean_text(), ed.take_pending_shell_action(), ed.has_conflict())
@@ -229,7 +229,7 @@ mod tests {
     #[test]
     fn the_hidden_document_takes_no_edits_while_diff_mode_is_open() {
         let mut ed = EditorState::new();
-        ed.load_doc("kept");
+        ed.load_doc("kept", None);
         ed.open_conflict("kept", "kept", "changed");
         ed.update(Message::DeleteAllBlocks);
         is(ed.get_clean_text(), "kept".to_string(), "an edit arriving while diff mode is open")

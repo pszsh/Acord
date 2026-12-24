@@ -5,22 +5,6 @@ pub const DECLARED: &str = "prepare";
 pub struct Carried(Vec<(String, String)>);
 
 impl Carried {
-    pub fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    pub fn holds(&self, key: &str) -> bool {
-        self.0.iter().any(|(k, _)| k == key)
-    }
-
-    pub fn pairs(&self) -> &[(String, String)] {
-        &self.0
-    }
-
     pub fn onto(&self, building: &mut std::process::Command) {
         building.env_clear();
         for (k, v) in &self.0 {

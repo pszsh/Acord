@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use acord_viewport::editor::{OpenPlace, Opened};
 use acord_viewport::palette::Tint;
 
 pub struct Config {
@@ -55,8 +56,8 @@ impl Config {
         self.get("escapeReachesLive", "true") != "false"
     }
 
-    pub fn tests_open_in(&self) -> &str {
-        self.get("saplingTestsOpenIn", "pane")
+    pub fn open_in(&self, opened: Opened) -> OpenPlace {
+        opened.place(self.get(opened.key(), ""))
     }
 
     pub fn tests_inline(&self) -> bool {

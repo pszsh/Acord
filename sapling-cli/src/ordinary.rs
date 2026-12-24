@@ -38,8 +38,6 @@ pub struct Ran {
     pub why: String,
 }
 
-const WRAPPED: &str = "_must_come_out_false";
-
 pub fn find(files: &[SourceFile], sapling: &[String]) -> Result<Vec<Scanned>, String> {
     let mut owners: BTreeMap<PathBuf, String> = BTreeMap::new();
     let mut out = Vec::new();
@@ -48,7 +46,7 @@ pub fn find(files: &[SourceFile], sapling: &[String]) -> Result<Vec<Scanned>, St
         let package = match owners.get(&root) {
             Some(p) => p.clone(),
             None => {
-                let p = crate::sandbox::package_name(&root)?;
+                let p = crate::paths::package_name(&root)?;
                 owners.insert(root.clone(), p.clone());
                 p
             }
@@ -60,7 +58,7 @@ pub fn find(files: &[SourceFile], sapling: &[String]) -> Result<Vec<Scanned>, St
 
 pub fn in_file(file: &SourceFile, package: &str, root: &Path) -> Vec<Scanned> {
     let Ok(parsed) = syn::parse_file(&file.text) else { return Vec::new() };
-    let Some(module) = crate::sandbox::module_of(root, &file.module) else { return Vec::new() };
+    let Some(module) = crate::paths::module_of(root, &file.module) else { return Vec::new() };
     let relative = Path::new(&file.module).strip_prefix(root).map(|p| p.display().to_string()).unwrap_or_else(|_| file.module.clone());
     let mut out = Vec::new();
     walk(&parsed.items, &module, &mut |path, line| out.push(Scanned { package: package.to_string(), path, file: relative.clone(), line }));
@@ -142,7 +140,7 @@ pub fn packages(files: &[SourceFile]) -> Result<BTreeMap<String, PathBuf>, Strin
     for file in files {
         let root = crate::paths::crate_root(Path::new(&file.module))?;
         if !out.values().any(|r| *r == root) {
-            out.insert(crate::sandbox::package_name(&root)?, root);
+            out.insert(crate::paths::package_name(&root)?, root);
         }
     }
     Ok(out)
@@ -151,7 +149,7 @@ pub fn packages(files: &[SourceFile]) -> Result<BTreeMap<String, PathBuf>, Strin
 pub fn point_at(path: &Path, packages: &BTreeMap<String, PathBuf>) -> Option<Point> {
     let (package, root) = packages.iter().filter(|(_, root)| path.starts_with(root)).max_by_key(|(_, root)| root.components().count())?;
     let within = match path.is_file() {
-        true => crate::sandbox::module_of(root, &path.with_extension("rs").display().to_string()).unwrap_or_default(),
+        true => crate::paths::module_of(root, &path.with_extension("rs").display().to_string()).unwrap_or_default(),
         false => String::new(),
     };
     Some(Point { package: package.clone(), root: root.clone(), within })
@@ -161,7 +159,7 @@ pub fn point(named: &str, packages: &BTreeMap<String, PathBuf>) -> Option<Point>
     if named.ends_with(".rs") {
         let file = std::fs::canonicalize(named).ok()?;
         let (package, root) = packages.iter().find(|(_, root)| file.starts_with(root))?;
-        let within = crate::sandbox::module_of(root, &file.display().to_string())?;
+        let within = crate::paths::module_of(root, &file.display().to_string())?;
         return Some(Point { package: package.clone(), root: root.clone(), within });
     }
     let (package, within) = named.split_once("::").unwrap_or((named, ""));
@@ -177,7 +175,6 @@ fn binaries(plot: &Path, at: Option<&Point>) -> Result<Vec<Binary>, String> {
         .arg("test")
         .args(&reach)
         .args(["--no-run", "--tests", "--message-format", "json"])
-        .args(spore::profile::Profile::Tested.cargo_args())
         .current_dir(plot)
         .output()
         .map_err(|e| format!("cargo would not start: {e}"))?;
@@ -212,7 +209,7 @@ fn test_binaries(said: &str) -> Vec<Binary> {
 pub fn run(plot: &Path, at: Option<&Point>) -> Result<Vec<Ran>, String> {
     let mut ran = Vec::new();
     for binary in binaries(plot, at)? {
-        let package = crate::sandbox::package_name(&binary.root)?;
+        let package = crate::paths::package_name(&binary.root)?;
         let filter: Vec<&str> = at.map(|p| p.within.as_str()).filter(|w| !w.is_empty()).into_iter().collect();
         let output = Command::new(&binary.executable)
             .args(&filter)
@@ -223,7 +220,7 @@ pub fn run(plot: &Path, at: Option<&Point>) -> Result<Vec<Ran>, String> {
         let said = String::from_utf8_lossy(&output.stdout);
         let failed = failures(&said);
         for (path, outcome) in outcomes(&said) {
-            if path.ends_with(WRAPPED) || at.is_some_and(|p| !p.holds(&package, &path)) {
+            if at.is_some_and(|p| !p.holds(&package, &path)) {
                 continue;
             }
             let why = failed.iter().find(|(failing, _)| *failing == path).map(|(_, why)| why.clone()).unwrap_or_default();

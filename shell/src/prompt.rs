@@ -6,6 +6,7 @@ use crate::editor::Editor;
 pub enum Prompt {
     Unsaved { shown: WindowId, unsaved: Vec<WindowId> },
     Discard(WindowId),
+    Pane,
     Notice,
 }
 

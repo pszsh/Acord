@@ -1,14 +1,14 @@
 seed Interpreter::exec {
-    make Value::display(Interpreter::exec(Interpreter::new(), "enable complex\nlet z = 3;;4\nlen(z[0])")[0]) when "2"
-    break Value::display(Interpreter::exec(Interpreter::new(), "enable complex\nlet z = [3];;[4]\nlen(z[0])")[0]) when "2"
+    make Interpreter::new().exec("enable complex\nlet z = 3;;4\nlen(z[0])").map_or_else(|e| e.message, |v| v.map_or(String::new(), |v| v.display())) when "2"
+    break Interpreter::new().exec("enable complex\nlet z = [3];;[4]\nlen(z[0])").map_or_else(|e| e.message, |v| v.map_or(String::new(), |v| v.display())) when "2"
 }
 
 seed Interpreter::exec {
-    make Value::display(Interpreter::exec(Interpreter::new(), "enable complex\nenable SI\nlet z = (3;;4) * ohm\nz[0][1]")[0]) when "4Ω"
-    break Value::display(Interpreter::exec(Interpreter::new(), "enable complex\nenable SI\nlet z = 3;;4\nz[0][1]")[0]) when "4Ω"
+    make Interpreter::new().exec("enable complex\nenable SI\nlet z = (3;;4) * ohm\nz[0][1]").map_or_else(|e| e.message, |v| v.map_or(String::new(), |v| v.display())) when "4Ω"
+    break Interpreter::new().exec("enable complex\nenable SI\nlet z = 3;;4\nz[0][1]").map_or_else(|e| e.message, |v| v.map_or(String::new(), |v| v.display())) when "4Ω"
 }
 
 seed Interpreter::exec {
-    make Interpreter::exec(Interpreter::new(), "true[0]") when Err("cannot index bool with number")
-    break Interpreter::exec(Interpreter::new(), "true[0.5]") when Err("cannot index bool with number")
+    make Interpreter::new().exec("true[0]").map_or_else(|e| e.message, |v| v.map_or(String::new(), |v| v.display())) when "cannot index bool with number"
+    break Interpreter::new().exec("true[0.5]").map_or_else(|e| e.message, |v| v.map_or(String::new(), |v| v.display())) when "cannot index bool with number"
 }

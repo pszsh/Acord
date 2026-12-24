@@ -5,8 +5,7 @@ edition = "2024"
 
 [dependencies]
 acord-core = { path = "../core" }
-acord-scion = { path = "../scion" }
-spore = { path = "../spore" }
+acord-compiler = { path = "../compiler" }
 foundry = { path = "../foundry" }
 iced_wgpu = { version = "0.14", features = ["web-colors"] }
 iced_core = { version = "0.14", features = ["advanced-shaping"] }

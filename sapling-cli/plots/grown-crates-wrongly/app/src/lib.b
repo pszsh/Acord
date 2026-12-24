@@ -1,8 +1,8 @@
 seed reach_of {
     let turn = shapes::turn::level(shapes::outline::Outline::circle(10.0), 2.0)
-    make reach_of(turn) when 12
+    make reach_of(&turn) when 12
     let low = shapes::turn::level(shapes::Outline::circle(10.0), 0.0)
-    break reach_of(low) when 12
+    break reach_of(&low) when 12
 }
 
 seed span {

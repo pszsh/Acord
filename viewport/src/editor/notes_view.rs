@@ -200,7 +200,7 @@ mod site_markup {
 
     fn opened(source: &str) -> EditorState {
         let mut ed = EditorState::new();
-        ed.load_doc(source);
+        ed.load_doc(source, None);
         ed
     }
 
@@ -262,7 +262,7 @@ mod site_markup {
         let note = opened(source);
         let mut scad = EditorState::new();
         scad.set_lang_from_ext("scad");
-        scad.load_doc(source);
+        scad.load_doc(source, None);
         let concealing = |ed: &EditorState| (ed.conceals(), ed.notes_lists(ids_of::<TextBlock>(ed)[0]).is_some());
         is((concealing(&note), concealing(&scad)), ((true, true), (false, false)), "a note, then the same text as a .scad file, both in Live mode")
             .expect("a note hides its markers and hangs its lists, and a source file shows every character it holds");

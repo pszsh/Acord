@@ -1,6 +1,6 @@
 seed Interpreter::doc {
-    let interp = Interpreter::new()
-    let ran = Interpreter::exec(interp, "enum Color {\n    /// The red one.\n    Red,\n    Green\n}")
-    make Interpreter::doc(interp, "Color") when ["enum Color { Red, Green }\n\nVariants\n  Red    The red one.\n  Green"]
-    break Interpreter::doc(interp, "Colour") when ["enum Color { Red, Green }\n\nVariants\n  Red    The red one.\n  Green"]
+    let mut interp = Interpreter::new()
+    interp.exec("enum Color {\n    /// The red one.\n    Red,\n    Green\n}").unwrap()
+    make interp.doc("Color").unwrap_or_default() when "enum Color { Red, Green }\n\nVariants\n  Red    The red one.\n  Green"
+    break interp.doc("Colour").unwrap_or_default() when "enum Color { Red, Green }\n\nVariants\n  Red    The red one.\n  Green"
 }

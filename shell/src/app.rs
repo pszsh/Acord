@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use acord_viewport::browser::BrowserMessage;
-use acord_viewport::editor::{Docket, LayoutMode, Review, ReviewStep};
+use acord_viewport::editor::{Docket, LayoutMode, Opened, Review, ReviewStep};
 use acord_viewport::{BrowserHandle, Message, RenderMode, ShellAction};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
@@ -14,6 +14,7 @@ use winit::keyboard::ModifiersState;
 use winit::window::{Theme, Window, WindowAttributes, WindowId};
 
 use crate::config::Config;
+use crate::docked::Over;
 use crate::editor::{Editor, Saved};
 use crate::prompt::{self, Ask, Prompt};
 use crate::{Action, Wake};
@@ -22,6 +23,7 @@ use crate::{Action, Wake};
 use crate::dialog::{Asked, Dialogs};
 
 mod diffs;
+mod opening;
 mod seeds;
 mod workspaces;
 
@@ -58,6 +60,7 @@ struct Reviewing {
 
 pub struct App {
     proxy: EventLoopProxy<Wake>,
+    compiler: acord_compiler::Compiler,
     config: Config,
     editors: Vec<Editor>,
     front: Option<WindowId>,
@@ -81,6 +84,7 @@ impl App {
             #[cfg(not(target_os = "ios"))]
             dialogs: Dialogs::new(proxy.clone()),
             proxy,
+            compiler: acord_compiler::Compiler::started(),
             config: Config::load(),
             editors: Vec::new(),
             front: None,
@@ -146,7 +150,7 @@ impl App {
             let _ = proxy.send_event(Wake::Output);
         }));
         let proxy = self.proxy.clone();
-        editor.viewport.edit().start_jit(move || {
+        editor.viewport.edit().start_compiler(self.compiler.clone(), move || {
             let _ = proxy.send_event(Wake::Compiled(id));
         });
         self.editors.push(editor);
@@ -195,7 +199,8 @@ impl App {
             };
         }
         if path.exists() {
-            return self.open_in_front(event_loop, path);
+            let front = self.front_id();
+            return self.open_from(event_loop, Opened::Recent, front, path);
         }
         let name = crate::files::display_name(path);
         self.show_recent(crate::recent::without(&recent, path));
@@ -259,11 +264,8 @@ impl App {
     }
 
     fn save_all(&mut self, ids: &[WindowId]) -> bool {
-        let notes = self.notes_dir();
         for &id in ids {
-            let Some(editor) = self.editor(id) else { continue };
-            let saved = editor.save(&notes);
-            if !self.settle(id, saved) {
+            if !self.save_unsaved(id) {
                 self.show(id);
                 return false;
             }
@@ -294,12 +296,7 @@ impl App {
             }
         }
         for id in self.ids() {
-            if policy == "discard" && unsaved.contains(&id) {
-                continue;
-            }
-            let Some(editor) = self.editor(id) else { continue };
-            let saved = editor.save_on_close(&notes);
-            if !self.settle(id, saved) {
+            if !self.save_what_saves_itself(id) {
                 self.show(id);
                 return;
             }
@@ -319,8 +316,9 @@ impl App {
             .unwrap_or(unsaved[0]);
         self.show(shown);
         let others = unsaved.len() - 1;
+        let notes = self.notes_dir();
         let Some(editor) = self.editor(shown) else { return };
-        let message = format!("{} has unsaved changes.", editor.name());
+        let message = format!("{} has unsaved changes.", editor.unsaved_name(&notes));
         let ask = match others {
             0 => Ask {
                 message,
@@ -350,6 +348,7 @@ impl App {
         let Some(asked) = self.prompts.remove(&id) else { return };
         match asked {
             Prompt::Notice => {}
+            Prompt::Pane => self.answer_about_pane(event_loop, id, choice),
             Prompt::Discard(id) if choice == 0 => self.leave_review(event_loop, id),
             Prompt::Discard(_) => {}
             Prompt::Unsaved { shown, unsaved } => {
@@ -369,6 +368,9 @@ impl App {
                             self.quit(event_loop);
                             return;
                         };
+                        if !self.save_what_saves_itself(shown) {
+                            return;
+                        }
                         self.show(next);
                         self.remove(shown);
                         self.ask(remaining);
@@ -393,11 +395,16 @@ impl App {
             return;
         }
         match editor.save_on_close(&notes) {
+            Saved::Written if !self.settle_pane(id) => {}
             Saved::Written => {
                 self.remove(id);
                 self.quit_when_nothing_shows(event_loop);
             }
-            Saved::Held => editor.close_after_resolving = editor.has_conflict(),
+            Saved::Held => {
+                if let Some(editor) = self.editor(id) {
+                    editor.close_after_resolving = editor.has_conflict();
+                }
+            }
             Saved::Refused(why) => self.refuse(id, &why),
         }
     }
@@ -522,9 +529,7 @@ impl App {
                 self.show_review();
             }
             ReviewStep::Save => {
-                let Some(editor) = self.editor(id) else { return };
-                let saved = editor.save(&notes);
-                if self.settle(id, saved) {
+                if self.save_unsaved(id) {
                     self.review.saved.insert(id);
                     self.show_review();
                 }
@@ -540,7 +545,7 @@ impl App {
             ReviewStep::Discard => {
                 let Some(editor) = self.editor(id) else { return };
                 let ask = Ask {
-                    message: format!("Discard the changes to {}?", editor.name()),
+                    message: format!("Discard the changes to {}?", editor.unsaved_name(&notes)),
                     detail: None,
                     buttons: vec!["Okay".to_string(), "Cancel".to_string()],
                 };
@@ -551,6 +556,9 @@ impl App {
     }
 
     fn leave_review(&mut self, event_loop: &ActiveEventLoop, id: WindowId) {
+        if !self.save_what_saves_itself(id) {
+            return;
+        }
         self.review.windows.retain(|w| *w != id);
         self.review.saved.remove(&id);
         if self.review.windows.is_empty() {
@@ -646,6 +654,7 @@ impl App {
             Action::Quit => self.quit(event_loop),
             Action::Save if let Some(id) = self.diff_focused() => self.hand_over(event_loop, id, true),
             Action::OpenStorage => opener::reveal(&notes),
+            Action::OpenLib => self.open_lib(event_loop),
             Action::Open => self.ask_open(),
             Action::OpenFolder => self.ask_open_folder(),
             Action::OpenRecent(index) => self.open_recent(event_loop, index),
@@ -674,6 +683,9 @@ impl App {
                         let saved = editor.new_note(&notes);
                         self.settle(id, saved);
                     }
+                    Action::Save if editor.viewport.typing_in_docked() => {
+                        self.save_pane(id, Over::OnlyWhatWasRead);
+                    }
                     Action::Save => {
                         let saved = editor.save(&notes);
                         self.settle(id, saved);
@@ -701,7 +713,12 @@ impl App {
             ShellAction::NewNote => self.act(event_loop, Action::NewNote),
             ShellAction::NewWindow => self.act(event_loop, Action::NewWindow),
             ShellAction::Open => self.act(event_loop, Action::Open),
-            ShellAction::OpenPath(path) => self.open_in(event_loop, Some(id), &path),
+            ShellAction::OpenPath(path) => self.open_from(event_loop, Opened::Sidebar, Some(id), &path),
+            ShellAction::OpenLib => self.act(event_loop, Action::OpenLib),
+            ShellAction::SaveDocked => {
+                self.save_pane(id, Over::OnlyWhatWasRead);
+            }
+            ShellAction::CloseDocked => self.close_pane(id),
             ShellAction::Save => self.act(event_loop, Action::Save),
             ShellAction::SaveAs => self.act(event_loop, Action::SaveAs),
             ShellAction::Print => self.act(event_loop, Action::Print),
@@ -745,8 +762,8 @@ impl App {
                 self.config.set("escapeReachesLive", if on { "true" } else { "false" });
                 self.apply_settings();
             }
-            ShellAction::SetTestsOpenIn(place) => {
-                self.config.set("saplingTestsOpenIn", &place);
+            ShellAction::SetOpenIn(opened, place) => {
+                self.config.set(opened.key(), place.name());
                 self.apply_settings();
             }
             ShellAction::SetTestsInline(on) => {
@@ -792,9 +809,9 @@ impl App {
     }
 
     fn tick(&mut self) {
-        let notes = self.notes_dir();
         for editor in &mut self.editors {
-            if let Some(check) = editor.tick(&notes) {
+            editor.autosave_docked();
+            if let Some(check) = editor.tick() {
                 crate::disk::spawn(check, self.proxy.clone());
             }
         }
@@ -882,11 +899,15 @@ impl App {
                 let moved = browser.handle.take_moved();
                 let notes = self.notes_dir();
                 for (from, to) in moved {
-                    self.editors.iter_mut().for_each(|e| e.follow_move(&from, &to, &notes));
+                    for editor in &mut self.editors {
+                        editor.follow_move(&from, &to, &notes);
+                        editor.docked_follows(&from, &to, &notes);
+                    }
                 }
                 if let Some(path) = opened {
                     self.hide_browser();
-                    self.open_in_front(event_loop, &path);
+                    let front = self.front_id();
+                    self.open_from(event_loop, Opened::Browser, front, &path);
                 }
                 return;
             }
@@ -960,7 +981,10 @@ impl App {
         for (asked, path) in self.dialogs.answered() {
             let Some(path) = path else { continue };
             match asked {
-                Asked::Open => self.spawn(event_loop, Some(&path), false),
+                Asked::Open => {
+                    let front = self.front_id();
+                    self.open_from(event_loop, Opened::Menu, front, &path);
+                }
                 Asked::OpenFolder => self.open_workspace(event_loop, &path, false),
                 Asked::SaveAs(id) => {
                     self.remember(&path);
@@ -1093,6 +1117,7 @@ impl ApplicationHandler<Wake> for App {
         #[cfg(target_os = "macos")]
         crate::macos::launched(&self.config);
         acord_viewport::editor::auto_pair::set_flags(self.config.auto_pair_flags());
+        let separated = acord_viewport::companion::separate(&self.notes_dir());
         let opening = launch_files();
         match opening.first() {
             Some(first) => self.open_path(event_loop, first, true),
@@ -1102,15 +1127,20 @@ impl ApplicationHandler<Wake> for App {
             self.open_path(event_loop, path, false);
         }
         self.apply_theme();
+        if let (Err(why), Some(&shown)) = (separated, self.ids().first()) {
+            self.notice(shown, Ask::notice("Some notes could not be converted", Some(&why)));
+        }
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, wake: Wake) {
         match wake {
             Wake::Menu(action) => self.act(event_loop, action),
-            #[cfg(target_os = "ios")]
-            Wake::Opened(paths) => paths.iter().for_each(|path| self.open_in_front(event_loop, path)),
-            #[cfg(not(target_os = "ios"))]
-            Wake::Opened(paths) => paths.iter().for_each(|path| self.open_path(event_loop, path, false)),
+            Wake::Opened(paths) => {
+                for path in paths {
+                    let front = self.front_id();
+                    self.open_from(event_loop, Opened::Apps, front, &path);
+                }
+            }
             Wake::Reopen(index) => self.reopen(index),
             Wake::OpenSaved(index) => self.open_saved(event_loop, index),
             Wake::Git(window, marks) => self.git_answered(window, marks),
@@ -1125,6 +1155,9 @@ impl ApplicationHandler<Wake> for App {
             Wake::Compiled(id) => {
                 if let Some(editor) = self.editor(id) {
                     editor.viewport.edit().compiled_arrived();
+                    if let Some(docked) = editor.viewport.docked() {
+                        docked.state.compiled_arrived();
+                    }
                     editor.window.request_redraw();
                 }
             }

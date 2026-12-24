@@ -38,6 +38,10 @@ pub struct EditorState {
     pub parsed: Vec<markdown::Item>,
     pub markup: acord_core::markup::Markup,
     pub(super) markup_starts: HashMap<crate::selection::BlockId, usize>,
+    pub(super) wrote_main: bool,
+    pub(super) written: Vec<usize>,
+    pub(super) baseline: acord_compiler::Baseline,
+    pub(super) kinds_asked: Vec<(String, Vec<String>)>,
     pub previews: Vec<crate::editor::types::NotePreview>,
     pub(super) doc_dir: Option<std::path::PathBuf>,
     pub lang: Option<String>,
@@ -58,7 +62,6 @@ pub struct EditorState {
     pub find: FindState,
     pub pending_focus: Option<WidgetId>,
     pending_frames: Vec<String>,
-    framed: std::collections::HashMap<String, Vec<(String, Vec<usize>)>>,
 
     pub(super) fallback_text: text_widget::Content,
 
@@ -95,21 +98,10 @@ pub struct EditorState {
     pub(super) held: super::ask::Docket,
     pub(super) expanded_errors: std::collections::HashSet<(crate::selection::BlockId, usize)>,
     pub(super) notices: Vec<crate::editor::types::Notice>,
-    pub(super) cargo_output: HashMap<String, (bool, String)>,
-    pub(super) crate_warning_shown: bool,
-    pub(super) crate_error: Option<String>,
-    pub(super) parse_error: Option<String>,
-    pub(super) crate_failed_key: Option<u64>,
-    pub(super) declared_crates: Vec<String>,
     pub(super) module_exports_cache:
         std::cell::RefCell<HashMap<String, acord_core::interp::ModuleExports>>,
     pub(super) in_eval_all: bool,
-    pub(super) crate_polled: Instant,
-    pub(super) crate_cache_dir: Option<std::path::PathBuf>,
-    pub(super) doc_layer: Option<spore::cordial::DocumentLayer>,
-    pub(super) jit: Option<spore::cordial::Jit>,
-    pub(super) crate_shim: Option<(acord_scion::LoadedShim, u64)>,
-    pub(super) crate_job: Option<super::eval::CrateJob>,
+    pub(super) compiled: Option<super::compiled::Compiled>,
     pub diagnostics: Vec<LineDiagnostic>,
     pub computed_tables: Vec<ComputedTable>,
     pub computed_trees: Vec<ComputedTree>,
@@ -201,6 +193,10 @@ impl EditorState {
             parsed: Vec::new(),
             markup: Default::default(),
             markup_starts: HashMap::new(),
+            wrote_main: false,
+            written: Vec::new(),
+            baseline: acord_compiler::Baseline::Dynamic,
+            kinds_asked: Vec::new(),
             previews: Vec::new(),
             doc_dir: None,
             lang: None,
@@ -219,7 +215,6 @@ impl EditorState {
             find: FindState::new(),
             pending_focus: None,
             pending_frames: Vec::new(),
-            framed: std::collections::HashMap::new(),
             fallback_text: text_widget::Content::with_text(""),
             mods: Modifiers::default(),
             selection: crate::selection::Selection::None,
@@ -244,20 +239,9 @@ impl EditorState {
             held: super::ask::Docket::default(),
             expanded_errors: std::collections::HashSet::new(),
             notices: Vec::new(),
-            cargo_output: HashMap::new(),
-            crate_warning_shown: false,
-            crate_error: None,
-            parse_error: None,
-            crate_failed_key: None,
-            declared_crates: Vec::new(),
             module_exports_cache: std::cell::RefCell::new(HashMap::new()),
             in_eval_all: false,
-            crate_polled: Instant::now(),
-            crate_cache_dir: None,
-            doc_layer: None,
-            jit: None,
-            crate_shim: None,
-            crate_job: None,
+            compiled: None,
             diagnostics: Vec::new(),
             computed_tables: Vec::new(),
             computed_trees: Vec::new(),
@@ -304,25 +288,8 @@ impl EditorState {
         self.eval_highlight = rules;
     }
 
-    pub fn set_crate_cache_dir<P: Into<std::path::PathBuf>>(&mut self, dir: P) {
-        self.crate_cache_dir = Some(dir.into());
-    }
-
     pub fn doc_dir(&self) -> Option<&std::path::Path> {
         self.doc_dir.as_deref()
-    }
-
-    pub fn start_jit(&mut self, finished: impl Fn() + Send + 'static) {
-        self.jit.get_or_insert_with(|| spore::cordial::Jit::started(finished));
-    }
-
-    pub fn compiled_arrived(&mut self) {
-        if let Some(jit) = &self.jit {
-            jit.release();
-        }
-        if self.render_mode == RenderMode::Live {
-            self.run_eval();
-        }
     }
 
     pub fn set_doc_dir(&mut self, dir: Option<std::path::PathBuf>) {
@@ -342,6 +309,7 @@ impl EditorState {
         }
     }
 
+    /// runs on each fresh eval interpreter, adding extensions, shared state, vars and module paths.
     pub fn set_interpreter_setup<F>(&mut self, setup: F)
     where
         F: Fn(&mut acord_core::interp::Interpreter) + 'static,
@@ -349,30 +317,12 @@ impl EditorState {
         self.interp_setup = Some(std::rc::Rc::new(setup));
     }
 
-    /// the loaded crate shim, absent until a shim build completes.
-    pub fn crate_layer(&self) -> Option<acord_scion::CrateLayer> {
-        self.crate_shim.as_ref().map(|(shim, _)| shim.layer())
-    }
-
-    /// fresh interpreter with the registered project setup and crate layer applied.
-    /// bare interpreter with the project setup applied: enough to tokenize, classify and parse.
+    /// interpreter with the project setup applied.
     pub(super) fn new_setup_interpreter(&self) -> acord_core::interp::Interpreter {
         let mut i = acord_core::interp::Interpreter::new();
         i.set_limits(acord_core::interp::limits::Limits::EDITOR);
         if let Some(setup) = &self.interp_setup {
             setup(&mut i);
-        }
-        i
-    }
-
-    /// interpreter equipped to run the document: project setup, crate calls, compiled dispatch.
-    pub fn new_eval_interpreter(&self) -> acord_core::interp::Interpreter {
-        let mut i = self.new_setup_interpreter();
-        if let Some(layer) = &self.doc_layer {
-            let _ = layer.apply_crates(&mut i);
-        }
-        if let Some(jit) = &self.jit {
-            jit.attached(&mut i);
         }
         i
     }
@@ -397,18 +347,6 @@ impl EditorState {
 
     pub fn take_pending_frames(&mut self) -> Vec<String> {
         std::mem::take(&mut self.pending_frames)
-    }
-
-    pub(super) fn frame_if_reshaped(&mut self, anchor: &crate::editor::Anchor, tree: &acord_core::interp::Tree) {
-        if !tree.is_diagram() {
-            return;
-        }
-        let id = self.ids.graph_for(anchor);
-        let shape: Vec<(String, Vec<usize>)> = tree.nodes.iter().map(|n| (n.label.clone(), n.links.clone())).collect();
-        if self.framed.get(&id) != Some(&shape) {
-            self.framed.insert(id.clone(), shape);
-            self.pending_frames.push(id);
-        }
     }
 
     pub(super) fn graph_room(&self) -> f32 {
@@ -506,7 +444,6 @@ impl EditorState {
     pub fn has_pending_eval(&self) -> bool {
         self.eval_dirty
             || self.heavy_pending
-            || self.crate_job.is_some()
             || self.inline_press.as_ref().is_some_and(|s| !s.fired_long_press)
             || self.layout.iter().any(|id| {
                 self.registry.get(id)

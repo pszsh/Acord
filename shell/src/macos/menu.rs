@@ -39,7 +39,7 @@ thread_local! {
     static RECENT: OnceCell<Retained<NSMenu>> = const { OnceCell::new() };
 }
 
-const ACTIONS: [Action; 27] = [
+const ACTIONS: [Action; 28] = [
     Action::NewWindow,
     Action::NewNote,
     Action::Open,
@@ -49,6 +49,7 @@ const ACTIONS: [Action; 27] = [
     Action::SaveAs,
     Action::Print,
     Action::OpenStorage,
+    Action::OpenLib,
     Action::Settings,
     Action::Quit,
     Action::Bold,
@@ -249,6 +250,7 @@ pub fn install(pairs: u8, recent: &[PathBuf]) {
         b.bound("Open...", Action::Open, "Open"),
         b.bound("Open Folder...", Action::OpenFolder, "Open Folder"),
         open_recent,
+        b.ours("Open lib.a", Action::OpenLib, ""),
         b.separator(),
         b.bound("Save", Action::Save, "Save"),
         b.bound("Save As...", Action::SaveAs, "Save As"),

@@ -28,7 +28,7 @@ impl super::EditorState {
             self.push_block(Box::new(TextBlock::new(blocks::next_id(), text, 0, lang)));
             self.recount_block_lines();
             self.set_focused_block(0);
-            self.refresh_text_caches();
+            self.reparse();
             return;
         }
         let lang = self.lang_str();
@@ -353,7 +353,7 @@ mod formatting {
 
     fn with_selected(source: &str, from_char: usize, chars: usize) -> EditorState {
         let mut ed = EditorState::new();
-        ed.load_doc(source);
+        ed.load_doc(source, None);
         ed.content_mut().perform(text_widget::Action::Move(Motion::DocumentStart));
         for _ in 0..from_char {
             ed.content_mut().perform(text_widget::Action::Move(Motion::Right));

@@ -4,8 +4,9 @@ use std::sync::Arc;
 
 use acord_core::encoding::Layout;
 use acord_core::persist;
+use acord_viewport::companion;
 use acord_viewport::disk::{Conflict, DiskWatch};
-use acord_viewport::editor::{Choice, SettingsView};
+use acord_viewport::editor::{Choice, EditorState, SettingsView};
 use acord_viewport::{Message, RenderMode, ViewportHandle};
 use winit::window::Window;
 
@@ -32,8 +33,8 @@ pub struct Editor {
     clean: Option<String>,
     clean_layout: Layout,
     autosaved: Option<u64>,
-    offered: Option<u64>,
     checking: bool,
+    pub(crate) docked: Option<crate::docked::Docked>,
     #[cfg(target_os = "macos")]
     pub title: crate::macos::title::TitleBar,
 }
@@ -58,8 +59,8 @@ impl Editor {
             clean: None,
             clean_layout: Layout::default(),
             autosaved: None,
-            offered: None,
             checking: false,
+            docked: None,
             #[cfg(target_os = "macos")]
             title,
         };
@@ -69,27 +70,10 @@ impl Editor {
     }
 
     pub fn apply(&mut self, config: &Config) {
-        let state = self.viewport.edit();
-        state.line_indicator = acord_viewport::editor::LineIndicator::from_name(config.line_indicator());
-        state.gutter_rainbow = config.gutter_rainbow();
-        state.settings_view = SettingsView {
-            theme_mode: config.theme_mode().to_string(),
-            line_indicator: config.line_indicator().to_string(),
-            gutter_rainbow: config.gutter_rainbow(),
-            auto_save_dir: config.notes_dir().to_string_lossy().into_owned(),
-            unsaved_on_quit: Some(config.unsaved_on_quit().to_string()),
-            side_pane: config.side_pane().to_string(),
-            associations_note: acord_setup::associations::path().display().to_string(),
-            view_shows: config.view_shows().to_string(),
-            escape_reaches_live: config.escape_reaches_live(),
-            macros_wait_for_enter: config.macros_wait_for_enter(),
-            find_highlight: config.find_highlight(),
-            search_highlight: config.search_highlight(),
-            tests_open_in: config.tests_open_in().to_string(),
-            tests_inline: config.tests_inline(),
-        };
-        state.tests_inline = config.tests_inline();
-        state.follow_the_searches();
+        set(self.viewport.edit(), config);
+        if let Some(docked) = self.viewport.docked() {
+            set(&mut docked.state, config);
+        }
         self.viewport.set_side(acord_viewport::dock::Side::from_name(config.side_pane()));
     }
 
@@ -99,7 +83,7 @@ impl Editor {
         state.file_layout = Layout::default();
         state.set_lang_from_ext("");
         state.set_doc_dir(None);
-        state.load_doc("# ");
+        state.load_doc("# ", None);
         state.forget_history();
         self.file = None;
         self.disk.forget();
@@ -132,17 +116,13 @@ impl Editor {
         state.file_layout = loaded.layout;
         state.set_lang_from_ext(ext);
         state.set_doc_dir(path.parent().map(Path::to_path_buf));
-        state.load_doc(&loaded.text);
-        if let Some(archive) = &loaded.archive {
-            state.apply_sidecar_bytes(archive);
-        }
+        state.load_doc(&loaded.text, loaded.archive.as_deref());
         state.forget_history();
         self.file = Some(path.to_path_buf());
-        self.disk.record(path, files::is_note(path, notes_dir), loaded.layout);
+        self.disk.record(path, loaded.layout);
         self.doc_id = persist::new_document_id();
         let text = self.text();
         self.autosaved = Some(hash(&text));
-        self.offered = self.autosaved;
         self.clean = Some(text);
         self.clean_layout = loaded.layout;
         self.show_title();
@@ -159,18 +139,14 @@ impl Editor {
                 persist::new_document_path(notes_dir, &text)
             }
         };
-        if let Some(conflict) = self.disk.conflict(&path, files::is_note(&path, notes_dir), &text) {
+        if let Some(conflict) = self.disk.conflict(&path, &text) {
             self.open_conflict(&conflict, &text);
             return Saved::Held;
         }
-        let path = match files::is_note(&path, notes_dir) {
-            true => match persist::follow_title(&path, persist::title_of(&text)) {
-                Ok(followed) => followed,
-                Err(refused) => return Saved::Refused(refused.to_string()),
-            },
-            false => path,
-        };
-        self.write_to(&path, text, notes_dir)
+        match titled(&path, &text, notes_dir) {
+            Ok(path) => self.write_to(&path, text, notes_dir),
+            Err(refused) => Saved::Refused(refused),
+        }
     }
 
     #[cfg(not(target_os = "ios"))]
@@ -187,10 +163,9 @@ impl Editor {
         }
         self.viewport.edit().set_doc_dir(path.parent().map(Path::to_path_buf));
         self.file = Some(path.to_path_buf());
-        self.disk.record(path, files::is_note(path, notes_dir), layout);
+        self.disk.record(path, layout);
         let _ = persist::record_save(&self.doc_id, &text);
         self.autosaved = Some(hash(&text));
-        self.offered = self.autosaved;
         self.clean = Some(text);
         self.clean_layout = layout;
         self.show_title();
@@ -198,6 +173,17 @@ impl Editor {
     }
 
     pub fn has_unsaved(&mut self, notes_dir: &Path) -> bool {
+        self.document_unsaved(notes_dir) || self.docked_unsaved(notes_dir)
+    }
+
+    pub fn unsaved_name(&mut self, notes_dir: &Path) -> String {
+        match (self.document_unsaved(notes_dir), self.docked_path()) {
+            (false, Some(path)) => files::display_name(path),
+            _ => self.name(),
+        }
+    }
+
+    pub fn document_unsaved(&mut self, notes_dir: &Path) -> bool {
         let text = self.text();
         let relaid = self.file.is_some() && self.layout() != self.clean_layout;
         relaid || counts_as_unsaved(self.file.as_deref(), &text, self.clean.as_deref(), notes_dir)
@@ -218,7 +204,7 @@ impl Editor {
     pub fn save_on_close(&mut self, notes_dir: &Path) -> Saved {
         match self.file.clone() {
             None => Saved::Written,
-            Some(path) if !files::is_note(&path, notes_dir) && !self.has_unsaved(notes_dir) => Saved::Written,
+            Some(path) if !files::is_note(&path, notes_dir) && !self.document_unsaved(notes_dir) => Saved::Written,
             Some(_) => self.save(notes_dir),
         }
     }
@@ -234,10 +220,9 @@ impl Editor {
 
     pub fn resolve(&mut self, choice: Choice, conflicted: bool, notes_dir: &Path) -> bool {
         let Some(path) = self.file.clone() else { return false };
-        let in_library = files::is_note(&path, notes_dir);
         let refused = match choice {
             Choice::Merge | Choice::KeepDisk => {
-                self.disk.record(&path, in_library, self.layout());
+                self.disk.record(&path, self.layout());
                 match (choice, conflicted) {
                     (Choice::Merge, true) => {
                         self.close_after_resolving = false;
@@ -252,7 +237,10 @@ impl Editor {
             }
             Choice::KeepAcord => self.write_current(&path, notes_dir),
             Choice::KeepBoth => match acord_viewport::disk::keep_both(&path) {
-                Ok(acord) => self.write_current(&acord, notes_dir),
+                Ok(kept) => match companion::moved(&path, &kept.disk, notes_dir) {
+                    Ok(()) => self.write_current(&kept.acord, notes_dir),
+                    Err(refused) => Some(refused.to_string()),
+                },
                 Err(why) => Some(why),
             },
         };
@@ -269,14 +257,13 @@ impl Editor {
         }
     }
 
-    pub fn tick(&mut self, notes_dir: &Path) -> Option<Check> {
+    pub fn tick(&mut self) -> Option<Check> {
         let text = self.text();
         if is_effectively_blank(&text) {
             return None;
         }
         let hashed = hash(&text);
         if Some(hashed) == self.autosaved {
-            self.offer(text, hashed);
             return None;
         }
         let _ = persist::record_autosave(&self.doc_id, &text);
@@ -289,20 +276,10 @@ impl Editor {
         self.checking = true;
         Some(Check {
             window: self.window.id(),
-            in_library: files::is_note(&path, notes_dir),
             path,
             watch: self.disk.clone(),
             open: text,
         })
-    }
-
-    fn offer(&mut self, text: String, hashed: u64) {
-        let Some(path) = self.file.clone() else { return };
-        if self.offered == Some(hashed) {
-            return;
-        }
-        self.offered = Some(hashed);
-        acord_viewport::editor::offered(path, text);
     }
 
     pub fn checked(&mut self, checked: Checked) {
@@ -321,9 +298,9 @@ impl Editor {
         if let Ok(loaded) = files::read(&followed, notes_dir)
             && let Some(adopted) = persist::adopt_title(&open, &loaded.text)
         {
-            self.viewport.edit().load_doc(&adopted);
+            self.viewport.edit().load_doc(&adopted, loaded.archive.as_deref());
         }
-        self.disk.record(&followed, files::is_note(&followed, notes_dir), self.layout());
+        self.disk.record(&followed, self.layout());
         self.file = Some(followed);
         self.show_title();
     }
@@ -379,6 +356,39 @@ impl Editor {
         };
         self.window.set_title(&title);
     }
+}
+
+fn set(state: &mut EditorState, config: &Config) {
+    state.line_indicator = acord_viewport::editor::LineIndicator::from_name(config.line_indicator());
+    state.gutter_rainbow = config.gutter_rainbow();
+    state.settings_view = SettingsView {
+        theme_mode: config.theme_mode().to_string(),
+        line_indicator: config.line_indicator().to_string(),
+        gutter_rainbow: config.gutter_rainbow(),
+        auto_save_dir: config.notes_dir().to_string_lossy().into_owned(),
+        unsaved_on_quit: Some(config.unsaved_on_quit().to_string()),
+        side_pane: config.side_pane().to_string(),
+        associations_note: acord_setup::associations::path().display().to_string(),
+        view_shows: config.view_shows().to_string(),
+        escape_reaches_live: config.escape_reaches_live(),
+        macros_wait_for_enter: config.macros_wait_for_enter(),
+        find_highlight: config.find_highlight(),
+        search_highlight: config.search_highlight(),
+        open_in: acord_viewport::editor::Opened::ALL.map(|opened| config.open_in(opened)),
+        tests_inline: config.tests_inline(),
+    };
+    state.tests_inline = config.tests_inline();
+    state.follow_the_searches();
+}
+
+/// moves a note to its title's file name, returning where the document is
+pub fn titled(path: &Path, text: &str, notes_dir: &Path) -> Result<PathBuf, String> {
+    if !files::is_note(path, notes_dir) {
+        return Ok(path.to_path_buf());
+    }
+    let followed = persist::follow_title(path, persist::title_of(text)).map_err(|refused| refused.to_string())?;
+    companion::moved(path, &followed, notes_dir).map_err(|refused| refused.to_string())?;
+    Ok(followed)
 }
 
 fn hash(text: &str) -> u64 {

@@ -4,7 +4,6 @@ pub enum Code {
     ClaimFalse,
     AmbiguousSeed,
     NoSuchFunction,
-    StagedBuild,
     NotPrepared,
     UnconnectedBranch,
     DefinedHere,
@@ -17,7 +16,6 @@ pub const ALL: &[Code] = &[
     Code::ClaimFalse,
     Code::AmbiguousSeed,
     Code::NoSuchFunction,
-    Code::StagedBuild,
     Code::NotPrepared,
     Code::UnconnectedBranch,
     Code::DefinedHere,
@@ -32,7 +30,6 @@ impl Code {
             Code::ClaimFalse => "E::Claim_False",
             Code::AmbiguousSeed => "E::Ambiguous_Seed",
             Code::NoSuchFunction => "E::No_Such_Function",
-            Code::StagedBuild => "E::Staged_Build",
             Code::NotPrepared => "E::Not_Prepared",
             Code::UnconnectedBranch => "E::Unconnected_Branch",
             Code::DefinedHere => "E::Defined_Here",
@@ -47,7 +44,6 @@ impl Code {
             Code::ClaimFalse => "the claim came out false",
             Code::AmbiguousSeed => "a seed roots on one function",
             Code::NoSuchFunction => "a seed roots on a function that is here",
-            Code::StagedBuild => "the tests did not build",
             Code::NotPrepared => "running .sapling/prepare failed",
             Code::UnconnectedBranch => "a branch goes through where its roots meet",
             Code::DefinedHere => "a test file defines nothing",
@@ -62,7 +58,6 @@ impl Code {
             Code::ClaimFalse => EXPLAIN_CLAIM_FALSE,
             Code::AmbiguousSeed => EXPLAIN_AMBIGUOUS_SEED,
             Code::NoSuchFunction => EXPLAIN_NO_SUCH_FUNCTION,
-            Code::StagedBuild => EXPLAIN_STAGED_BUILD,
             Code::NotPrepared => EXPLAIN_NOT_PREPARED,
             Code::UnconnectedBranch => EXPLAIN_UNCONNECTED_BRANCH,
             Code::DefinedHere => EXPLAIN_DEFINED_HERE,
@@ -160,26 +155,6 @@ or it is a method and the type it hangs from is missing from the front of the pa
 Summary: Remember, a seed names a function in the program, and the program is the authority on which
 functions there are. Not the `.b` file, not the test, and not the name you were expecting to work. It is
 therefore a minimum requirement.
-";
-
-const EXPLAIN_STAGED_BUILD: &str = "\
-The tests did not build. Source which does not compile has made no claim, because a claim has to run
-before it can be true or false.
-
-Rather, really, the build is the first test and it is one sapling did not have to write. Everything
-the staged copy does to your code is answerable at compile time: each function a `.b` file calls is
-reached by a wrapper that names it, the tests' Rust helpers are compiled into the crate they sit
-beside, and each crate under test is built as a library to load. Any of those being wrong fails here,
-loudly, rather than quietly changing what the run measured.
-
-The compiler's own words follow, unedited. Sapling adds nothing to them and softens nothing, because
-the error is about your program and rustc is better at saying so than a wrapper around it would be.
-Where the fault is sapling's own transform rather than your source, it will name a file under the
-staged copy rather than one in the project, and that is the tell.
-
-Summary: Remember, a test that cannot be built has not been run, and a suite that cannot be built has
-no result at all — not a failure, not a pass, nothing. Fix what the compiler names and run it again.
-It is therefore a minimum requirement.
 ";
 
 const EXPLAIN_CLAIM_FALSE: &str = "\

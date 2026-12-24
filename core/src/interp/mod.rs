@@ -360,6 +360,7 @@ impl Interpreter {
         self.extended.add(extension, builtins::is_builtin)
     }
 
+    /// publishes a typed value into the state extensions share.
     pub fn provide<T: Any + 'static>(&self, val: Rc<T>) {
         self.shared.borrow_mut().insert(TypeId::of::<T>(), val);
     }

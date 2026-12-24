@@ -17,10 +17,6 @@ path = "src/lib.rs"
 
 [dependencies]
 acord-core = { path = "../core" }
-acord-scion = { path = "../scion" }
-spore = { path = "../spore" }
-libloading = "0.9"
-ignore = "0.4"
 quote = "1"
 tree-sitter = "0.26"
 tree-sitter-rust = "0.24"

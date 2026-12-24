@@ -238,7 +238,10 @@ pub enum ShellAction {
     Revert(std::path::PathBuf),
     ShowChanges(std::path::PathBuf),
     OpenTest { path: std::path::PathBuf, line: usize },
-    SetTestsOpenIn(String),
+    SetOpenIn(super::Opened, super::OpenPlace),
+    OpenLib,
+    SaveDocked,
+    CloseDocked,
     SetTestsInline(bool),
     AddSeed { line: usize },
 }
@@ -592,7 +595,7 @@ pub struct SettingsView {
     pub macros_wait_for_enter: bool,
     pub find_highlight: crate::palette::Tint,
     pub search_highlight: crate::palette::Tint,
-    pub tests_open_in: String,
+    pub open_in: [super::OpenPlace; super::Opened::ALL.len()],
     pub tests_inline: bool,
 }
 
@@ -600,6 +603,7 @@ pub struct SettingsView {
 pub enum SettingsTab {
     #[default]
     General,
+    OpenIn,
     Keys,
     Macros,
     Associations,
@@ -620,7 +624,7 @@ impl Default for SettingsView {
             macros_wait_for_enter: false,
             find_highlight: crate::palette::Tint::Peach,
             search_highlight: crate::palette::Tint::Yellow,
-            tests_open_in: "pane".to_string(),
+            open_in: super::Opened::ALL.map(super::Opened::usual),
             tests_inline: false,
         }
     }

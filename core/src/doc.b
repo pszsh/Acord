@@ -1,4 +1,4 @@
 seed classify_document {
-    make map(classify_document("println!(\"hi\")"), |line| line.kind) when ["Eval"]
-    break map(classify_document("println(\"hi\")"), |line| line.kind) when ["Eval"]
+    make classify_document("println!(\"hi\")").iter().map(|line| format!("{:?}", line.kind)).collect::<Vec<_>>() when ["Eval"]
+    break classify_document("println(\"hi\")").iter().map(|line| format!("{:?}", line.kind)).collect::<Vec<_>>() when ["Eval"]
 }

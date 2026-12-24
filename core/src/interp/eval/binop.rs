@@ -241,6 +241,7 @@ impl Interpreter {
         past_exact.then(|| exact_whole(op, a, b)).flatten().unwrap_or(Value::Number(rounded))
     }
 
+    /// dispatches a binary operator to a struct's impl method or an object kind's operator.
     fn try_binop_overload(&mut self, op: Op, left: &Value, right: &Value, depth: u32)
         -> Option<Result<Value, String>>
     {
@@ -267,6 +268,7 @@ impl Interpreter {
         None
     }
 
+    /// dispatches a unary operator to a struct's impl method or an object kind's operator.
     pub(crate) fn try_unop_overload(&mut self, op: Op, operand: &Value, depth: u32)
         -> Option<Result<Value, String>>
     {

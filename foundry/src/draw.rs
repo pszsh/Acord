@@ -131,6 +131,20 @@ impl Draw {
         self.add(Spine::from(from).line(to), (CUT_DOWN, CUT_DOWN));
     }
 
+    /// horizontal half-width of a diagonal stroke between two points
+    pub fn across(&self, from: Point, to: Point) -> f64 {
+        let (stem, bar) = (self.weight.stem / 2.0, self.weight.bar / 2.0);
+        let angle = (from.y - to.y).abs().atan2((from.x - to.x).abs());
+        (stem * stem * angle.sin().powi(2) + bar * bar * angle.cos().powi(2)).sqrt() / angle.sin()
+    }
+
+    /// diagonal from the top bar's lower right corner to the bottom bar's upper left corner
+    pub fn zed(&mut self, left: f64, right: f64, top: f64, bottom: f64) {
+        let (upper, lower) = (top - self.h, bottom + self.h);
+        let inset = (0..4).fold(0.0, |inset: f64, _| self.across(pt(right - inset, upper), pt(left + inset, lower)));
+        self.diagonal(pt(right - inset, upper), pt(left + inset, lower));
+    }
+
     pub fn thin_diagonal(&mut self, k: f64, from: Point, to: Point) {
         let nib = self.thin(k);
         self.with(nib, Spine::from(from).line(to), (CUT_DOWN, CUT_DOWN));
@@ -196,6 +210,14 @@ impl Draw {
 
     pub fn rect(&mut self, left: f64, bottom: f64, right: f64, top: f64) {
         self.fill(&[pt(left, bottom), pt(right, bottom), pt(right, top), pt(left, top)]);
+    }
+
+    pub fn ink(&self) -> Option<(f64, f64)> {
+        let strokes = self.strokes.iter().flat_map(|stroke| stroke.paths()).flat_map(|path| path.0).map(|vertex| vertex.at.x);
+        strokes.chain(self.fills.iter().flatten().map(|p| p.x)).fold(None, |reach, x| match reach {
+            None => Some((x, x)),
+            Some((left, right)) => Some((x.min(left), x.max(right))),
+        })
     }
 
     pub fn mark(&self) -> Mark {

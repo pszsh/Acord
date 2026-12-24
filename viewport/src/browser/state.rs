@@ -258,9 +258,9 @@ impl BrowserState {
                 let Some(path) = self.renaming.take() else { return };
                 let name = std::mem::take(&mut self.rename_text);
                 let renamed = if model::is_document(&path) {
-                    model::rename_document(&path, &name)
+                    model::rename_document(&path, &name, &self.root)
                 } else {
-                    model::rename(&path, &name, path.is_file())
+                    model::rename(&path, &name, path.is_file(), &self.root)
                 };
                 let opens = self.opens_once_named.take().as_ref() == Some(&path);
                 if let Ok(dest) = renamed {
@@ -279,7 +279,7 @@ impl BrowserState {
                 self.opens_once_named = None;
             }
             BrowserMessage::Duplicate(path) => {
-                let _ = model::duplicate(&path);
+                let _ = model::duplicate(&path, &self.root);
                 self.context_menu = None;
                 self.refresh();
             }
@@ -294,7 +294,7 @@ impl BrowserState {
             }
             BrowserMessage::NewDocument => {
                 self.context_menu = None;
-                if let Ok(document) = model::create_document(&self.current) {
+                if let Ok(document) = model::create_document(&self.current, &self.root) {
                     self.refresh();
                     self.opens_once_named = Some(document.clone());
                     self.start_renaming(document);
@@ -313,7 +313,7 @@ impl BrowserState {
                 if items.is_empty() {
                     return;
                 }
-                if let Ok(folder) = model::create_folder_with_items(&self.current, &items) {
+                if let Ok(folder) = model::create_folder_with_items(&self.current, &items, &self.root) {
                     self.selected.clear();
                     self.selection_anchor = None;
                     self.refresh();
@@ -369,7 +369,7 @@ impl BrowserState {
                 self.context_menu = None;
                 let targets: Vec<PathBuf> = self.selected.iter().cloned().collect();
                 for path in targets {
-                    let _ = model::duplicate(&path);
+                    let _ = model::duplicate(&path, &self.root);
                 }
                 self.refresh();
             }
@@ -410,7 +410,7 @@ impl BrowserState {
                 }
                 if hover.is_folder {
                     for path in &drag.items {
-                        if let Ok(dest) = model::move_into(path, &hover.path) {
+                        if let Ok(dest) = model::move_into(path, &hover.path, &self.root) {
                             self.moved.push((path.clone(), dest));
                         }
                     }
@@ -504,10 +504,7 @@ impl BrowserState {
             .iter()
             .filter(|it| matches!(it.kind, BrowserItemKind::File) && self.selected.contains(&it.path))
             .filter_map(|it| std::fs::read(&it.path).ok())
-            .map(|bytes| {
-                let (text, _archive) = crate::sidecar::extract_from_md(&bytes);
-                String::from_utf8_lossy(&text).into_owned()
-            })
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
             .collect()
     }
 

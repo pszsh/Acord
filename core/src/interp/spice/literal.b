@@ -1,4 +1,4 @@
 seed Interpreter::exec {
-    make Value::display(Interpreter::exec(Interpreter::new(), "enable spice\n1kohm + 1kΩ")[0]) when "2kΩ"
-    break Value::display(Interpreter::exec(Interpreter::new(), "enable spice\n1kohm + 1kV")[0]) when "2kΩ"
+    make crate::interp::Interpreter::new().exec("enable spice\n1kohm + 1kΩ").map_or_else(|e| e.message, |v| v.map_or(String::new(), |v| v.display())) when "2kΩ"
+    break crate::interp::Interpreter::new().exec("enable spice\n1kohm + 1kV").map_or_else(|e| e.message, |v| v.map_or(String::new(), |v| v.display())) when "2kΩ"
 }

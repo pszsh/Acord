@@ -1,32 +1,25 @@
 pub mod cli;
-pub mod building;
 pub mod codes;
-pub mod connecting;
+mod connecting;
 pub mod hook;
-pub mod growing;
-pub mod ignore;
-pub mod manifest;
-pub mod marks;
-pub mod ordinary;
-pub mod paths;
-pub mod prepare;
-pub mod reach;
-pub mod structure;
-pub mod run;
-pub mod sandbox;
-pub mod score;
+mod growing;
+mod ignore;
+mod marks;
+mod ordinary;
+mod paths;
+mod prepare;
+mod reach;
+mod score;
 pub mod seeding;
 pub mod session;
 pub mod stage;
-pub mod surface;
-pub mod test_file;
+mod surface;
+mod test_file;
 
 #[cfg(test)]
 mod tests;
 
-pub use structure::{Check, GrowthId, Kind, NodeId, Tests};
-pub use run::{render, Report, Verdict};
-pub use surface::{CallSite, Item, Surface, Visibility};
+pub(crate) use surface::{Item, Surface, Visibility};
 
 use std::path::{Path, PathBuf};
 

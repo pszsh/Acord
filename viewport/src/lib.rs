@@ -31,6 +31,7 @@ pub mod panes;
 pub mod print;
 pub mod selection;
 pub mod sidecar;
+pub mod companion;
 pub mod disk;
 pub mod dock;
 pub mod file_tree;

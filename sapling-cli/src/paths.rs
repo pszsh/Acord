@@ -55,30 +55,17 @@ pub fn stage_dir(from: &Path) -> Result<PathBuf, String> {
     Ok(project_root(from)?.join(STAGE))
 }
 
-pub fn cache_dir(from: &Path) -> Result<PathBuf, String> {
-    Ok(target_dir(&project_root(from)?)?.join(STAGE))
-}
-
-pub fn target_dir(root: &Path) -> Result<PathBuf, String> {
-    match std::env::var("CARGO_TARGET_DIR") {
-        Ok(dir) if !dir.trim().is_empty() => Ok(PathBuf::from(dir.trim())),
-        _ => configured_target(root).map(PathBuf::from),
-    }
-}
-
-pub fn configured_target(root: &Path) -> Result<String, String> {
-    let metadata = metadata(root)?;
-    metadata["target_directory"]
-        .as_str()
-        .map(str::to_string)
-        .ok_or_else(|| format!("cargo metadata names no target directory for {}", root.display()))
-}
-
 pub fn metadata(root: &Path) -> Result<serde_json::Value, String> {
+    cargo_metadata(root, &["--no-deps"])
+}
+
+fn cargo_metadata(root: &Path, narrowed: &[&str]) -> Result<serde_json::Value, String> {
     let root = std::path::absolute(root).map_err(|e| format!("{} has no absolute path: {e}", root.display()))?;
     let manifest = root.join("Cargo.toml");
     let ran = std::process::Command::new("cargo")
-        .args(["metadata", "--no-deps", "--format-version", "1", "--manifest-path"])
+        .arg("metadata")
+        .args(narrowed)
+        .args(["--format-version", "1", "--manifest-path"])
         .arg(&manifest)
         .current_dir(&root)
         .env_remove("CARGO_TARGET_DIR")
@@ -93,7 +80,6 @@ pub fn metadata(root: &Path) -> Result<serde_json::Value, String> {
 
 pub const CONFIG: &str = "config.toml";
 pub const KEPT_IN_THE_STAGE: &str = ".sapling";
-pub const KEPT_BESIDE: &str = "beside";
 
 pub fn tests_for(root: &Path, source: &Path) -> PathBuf {
     let beside = source.with_extension(crate::test_file::EXTENSION);
@@ -117,4 +103,30 @@ fn kept_in_the_stage(root: &Path, source: &Path) -> bool {
         }
     }
     false
+}
+
+pub fn package_name(root: &Path) -> Result<String, String> {
+    let manifest = root.join("Cargo.toml");
+    let text = std::fs::read_to_string(&manifest).map_err(|e| format!("{}: {e}", manifest.display()))?;
+    let doc: toml_edit::DocumentMut = text.parse().map_err(|e| format!("{}: {e}", manifest.display()))?;
+    doc.get("package")
+        .and_then(|p| p.get("name"))
+        .and_then(|n| n.as_str())
+        .map(str::to_string)
+        .ok_or_else(|| format!("{} names no package", manifest.display()))
+}
+
+pub fn module_of(root: &Path, source: &str) -> Option<String> {
+    let rest = Path::new(source).strip_prefix(root.join("src")).ok()?;
+    let mut parts: Vec<String> = rest
+        .parent()
+        .into_iter()
+        .flat_map(|p| p.components())
+        .filter_map(|c| c.as_os_str().to_str().map(str::to_string))
+        .collect();
+    let stem = rest.file_stem()?.to_str()?;
+    if !matches!(stem, "lib" | "main" | "mod") {
+        parts.push(stem.to_string());
+    }
+    Some(parts.join("::"))
 }

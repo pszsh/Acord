@@ -3,6 +3,8 @@ use iced_wgpu::core::renderer::Style;
 use iced_wgpu::core::time::Instant;
 use iced_wgpu::core::{clipboard, keyboard, mouse, window, Color, Element, Event, Pixels, Point, Size, Theme};
 
+use acord_core::encoding::Layout;
+
 use crate::dock::{panel_header, Dock, Pane, Place, Side};
 use crate::file_tree::{FileTree, FileTreeMessage};
 use crate::editor::{EditorState, Message, RenderMode, ShellAction};
@@ -44,6 +46,23 @@ enum Panel {
     Document(Box<DockedDocument>),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Held {
+    Nothing,
+    Document,
+    Tool,
+}
+
+pub fn room(side: Held, bottom: Held) -> Option<Place> {
+    match (side, bottom) {
+        (Held::Document, _) => Some(Place::Side),
+        (_, Held::Document) => Some(Place::Bottom),
+        (Held::Nothing, _) => Some(Place::Side),
+        (_, Held::Nothing) => Some(Place::Bottom),
+        (Held::Tool, Held::Tool) => None,
+    }
+}
+
 struct Panels {
     macros: Macros,
     side: Side,
@@ -81,6 +100,19 @@ impl Panels {
             Place::Side => self.side_panel.as_ref(),
             Place::Bottom => self.bottom_panel.as_ref(),
         }
+    }
+
+    fn held(&self, place: Place) -> Held {
+        match self.holding(place) {
+            None => Held::Nothing,
+            Some(Panel::Document(_)) => Held::Document,
+            Some(_) => Held::Tool,
+        }
+    }
+
+    fn occupied(&mut self) -> String {
+        let name = self.document().and_then(|docked| docked.path.file_name()).map(|name| name.to_string_lossy().into_owned());
+        format!("{} is open in that pane. Close it first.", name.unwrap_or_default())
     }
 
     #[cfg(not(target_os = "ios"))]
@@ -160,6 +192,11 @@ impl Panels {
 
     #[cfg(not(target_os = "ios"))]
     fn open_terminal(&mut self, place: Place, folder: Option<&std::path::Path>) {
+        if self.held(place) == Held::Document {
+            let said = self.occupied();
+            self.macros.say(said);
+            return;
+        }
         let held = match self.terminal() {
             Some((at, _)) => self.slot(at).take(),
             None => {
@@ -188,13 +225,16 @@ impl Panels {
         }
         let Some(root) = self.start_in(folder, "file tree") else { return };
         if let Err(why) = self.place_tree(root) {
-            self.macros.say(format!("The file tree could not read its folder: {why}"));
+            self.macros.say(format!("The file tree did not open: {why}"));
         }
     }
 
     fn place_tree(&mut self, root: std::path::PathBuf) -> std::io::Result<()> {
         if self.files().is_some_and(|tree| tree.root() == root) {
             return Ok(());
+        }
+        if self.held(Place::Bottom) == Held::Document && self.side_panel.is_some() && self.files().is_none() {
+            return Err(std::io::Error::other(self.occupied()));
         }
         let tree = FileTree::new(root)?;
         if self.files().is_some() {
@@ -475,36 +515,49 @@ impl ViewportHandle {
             }
             WindowMessage::Share(place, share) => self.panels.share(place, share),
             WindowMessage::Press(pane) => self.panels.keyboard = pane,
-            WindowMessage::Close(place) => self.panels.close(place),
+            WindowMessage::Close(place) => match self.panels.held(place) {
+                Held::Document => self.state.pending_shell_action = Some(ShellAction::CloseDocked),
+                Held::Nothing | Held::Tool => self.panels.close(place),
+            },
             WindowMessage::ToggleTerminal => self.panels.toggle_terminal(self.state.doc_dir()),
             WindowMessage::ToggleFiles => self.panels.toggle_files(self.state.doc_dir()),
             WindowMessage::Docked(message) => {
                 let Some(docked) = self.panels.document() else { return };
                 docked.state.update(message);
-                let Some(ShellAction::Save) = docked.state.pending_shell_action.take() else { return };
-                let text = docked.state.save_doc();
-                let refused = std::fs::write(&docked.path, text).err().map(|why| format!("{} was not saved: {why}", docked.path.display()));
-                if let Some(said) = refused {
-                    self.panels.macros.say(said);
+                if let Some(ShellAction::Save) = docked.state.pending_shell_action.take() {
+                    self.state.pending_shell_action = Some(ShellAction::SaveDocked);
                 }
             }
         }
     }
 
-    pub fn open_docked(&mut self, path: &std::path::Path, text: &str, line: usize) {
+    /// returns false when both panes hold a terminal or the file tree
+    pub fn open_docked(&mut self, path: &std::path::Path, text: &str, layout: Layout, archive: Option<&[u8]>) -> bool {
+        let Some(place) = room(self.panels.held(Place::Side), self.panels.held(Place::Bottom)) else { return false };
         let mut state = EditorState::new().with_ids("docked/");
         let ext = path.extension().map(|ext| ext.to_string_lossy().into_owned()).unwrap_or_default();
+        state.file_layout = layout;
         state.set_lang_from_ext(&ext);
-        state.load_doc(text);
-        state.scroll_to_line(line.saturating_sub(1));
+        state.set_doc_dir(path.parent().map(std::path::Path::to_path_buf));
+        state.load_doc(text, archive);
+        state.forget_history();
         let docked = Panel::Document(Box::new(DockedDocument { path: path.to_path_buf(), state }));
-        let place = match &self.panels.side_panel {
-            None | Some(Panel::Document(_)) => Place::Side,
-            Some(_) => Place::Bottom,
-        };
         *self.panels.slot(place) = Some(docked);
         self.panels.keyboard = Pane::Docked(place);
         self.needs_redraw = true;
+        true
+    }
+
+    pub fn close_docked(&mut self) {
+        let held = [Place::Side, Place::Bottom].into_iter().find(|&place| self.panels.held(place) == Held::Document);
+        if let Some(place) = held {
+            self.panels.close(place);
+            self.needs_redraw = true;
+        }
+    }
+
+    pub fn typing_in_docked(&self) -> bool {
+        self.panels.typing_in_document().is_some()
     }
 
     pub fn docked(&mut self) -> Option<&mut DockedDocument> {

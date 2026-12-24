@@ -8,7 +8,6 @@ use acord_viewport::editor::{is_source_extension, lang_from_extension, lang_from
 use acord_viewport::fonts::{BUNDLED, BUNDLED_FILES, CODE, HEADING, TEXT, TEXT_FONT};
 use acord_viewport::heading_block::HeadingLevel;
 use acord_viewport::palette::{self, Palette, KICAD, LATTE};
-use acord_viewport::sidecar::{extract_archive, extract_from_md};
 use acord_viewport::syntax::{highlight_color, highlight_font, scan_user_idents_in, shown_lines, LineDecor, ShownLine};
 use base64::Engine as _;
 use iced_core::font::{Family, Style};
@@ -162,13 +161,11 @@ fn body(text: &str, extension: &str) -> Page {
 }
 
 pub fn page(name: &str, bytes: &[u8], extension: &str) -> String {
-    let (text, _archive) = extract_from_md(bytes);
-    let (source, read_as) = encoding::open(&text);
+    let (document, read_as) = encoding::open(bytes);
     let extension = match read_as {
         Layout::Text(_) => extension,
         Layout::Bytes(_) => encoding::BYTES_LANG,
     };
-    let document = extract_archive(&source).markdown;
     let capped = capped(&document);
     let mut page = body(capped.text, extension);
     if let Some(note) = capped.note() {
