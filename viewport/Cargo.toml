@@ -25,7 +25,6 @@ toml = "1.1"
 zip = { version = "8", default-features = false, features = ["deflate"] }
 base64 = "0.23"
 ureq = "3"
-filetime = "0.2"
 regex = "1"
 printpdf = { version = "0.12", default-features = false }
 ratex-parser = "0.1.11"

@@ -12,6 +12,12 @@ enum Source {
     Compiler { dir: &'static str, stage: &'static str },
 }
 
+impl Source {
+    fn is_fork(&self) -> bool {
+        !matches!(self, Source::Members(_))
+    }
+}
+
 struct Tool {
     var: &'static str,
     command: &'static str,
@@ -130,6 +136,9 @@ fn main() -> ExitCode {
     if let Err(code) = build_forks(&repo_root, &tool_steps) {
         return code;
     }
+    if let Err(code) = install_tools(&repo_root, &tool_steps, Source::is_fork) {
+        return code;
+    }
 
     if let Err(code) = outcome(command.status(), &script.display().to_string()) {
         return code;
@@ -147,12 +156,8 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     }
-    for (tool, step) in &tool_steps {
-        if *step == Step::Install {
-            if let Err(code) = install_tool(&repo_root, tool) {
-                return code;
-            }
-        }
+    if let Err(code) = install_tools(&repo_root, &tool_steps, |source| !source.is_fork()) {
+        return code;
     }
     #[cfg(not(windows))]
     if installing {
@@ -247,7 +252,7 @@ fn build_forks(repo_root: &Path, tool_steps: &[(&Tool, Step)]) -> Result<(), Exi
             Source::Fork { dir, target } => {
                 eprintln!("→ cargo +nightly build --release --locked (in {dir}, into {target})");
                 let mut command = Command::new("cargo");
-                command.args(["+nightly", "build", "--release", "--locked"]).current_dir(repo_root.join(dir)).env("CARGO_TARGET_DIR", target).env_remove("RUSTC").env_remove("RUSTDOC");
+                command.args(["+nightly", "build", "--release", "--locked"]).current_dir(repo_root.join(dir)).env("CARGO_TARGET_DIR", target);
                 outcome(command.status(), "cargo")?;
             }
             Source::Compiler { dir, .. } => {
@@ -259,6 +264,13 @@ fn build_forks(repo_root: &Path, tool_steps: &[(&Tool, Step)]) -> Result<(), Exi
         }
     }
     Ok(())
+}
+
+fn install_tools(repo_root: &Path, tool_steps: &[(&Tool, Step)], wanted: impl Fn(&Source) -> bool) -> Result<(), ExitCode> {
+    tool_steps
+        .iter()
+        .filter(|(tool, step)| *step == Step::Install && wanted(&tool.source))
+        .try_for_each(|(tool, _)| install_tool(repo_root, tool))
 }
 
 fn install_tool(repo_root: &Path, tool: &Tool) -> Result<(), ExitCode> {
@@ -289,9 +301,31 @@ fn install_compiler(repo_root: &Path, stage: &Path) -> Result<(), String> {
         std::fs::remove_dir_all(&dest).map_err(|why| format!("{}: {why}", dest.display()))?;
     }
     copy_tree(stage, &dest)?;
+    std::fs::write(dest.join("built"), fingerprint(&dest)?).map_err(|why| format!("{}: {why}", dest.display()))?;
     install_leaf(repo_root, &dest.join("bin"))?;
     eprintln!("installed the cordial toolchain at {}", dest.display());
     Ok(())
+}
+
+/// a number that changes when the compiler or its standard library does, for spore to rebuild by
+fn fingerprint(toolchain: &Path) -> Result<String, String> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let listed = |folder: &Path| -> Result<Vec<PathBuf>, String> {
+        let entries = std::fs::read_dir(folder).map_err(|why| format!("{}: {why}", folder.display()))?;
+        Ok(entries.flatten().map(|entry| entry.path()).collect())
+    };
+    let lib = toolchain.join("lib");
+    let mut files = listed(&lib)?;
+    for target in listed(&lib.join("rustlib"))?.into_iter().map(|target| target.join("lib")).filter(|lib| lib.is_dir()) {
+        files.extend(listed(&target)?);
+    }
+    files.retain(|path| path.is_file());
+    files.sort();
+    let mut hasher = DefaultHasher::new();
+    for file in files {
+        std::fs::read(&file).map_err(|why| format!("{}: {why}", file.display()))?.hash(&mut hasher);
+    }
+    Ok(format!("{:016x}\n", hasher.finish()))
 }
 
 /// builds the Markdown writer `spore doc` runs, with the toolchain just installed
@@ -356,7 +390,7 @@ fn cargo(repo_root: &Path, args: &[String]) -> Command {
         Command::new("cargo")
     } else {
         let mut bash = Command::new("bash");
-        bash.args(["-c", "source scripts/_build-dirs.sh && cargo \"$@\"", "cargo"]);
+        bash.args(["-c", "source scripts/_build-dirs.sh && exec cargo \"$@\"", "cargo"]);
         bash
     };
     command.args(args).current_dir(repo_root);

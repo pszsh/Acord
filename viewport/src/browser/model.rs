@@ -383,8 +383,7 @@ pub fn reorder_before(items: &[PathBuf], anchor: &Path) -> std::io::Result<()> {
     for (i, path) in items.iter().enumerate() {
         let offset_ms = (n - i) as u64 * step_ms;
         let new_time = anchor_mtime + std::time::Duration::from_millis(offset_ms);
-        let ft = filetime::FileTime::from_system_time(new_time);
-        let _ = filetime::set_file_mtime(path, ft);
+        let _ = std::fs::set_times(path, std::fs::FileTimes::new().set_modified(new_time));
     }
     Ok(())
 }
@@ -404,8 +403,7 @@ pub fn reorder_to_top(items: &[PathBuf], parent: &Path) -> std::io::Result<()> {
     if n == 0 { return Ok(()); }
     for (i, path) in items.iter().enumerate() {
         let new_time = base + std::time::Duration::from_millis((n - i) as u64 * 10 + 100);
-        let ft = filetime::FileTime::from_system_time(new_time);
-        let _ = filetime::set_file_mtime(path, ft);
+        let _ = std::fs::set_times(path, std::fs::FileTimes::new().set_modified(new_time));
     }
     Ok(())
 }
@@ -498,7 +496,7 @@ mod tests {
         let known = scan_directory(&dir, &[]);
         let modified = std::fs::metadata(&note).and_then(|m| m.modified()).expect("the note has a modified time");
         std::fs::write(&note, "second").expect("the note is rewritten");
-        filetime::set_file_mtime(&note, filetime::FileTime::from_system_time(modified_after(modified)))
+        std::fs::set_times(&note, std::fs::FileTimes::new().set_modified(modified_after(modified)))
             .expect("the note's modified time is set");
         let rescanned = scan_directory(&dir, &known);
         let _ = std::fs::remove_dir_all(&dir);

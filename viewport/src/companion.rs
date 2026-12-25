@@ -134,7 +134,7 @@ pub fn split(note: &[u8]) -> Option<(usize, Vec<u8>)> {
 
 fn separate_note(note: &Path, library: &Path) -> io::Result<()> {
     let Some((end, archive)) = split(&std::fs::read(note)?) else { return Ok(()) };
-    let modified = filetime::FileTime::from_last_modification_time(&std::fs::metadata(note)?);
+    let modified = std::fs::metadata(note)?.modified()?;
     write(note, Some(&archive), library)?;
     if read(note, library).as_deref() != Some(&archive[..]) {
         return Err(io::Error::other("its companion did not read back as it was written"));
@@ -142,7 +142,7 @@ fn separate_note(note: &Path, library: &Path) -> io::Result<()> {
     let file = std::fs::OpenOptions::new().write(true).open(note)?;
     file.set_len(end as u64)?;
     drop(file);
-    filetime::set_file_mtime(note, modified)
+    std::fs::set_times(note, std::fs::FileTimes::new().set_modified(modified))
 }
 
 fn separate_other(file: &Path, library: &Path) -> io::Result<()> {
