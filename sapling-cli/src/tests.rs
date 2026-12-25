@@ -429,7 +429,6 @@ mod codes {
 mod noting {
     use super::is;
     use crate::session::{Entry, Walked};
-    use acord_core::interp::Interpreter;
 
     fn entry(claim: &str, verdict: &str, reason: &str) -> Entry {
         Entry {
@@ -456,14 +455,10 @@ mod noting {
     }
 
     fn read(entries: &[Entry]) -> Doc {
-        let note = entries[0].note();
-        let mut interp = Interpreter::new();
-        crate::hook::install(&mut interp, entries.iter().map(walked).collect())
-            .expect("a fresh interpreter has no sapling hook yet");
-        let doc = acord_core::eval::evaluate_document_with_interp(&mut interp, &note);
-        Doc {
-            results: doc.results.iter().map(|r| r.result.clone()).collect(),
-            errors: doc.errors.iter().map(|e| e.error.clone()).collect(),
+        let walked: Vec<Walked> = entries.iter().map(walked).collect();
+        match crate::hook::reported(&walked) {
+            Ok(results) => Doc { results: vec![results], errors: Vec::new() },
+            Err(errors) => Doc { results: Vec::new(), errors: vec![errors] },
         }
     }
 
@@ -527,8 +522,8 @@ mod noting {
 
 mod treeing {
     use super::is;
-    use crate::session::{Walked, TREES};
-    use acord_core::interp::{Interpreter, Lead, Role, Tree, TreeNode};
+    use crate::session::Walked;
+    use acord_core::tree::{Lead, Role, Tree, TreeNode};
 
     fn reasoned(seed: &str, claim: &str, verdict: &str, reason: &str) -> Walked {
         Walked {
@@ -545,30 +540,8 @@ mod treeing {
         reasoned(seed, claim, verdict, "")
     }
 
-    fn evaluated(plot: Vec<Walked>, page: &str) -> (Result<String, String>, Vec<String>) {
-        opened(plot, Vec::new(), page)
-    }
-
-    fn opened(plot: Vec<Walked>, open: Vec<String>, page: &str) -> (Result<String, String>, Vec<String>) {
-        let mut interp = Interpreter::new();
-        crate::hook::over(&mut interp, Vec::new(), plot, open, Tree::default())
-            .expect("a fresh interpreter has no sapling hook yet");
-        let doc = acord_core::eval::evaluate_document_with_interp(&mut interp, &format!("{page}\n"));
-        (
-            doc.results
-                .first()
-                .map(|r| r.result.clone())
-                .ok_or_else(|| format!("`{page}` put nothing on the page")),
-            doc.errors.iter().map(|e| e.error.clone()).collect(),
-        )
-    }
-
-    fn drawn(plot: Vec<Walked>) -> (Result<Tree, String>, Vec<String>) {
-        let (result, raised) = evaluated(plot, TREES);
-        let tree = result.and_then(|json| {
-            serde_json::from_str::<Tree>(&json).map_err(|e| format!("{e} in {json}"))
-        });
-        (tree, raised)
+    fn drawn(plot: Vec<Walked>) -> Tree {
+        crate::hook::plotted(&plot, &[])
     }
 
     fn tips(nodes: Vec<TreeNode>) -> Tree {
@@ -593,33 +566,31 @@ mod treeing {
         TreeNode::new(label)
             .role(role)
             .badge(verdict)
-            .on_click(acord_core::interp::Act::new("centre", vec![claim.clone()]))
-            .on_double(acord_core::interp::Act::new("single", vec![claim]))
+            .on_click(acord_core::tree::Act::new("centre", vec![claim.clone()]))
+            .on_double(acord_core::tree::Act::new("single", vec![claim]))
     }
 
     #[test]
     fn the_plot_draws_every_test_as_a_node_of_the_diagram() {
-        let (drawn_as, raised) = drawn(vec![
+        let drawn_as = drawn(vec![
             grown("widen", "widening_three_gives_six", "passed"),
             grown("widen", "widening_none_gives_none", "failed"),
             grown("narrow", "narrowing_six_gives_three", "passed"),
         ]);
 
-        is(raised, Vec::<String>::new(), "what drawing the plot raised")
-            .expect("the plot page carries only this line, so anything raised is the page failing rather than a test");
         is(
             drawn_as,
-            Ok(tips(vec![
+            tips(vec![
                 growth("narrowing_six_gives_three", Role::Good, "passed"),
                 growth("widening_none_gives_none", Role::Bad, "failed"),
                 growth("widening_three_gives_six", Role::Good, "passed"),
-            ])),
+            ]),
             "the diagram the renderer is handed",
         )
         .expect("every test is a node saying how it came out, and tests joined by nothing are all tips");
 
-        let (flat, _) = drawn(Vec::new());
-        is(flat, Ok(tips(Vec::new())), "a plot with nothing planted")
+        let flat = drawn(Vec::new());
+        is(flat, tips(Vec::new()), "a plot with nothing planted")
             .expect("an empty plot draws an empty tree, so what is in it is what puts nodes there");
     }
 
@@ -633,8 +604,7 @@ mod treeing {
                 grown("widen", "widening_none_gives_none", "passed"),
             ];
             let marks = |open: Vec<String>| {
-                let (result, _) = opened(plot.clone(), open, TREES);
-                let tree: Tree = serde_json::from_str(&result.expect("the plot draws")).expect("the plot is a tree");
+                let tree = crate::hook::plotted(&plot, &open);
                 tree.nodes.iter().map(|n| n.marked).collect::<Vec<_>>()
             };
 
@@ -656,8 +626,7 @@ mod treeing {
             let claims = |plot: &[Walked]| {
                 crate::hook::sequence(plot).into_iter().map(|w| w.claim).collect::<Vec<_>>()
             };
-            let (result, _) = drawn(ran.clone());
-            let tree = result.expect("the plot draws");
+            let tree = drawn(ran.clone());
             let drawn_order: Vec<String> =
                 tree.tiers().into_iter().flatten().map(|i| tree.nodes[i].label.clone()).collect();
 
@@ -683,14 +652,14 @@ mod treeing {
 
         #[test]
         fn a_join_is_linked_from_everything_it_joins_and_to_what_grows_on_it() {
-            let (drawn_as, _) = drawn(vec![
+            let drawn_as = drawn(vec![
                 grown("widen", "widening_three_gives_six", "passed"),
                 grown("narrow", "narrowing_six_gives_three", "passed"),
                 grown("widen + narrow", "they_undo_each_other", "passed"),
                 grown("they_undo_each_other", "undoing_twice_is_undoing_once", "passed"),
             ]);
             is(
-                joins(&drawn_as.expect("the plot draws")),
+                joins(&drawn_as),
                 vec![
                     ("narrowing_six_gives_three".to_string(), "they_undo_each_other".to_string()),
                     ("they_undo_each_other".to_string(), "undoing_twice_is_undoing_once".to_string()),
@@ -700,17 +669,17 @@ mod treeing {
             )
             .expect("each test on a joined seed leads into the join, and the join leads into what grew on it");
 
-            let (leaf_only, _) = drawn(vec![
+            let leaf_only = drawn(vec![
                 grown("widen", "widening_three_gives_six", "passed"),
                 grown("widen", "they_undo_each_other", "passed"),
             ]);
-            is(joins(&leaf_only.expect("the plot draws")), vec![], "the same test rooted on one seed")
+            is(joins(&leaf_only), vec![], "the same test rooted on one seed")
                 .expect("rooting it on one seed makes it a tip beside the other, so the joined names are what link");
         }
 
         #[test]
         fn a_growth_that_did_not_pass_carries_its_reason_under_its_name() {
-            let (drawn_as, _) = drawn(vec![reasoned(
+            let drawn_as = drawn(vec![reasoned(
                 "widen",
                 "widening_is_doubling",
                 "rejected",
@@ -718,36 +687,18 @@ mod treeing {
             )]);
             is(
                 drawn_as,
-                Ok(tips(vec![growth("widening_is_doubling\nthe breaking case passed", Role::Warning, "rejected")])),
+                tips(vec![growth("widening_is_doubling\nthe breaking case passed", Role::Warning, "rejected")]),
                 "a rejected growth",
             )
             .expect("a breaking case that passed is a warning, and the reason it gave is the line under its name");
 
-            let (drawn_as, _) = drawn(vec![grown("widen", "widening_is_doubling", "not run")]);
+            let drawn_as = drawn(vec![grown("widen", "widening_is_doubling", "not run")]);
             is(
                 drawn_as,
-                Ok(tips(vec![growth("widening_is_doubling", Role::Muted, "not run")])),
+                tips(vec![growth("widening_is_doubling", Role::Muted, "not run")]),
                 "a growth that never ran",
             )
             .expect("with no reason given there is no second line, and a growth that never ran is muted");
-        }
-
-        #[test]
-        fn the_plot_read_inline_is_the_nested_value_it_always_was() {
-            let plot = || vec![grown("widen", "widening_three_gives_six", "passed")];
-            is(
-                evaluated(plot(), "/= structure").0,
-                Ok(r#"{widen: {widening_three_gives_six: "passed"}}"#.to_string()),
-                "the plot inline",
-            )
-            .expect("only the tree is described; the other formats still read the plot as seeds holding verdicts");
-
-            is(
-                evaluated(plot(), TREES).0,
-                Ok(r#"{"nodes":[{"label":"widening_three_gives_six","role":"Good","badge":"passed","on_click":{"name":"centre","args":["widening_three_gives_six"]},"on_double":{"name":"single","args":["widening_three_gives_six"]}}],"lead":"Tips"}"#.to_string()),
-                "the same plot as a tree",
-            )
-            .expect("the tree format takes the host's description rather than shaping the nested value");
         }
     }
 }

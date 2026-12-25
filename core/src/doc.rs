@@ -1,5 +1,10 @@
 use serde::{Serialize, Deserialize};
 
+pub const EXTENSION: &str = "a";
+
+const ENABLED: [&str; 12] =
+    ["i64", "f64", "dynamic", "rust", "units", "spice", "metric", "si", "SI", "bignum", "ring", "scinote"];
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum LineKind {
     Markdown,
@@ -89,11 +94,7 @@ fn is_cordial(line: &str) -> bool {
     {
         return true;
     }
-    if let Some((_, name)) = crate::interp::enables::directive(line)
-        && crate::interp::enables::index_of(name).is_some()
-    {
-        return true;
-    }
+    if is_enable(line) { return true; }
     if line == "}" || line.starts_with("} ") { return true; }
 
     if let Some(eq_pos) = line.find('=') && eq_pos > 0 {
@@ -115,6 +116,13 @@ fn is_cordial(line: &str) -> bool {
     }
 
     false
+}
+
+fn is_enable(line: &str) -> bool {
+    let mut words = line.split_whitespace();
+    matches!(words.next(), Some("enable" | "disable"))
+        && words.next().is_some_and(|name| ENABLED.contains(&name))
+        && words.next().is_none()
 }
 
 fn is_assignment_target(s: &str) -> bool {
@@ -643,7 +651,6 @@ mod tests {
             note.lines().count(),
             "line numbering must survive"
         );
-        crate::interp::parse_program(&src).expect("the Cordial-only view must parse");
     }
 
     #[test]

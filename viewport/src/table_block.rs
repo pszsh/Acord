@@ -1333,7 +1333,7 @@ pub fn table_view<'a, Message, F>(
     block: &'a TableBlock,
     editing_cell: Option<(usize, usize)>,
     font_size: f32,
-    computed_cells: &std::collections::HashMap<(BlockId, u32, u32), acord_core::interp::Value>,
+    computed_cells: &std::collections::HashMap<(BlockId, u32, u32), String>,
     cells: Option<&'a [Vec<acord_core::markup::Cell>]>,
     on_msg: F,
 ) -> Element<'a, Message, Theme, iced_wgpu::Renderer>
@@ -1645,7 +1645,7 @@ where
                     None => {
                         let display_text: String = match formula {
                             true => match computed_cells.get(&(block_id, ci as u32, ri as u32)) {
-                                Some(v) => v.display(),
+                                Some(shown) => shown.clone(),
                                 None => cell.clone(),
                             },
                             false => cell.clone(),

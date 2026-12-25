@@ -2,7 +2,7 @@
 members = ["core", "viewport", "shell", "quicklook", "xtask", "setup", "compiler", "awoff2", "foundry", "svgprose", "sapling-cli", "sapling-view", "benchmarks", "benchmarks/natives", "benchmarks/natives-generic"]
 default-members = ["core", "viewport", "shell", "awoff2", "svgprose"]
 resolver = "2"
-exclude = ["vendor", "cordial", "spore", "benchmarks/cordial", "benchmarks/natives-cordial", "benchmarks/natives-generic-cordial"]
+exclude = ["vendor", "cordial", "spore", "leaf", "benchmarks/cordial", "benchmarks/natives-cordial", "benchmarks/natives-generic-cordial"]
 
 [patch.crates-io]
 cosmic-text = { path = "vendor/cosmic-text" }

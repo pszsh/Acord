@@ -3,7 +3,10 @@ use std::collections::HashSet;
 mod ask;
 pub mod auto_pair;
 mod blocks_ops;
+mod answers;
 mod compiled;
+mod formulas;
+mod neighbours;
 mod conflict;
 mod content;
 mod eval;
@@ -26,7 +29,10 @@ mod update;
 mod kinded;
 pub(crate) mod written;
 pub use acord_compiler::Baseline;
+pub use answers::Answer;
 pub use compiled::placed;
+pub use formulas::cells_shown;
+pub use neighbours::placed_among;
 pub use kinded::{kind_asked, kinds_written};
 pub use written::{compiled_code, rewrapped, written_lines};
 pub use state::EditorState;
@@ -49,9 +55,9 @@ mod open_in;
 pub use open_in::{OpenPlace, Opened};
 pub use types::{
     Anchor, ColorPickerState, ComputedImage, ComputedTable, ComputedTree, ContextMenuState, CtxTarget, FindState,
-    FreeNodeId, FreePlacement, ImageCacheEntry, InlinePressState, InlineResult, Notice, ResultKind,
+    FreeNodeId, FreePlacement, ImageCacheEntry, InlinePressState, InlineResult, ResultKind,
     LayoutMode, LineIndicator, MenuCategory, Message, PromoteDragState, RenderMode,
-    ResizeDragState, SettingsTab, SettingsView, ShellAction, Slice, SliceLayout, TableIndex,
+    ResizeDragState, SettingsTab, SettingsView, ShellAction, Slice, SliceLayout,
     ERROR_PREFIX, RESULT_PREFIX,
 };
 use types::{
@@ -80,7 +86,7 @@ use iced_wgpu::core::widget::Id as WidgetId;
 use crate::block::{Block as BlockTrait, ViewCtx};
 use crate::heading_block::HeadingBlock;
 use crate::hr_block::HrBlock;
-use acord_core::docgen::{PagePart, PageSpan};
+use acord_core::page::{PagePart, PageSpan};
 use crate::oklab;
 use crate::palette;
 use crate::syntax::{self, SyntaxHighlighter, SyntaxSettings, compute_line_decors};
@@ -244,13 +250,12 @@ impl EditorState {
             true => String::new(),
             false => format!("   {}", self.file_layout.name()),
         };
-        let status_text = match (line, &self.refused_act, self.eval_results.iter().any(|r| r.is_error())) {
-            (Some(line), _, _) => line,
-            (None, Some(refused), _) => format!("{mode_label}  Ln {line_no}, Col {col}{layout}   {refused}"),
-            (None, None, true) => format!(
+        let status_text = match (line, self.eval_results.iter().any(|r| r.is_error())) {
+            (Some(line), _) => line,
+            (None, true) => format!(
                 "{mode_label}  Ln {line_no}, Col {col}{layout}   Hint: double click on an error to see full explanation"
             ),
-            (None, None, false) => format!("{mode_label}  Ln {line_no}, Col {col}{layout}"),
+            (None, false) => format!("{mode_label}  Ln {line_no}, Col {col}{layout}"),
         };
         let text: Element<'a, M, Theme, iced_wgpu::Renderer> = iced_widget::text(status_text)
             .font(crate::fonts::TEXT_FONT)
@@ -1888,7 +1893,7 @@ pub fn lang_from_extension(ext: &str) -> Option<String> {
 }
 
 pub fn is_source_extension(ext: &str) -> bool {
-    lang_from_extension(ext).is_some() || ext == acord_core::interp::EXTENSION || ext == "b"
+    lang_from_extension(ext).is_some() || ext == acord_core::doc::EXTENSION || ext == "b"
 }
 
 
@@ -1989,54 +1994,9 @@ mod lang_tests {
 }
 
 #[cfg(test)]
-mod tree_folds {
-    use crate::editor::types::Message;
-    use crate::editor::EditorState;
-
-    fn is<T: PartialEq + std::fmt::Debug>(got: T, wanted: T, what: &str) -> Result<(), String> {
-        if got == wanted {
-            return Ok(());
-        }
-        Err(format!("{what}: got {got:?}, wanted {wanted:?}"))
-    }
-
-    fn evaluated() -> EditorState {
-        let mut ed = EditorState::new();
-        ed.load_doc("/=\\ [[1, 2], [3]]\n", None);
-        ed.run_eval();
-        ed
-    }
-
-    #[test]
-    fn a_declared_act_reaches_the_host_and_an_undeclared_one_is_refused_in_place() {
-        use acord_core::interp::Act;
-
-        let mut declared = evaluated();
-        declared.update(Message::TreeAct(Act::new("open", vec!["3".into()])));
-        is(
-            (declared.take_acts(), declared.refused_act.clone()),
-            (vec![Act::new("open", vec!["3".into()])], None),
-            "a click on a node whose act its host declared",
-        )
-        .expect("the act waits for the host to take it, and nothing is refused");
-
-        let mut undeclared = evaluated();
-        let mut refused = Act::new("open", vec!["3".into()]);
-        refused.undeclared = true;
-        undeclared.update(Message::TreeAct(refused));
-        is(
-            (undeclared.take_acts(), undeclared.refused_act.clone()),
-            (vec![], Some("`open` is not an act its host declared, so nothing was done".to_string())),
-            "the same click on an act its host never declared",
-        )
-        .expect("an undeclared act never reaches the host, and says so where the reader clicked");
-    }
-}
-
-#[cfg(test)]
 mod extracting_a_result {
     use crate::editor::EditorState;
-    use acord_core::docgen::PagePart;
+    use acord_core::page::PagePart;
 
     #[test]
     fn a_page_name_keeps_the_colour_the_document_gives_it() {

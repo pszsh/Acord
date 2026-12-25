@@ -172,8 +172,8 @@ pub fn widget_surface() -> WidgetSurface {
     }
 }
 
-pub fn tree_role(role: acord_core::interp::Role) -> Color {
-    use acord_core::interp::Role;
+pub fn tree_role(role: acord_core::tree::Role) -> Color {
+    use acord_core::tree::Role;
     let p = current();
     match role {
         Role::Plain => widget_surface().body_text,

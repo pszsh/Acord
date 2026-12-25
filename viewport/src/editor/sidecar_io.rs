@@ -168,7 +168,7 @@ impl super::EditorState {
         } else {
             module_name.to_string()
         };
-        let extension = acord_core::interp::EXTENSION;
+        let extension = acord_core::doc::EXTENSION;
         let mut candidate = format!("{base}.{extension}");
         let mut n = 2;
         while used.contains(&candidate) {
@@ -202,7 +202,7 @@ impl super::EditorState {
                 for (r, row) in tb.rows.iter().enumerate() {
                     for (c, cell) in row.iter().enumerate() {
                         if cell.trim_start().starts_with("/=") {
-                            let addr = acord_core::interp::display_addr(c as u32, r as u32);
+                            let addr = acord_core::cells::display_addr(c as u32, r as u32);
                             entry.formulas.insert(addr, cell.clone());
                         }
                     }
@@ -266,7 +266,7 @@ impl super::EditorState {
                     }
                 }
                 for (addr, raw) in &entry.formulas {
-                    if let Some((col, row)) = acord_core::interp::parse_cell_address(addr) {
+                    if let Some((col, row)) = acord_core::cells::parse_cell_address(addr) {
                         let (r, c) = (row as usize, col as usize);
                         while tb.rows.len() <= r { tb.rows.push(Vec::new()); }
                         let target_cols = (c + 1).max(tb.col_widths.len());

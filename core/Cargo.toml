@@ -8,12 +8,8 @@ crate-type = ["rlib"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
 uuid = { version = "1", features = ["v4"] }
-stacker = "0.1"
-dashu = { version = "0.6", features = ["num-order"] }
 diffy = "0.5"
-imbl = "7"
 same-file = "1"
 encoding_rs = "0.8"
 chardetng = "0.1"

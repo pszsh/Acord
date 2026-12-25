@@ -1,4 +1,4 @@
-use acord_core::interp::Act;
+use acord_core::tree::Act;
 use iced_wgpu::core::layout::{self, Layout as Placed};
 use iced_wgpu::core::renderer::{self, Renderer as _};
 use iced_wgpu::core::widget::{tree, Operation, Tree, Widget};

@@ -118,10 +118,6 @@ pub fn block(note: &str) -> Option<String> {
     (!body.is_empty()).then(|| body.to_string())
 }
 
-pub fn evaluates_at(note: &str) -> Option<usize> {
-    note.lines().position(|l| l.trim() == EVALUATES)
-}
-
 pub fn splice(source: &str, was: &str, now: &str) -> Result<String, String> {
     let was = was.trim_end();
     let at = source

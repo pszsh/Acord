@@ -84,6 +84,12 @@ impl Compiled {
     }
 }
 
+impl Compiled {
+    pub(super) fn settled(&self, module: &str) -> bool {
+        !self.pending.contains(&self.program(module))
+    }
+}
+
 fn byte_column(line: &str, column: usize) -> usize {
     line.char_indices().nth(column.saturating_sub(1)).map_or(line.len(), |(at, _)| at)
 }
@@ -105,17 +111,18 @@ impl super::EditorState {
     pub fn compiled_arrived(&mut self) {
         let arrived = self.compiled.as_mut().is_some_and(Compiled::received);
         if arrived && self.render_mode == super::RenderMode::Live {
-            self.run_eval();
+            self.run_eval_all();
             if !self.kinds_asked.is_empty() {
-                self.run_eval();
+                self.run_eval_all();
             }
         }
     }
 
     /// places the outcome of the module's code by line; `code` has the module's lines, prose blanked.
-    pub(super) fn place_compiled(&mut self, module: &str, code: &str, boundaries: &[(usize, BlockId)]) {
+    pub(super) fn place_compiled(&mut self, module: &str, code: &str, boundaries: &[(usize, BlockId)], neighbours: &super::neighbours::Neighbours) {
+        let placed = neighbours.beside(code);
         let Some(compiled) = self.compiled.as_mut() else { return };
-        let Some(outcome) = compiled.outcome(module, code, self.baseline).cloned() else { return };
+        let Some(outcome) = compiled.outcome(module, &placed.code, self.baseline).cloned() else { return };
         let lines: Vec<&str> = code.lines().collect();
         let at = |line: usize| Self::map_line_to_anchor(boundaries, line.saturating_sub(1));
         match outcome {
@@ -125,6 +132,12 @@ impl super::EditorState {
             }
             Outcome::Refused(diagnostics) => {
                 for diagnostic in diagnostics.iter().filter(|d| d.level == Level::Error) {
+                    if let Some(name) = placed.neighbour_at(diagnostic.line) {
+                        let used = lines.iter().position(|line| line.contains(name)).unwrap_or(0);
+                        let told = format!("{ERROR_PREFIX}in {name}: {}", diagnostic.message);
+                        self.eval_results.push(result(at(used + 1), told, ResultKind::Error));
+                        continue;
+                    }
                     if let Some(asked) = super::kinded::wanted_from(&diagnostic.message)
                         && !self.kinds_asked.contains(&asked)
                     {
@@ -167,18 +180,31 @@ impl super::EditorState {
     }
 }
 
-/// the results an editor places for `document` once its code is compiled and run.
-pub fn placed(document: &str) -> Result<Vec<String>, String> {
+fn waiting(editor: &super::EditorState) -> bool {
+    editor.compiled.as_ref().is_some_and(|compiled| !compiled.pending.is_empty())
+}
+
+pub(super) fn settled(document: &str) -> Result<super::EditorState, String> {
+    settled_in(document, &std::env::temp_dir().join("acord-no-notes"))
+}
+
+pub(super) fn settled_in(document: &str, notes_dir: &std::path::Path) -> Result<super::EditorState, String> {
     let (wake, woken) = mpsc::channel();
     let mut editor = super::EditorState::new();
+    editor.settings_view.auto_save_dir = notes_dir.display().to_string();
     editor.load_doc(document, None);
     editor.start_compiler(Compiler::started(), move || {
         let _ = wake.send(());
     });
-    editor.run_eval();
-    while editor.compiled.as_ref().is_some_and(|compiled| !compiled.pending.is_empty()) {
+    editor.run_eval_all();
+    while waiting(&editor) {
         woken.recv_timeout(std::time::Duration::from_secs(120)).map_err(|e| format!("no outcome arrived: {e}"))?;
         editor.compiled_arrived();
     }
+    Ok(editor)
+}
+
+pub fn placed(document: &str) -> Result<Vec<String>, String> {
+    let editor = settled(document)?;
     Ok(editor.eval_results.iter().map(|result| result.text.clone()).collect())
 }

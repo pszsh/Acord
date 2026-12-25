@@ -247,13 +247,13 @@ fn build_forks(repo_root: &Path, tool_steps: &[(&Tool, Step)]) -> Result<(), Exi
             Source::Fork { dir, target } => {
                 eprintln!("→ cargo +nightly build --release --locked (in {dir}, into {target})");
                 let mut command = Command::new("cargo");
-                command.args(["+nightly", "build", "--release", "--locked"]).current_dir(repo_root.join(dir)).env("CARGO_TARGET_DIR", target);
+                command.args(["+nightly", "build", "--release", "--locked"]).current_dir(repo_root.join(dir)).env("CARGO_TARGET_DIR", target).env_remove("RUSTC").env_remove("RUSTDOC");
                 outcome(command.status(), "cargo")?;
             }
             Source::Compiler { dir, .. } => {
-                eprintln!("→ ./x build --stage 1 library src/tools/cordial-driver (in {dir})");
+                eprintln!("→ ./x build --stage 1 library src/tools/cordial-driver rustdoc (in {dir})");
                 let mut command = Command::new("./x");
-                command.args(["build", "--stage", "1", "library", "src/tools/cordial-driver"]).current_dir(repo_root.join(dir));
+                command.args(["build", "--stage", "1", "library", "src/tools/cordial-driver", "rustdoc"]).current_dir(repo_root.join(dir)).env_remove("RUSTC").env_remove("RUSTDOC");
                 outcome(command.status(), "x")?;
             }
         }
@@ -265,7 +265,7 @@ fn install_tool(repo_root: &Path, tool: &Tool) -> Result<(), ExitCode> {
     let placed = match tool.source {
         Source::Members(_) => target_dir(repo_root).and_then(|built| install_binaries(&built, tool.binaries)),
         Source::Fork { target, .. } => install_binaries(Path::new(target), tool.binaries),
-        Source::Compiler { stage, .. } => install_compiler(Path::new(stage)),
+        Source::Compiler { stage, .. } => install_compiler(repo_root, Path::new(stage)),
     };
     placed.map_err(|why| {
         eprintln!("{why}");
@@ -283,14 +283,31 @@ fn install_binaries(built: &Path, binaries: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
-fn install_compiler(stage: &Path) -> Result<(), String> {
+fn install_compiler(repo_root: &Path, stage: &Path) -> Result<(), String> {
     let dest = acord_setup::places::spore_toolchain()?;
     if dest.exists() {
         std::fs::remove_dir_all(&dest).map_err(|why| format!("{}: {why}", dest.display()))?;
     }
     copy_tree(stage, &dest)?;
+    install_leaf(repo_root, &dest.join("bin"))?;
     eprintln!("installed the cordial toolchain at {}", dest.display());
     Ok(())
+}
+
+/// builds the Markdown writer `spore doc` runs, with the toolchain just installed
+fn install_leaf(repo_root: &Path, bin: &Path) -> Result<(), String> {
+    const TARGET: &str = "/tmp/acord/leaf-target";
+    let spore = cargo_bin()?.join(format!("spore{}", env::consts::EXE_SUFFIX));
+    eprintln!("→ spore build --release (in leaf, into {TARGET})");
+    let _ = std::fs::remove_dir_all(TARGET);
+    let built = Command::new(&spore).args(["build", "--release"]).current_dir(repo_root.join("leaf")).env("CARGO_TARGET_DIR", TARGET).status();
+    match built {
+        Ok(status) if status.success() => {}
+        Ok(status) => return Err(format!("leaf did not build: {status}")),
+        Err(why) => return Err(format!("{}: {why}", spore.display())),
+    }
+    let file = format!("leaf{}", env::consts::EXE_SUFFIX);
+    install_binary(&Path::new(TARGET).join("release").join(&file), &bin.join(&file))
 }
 
 fn copy_tree(from: &Path, to: &Path) -> Result<(), String> {
@@ -339,7 +356,7 @@ fn cargo(repo_root: &Path, args: &[String]) -> Command {
         Command::new("cargo")
     } else {
         let mut bash = Command::new("bash");
-        bash.args(["-c", "source scripts/_build-dirs.sh && exec cargo \"$@\"", "cargo"]);
+        bash.args(["-c", "source scripts/_build-dirs.sh && cargo \"$@\"", "cargo"]);
         bash
     };
     command.args(args).current_dir(repo_root);

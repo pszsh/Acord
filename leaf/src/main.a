@@ -1,0 +1,321 @@
+//! Writes a crate's documentation as Markdown pages, one for each module.
+
+use serde_json::Value
+use std::path::{Path, PathBuf}
+
+const GROUPED: [&str; 3] = ["Arguments", "Returns", "Locals"]
+
+const KINDS: [(&str, &str); 9] = [
+    ("module", "Modules"),
+    ("struct", "Structs"),
+    ("enum", "Enums"),
+    ("trait", "Traits"),
+    ("function", "Functions"),
+    ("macro", "Macros"),
+    ("type_alias", "Types"),
+    ("constant", "Constants"),
+    ("static", "Statics"),
+]
+
+struct Docs {
+    index: Value \\ every documented item, by id \\
+}
+
+impl Docs {
+    fn item(&self, id: &Value) -> Option<&Value> {
+        self.index.get(id.to_string().trim_matches('"'))
+    }
+
+    fn items(&self, ids: &Value) -> Vec<&Value> {
+        ids.as_array().into_iter().flatten().filter_map(|id| self.item(id)).collect()
+    }
+}
+
+fn text<'a>(value: &'a Value, key: &str) -> &'a str {
+    value[key].as_str().unwrap_or("")
+}
+
+fn kind(item: &Value) -> &str {
+    item["inner"].as_object().and_then(|inner| inner.keys().next()).map_or("", |kind| kind.as_str())
+}
+
+fn joined(values: &Value, between: &str, shown: fn(&Value) -> String) -> String {
+    let parts: Vec<String> = values.as_array().into_iter().flatten().map(shown).collect()
+    parts.join(between)
+}
+
+fn arguments(args: &Value \\ the `<...>` or `(...)` part of a path \\) -> String {
+    if let Some(angle) = args.get("angle_bracketed") {
+        let given = joined(&angle["args"], ", ", argument)
+        let bound = joined(&angle["constraints"], ", ", constraint)
+        let all: Vec<String> = [given, bound].into_iter().filter(|part| !part.is_empty()).collect()
+        return if all.is_empty() { String::new() } else { format!("<{}>", all.join(", ")) }
+    }
+    if let Some(call) = args.get("parenthesized") {
+        return format!("({}){}", joined(&call["inputs"], ", ", ty), returned(&call["output"]))
+    }
+    String::new()
+}
+
+fn argument(arg: &Value) -> String {
+    if let Some(given) = arg.get("type") { return ty(given) }
+    if let Some(constant) = arg.get("const") { return text(constant, "expr").to_string() }
+    arg["lifetime"].as_str().unwrap_or("_").to_string()
+}
+
+fn constraint(bound: &Value) -> String {
+    let given = &bound["binding"]["equality"]["type"]
+    match given.is_null() {
+        true => format!("{}: {}", text(bound, "name"), joined(&bound["binding"]["constraint"], " + ", limit)),
+        false => format!("{} = {}", text(bound, "name"), ty(given)),
+    }
+}
+
+fn limit(bound: &Value) -> String {
+    match bound.get("trait_bound") {
+        Some(of) => path(&of["trait"]),
+        None => bound["outlives"].as_str().unwrap_or("").to_string(),
+    }
+}
+
+fn path(of: &Value) -> String {
+    let name = text(of, "path")
+    let short = name.rsplit("::").next().unwrap_or(name)
+    format!("{short}{}", arguments(&of["args"]))
+}
+
+fn returned(output: &Value) -> String {
+    if output.is_null() { String::new() } else { format!(" -> {}", ty(output)) }
+}
+
+fn mutable(of: &Value) -> &'static str {
+    if of["is_mutable"].as_bool() == Some(true) { "mut " } else { "" }
+}
+
+fn ty(of: &Value \\ a type, as rustdoc describes it \\) -> String {
+    let Some((form, held)) = of.as_object().and_then(|of| of.iter().next()) else { return "_".to_string() }
+    match form.as_str() {
+        "primitive" | "generic" => {
+            let name = held.as_str().unwrap_or("_")
+            if name == "never" { "!".to_string() } else { name.to_string() }
+        }
+        "resolved_path" => path(held),
+        "borrowed_ref" => {
+            let life = held["lifetime"].as_str().map_or(String::new(), |life| format!("{life} "))
+            format!("&{life}{}{}", mutable(held), ty(&held["type"]))
+        }
+        "raw_pointer" => format!("*{}{}", if mutable(held).is_empty() { "const " } else { "mut " }, ty(&held["type"])),
+        "slice" => format!("[{}]", ty(held)),
+        "array" => format!("[{}; {}]", ty(&held["type"]), text(held, "len")),
+        "tuple" => format!("({})", joined(held, ", ", ty)),
+        "impl_trait" => format!("impl {}", joined(held, " + ", limit)),
+        "dyn_trait" => format!("dyn {}", joined(&held["traits"], " + ", |bound| path(&bound["trait"]))),
+        "function_pointer" => format!("fn{}", signature(&held["sig"])),
+        "qualified_path" => format!("{}::{}", ty(&held["self_type"]), text(held, "name")),
+        _ => "_".to_string(),
+    }
+}
+
+fn input(pair: &Value) -> String {
+    let (name, given) = (pair[0].as_str().unwrap_or("_"), ty(&pair[1]))
+    match (name, given.as_str()) {
+        ("self", "Self") => "self".to_string(),
+        ("self", "&Self") => "&self".to_string(),
+        ("self", "&mut Self") => "&mut self".to_string(),
+        _ => format!("{name}: {given}"),
+    }
+}
+
+fn signature(sig: &Value) -> String {
+    format!("({}){}", joined(&sig["inputs"], ", ", input), returned(&sig["output"]))
+}
+
+fn generics(of: &Value) -> String {
+    let named: Vec<String> = of["params"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|param| param["kind"]["type"]["is_synthetic"].as_bool() != Some(true))
+        .map(|param| {
+            let bounds = joined(&param["kind"]["type"]["bounds"], " + ", limit)
+            if bounds.is_empty() { text(param, "name").to_string() } else { format!("{}: {bounds}", text(param, "name")) }
+        })
+        .collect()
+    if named.is_empty() { String::new() } else { format!("<{}>", named.join(", ")) }
+}
+
+fn declared(item: &Value) -> String {
+    let (kind, name) = (kind(item), text(item, "name"))
+    let inner = &item["inner"][kind]
+    match kind {
+        "function" => format!("fn {name}{}{}", generics(&inner["generics"]), signature(&inner["sig"])),
+        "struct" | "enum" | "trait" => format!("{kind} {name}{}", generics(&inner["generics"])),
+        "type_alias" => format!("type {name}{} = {}", generics(&inner["generics"]), ty(&inner["type"])),
+        "constant" => format!("const {name}: {}", ty(&inner["type"])),
+        "static" => format!("static {name}: {}", ty(&inner["type"])),
+        "macro" => inner.as_str().unwrap_or(name).to_string(),
+        _ => name.to_string(),
+    }
+}
+
+/// a sub-list entry, with its later lines kept inside it
+fn entry(lead: &str, says: &str) -> String {
+    let says = says.trim().replace('\n', "\n      ")
+    match (lead.is_empty(), says.is_empty()) {
+        (true, _) => format!("    - {says}\n"),
+        (false, true) => format!("    - {lead}\n"),
+        (false, false) => format!("    - {lead}: {says}\n"),
+    }
+}
+
+/// turns the Arguments, Returns and Locals sections into list groups, and sets other headings under the item's own
+fn described(docs: &str, depth: usize \\ how many `#` the item's heading has \\) -> String {
+    let mut out = String::new()
+    let mut group = ""
+    let mut held = String::new()
+    let mut fenced = false
+    for line in docs.lines().map(str::trim_end) {
+        if line.trim_start().starts_with("```") { fenced = !fenced }
+        let heading = line.trim_start_matches('#')
+        let level = line.len() - heading.len()
+        if !fenced && level > 0 && heading.starts_with(' ') {
+            out.push_str(&grouped(group, &held))
+            held.clear()
+            group = GROUPED.into_iter().find(|name| *name == heading.trim()).unwrap_or("")
+            if group.is_empty() {
+                out.push_str(&format!("{}{heading}\n", "#".repeat(level + depth)))
+            }
+            continue
+        }
+        let into = if group.is_empty() { &mut out } else { &mut held }
+        into.push_str(line)
+        into.push('\n')
+    }
+    out.push_str(&grouped(group, &held))
+    out.trim().to_string()
+}
+
+fn grouped(name: &str, held: &str) -> String {
+    if name.is_empty() || held.trim().is_empty() { return String::new() }
+    let mut out = format!("- {name}\n")
+    let mut open: Option<(String, String)> = None
+    for line in held.trim().lines() {
+        if let Some((lead, says)) = line.strip_prefix("* ").and_then(|line| line.split_once(" - ")) {
+            if let Some((lead, says)) = open.replace((lead.to_string(), says.to_string())) {
+                out.push_str(&entry(&lead, &says))
+            }
+        } else if let Some((_, says)) = &mut open {
+            says.push('\n')
+            says.push_str(line.trim())
+        } else {
+            open = Some((String::new(), line.to_string()))
+        }
+    }
+    if let Some((lead, says)) = open { out.push_str(&entry(&lead, &says)) }
+    out.push('\n')
+    out
+}
+
+fn members(docs: &Docs, item: &Value) -> String {
+    let kind = kind(item)
+    let inner = &item["inner"][kind]
+    let (name, ids) = match kind {
+        "struct" => ("Fields", &inner["kind"]["plain"]["fields"]),
+        "enum" => ("Variants", &inner["variants"]),
+        _ => return String::new(),
+    }
+    let mut out = String::new()
+    for member in docs.items(ids) {
+        let field = &member["inner"]["struct_field"]
+        let lead = match field.is_null() {
+            true => format!("`{}`", text(member, "name")),
+            false => format!("`{}` {}", text(member, "name"), ty(field)),
+        }
+        out.push_str(&entry(&lead, text(member, "docs")))
+    }
+    if out.is_empty() { out } else { format!("- {name}\n{out}\n") }
+}
+
+fn methods<'a>(docs: &'a Docs, item: &'a Value) -> Vec<&'a Value> {
+    let inner = &item["inner"][kind(item)]
+    let own = docs.items(&inner["items"])
+    let written = docs
+        .items(&inner["impls"])
+        .into_iter()
+        .map(|block| &block["inner"]["impl"])
+        .filter(|block| block["trait"].is_null())
+        .flat_map(|block| docs.items(&block["items"]))
+    own.into_iter().chain(written).filter(|found| kind(found) == "function").collect()
+}
+
+fn section(docs: &Docs, item: &Value, depth: usize) -> String {
+    let mut out = format!("{} {}\n\n```rust\n{}\n```\n\n", "#".repeat(depth), text(item, "name"), declared(item))
+    let says = described(text(item, "docs"), depth)
+    if !says.is_empty() { out.push_str(&format!("{says}\n\n")) }
+    out.push_str(&members(docs, item))
+    if kind(item) != "module" {
+        for method in methods(docs, item) { out.push_str(&section(docs, method, depth + 1)) }
+    }
+    out
+}
+
+fn pages(docs: &Docs, module: &Value, named: &str, into: &mut Vec<(String, String)>) -> () {
+    let mut page = format!("# {named}\n\n")
+    let says = described(text(module, "docs"), 1)
+    if !says.is_empty() { page.push_str(&format!("{says}\n\n")) }
+    let items = docs.items(&module["inner"]["module"]["items"])
+    for (of, heading) in KINDS {
+        let mut found: Vec<&Value> = items.iter().copied().filter(|item| kind(item) == of).collect()
+        if found.is_empty() { continue }
+        found.sort_by_key(|item| text(item, "name").to_string())
+        page.push_str(&format!("## {heading}\n\n"))
+        for item in found {
+            if of != "module" {
+                page.push_str(&section(docs, item, 3))
+                continue
+            }
+            let inside = format!("{named}.{}", text(item, "name"))
+            let first = text(item, "docs").lines().next().unwrap_or("")
+            page.push_str(&format!("- [{}]({inside}){}{first}\n", text(item, "name"), if first.is_empty() { "" } else { ": " }))
+            pages(docs, item, &inside, into)
+        }
+        if of == "module" { page.push('\n') }
+    }
+    into.push((named.to_string(), format!("{}\n", page.trim_end())))
+}
+
+pub fn written(json: &str) -> Result<Vec<(String, String)>, String> {
+    let mut read: Value = serde_json::from_str(json).map_err(|why| why.to_string())?
+    let docs = Docs { index: read["index"].take() }
+    let root = docs.item(&read["root"]).ok_or("the documentation names no root module")?
+    let mut out = Vec::new()
+    pages(&docs, root, text(root, "name"), &mut out)
+    Ok(out)
+}
+
+fn put(json: &Path, out: &Path) -> Result<Vec<PathBuf>, String> {
+    let named = |at: &Path, why: std::io::Error| format!("{}: {why}", at.display())
+    let read = std::fs::read_to_string(json).map_err(|why| named(json, why))?
+    std::fs::create_dir_all(out).map_err(|why| named(out, why))?
+    let mut files = Vec::new()
+    for (name, page) in written(&read).map_err(|why| format!("{}: {why}", json.display()))? {
+        let file = out.join(format!("{name}.md"))
+        std::fs::write(&file, page).map_err(|why| named(&file, why))?
+        files.push(file)
+    }
+    Ok(files)
+}
+
+fn main() {
+    let given: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect()
+    let Some((out, crates)) = given.split_first() else {
+        eprintln!("usage: leaf <folder to write to> <crate.json> ...")
+        std::process::exit(2)
+    }
+    for json in crates {
+        if let Err(why) = put(json, out) {
+            eprintln!("{why}")
+            std::process::exit(1)
+        }
+    }
+}

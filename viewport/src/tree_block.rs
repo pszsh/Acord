@@ -1,4 +1,4 @@
-use acord_core::interp::{Act, Lead, NodeAction, Role, Tree, TreeNode};
+use acord_core::tree::{Act, Lead, NodeAction, Role, Tree, TreeNode};
 use iced_wgpu::core::text::Shaping;
 use iced_wgpu::core::{
     alignment, mouse, Background, Border, Color, Element, Event, Length, Padding, Pixels,
@@ -755,7 +755,7 @@ pub fn build(tree: &Tree, font_size: f32, room: f32, id: &str) -> Element<'stati
 #[cfg(test)]
 mod tests {
     use super::*;
-    use acord_core::interp::Interpreter;
+    use serde_json::Value;
 
     fn is<T: PartialEq + std::fmt::Debug>(got: T, wanted: T, what: &str) -> Result<(), String> {
         if got == wanted {
@@ -765,9 +765,17 @@ mod tests {
     }
 
     fn tree_of(src: &str) -> Tree {
-        let mut interp = Interpreter::new();
-        let v = interp.eval(src).expect("the sample source evaluates");
-        interp.render_tree(&v)
+        match serde_json::from_str(src).expect("the sample is a list") {
+            Value::Array(items) => Tree { nodes: items.iter().map(node_of).collect(), lead: Lead::Root },
+            other => panic!("the sample is a list, not {other}"),
+        }
+    }
+
+    fn node_of(value: &Value) -> TreeNode {
+        match value {
+            Value::Array(items) => TreeNode::new("[array]").role(Role::Muted).with_children(items.iter().map(node_of).collect()),
+            other => TreeNode::new(other.to_string()).role(Role::Number),
+        }
     }
 
     fn led(mut tree: Tree, lead: Lead) -> Tree {

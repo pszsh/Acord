@@ -1,0 +1,16 @@
+[package]
+name = "leaf"
+version = "0.1.0"
+edition = "cordial"
+description = "Writes a crate's documentation as Markdown pages"
+license-file = "../LICENCE"
+publish = false
+
+[[bin]]
+name = "leaf"
+path = "src/main.a"
+
+[dependencies]
+serde_json = "1"
+
+[workspace]

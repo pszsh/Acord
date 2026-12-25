@@ -49,7 +49,7 @@ pub struct ViewCtx<'a, Message: 'a> {
     /// evaluated formula results keyed by (block id, col, row).
     pub computed_cells: &'a std::collections::HashMap<
         (BlockId, u32, u32),
-        acord_core::interp::Value,
+        String,
     >,
 }
 

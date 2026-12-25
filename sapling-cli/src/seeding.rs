@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use acord_core::interp::{Act, Lead, Role, Tree, TreeNode};
+use acord_core::tree::{Act, Lead, Role, Tree, TreeNode};
 
 use crate::hook::{role_of, CENTRE};
 use crate::session::{Entry, Session, Walked};

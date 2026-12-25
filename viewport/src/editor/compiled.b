@@ -22,3 +22,8 @@ seed placed as placed {
     make placed("fn half(x) {\n    x / 2\n}\n/= half(7)\nlet n: i64 = 7\n/= half(n)\n").unwrap() when ["→ 3.5", "→ 3"]
     break placed("fn half(x) {\n    x / 2\n}\n/= half(7)\nlet n = 7\n/= half(n)\n").unwrap() when ["→ 3.5", "→ 3"]
 }
+
+seed placed as placed {
+    make placed("# one\n\n/= 1 + 1\n\n# two\n\n/= 2 + 2\n").unwrap() when ["→ 2", "→ 4"]
+    break placed("# one\n\n/= 1 + 1\n\n# two\n\nNothing here.\n").unwrap() when ["→ 2", "→ 4"]
+}

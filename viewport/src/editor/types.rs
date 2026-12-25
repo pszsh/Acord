@@ -159,7 +159,7 @@ pub enum Message {
     /// double-click on an inline result
     InlineResultDoubleClick { block_id: crate::selection::BlockId, after_line: usize },
     TreeToggle { block_id: crate::selection::BlockId, after_line: usize, path: Vec<usize> },
-    TreeAct(acord_core::interp::Act),
+    TreeAct(acord_core::tree::Act),
     /// mouse pressed on a heading or hr block, arms a free-layer drag.
     BlockPromotePress(crate::selection::BlockId),
     OpenHeading(crate::selection::BlockId),
@@ -285,7 +285,7 @@ pub struct InlineResult {
     pub text: String,
     pub source: Option<String>,
     pub kind: ResultKind,
-    pub page: Option<Vec<acord_core::docgen::PageSpan>>,
+    pub page: Option<Vec<acord_core::page::PageSpan>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -304,12 +304,6 @@ impl InlineResult {
     pub fn is_error(&self) -> bool {
         self.kind == ResultKind::Error
     }
-}
-
-#[derive(Debug, Clone)]
-pub struct Notice {
-    pub line: usize,
-    pub detail: String,
 }
 
 #[derive(Debug, Clone)]
@@ -342,7 +336,7 @@ impl ComputedTable {
 #[derive(Debug, Clone)]
 pub struct ComputedTree {
     pub anchor: Anchor,
-    pub tree: acord_core::interp::Tree,
+    pub tree: acord_core::tree::Tree,
 }
 
 impl ComputedTree {
@@ -626,28 +620,6 @@ impl Default for SettingsView {
             search_highlight: crate::palette::Tint::Yellow,
             open_in: super::Opened::ALL.map(super::Opened::usual),
             tests_inline: false,
-        }
-    }
-}
-
-/// per-eval table name to id bookkeeping
-pub struct TableIndex {
-    pub keys: HashMap<String, crate::selection::BlockId>,
-    pub canonical: HashMap<crate::selection::BlockId, String>,
-}
-
-pub(super) fn resolve_ref_key(
-    r: &acord_core::interp::FormulaRef,
-    table_index: &TableIndex,
-) -> Option<String> {
-    match &r.block {
-        Some(b) => {
-            let k = format!("{}::{}", b.to_lowercase(), r.table.to_lowercase());
-            if table_index.keys.contains_key(&k) { Some(k) } else { None }
-        }
-        None => {
-            let bare = r.table.to_lowercase();
-            if table_index.keys.contains_key(&bare) { Some(bare) } else { None }
         }
     }
 }

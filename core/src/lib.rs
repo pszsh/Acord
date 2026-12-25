@@ -1,9 +1,11 @@
+pub mod cells;
+pub mod diagnostic;
 pub mod doc;
-pub mod docgen;
 pub mod encoding;
-pub mod eval;
+pub mod formula;
 pub mod highlight;
-pub mod interp;
 pub mod markup;
 pub mod merge;
+pub mod page;
 pub mod persist;
+pub mod tree;

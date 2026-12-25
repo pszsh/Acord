@@ -17,7 +17,6 @@ use super::types::{
     SettingsView, ShellAction, UndoSnapshot,
 };
 
-pub type InterpSetup = std::rc::Rc<dyn Fn(&mut acord_core::interp::Interpreter)>;
 
 pub struct EditorState {
     pub registry: HashMap<crate::selection::BlockId, BoxedBlock>,
@@ -61,7 +60,8 @@ pub struct EditorState {
 
     pub find: FindState,
     pub pending_focus: Option<WidgetId>,
-    pending_frames: Vec<String>,
+    pub(super) pending_frames: Vec<String>,
+    pub(super) shapes: HashMap<String, Vec<(String, Vec<usize>)>>,
 
     pub(super) fallback_text: text_widget::Content,
 
@@ -84,8 +84,7 @@ pub struct EditorState {
     pub context_menu: Option<ContextMenuState>,
 
     pub eval_results: Vec<InlineResult>,
-    pub(super) acts: Vec<acord_core::interp::Act>,
-    pub(super) refused_act: Option<String>,
+    pub(super) acts: Vec<acord_core::tree::Act>,
     pub link_line: Option<usize>,
     pub changed_lines: Vec<(usize, crate::workspace::LineChange)>,
     pub seed_marks: Vec<crate::seeds::SeedMark>,
@@ -97,9 +96,9 @@ pub struct EditorState {
     pub(super) ask: Option<super::ask::Ask>,
     pub(super) held: super::ask::Docket,
     pub(super) expanded_errors: std::collections::HashSet<(crate::selection::BlockId, usize)>,
-    pub(super) notices: Vec<crate::editor::types::Notice>,
-    pub(super) module_exports_cache:
-        std::cell::RefCell<HashMap<String, acord_core::interp::ModuleExports>>,
+    pub(super) answers: HashMap<String, super::Answer>,
+    pub(super) refused_formulas: HashMap<String, super::formulas::Refused>,
+    pub(super) notes_read: super::neighbours::NotesRead,
     pub(super) in_eval_all: bool,
     pub(super) compiled: Option<super::compiled::Compiled>,
     pub diagnostics: Vec<LineDiagnostic>,
@@ -107,7 +106,7 @@ pub struct EditorState {
     pub computed_trees: Vec<ComputedTree>,
     pub tree_folds: HashMap<(crate::selection::BlockId, usize, Vec<usize>), bool>,
     /// per-cell evaluated formula results, keyed by (block_id, col, row)
-    pub computed_cells: HashMap<(crate::selection::BlockId, u32, u32), acord_core::interp::Value>,
+    pub computed_cells: HashMap<(crate::selection::BlockId, u32, u32), String>,
 
     /// active long-press state for the result-copy gesture
     pub inline_press: Option<InlinePressState>,
@@ -158,8 +157,6 @@ pub struct EditorState {
     pub(super) section_picks: super::sections::SectionPicks,
     /// deferred-rebuild arm; set on edit, cleared on debounce fire.
     pub(super) heavy_pending: bool,
-    /// setup applied to every interpreter the editor builds for eval.
-    pub(super) interp_setup: Option<InterpSetup>,
     pub(super) viewing: super::placement::Viewing,
 }
 
@@ -215,6 +212,7 @@ impl EditorState {
             find: FindState::new(),
             pending_focus: None,
             pending_frames: Vec::new(),
+            shapes: HashMap::new(),
             fallback_text: text_widget::Content::with_text(""),
             mods: Modifiers::default(),
             selection: crate::selection::Selection::None,
@@ -226,7 +224,6 @@ impl EditorState {
             context_menu: None,
             eval_results: Vec::new(),
             acts: Vec::new(),
-            refused_act: None,
             link_line: None,
             changed_lines: Vec::new(),
             seed_marks: Vec::new(),
@@ -238,8 +235,9 @@ impl EditorState {
             ask: None,
             held: super::ask::Docket::default(),
             expanded_errors: std::collections::HashSet::new(),
-            notices: Vec::new(),
-            module_exports_cache: std::cell::RefCell::new(HashMap::new()),
+            answers: HashMap::new(),
+            refused_formulas: HashMap::new(),
+            notes_read: Default::default(),
             in_eval_all: false,
             compiled: None,
             diagnostics: Vec::new(),
@@ -278,7 +276,6 @@ impl EditorState {
             syntax_rules: crate::syntax::SyntaxRules::cordial(),
             section_picks: Default::default(),
             heavy_pending: false,
-            interp_setup: None,
             eval_highlight: None,
             viewing: super::placement::Viewing::default(),
         }
@@ -307,24 +304,6 @@ impl EditorState {
             Some(&start) if start + line_count <= lines.len() => &lines[start..start + line_count],
             _ => &[],
         }
-    }
-
-    /// runs on each fresh eval interpreter, adding extensions, shared state, vars and module paths.
-    pub fn set_interpreter_setup<F>(&mut self, setup: F)
-    where
-        F: Fn(&mut acord_core::interp::Interpreter) + 'static,
-    {
-        self.interp_setup = Some(std::rc::Rc::new(setup));
-    }
-
-    /// interpreter with the project setup applied.
-    pub(super) fn new_setup_interpreter(&self) -> acord_core::interp::Interpreter {
-        let mut i = acord_core::interp::Interpreter::new();
-        i.set_limits(acord_core::interp::limits::Limits::EDITOR);
-        if let Some(setup) = &self.interp_setup {
-            setup(&mut i);
-        }
-        i
     }
 
     /// replaces the active syntax rule set.
@@ -375,21 +354,12 @@ impl EditorState {
         self.content().line_count().saturating_sub(1)
     }
 
-    pub fn take_acts(&mut self) -> Vec<acord_core::interp::Act> {
+    pub fn take_acts(&mut self) -> Vec<acord_core::tree::Act> {
         std::mem::take(&mut self.acts)
     }
 
-    pub(super) fn take_up_act(&mut self, act: acord_core::interp::Act) {
-        match act.undeclared {
-            true => {
-                self.refused_act =
-                    Some(format!("`{}` is not an act its host declared, so nothing was done", act.name));
-            }
-            false => {
-                self.refused_act = None;
-                self.acts.push(act);
-            }
-        }
+    pub(super) fn take_up_act(&mut self, act: acord_core::tree::Act) {
+        self.acts.push(act);
     }
 
     pub fn set_lang_from_ext(&mut self, ext: &str) {
@@ -459,29 +429,5 @@ impl EditorState {
 
     pub fn get_clean_text(&self) -> String {
         self.full_text()
-    }
-}
-
-#[cfg(test)]
-mod limits {
-    use super::*;
-    use acord_core::interp::limits::Limits;
-
-    const RUNAWAY: &str = "let i = 0\nwhile (true) {\n    i = i + 1\n}";
-
-    fn ran(ed: &EditorState, src: &str) -> Result<(), String> {
-        ed.new_setup_interpreter().exec(src).map(|_| ()).map_err(|e| e.to_string())
-    }
-
-    #[test]
-    fn the_editor_stops_a_runaway_loop_instead_of_freezing() {
-        assert_eq!(ran(&EditorState::new(), RUNAWAY), Err("loop exceeded 1000000 iterations".to_string()));
-    }
-
-    #[test]
-    fn a_host_sets_its_own_limits_over_the_editors() {
-        let mut ed = EditorState::new();
-        ed.set_interpreter_setup(|i| i.set_limits(Limits { call_depth: None, iterations: Some(5), number_digits: None }));
-        assert_eq!(ran(&ed, RUNAWAY), Err("loop exceeded 5 iterations".to_string()));
     }
 }

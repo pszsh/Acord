@@ -9,17 +9,18 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{CursorIcon, Window, WindowAttributes, WindowId};
 
+use acord_viewport::editor::Answer;
 use acord_viewport::panes::{centred_on, window};
 use acord_viewport::{
-    Axis, Control, Layout, Message, Notice, PaneEvent, PanesHandle, RenderMode, Share,
+    Axis, Control, Layout, Message, PaneEvent, PanesHandle, RenderMode, Share,
 };
+use acord_viewport::tree::Tree;
 use iced_wgpu::core::mouse;
 
-use acord_viewport::interp::Tree;
-use sapling_cli::hook::{over, sequence, CENTRE, SINGLE};
+use sapling_cli::hook::{plotted, reported, sequence, CENTRE, SINGLE};
 use sapling_cli::seeding::{self, PLANT};
 use sapling_cli::stage::Stage;
-use sapling_cli::session::Walked;
+use sapling_cli::session::{Walked, EVALUATES};
 
 const TREE: usize = 0;
 const DOCS: [usize; 3] = [1, 2, 3];
@@ -165,14 +166,14 @@ impl Bench {
         Layout::Split { axis, fraction, act: act.to_string(), parts: Box::new((Layout::Pane(TREE), documents)) }
     }
 
-    fn notices_for(entry: &Walked, note: &str) -> Vec<Notice> {
-        let Some(code) = sapling_cli::codes::explaining(&entry.verdict) else {
-            return Vec::new();
-        };
-        let Some(line) = sapling_cli::session::evaluates_at(note) else {
-            return Vec::new();
-        };
-        vec![Notice { line, detail: code.explain().trim_end().to_string() }]
+    fn verdict_of(entry: &Walked) -> Answer {
+        match reported(std::slice::from_ref(entry)) {
+            Ok(said) => Answer::Text(said),
+            Err(said) => Answer::Error {
+                said,
+                detail: sapling_cli::codes::explaining(&entry.verdict).map(|code| code.explain().trim_end().to_string()),
+            },
+        }
     }
 
     fn keep_edits(&mut self) {
@@ -210,29 +211,21 @@ impl Bench {
                 .get(&entry.note)
                 .cloned()
                 .unwrap_or_else(|| std::fs::read_to_string(&entry.note).unwrap_or_default());
-            let notices = Self::notices_for(&entry, &text);
-            let walking = vec![entry];
-            let plot = plot.clone();
             let ed = &mut handle.panes.editors[DOCS[k]];
-            ed.set_interpreter_setup(move |interp| {
-                over(interp, walking.clone(), plot.clone(), Vec::new(), Tree::default())
-                    .expect("a fresh interpreter has no sapling hook yet");
-            });
+            ed.set_answers(HashMap::from([(EVALUATES.to_string(), Self::verdict_of(&entry))]));
             ed.load_doc(&text, None);
             ed.set_lang_from_ext("rs");
-            ed.set_notices(notices);
             self.shown[k] = Some(*i);
         }
         for slot in self.shown.iter_mut().take(DOCS.len()).skip(covered.len()) {
             *slot = None;
         }
 
-        let map = self.map.clone();
         let tree = &mut handle.panes.editors[TREE];
-        tree.set_interpreter_setup(move |interp| {
-            over(interp, Vec::new(), plot.clone(), open.clone(), map.clone())
-                .expect("a fresh interpreter has no sapling hook yet");
-        });
+        tree.set_answers(HashMap::from([
+            (PLOT_PAGE.trim_end().to_string(), Answer::Tree(plotted(&plot, &open))),
+            (FUNCTIONS_PAGE.trim_end().to_string(), Answer::Tree(self.map.clone())),
+        ]));
         let page = match self.scope {
             FUNCTIONS_SCOPE => FUNCTIONS_PAGE,
             _ => PLOT_PAGE,
