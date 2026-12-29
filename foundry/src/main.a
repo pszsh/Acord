@@ -1,0 +1,22 @@
+use std::path::Path
+
+fn put(folder: &Path, licence: &str) -> std::io::Result<()> {
+    std::fs::create_dir_all(folder)?
+    for (file, font) in foundry::drawn(licence) {
+        std::fs::write(folder.join(format!("{file}.ttf")), awoff2::sfnt::write(&font))?
+    }
+    Ok(())
+}
+
+fn main() {
+    let given: Vec<String> = std::env::args().skip(1).collect()
+    let [folder, licence] = given.as_slice() else {
+        eprintln!("usage: foundry <folder> <licence file>")
+        std::process::exit(2)
+    }
+    let written = std::fs::read_to_string(licence).and_then(|licence| put(Path::new(folder), &licence))
+    if let Err(why) = written {
+        eprintln!("{why}")
+        std::process::exit(1)
+    }
+}

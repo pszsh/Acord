@@ -3,6 +3,9 @@ name = "acord-viewport"
 version = "0.1.0"
 edition = "2024"
 
+[lib]
+path = "src/lib.a"
+
 [dependencies]
 acord-core = { path = "../core" }
 acord-compiler = { path = "../compiler" }

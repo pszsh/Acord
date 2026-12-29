@@ -1,0 +1,32 @@
+use std::hash::{DefaultHasher, Hash, Hasher}
+use std::path::{Path, PathBuf}
+
+use acord_compiler::Folder
+
+fn named(note: Option<&Path>) -> String {
+    let Some(note) = note else { return "new".to_string() }
+    let mut hasher = DefaultHasher::new()
+    std::fs::canonicalize(note).unwrap_or_else(|_| note.to_path_buf()).hash(&mut hasher)
+    format!("{:016x}", hasher.finish())
+}
+
+/// the folder an open note compiles in, named after the note so that its cache outlives the window
+pub(super) fn of(root: &Path, note: Option<&Path>) -> Folder {
+    Folder::claimed(root, &named(note))
+}
+
+pub(super) fn root() -> PathBuf {
+    acord_core::persist::acord_dir().join("compiled")
+}
+
+/// whether two openings of notes share a folder: one after the other, or both at once
+#[allow(dead_code)]
+pub fn shares_a_folder(first: &str, second: &str, at_once: bool) -> bool {
+    let root = std::env::temp_dir().join("acord-cache-seeds")
+    let before = Folder::claimed(&root, &named(Some(Path::new(first))))
+    let path = before.path.clone()
+    let before = at_once.then_some(before)
+    let after = Folder::claimed(&root, &named(Some(Path::new(second))))
+    drop(before)
+    after.path == path
+}

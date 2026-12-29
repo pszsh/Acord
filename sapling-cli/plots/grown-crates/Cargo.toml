@@ -1,3 +1,0 @@
-[workspace]
-members = ["app", "shapes"]
-resolver = "3"

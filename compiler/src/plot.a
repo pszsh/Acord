@@ -1,0 +1,44 @@
+use std::path::{Path, PathBuf}
+use std::process::Command
+
+use crate::program::Toolchain
+
+const HOST: &str = "host"
+const TARGET: &str = "/tmp/acord/placing-host"
+
+fn spore() -> Result<PathBuf, String> {
+    let cargo_home = match std::env::var_os("CARGO_HOME") {
+        Some(home) => PathBuf::from(home),
+        None => std::env::home_dir().ok_or("there is no home folder to find spore in")?.join(".cargo"),
+    }
+    Ok(cargo_home.join("bin").join(format!("spore{}", std::env::consts::EXE_SUFFIX)))
+}
+
+/// a small program that compiles through its sister, for tests, whose own program cannot
+pub(crate) fn host() -> Result<PathBuf, String> {
+    static BUILDING: std::sync::Mutex<()> = std::sync::Mutex::new(())
+    let _building = BUILDING.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    let toolchain = Toolchain::found()?
+    crate::program::emptied(Path::new(TARGET), &toolchain.stamp()?)?
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("plots").join(HOST).join("Cargo.toml")
+    let built = Command::new(spore()?)
+        .arg("build")
+        .arg("--manifest-path")
+        .arg(&manifest)
+        .env("CARGO_TARGET_DIR", TARGET)
+        .env_remove("RUSTC_WRAPPER")
+        .env_remove("RUSTC_WORKSPACE_WRAPPER")
+        .env_remove("CARGO_BUILD_TARGET_DIR")
+        .output()
+        .map_err(|e| format!("spore would not start: {e}"))?
+    match built.status.success() {
+        true => Ok(Path::new(TARGET).join("debug").join(format!("{HOST}{}", std::env::consts::EXE_SUFFIX))),
+        false => Err(format!("the host did not build:\n{}", String::from_utf8_lossy(&built.stderr).trim())),
+    }
+}
+
+/// lets a test compile, by way of the small host
+pub fn compile_from_a_test() -> Result<(), String> {
+    if !crate::sister::has_a_host() { crate::sister::hosted_by(host()?) }
+    Ok(())
+}

@@ -1,0 +1,131 @@
+use std::path::{Path, PathBuf}
+use std::time::SystemTime
+
+const RECORD: &str = ".sapling/verdicts.tsv"
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Half {
+    Passed,
+    Failed,
+    /// half skipped by the run
+    Unknown,
+}
+
+pub type Halves = (Half, Half)
+
+const NOT_RUN: Halves = (Half::Unknown, Half::Unknown)
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Claim {
+    line: usize,
+    name: String,
+    verdict: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Verdicts {
+    read_from: Option<(PathBuf, SystemTime)>,
+    claims: Vec<Claim>,
+}
+
+fn halves(verdict: &str) -> Halves {
+    match verdict {
+        "passed" => (Half::Passed, Half::Passed),
+        "failed" => (Half::Failed, Half::Unknown),
+        "rejected" => (Half::Passed, Half::Failed),
+        _ => NOT_RUN,
+    }
+}
+
+pub(crate) fn named(opening: &str) -> Option<String> {
+    let opening = opening.trim()
+    if let Some(rest) = opening.strip_prefix("branch [") {
+        let joined: Vec<&str> = rest.split(']').next()?.split(',').map(str::trim).collect()
+        return Some(joined.join(", "))
+    }
+    let rest = opening.strip_prefix("seed ")?.trim_end_matches('{')
+    Some(rest.split(" as ").next()?.trim().to_string())
+}
+
+fn indent(line: &str) -> usize {
+    line.len() - line.trim_start().len()
+}
+
+fn renamed(line: &str) -> Option<(&str, &str)> {
+    let (named, name) = line.trim().strip_suffix('{')?.trim().split_once(" as ")?
+    let is_name = |text: &str| !text.is_empty() && text.chars().all(|c| c.is_alphanumeric() || c == '_' || c == ':')
+    (is_name(named) && is_name(name)).then_some((named, name))
+}
+
+fn alias(line: &str) -> Option<&str> {
+    let opening = line.trim().trim_end_matches('{').trim()
+    opening.strip_prefix("as ").or_else(|| opening.split_once(" as ").map(|(_, name)| name))
+}
+
+/// function tested by the test opened on a line
+fn function_at(lines: &[&str], at: usize) -> Option<String> {
+    let line = lines[at]
+    if let Some(function) = named(line) {
+        return Some(function)
+    }
+    if line.trim().starts_with("as ") {
+        let opening = (0..at).rev().find(|&above| !lines[above].trim().is_empty() && indent(lines[above]) < indent(line))?
+        return function_at(lines, opening)
+    }
+    let (seeded, _) = renamed(line)?
+    let is_seeded = |above: &usize| {
+        let function = function_at(lines, *above)
+        function.is_some_and(|function| function == seeded || alias(lines[*above]) == Some(seeded))
+    }
+    (0..at).rev().find(is_seeded).and_then(|above| function_at(lines, above))
+}
+
+impl Verdicts {
+    fn read(record: &str, file: &str) -> Vec<Claim> {
+        let claim = |row: &str| {
+            let (claim, verdict) = row.split_once('\t')?
+            let (line, name) = claim.strip_prefix(file)?.strip_prefix(':')?.split_once(' ')?
+            Some(Claim { line: line.parse().ok()?, name: name.to_string(), verdict: verdict.to_string() })
+        }
+        record.lines().filter_map(claim).collect()
+    }
+
+    pub fn forget(&mut self) -> bool {
+        self.claims.clear()
+        self.read_from.take().is_some()
+    }
+
+    pub fn refresh(&mut self, test: &Path) -> bool {
+        let found = test.ancestors().skip(1).find_map(|root| {
+            let record = root.join(RECORD)
+            let written = std::fs::metadata(&record).ok()?.modified().ok()?
+            Some((record, written, test.strip_prefix(root).ok()?.display().to_string()))
+        })
+        let Some((record, written, file)) = found else { return self.forget() }
+        let reading = (test.to_path_buf(), written)
+        if self.read_from.as_ref() == Some(&reading) {
+            return false
+        }
+        let Ok(text) = std::fs::read_to_string(&record) else { return self.forget() }
+        self.claims = Verdicts::read(&text, &file)
+        self.read_from = Some(reading)
+        true
+    }
+
+    pub fn of(&self, line: usize, opening: &str) -> Halves {
+        named(opening).map_or(NOT_RUN, |name| self.claimed(line, &name))
+    }
+
+    fn claimed(&self, line: usize, name: &str) -> Halves {
+        self.claims.iter().find(|claim| claim.line == line + 1 && claim.name == name).map_or(NOT_RUN, |claim| halves(&claim.verdict))
+    }
+
+    pub fn in_file(&self, tests: &str) -> Vec<(usize, Halves)> {
+        let lines: Vec<&str> = tests.split('\n').collect()
+        (0..lines.len()).filter_map(|at| Some((at, self.claimed(at, &function_at(&lines, at)?)))).collect()
+    }
+}
+
+pub fn tests_shown(record: &str, file: &str, tests: &str) -> Vec<(usize, Halves)> {
+    Verdicts { read_from: None, claims: Verdicts::read(record, file) }.in_file(tests)
+}

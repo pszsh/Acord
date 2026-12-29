@@ -1,0 +1,65 @@
+use std::path::Path
+
+use serde_json::{json, Value}
+
+use crate::program::SOURCE
+use crate::{compiler_bug, diagnostics, output, Baseline, Level, Outcome, Run}
+
+const KEPT: &str = "last.json"
+
+/// what the compiler and the program said, as they said it
+pub(crate) struct Answer {
+    pub failed: bool,
+    pub diagnostics: String,
+    pub stdout: String,
+    pub stderr: String,
+    pub succeeded: bool,
+}
+
+impl Answer {
+    pub fn refused(diagnostics: String) -> Answer {
+        Answer { failed: true, diagnostics, stdout: String::new(), stderr: String::new(), succeeded: false }
+    }
+
+    pub fn outcome(&self) -> Outcome {
+        if let Some(bug) = compiler_bug(&self.diagnostics) { return Outcome::Unavailable(bug) }
+        let diagnostics = diagnostics::in_source(&self.diagnostics, SOURCE)
+        if self.failed { return Outcome::Refused(diagnostics) }
+        let (shown, printed) = output::framed(&self.stdout)
+        let panicked = (!self.succeeded).then(|| output::panicked(&self.stderr, SOURCE))
+        let warnings = diagnostics.into_iter().filter(|d| d.level == Level::Warning).collect()
+        Outcome::Ran(Run { shown, printed, warnings, panicked })
+    }
+
+    pub fn keep(&self, folder: &Path, source: &str, baseline: Baseline) {
+        let kept = json!({
+            "source": source,
+            "baseline": baseline.name(),
+            "failed": self.failed,
+            "diagnostics": self.diagnostics,
+            "stdout": self.stdout,
+            "stderr": self.stderr,
+            "succeeded": self.succeeded,
+        })
+        let _ = std::fs::write(folder.join(KEPT), kept.to_string());
+    }
+}
+
+pub(crate) fn forget(folder: &Path) {
+    let _ = std::fs::remove_file(folder.join(KEPT));
+}
+
+/// what this source gave the last time it was compiled in `folder`, to show until it has been compiled again
+pub fn remembered(folder: &Path, source: &str, baseline: Baseline) -> Option<Outcome> {
+    let kept: Value = serde_json::from_str(&std::fs::read_to_string(folder.join(KEPT)).ok()?).ok()?
+    if kept["source"] != source || kept["baseline"] != baseline.name() { return None }
+    let text = |key: &str| kept[key].as_str().map(str::to_string)
+    let answer = Answer {
+        failed: kept["failed"].as_bool()?,
+        diagnostics: text("diagnostics")?,
+        stdout: text("stdout")?,
+        stderr: text("stderr")?,
+        succeeded: kept["succeeded"].as_bool()?,
+    }
+    Some(answer.outcome())
+}

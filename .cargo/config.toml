@@ -1,5 +1,5 @@
 [alias]
-xtask = "run --release --package xtask --"
+xtask = "run --release --manifest-path xtask/Cargo.toml --"
 
 [build]
 target-dir = "/tmp/acord/target"

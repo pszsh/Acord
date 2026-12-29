@@ -1,0 +1,163 @@
+use std::ffi::OsStr
+use std::io::{Read, Write}
+use std::path::{Path, PathBuf}
+use std::process::Command
+use std::sync::{mpsc, OnceLock}
+
+use libloading::Library
+
+use crate::program::Toolchain
+
+const SISTER: &str = "ACORD_SISTER"
+const COMPILER: &str = "compiler"
+const SPORE: &str = "spore"
+
+static PROGRAM: OnceLock<PathBuf> = OnceLock::new()
+
+type Request = unsafe extern "C" fn(*const u8, usize, *mut usize) -> *mut u8
+type Release = unsafe extern "C" fn(*mut u8, usize)
+
+/// the first line of a host's `main`: a sister compiles here and never returns
+pub fn serve_if_sister() {
+    let Some(role) = std::env::var_os(SISTER) else {
+        if let Ok(program) = std::env::current_exe() { let _ = PROGRAM.set(program); }
+        return
+    }
+    let code = served(&role).unwrap_or_else(|why| {
+        eprintln!("{why}")
+        1
+    })
+    std::process::exit(code)
+}
+
+pub(crate) fn hosted_by(program: PathBuf) {
+    let _ = PROGRAM.set(program);
+}
+
+pub(crate) fn has_a_host() -> bool {
+    PROGRAM.get().is_some()
+}
+
+fn program() -> Result<&'static Path, String> {
+    PROGRAM.get().map(PathBuf::as_path).ok_or_else(|| "this program's `main` does not call `acord_compiler::serve_if_sister`".to_string())
+}
+
+fn sister(role: &str) -> Result<Command, String> {
+    let mut command = Command::new(program()?)
+    command.env(SISTER, role)
+    unseen(&mut command)
+    Ok(command)
+}
+
+pub(crate) fn compiler() -> Result<Command, String> {
+    sister(COMPILER)
+}
+
+/// spore, with the same program standing in for the `rustc` it starts
+pub(crate) fn spore() -> Result<Command, String> {
+    let mut command = sister(SPORE)?
+    command.env("RUSTC_WRAPPER", program()?).env_remove("RUSTC_WORKSPACE_WRAPPER")
+    Ok(command)
+}
+
+/// keeps Windows from opening a console for a program started without one
+pub(crate) fn unseen(command: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt
+        const CREATE_NO_WINDOW: u32 = 0x08000000
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    let _ = command;
+}
+
+fn called_as_rustc() -> bool {
+    std::env::args_os().nth(1).is_some_and(|called| Path::new(&called).file_stem() == Some(OsStr::new("rustc")))
+}
+
+fn served(role: &OsStr) -> Result<i32, String> {
+    let toolchain = Toolchain::found()?
+    if called_as_rustc() {
+        shown_no_further()
+        let cordial = loaded(&toolchain.library("cordial"))?
+        let rustc = unsafe { cordial.get::<extern "C" fn() -> i32>(b"cordial_rustc\0") }.map_err(|e| e.to_string())?
+        return Ok(rustc())
+    }
+    if role == SPORE {
+        let spore = loaded(&toolchain.library("spore"))?
+        let main = unsafe { spore.get::<extern "C" fn()>(b"spore_main\0") }.map_err(|e| e.to_string())?
+        main()
+        return Ok(0)
+    }
+    shown_no_further()
+    answering(&loaded(&toolchain.library("cordial"))?)?
+    Ok(0)
+}
+
+fn shown_no_further() {
+    // SAFETY: the first thing a sister does, before any other thread exists.
+    unsafe { std::env::remove_var(SISTER) }
+}
+
+#[cfg(not(windows))]
+fn loaded(library: &Path) -> Result<Library, String> {
+    // SAFETY: the toolchain's own library, whose start-up code only sets up Rust.
+    unsafe { Library::new(library) }.map_err(|e| format!("{}: {e}", library.display()))
+}
+
+#[cfg(windows)]
+fn loaded(library: &Path) -> Result<Library, String> {
+    use libloading::os::windows::{Library as Dll, LOAD_WITH_ALTERED_SEARCH_PATH}
+    // SAFETY: the toolchain's own library, whose start-up code only sets up Rust.
+    unsafe { Dll::load_with_flags(library, LOAD_WITH_ALTERED_SEARCH_PATH) }.map(Library::from).map_err(|e| format!("{}: {e}", library.display()))
+}
+
+/// compiles each request on a thread of its own until Acord closes the pipe
+fn answering(cordial: &Library) -> Result<(), String> {
+    let request = *unsafe { cordial.get::<Request>(b"cordial_request\0") }.map_err(|e| e.to_string())?
+    let release = *unsafe { cordial.get::<Release>(b"cordial_release\0") }.map_err(|e| e.to_string())?
+    let answered = move |asked: &[u8]| {
+        let mut reply_len = 0usize
+        // SAFETY: the request's own bytes, and a reply released once, after it is copied.
+        unsafe {
+            let reply = request(asked.as_ptr(), asked.len(), &mut reply_len)
+            let bytes = std::slice::from_raw_parts(reply, reply_len).to_vec()
+            release(reply, reply_len)
+            bytes
+        }
+    }
+    let (replies, written) = mpsc::channel::<(u64, Vec<u8>)>()
+    std::thread::spawn(move || {
+        let mut output = std::io::stdout().lock()
+        for (id, reply) in written {
+            let len = u64::try_from(reply.len()).expect("a reply's length fits a u64")
+            let sent = output
+                .write_all(&id.to_le_bytes())
+                .and_then(|()| output.write_all(&len.to_le_bytes()))
+                .and_then(|()| output.write_all(&reply))
+                .and_then(|()| output.flush())
+            if sent.is_err() { std::process::exit(0) }
+        }
+    })
+    let mut input = std::io::stdin().lock()
+    let mut head = [0u8; 16]
+    let mut has_loaded = false
+    while input.read_exact(&mut head).is_ok() {
+        let (id, len) = head.split_at(8)
+        let number = |bytes: &[u8]| u64::from_le_bytes(bytes.try_into().expect("half the head is eight bytes"))
+        let mut asked = vec![0u8; usize::try_from(number(len)).map_err(|e| e.to_string())?]
+        input.read_exact(&mut asked).map_err(|e| format!("a request was cut short: {e}"))?
+        let (id, replies) = (number(id), replies.clone())
+        // the first request loads what the others share
+        if !has_loaded {
+            has_loaded = true
+            let _ = replies.send((id, answered(&asked)))
+            continue
+        }
+        std::thread::spawn(move || {
+            let _ = replies.send((id, answered(&asked)));
+        });
+    }
+    Ok(())
+}

@@ -1,0 +1,310 @@
+use std::collections::{HashSet, VecDeque}
+use std::io::{BufReader, Read, Write}
+use std::path::{Path, PathBuf}
+use std::process::{Child, ChildStdin, Stdio}
+use std::sync::atomic::{AtomicU64, Ordering}
+use std::sync::{mpsc, OnceLock}
+use std::time::Duration
+
+use crate::program::{Empty, Toolchain}
+use crate::{sister, wire}
+
+const IDLE: Duration = Duration::from_secs(10)
+const KEPT: Duration = Duration::from_secs(30 * 24 * 60 * 60)
+const USED: &str = "used"
+
+pub(crate) enum Answered {
+    Replied(wire::Reply),
+    Crashed(String),
+    /// the toolchain changed since the note's program was made
+    Renewed,
+    Unavailable(String),
+}
+
+struct Asked {
+    id: u64,
+    request: Vec<u8>,
+    answer: mpsc::Sender<Answered>,
+}
+
+enum Said {
+    Compile { asked: Asked, stamp: String },
+    Stop(u64),
+    Typing,
+    Empty(mpsc::Sender<Result<Empty, String>>),
+    Claim { root: PathBuf, name: String, answer: mpsc::Sender<PathBuf> },
+    Left(PathBuf),
+    Running(mpsc::Sender<bool>),
+    Replied { born: u64, id: u64, reply: wire::Reply },
+    Ended { born: u64 },
+}
+
+struct Sister {
+    child: Child,
+    input: ChildStdin,
+    born: u64,
+    stamp: String,
+}
+
+impl Drop for Sister {
+    fn drop(&mut self) {
+        let _ = self.child.kill()
+        let _ = self.child.wait();
+    }
+}
+
+/// owns the one sister, the empty program and the notes' folders; everyone else asks
+struct Master {
+    said: mpsc::Sender<Said>,
+    sister: Option<Sister>,
+    born: u64,
+    running: Vec<Asked>,
+    waiting: VecDeque<Asked>,
+    /// how many at the front of `waiting` or running were in a sister that crashed, and run alone
+    suspects: usize,
+    empty: Option<Empty>,
+    claimed: HashSet<PathBuf>,
+    trimmed: bool,
+}
+
+fn replies(output: impl Read, born: u64, said: &mpsc::Sender<Said>) -> Option<()> {
+    let mut output = BufReader::new(output)
+    loop {
+        let mut head = [0u8; 16]
+        output.read_exact(&mut head).ok()?
+        let (id, len) = head.split_at(8)
+        let mut bytes = vec![0u8; usize::try_from(u64::from_le_bytes(len.try_into().ok()?)).ok()?]
+        output.read_exact(&mut bytes).ok()?
+        let reply = wire::reply(&mut bytes.as_slice()).ok()?
+        said.send(Said::Replied { born, id: u64::from_le_bytes(id.try_into().ok()?), reply }).ok()?;
+    }
+}
+
+fn unused(folder: &Path) -> bool {
+    let used = std::fs::metadata(folder.join(USED)).and_then(|used| used.modified())
+    !used.is_ok_and(|used| used.elapsed().is_ok_and(|ago| ago < KEPT))
+}
+
+impl Master {
+    fn started(&mut self) -> Result<&mut Sister, String> {
+        if self.sister.is_none() {
+            let stamp = Toolchain::found()?.stamp()?
+            let mut child = sister::compiler()?
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| format!("the compiler would not start: {e}"))?
+            let input = child.stdin.take().expect("the sister's input is piped")
+            let output = child.stdout.take().expect("the sister's output is piped")
+            self.born += 1
+            let (born, said) = (self.born, self.said.clone())
+            std::thread::spawn(move || {
+                let _ = replies(output, born, &said)
+                let _ = said.send(Said::Ended { born });
+            })
+            self.sister = Some(Sister { child, input, born, stamp });
+        }
+        Ok(self.sister.as_mut().expect("the sister was just started"))
+    }
+
+    /// hands waiting jobs to the sister, one at a time while any is suspected of the last crash
+    fn dispatched(&mut self) {
+        while self.suspects == 0 || self.running.is_empty() {
+            let Some(asked) = self.waiting.pop_front() else { return }
+            let input = match self.started() {
+                Ok(sister) => &mut sister.input,
+                Err(why) => {
+                    self.suspects = 0
+                    for asked in std::iter::once(asked).chain(self.waiting.drain(..)) { let _ = asked.answer.send(Answered::Unavailable(why.clone())); }
+                    return
+                }
+            }
+            let len = u64::try_from(asked.request.len()).expect("a request's length fits a u64")
+            let _ = input
+                .write_all(&asked.id.to_le_bytes())
+                .and_then(|()| input.write_all(&len.to_le_bytes()))
+                .and_then(|()| wire::sent(input, &asked.request))
+            self.running.push(asked);
+        }
+    }
+
+    fn finished(&mut self, id: u64, answered: Answered) {
+        if let Some(at) = self.running.iter().position(|asked| asked.id == id) {
+            let _ = self.running.swap_remove(at).answer.send(answered)
+            self.suspects = self.suspects.saturating_sub(1);
+        }
+    }
+
+    fn crashed(&mut self) {
+        let Some(mut sister) = self.sister.take() else { return }
+        let how = sister.child.wait().map_or_else(|e| e.to_string(), |status| status.to_string())
+        if let [alone] = self.running.as_slice() {
+            let id = alone.id
+            self.finished(id, Answered::Crashed(format!("the compiler crashed on this note ({how}); edit the note to try again")));
+        } else {
+            self.suspects = self.running.len()
+            for asked in self.running.drain(..) { self.waiting.push_front(asked) }
+        }
+        self.dispatched();
+    }
+
+    /// ends a job that will not finish, and gives the others a new sister
+    fn stopped(&mut self, id: u64) {
+        self.waiting.retain(|asked| asked.id != id)
+        let Some(at) = self.running.iter().position(|asked| asked.id == id) else { return }
+        self.running.swap_remove(at)
+        self.suspects = self.suspects.saturating_sub(1)
+        self.sister = None
+        for asked in self.running.drain(..) { self.waiting.push_front(asked) }
+        self.dispatched();
+    }
+
+    fn empty(&mut self) -> Result<Empty, String> {
+        let toolchain = Toolchain::found()?
+        let stamp = toolchain.stamp()?
+        if self.empty.as_ref().is_none_or(|empty| empty.stamp != stamp) {
+            self.empty = Some(Empty::of(&toolchain, stamp)?);
+        }
+        Ok(self.empty.clone().expect("the empty program was just made"))
+    }
+
+    fn claimed(&mut self, root: &Path, name: &str) -> PathBuf {
+        let folder = std::iter::once(name.to_string())
+            .chain((2u32..).map(|other| format!("{name}-{other}")))
+            .map(|name| root.join(name))
+            .find(|folder| !self.claimed.contains(folder))
+            .expect("the names never run out")
+        self.claimed.insert(folder.clone())
+        let _ = std::fs::create_dir_all(&folder)
+        let _ = std::fs::write(folder.join(USED), "")
+        if !std::mem::replace(&mut self.trimmed, true) { self.trim(root) }
+        folder
+    }
+
+    /// removes the folders no note has compiled in for a month
+    fn trim(&self, root: &Path) {
+        let Ok(folders) = std::fs::read_dir(root) else { return }
+        for folder in folders.flatten().map(|entry| entry.path()) {
+            if folder.is_dir() && !self.claimed.contains(&folder) && unused(&folder) { let _ = std::fs::remove_dir_all(&folder); }
+        }
+    }
+
+    fn told(&mut self, said: Said) {
+        match said {
+            Said::Compile { asked, stamp } => match self.started() {
+                Err(why) => { let _ = asked.answer.send(Answered::Unavailable(why)); }
+                Ok(sister) if sister.stamp != stamp => { let _ = asked.answer.send(Answered::Renewed); }
+                Ok(_) => {
+                    self.waiting.push_back(asked)
+                    self.dispatched();
+                }
+            },
+            Said::Stop(id) => self.stopped(id),
+            Said::Typing => { let _ = self.started(); }
+            Said::Empty(answer) => { let _ = answer.send(self.empty()); }
+            Said::Claim { root, name, answer } => { let _ = answer.send(self.claimed(&root, &name)); }
+            Said::Left(folder) => { self.claimed.remove(&folder); }
+            Said::Running(answer) => { let _ = answer.send(self.sister.is_some()); }
+            Said::Replied { born, id, reply } if self.is_current(born) => {
+                self.finished(id, Answered::Replied(reply))
+                self.dispatched();
+            }
+            Said::Ended { born } if self.is_current(born) => self.crashed(),
+            Said::Replied { .. } | Said::Ended { .. } => {}
+        }
+    }
+
+    fn is_current(&self, born: u64) -> bool {
+        self.sister.as_ref().is_some_and(|sister| sister.born == born)
+    }
+
+    fn listening(mut self, heard: &mpsc::Receiver<Said>) {
+        loop {
+            let resting = self.sister.is_some() && self.running.is_empty()
+            let said = if resting { heard.recv_timeout(IDLE) } else { heard.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected) }
+            match said {
+                Ok(said) => self.told(said),
+                Err(mpsc::RecvTimeoutError::Timeout) => self.sister = None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            }
+        }
+    }
+}
+
+fn say(said: Said) {
+    static MASTER: OnceLock<mpsc::Sender<Said>> = OnceLock::new()
+    let master = MASTER.get_or_init(|| {
+        let (said, heard) = mpsc::channel()
+        let master = Master {
+            said: said.clone(),
+            sister: None,
+            born: 0,
+            running: Vec::new(),
+            waiting: VecDeque::new(),
+            suspects: 0,
+            empty: None,
+            claimed: HashSet::new(),
+            trimmed: false,
+        }
+        std::thread::Builder::new().name("master".into()).spawn(move || master.listening(&heard)).expect("the master thread starts")
+        said
+    })
+    master.send(said).expect("the master listens as long as the program runs");
+}
+
+fn answered<T>(asking: impl FnOnce(mpsc::Sender<T>) -> Said) -> T {
+    let (answer, answers) = mpsc::channel()
+    say(asking(answer))
+    answers.recv().expect("the master answers everyone who asks")
+}
+
+/// one compile the sister has been asked for
+pub(crate) struct Compile {
+    id: u64,
+    pub answers: mpsc::Receiver<Answered>,
+}
+
+impl Compile {
+    pub fn asked(request: Vec<u8>, stamp: &str) -> Compile {
+        static NEXT: AtomicU64 = AtomicU64::new(1)
+        let id = NEXT.fetch_add(1, Ordering::Relaxed)
+        let (answer, answers) = mpsc::channel()
+        say(Said::Compile { asked: Asked { id, request, answer }, stamp: stamp.to_string() })
+        Compile { id, answers }
+    }
+
+    pub fn stop(self) {
+        say(Said::Stop(self.id));
+    }
+}
+
+/// a copy of the empty program, once it is ready
+pub(crate) fn empty() -> Result<Empty, String> {
+    answered(Said::Empty)
+}
+
+pub(crate) fn typing() {
+    say(Said::Typing);
+}
+
+pub(crate) fn has_a_sister() -> bool {
+    answered(Said::Running)
+}
+
+/// a folder one open note compiles in, no other open note's until it is dropped
+pub struct Folder {
+    pub path: PathBuf,
+}
+
+impl Folder {
+    pub fn claimed(root: &Path, name: &str) -> Folder {
+        Folder { path: answered(|answer| Said::Claim { root: root.to_path_buf(), name: name.to_string(), answer }) }
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        say(Said::Left(self.path.clone()));
+    }
+}

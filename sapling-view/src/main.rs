@@ -1,3 +1,8 @@
+mod functions;
+mod hook;
+#[cfg(test)]
+mod tests;
+
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -17,10 +22,11 @@ use acord_viewport::{
 use acord_viewport::tree::Tree;
 use iced_wgpu::core::mouse;
 
-use sapling_cli::hook::{plotted, reported, sequence, CENTRE, SINGLE};
-use sapling_cli::seeding::{self, PLANT};
-use sapling_cli::stage::Stage;
-use sapling_cli::session::{Walked, EVALUATES};
+use hook::{plotted, reported, sequence, CENTRE, SINGLE};
+use functions::PLANT;
+use sapling_plot::seeding;
+use sapling_plot::stage::Stage;
+use sapling_plot::session::{Walked, EVALUATES};
 
 const TREE: usize = 0;
 const DOCS: [usize; 3] = [1, 2, 3];
@@ -77,7 +83,7 @@ struct Bench {
 
 impl Bench {
     fn new(session: PathBuf) -> Result<Bench, String> {
-        let walked = sapling_cli::session::Session::read(&session)?;
+        let walked = sapling_plot::session::Session::read(&session)?;
         let plot: Vec<Walked> = walked.into_iter().filter(|w| !w.seed.is_empty()).collect();
         let sequence = sequence(&plot);
         if sequence.is_empty() {
@@ -89,7 +95,7 @@ impl Bench {
             .map(PathBuf::from)
             .ok_or_else(|| "the session sits outside a project".to_string())?;
         let unsettled = sequence.iter().position(|w| w.verdict != "passed").unwrap_or(0);
-        let map = seeding::function_map(&seeding::scan(&Stage::open(&project)?)?, &plot);
+        let map = functions::function_map(&seeding::scan(&Stage::open(&project)?)?, &plot);
         Ok(Bench {
             window: None,
             handle: None,
@@ -171,7 +177,7 @@ impl Bench {
             Ok(said) => Answer::Text(said),
             Err(said) => Answer::Error {
                 said,
-                detail: sapling_cli::codes::explaining(&entry.verdict).map(|code| code.explain().trim_end().to_string()),
+                detail: sapling_plot::codes::explaining(&entry.verdict).map(|code| code.explain().trim_end().to_string()),
             },
         }
     }
@@ -373,10 +379,10 @@ impl Bench {
 
         let outcome = (|| -> Result<(), String> {
             let was = std::fs::read_to_string(&pristine).map_err(|e| format!("{e}"))?;
-            let was = sapling_cli::session::block(&was).ok_or_else(|| "the pristine note holds no block".to_string())?;
-            let now = sapling_cli::session::block(&edited).ok_or_else(|| "this note holds no test to write back".to_string())?;
+            let was = sapling_plot::session::block(&was).ok_or_else(|| "the pristine note holds no block".to_string())?;
+            let now = sapling_plot::session::block(&edited).ok_or_else(|| "this note holds no test to write back".to_string())?;
             let text = std::fs::read_to_string(&entry.source).map_err(|e| format!("{e}"))?;
-            let next = sapling_cli::session::splice(&text, &was, &now)?;
+            let next = sapling_plot::session::splice(&text, &was, &now)?;
             std::fs::write(&entry.source, next).map_err(|e| format!("{e}"))?;
             std::fs::write(&entry.note, &edited).map_err(|e| format!("{e}"))?;
             Ok(())
@@ -415,10 +421,10 @@ impl Bench {
 
     fn reload(&mut self) {
         let outcome = (|| -> Result<(), String> {
-            let again = sapling_cli::session::Session::read(&self.session)?;
+            let again = sapling_plot::session::Session::read(&self.session)?;
             self.plot = again.into_iter().filter(|w| !w.seed.is_empty()).collect();
             self.sequence = sequence(&self.plot);
-            self.map = seeding::function_map(&seeding::scan(&Stage::open(&self.project)?)?, &self.plot);
+            self.map = functions::function_map(&seeding::scan(&Stage::open(&self.project)?)?, &self.plot);
             Ok(())
         })();
         if let Err(why) = outcome {

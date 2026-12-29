@@ -1,0 +1,357 @@
+mod diagnostics
+mod last
+mod master
+mod sister
+mod output
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod place
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod placing
+mod plot
+mod program
+mod wire
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub use placing::{answered, hosted}
+
+use std::collections::HashMap
+use std::io::Read
+use std::path::{Path, PathBuf}
+use std::process::{Command, Stdio}
+use std::sync::mpsc
+use std::time::{Duration, Instant}
+
+pub use diagnostics::{compiler_bug, Diagnostic, Level}
+pub use sister::serve_if_sister
+pub use last::remembered
+pub use master::Folder
+pub use output::{Panicked, Shown}
+pub use plot::compile_from_a_test
+use last::Answer
+use master::{Answered, Compile}
+use program::Program
+
+const SHOWN: &str = "CORDIAL_SHOWN"
+const WATCHED: Duration = Duration::from_millis(5)
+const STUCK: Duration = Duration::from_secs(10)
+
+/// type an unstated number takes in modules that choose none
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Baseline {
+    F64,
+    I64,
+    Dynamic,
+}
+
+impl Baseline {
+    fn name(self) -> &'static str {
+        match self {
+            Baseline::F64 => "f64",
+            Baseline::I64 => "i64",
+            Baseline::Dynamic => "dynamic",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Unavailable(String),
+    Refused(Vec<Diagnostic>),
+    Ran(Run),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Run {
+    pub shown: Vec<Shown>,
+    pub printed: String,
+    pub warnings: Vec<Diagnostic>,
+    pub panicked: Option<Panicked>,
+}
+
+/// one note's programs, compiled by the sister every note shares.
+pub struct Session {
+    programs: HashMap<PathBuf, Program>,
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    library: Option<place::Library>,
+}
+
+fn drained(mut from: impl Read + Send + 'static) -> std::thread::JoinHandle<String> {
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new()
+        let _ = from.read_to_end(&mut bytes)
+        String::from_utf8_lossy(&bytes).into_owned()
+    })
+}
+
+enum Waited {
+    Replied(wire::Reply),
+    Replaced,
+    Renewed,
+}
+
+fn waited(compile: Compile, stopped: &mut dyn FnMut() -> bool) -> Result<Waited, String> {
+    let asked = Instant::now()
+    let mut replaced = false
+    loop {
+        match compile.answers.recv_timeout(WATCHED) {
+            Ok(Answered::Replied(_)) if replaced => return Ok(Waited::Replaced),
+            Ok(Answered::Replied(reply)) => return Ok(Waited::Replied(reply)),
+            Ok(Answered::Renewed) => return Ok(Waited::Renewed),
+            Ok(Answered::Crashed(why) | Answered::Unavailable(why)) => return Err(why),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Err("the compiler gave no answer".to_string()),
+        }
+        replaced = replaced || stopped()
+        if replaced && asked.elapsed() > STUCK {
+            compile.stop()
+            return Ok(Waited::Replaced)
+        }
+    }
+}
+
+impl Session {
+    pub fn started() -> Result<Session, String> {
+        Ok(Session {
+            programs: HashMap::new(),
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            library: None,
+        })
+    }
+
+    fn program(&mut self, folder: &Path, source: &str) -> Result<&Program, String> {
+        if !self.programs.contains_key(folder) {
+            let program = Program::prepared(&master::empty()?, folder, source)?
+            self.programs.insert(folder.to_path_buf(), program);
+        }
+        Ok(&self.programs[folder])
+    }
+
+    /// the reply, or nothing when a newer job took this one's place
+    fn compiled(&mut self, folder: &Path, source: &str, call: impl Fn(&Program) -> wire::Call, stopped: &mut dyn FnMut() -> bool) -> Result<Option<wire::Reply>, String> {
+        loop {
+            let program = self.program(folder, source)?
+            let request = wire::request(wire::COMPILE, &call(program), &[(program.source.as_path(), source)])
+            match waited(Compile::asked(request, &program.stamp), stopped)? {
+                Waited::Replied(reply) => {
+                    let diagnostics = program.as_the_note_says(&reply.diagnostics)
+                    return Ok(Some(wire::Reply { failed: reply.failed, diagnostics }))
+                }
+                Waited::Replaced => return Ok(None),
+                Waited::Renewed => self.programs.clear(),
+            }
+        }
+    }
+
+    /// starts the sister ahead of a compile, for a note that has code
+    fn woken(&self) {
+        if !self.programs.is_empty() { master::typing() }
+    }
+
+    /// compiles `source` as the program in `folder` and runs it, until `stopped` asks for it to end.
+    pub fn outcome(&mut self, folder: &Path, source: &str, baseline: Baseline, stopped: &mut dyn FnMut() -> bool) -> Option<Outcome> {
+        let reply = match self.compiled(folder, source, |program| program.call.on_baseline(baseline), stopped) {
+            Ok(Some(reply)) => reply,
+            Ok(None) => return None,
+            Err(why) => {
+                last::forget(folder)
+                return Some(Outcome::Unavailable(why))
+            }
+        }
+        if reply.failed {
+            let answer = Answer::refused(reply.diagnostics)
+            answer.keep(folder, source, baseline)
+            return Some(answer.outcome())
+        }
+        let program = &self.programs[folder]
+        let mut note = Command::new(&program.binary)
+        sister::unseen(&mut note)
+        let mut child = match note
+            .env(SHOWN, "1")
+            .current_dir(&program.folder)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(e) => return Some(Outcome::Unavailable(format!("{} would not start: {e}", program.binary.display()))),
+        }
+        let stdout = drained(child.stdout.take().expect("the program's output is piped"))
+        let stderr = drained(child.stderr.take().expect("the program's errors are piped"))
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if stopped() => {
+                    let _ = child.kill()
+                    let _ = child.wait()
+                    return None
+                }
+                Ok(None) => std::thread::sleep(WATCHED),
+                Err(e) => return Some(Outcome::Unavailable(format!("the program could not be watched: {e}"))),
+            }
+        }
+        let answer = Answer {
+            failed: false,
+            diagnostics: reply.diagnostics,
+            stdout: stdout.join().expect("reading output never panics"),
+            stderr: self.programs[folder].as_the_note_says(&stderr.join().expect("reading output never panics")),
+            succeeded: status.success(),
+        }
+        answer.keep(folder, source, baseline)
+        Some(answer.outcome())
+    }
+}
+
+/// a document's source to compile and run, and where its outcome goes.
+pub struct Job {
+    pub folder: PathBuf,
+    pub source: String,
+    pub baseline: Baseline,
+    pub answered: Box<dyn FnOnce(Outcome) + Send>,
+}
+
+enum Asked {
+    Job(Job),
+    Typing,
+}
+
+/// one note's thread; a newer job for a folder replaces an older one.
+pub struct Note {
+    asks: mpsc::Sender<Asked>,
+}
+
+/// starts a compiler for each note.
+#[derive(Clone, Default)]
+pub struct Compiler
+
+fn queued(pending: &mut Vec<Job>, job: Job) {
+    pending.retain(|held| held.folder != job.folder)
+    pending.push(job);
+}
+
+fn served(asks: mpsc::Receiver<Asked>) {
+    let mut session = Session::started()
+    let mut pending: Vec<Job> = Vec::new()
+    loop {
+        if pending.is_empty() {
+            let asked = asks.recv().ok()
+            match asked {
+                Some(Asked::Job(job)) => pending.push(job),
+                Some(Asked::Typing) => {
+                    if let Ok(session) = &mut session { session.woken() }
+                    continue
+                }
+                None => return,
+            }
+        }
+        while let Ok(asked) = asks.try_recv() {
+            if let Asked::Job(job) = asked { queued(&mut pending, job) }
+        }
+        let job = pending.remove(0)
+        let session = match &mut session {
+            Ok(session) => session,
+            Err(why) => {
+                (job.answered)(Outcome::Unavailable(why.clone()))
+                continue
+            }
+        }
+        let mut stopped = || match asks.try_recv() {
+            Ok(Asked::Typing) => false,
+            Ok(Asked::Job(newer)) => {
+                let replaces = newer.folder == job.folder
+                queued(&mut pending, newer)
+                replaces
+            }
+            Err(_) => false,
+        }
+        if let Some(outcome) = session.outcome(&job.folder, &job.source, job.baseline, &mut stopped) {
+            (job.answered)(outcome);
+        }
+    }
+}
+
+impl Compiler {
+    pub fn started() -> Compiler {
+        Compiler
+    }
+
+    pub fn note(&self) -> Note {
+        let (asks, taken) = mpsc::channel()
+        std::thread::Builder::new()
+            .name("compiler".into())
+            .spawn(move || served(taken))
+            .expect("the compiler thread starts")
+        Note { asks }
+    }
+}
+
+impl Note {
+    pub fn send(&self, job: Job) {
+        self.asks.send(Asked::Job(job)).expect("the compiler thread outlives its note");
+    }
+
+    /// says the note is being edited, so its sister is ready by the time there is something to compile
+    pub fn typing(&self) {
+        self.asks.send(Asked::Typing).expect("the compiler thread outlives its note");
+    }
+}
+
+/// the `/=` values a program shows, each as `line: value`, or what stopped it.
+pub fn evaluated(folder: &str, source: &str) -> Result<Vec<String>, String> {
+    compile_from_a_test()?
+    let mut session = Session::started()?
+    match session.outcome(Path::new(folder), source, Baseline::F64, &mut || false) {
+        Some(Outcome::Ran(Run { shown, panicked: None, .. })) => {
+            Ok(shown.into_iter().map(|shown| format!("{}: {}", shown.line, shown.text)).collect())
+        }
+        Some(Outcome::Ran(Run { panicked: Some(panicked), .. })) => Err(format!("panicked: {}", panicked.message)),
+        Some(Outcome::Refused(diagnostics)) => {
+            Err(diagnostics.iter().map(|d| format!("{}: {}", d.line, d.message)).collect::<Vec<_>>().join("\n"))
+        }
+        Some(Outcome::Unavailable(why)) => Err(why),
+        None => Err("the program was stopped".to_string()),
+    }
+}
+
+/// what three notes show, compiled at once, the first with brackets nested `depth` deep
+pub fn beside_nesting(folder: &str, depth: usize) -> Result<Vec<String>, String> {
+    compile_from_a_test()?
+    let nested = format!("fn main() {{ /= {}7{} }}", "(".repeat(depth), ")".repeat(depth))
+    let sources = [nested, "fn main() {\n    /= 3 * 4\n}\n".to_string(), "fn main() {\n    /= 3 * 5\n}\n".to_string()]
+    let told = |(at, source): (usize, &String)| {
+        let mut session = Session::started().expect("the toolchain was just found")
+        match session.outcome(&Path::new(folder).join(at.to_string()), source, Baseline::F64, &mut || false) {
+            Some(Outcome::Ran(run)) => run.shown.into_iter().map(|shown| shown.text).collect(),
+            Some(Outcome::Unavailable(why)) => why.split(" (").next().unwrap_or_default().to_string(),
+            other => format!("{other:?}"),
+        }
+    }
+    let told = &told
+    Ok(std::thread::scope(|scope| {
+        let notes: Vec<_> = sources.iter().enumerate().map(|note| scope.spawn(move || told(note))).collect()
+        notes.into_iter().map(|note| note.join().expect("a note's thread never panics")).collect()
+    }))
+}
+
+/// whether the sister is still running `seconds` after a compile
+pub fn runs_after(folder: &str, seconds: u64) -> Result<bool, String> {
+    evaluated(folder, "fn main() {\n    /= 3\n}\n")?
+    std::thread::sleep(Duration::from_secs(seconds))
+    Ok(master::has_a_sister())
+}
+
+/// the values remembered for `later` in a folder that last compiled `first`
+pub fn remembered_after(folder: &str, first: &str, later: &str) -> Result<Vec<String>, String> {
+    evaluated(folder, first)?
+    match remembered(Path::new(folder), later, Baseline::F64) {
+        Some(Outcome::Ran(run)) => Ok(run.shown.into_iter().map(|shown| shown.text).collect()),
+        _ => Ok(Vec::new()),
+    }
+}
+
+/// what a note in a new folder shows, and whether spore built that folder itself
+pub fn in_a_new_folder(folder: &str, source: &str) -> Result<(Vec<String>, bool), String> {
+    let _ = std::fs::remove_dir_all(folder)
+    let shown = evaluated(folder, source)?
+    Ok((shown, program::built_by_spore(Path::new(folder))))
+}

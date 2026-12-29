@@ -1,0 +1,40 @@
+use std::cell::RefCell
+use std::rc::Rc
+
+use crate::syntax::{compute_line_decors, task_markers, LineDecor, TaskMarker}
+
+/// what a block's text says about its lines
+#[derive(Default)]
+pub struct Read {
+    text: String,
+    pub decors: Vec<LineDecor>,
+    pub tasks: Vec<(usize, TaskMarker)>,
+}
+
+/// a block's last reading, kept until its text differs
+#[derive(Default)]
+pub struct Reading(RefCell<Option<Rc<Read>>>)
+
+impl Reading {
+    pub fn of(&self, text: String) -> Rc<Read> {
+        let mut last = self.0.borrow_mut()
+        if let Some(read) = last.as_ref().filter(|read| read.text == text) { return read.clone() }
+        let read = Rc::new(Read { decors: compute_line_decors(&text), tasks: task_markers(&text), text })
+        *last = Some(read.clone())
+        read
+    }
+}
+
+/// whether a block shown with one text and then another is read again
+pub fn reads_again(first: &str, second: &str) -> bool {
+    let reading = Reading::default()
+    let before = reading.of(first.to_string())
+    !Rc::ptr_eq(&before, &reading.of(second.to_string()))
+}
+
+/// the lines with a task on them, after the block changed from one text to another
+pub fn tasks_after(first: &str, second: &str) -> Vec<usize> {
+    let reading = Reading::default()
+    reading.of(first.to_string())
+    reading.of(second.to_string()).tasks.iter().map(|(line, _)| *line).collect()
+}

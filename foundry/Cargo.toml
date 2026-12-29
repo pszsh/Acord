@@ -7,6 +7,13 @@ repository = "https://git.else-if.org/jess/Acord"
 license-file = "../LICENCE"
 publish = false
 
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "foundry"
+path = "src/main.a"
+
 [dependencies]
 awoff2 = { path = "../awoff2" }
 

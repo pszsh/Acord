@@ -1,0 +1,6 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+fn main() {
+    acord_compiler::serve_if_sister()
+    acord_shell::run()
+}

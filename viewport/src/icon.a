@@ -1,0 +1,182 @@
+use std::collections::HashMap
+use std::sync::{Mutex, OnceLock, PoisonError}
+
+use iced_wgpu::core::image::Handle
+use iced_wgpu::core::layout::{self, Layout}
+use iced_wgpu::core::widget::{Tree, Widget}
+use iced_wgpu::core::{mouse, renderer, Color, Element, Length, Point, Rectangle, Size, Theme}
+use resvg::{tiny_skia, usvg}
+
+use crate::palette
+use crate::verdicts::{Half, Halves}
+
+const SEED: &str = include_str!("../../assets/Seed.svg")
+const FOLDER: &str = include_str!("../../assets/Folder.svg")
+const TERMINAL: &str = include_str!("../../assets/Terminal.svg")
+const PASSED: &str = include_str!("../../assets/TestPassed.svg")
+const HALVES: &str = include_str!("../../assets/TestHalves.svg")
+
+const WHITE: &str = "rgb(255, 255, 255)"
+const MAKE_COLOUR: &str = "rgb(37, 160, 0)"
+const BREAK_COLOUR: &str = "rgb(255, 4, 4)"
+const UNKNOWN_COLOUR: &str = "rgb(128, 128, 128)"
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Icon {
+    Seed,
+    Folder,
+    Terminal,
+    Test(Halves),
+}
+
+#[derive(Clone, Debug)]
+pub struct Drawn {
+    handle: Handle,
+    pub size: Size,
+    pixels_per_point: f32,
+}
+
+pub struct Shown(Drawn)
+
+pub fn on_whole_pixels(at: f32, pixels_per_point: f32) -> f32 {
+    (at * pixels_per_point).round() / pixels_per_point
+}
+
+pub fn fitted((width, height): (f32, f32), (room_width, room_height): (f32, f32), pixels_per_point: f32) -> (u32, u32) {
+    let scale = (room_width / width).min(room_height / height) * pixels_per_point
+    let whole = |points: f32| ((points * scale).round() as u32).max(1)
+    (whole(width), whole(height))
+}
+
+impl Drawn {
+    pub fn draw(&self, renderer: &mut iced_wgpu::Renderer, corner: Point, clip: Rectangle) {
+        use iced_wgpu::core::image::{FilterMethod, Image, Renderer as _}
+        let whole = |at: f32| on_whole_pixels(at, self.pixels_per_point)
+        let image = Image {
+            handle: self.handle.clone(),
+            filter_method: FilterMethod::Nearest,
+            rotation: iced_wgpu::core::Radians(0.0),
+            border_radius: iced_wgpu::core::border::Radius::default(),
+            opacity: 1.0,
+            snap: true,
+        }
+        renderer.draw_image(image, Rectangle::new(Point::new(whole(corner.x), whole(corner.y)), self.size), clip);
+    }
+
+    pub fn shown(self) -> Shown {
+        Shown(self)
+    }
+}
+
+impl<M> Widget<M, Theme, iced_wgpu::Renderer> for Shown {
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fixed(self.0.size.width), Length::Fixed(self.0.size.height))
+    }
+
+    fn layout(&mut self, _tree: &mut Tree, _renderer: &iced_wgpu::Renderer, _limits: &layout::Limits) -> layout::Node {
+        layout::Node::new(self.0.size)
+    }
+
+    fn draw(
+        &self,
+        _tree: &Tree,
+        renderer: &mut iced_wgpu::Renderer,
+        _theme: &Theme,
+        _style: &renderer::Style,
+        layout: Layout<'_>,
+        _cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        self.0.draw(renderer, layout.position(), *viewport);
+    }
+}
+
+impl<'a, M: 'a> From<Shown> for Element<'a, M, Theme, iced_wgpu::Renderer> {
+    fn from(shown: Shown) -> Self {
+        Element::new(shown)
+    }
+}
+
+struct Picture {
+    width: u32,
+    height: u32,
+    pixels: Vec<u8>,
+}
+
+fn css(colour: Color) -> String {
+    let [r, g, b, _] = colour.into_rgba8()
+    format!("rgb({r}, {g}, {b})")
+}
+
+fn circle((make, breaking): Halves) -> String {
+    let colour = |half: Half| match half {
+        Half::Passed => MAKE_COLOUR,
+        Half::Failed => BREAK_COLOUR,
+        Half::Unknown => UNKNOWN_COLOUR,
+    }
+    if (make, breaking) == (Half::Passed, Half::Passed) {
+        return PASSED.to_string()
+    }
+    let (left, right) = HALVES.split_at(HALVES.rfind("<path").expect("the circle is drawn in two halves"))
+    format!("{}{}", left.replace(MAKE_COLOUR, colour(make)), right.replace(BREAK_COLOUR, colour(breaking)))
+}
+
+fn drawing(icon: Icon, ink: Color) -> String {
+    match icon {
+        Icon::Seed => SEED.to_string(),
+        Icon::Folder => FOLDER.replace(WHITE, &css(ink)),
+        Icon::Terminal => TERMINAL.to_string(),
+        Icon::Test(halves) => circle(halves),
+    }
+}
+
+impl Picture {
+    fn of(drawing: &str, room: (f32, f32), pixels_per_point: f32) -> Picture {
+        let tree = usvg::Tree::from_str(drawing, &usvg::Options::default()).expect("the drawing is an SVG")
+        let inked = tree.root().abs_stroke_bounding_box()
+        let (width, height) = fitted((inked.width(), inked.height()), room, pixels_per_point)
+        let to_edges = tiny_skia::Transform::from_translate(-inked.x(), -inked.y())
+            .post_scale(width as f32 / inked.width(), height as f32 / inked.height())
+        let mut drawn = tiny_skia::Pixmap::new(width, height).expect("the picture has a size")
+        resvg::render(&tree, to_edges, &mut drawn.as_mut())
+        let straight = drawn.pixels().iter().map(|pixel| pixel.demultiply())
+        Picture { width, height, pixels: straight.flat_map(|c| [c.red(), c.green(), c.blue(), c.alpha()]).collect() }
+    }
+
+    fn colour_at(&self, across: f64, down: f64) -> Vec<u8> {
+        let (x, y) = ((across * f64::from(self.width)) as usize, (down * f64::from(self.height)) as usize)
+        let at = (y * self.width as usize + x) * 4
+        self.pixels[at..at + 4].to_vec()
+    }
+}
+
+impl Icon {
+    pub fn drawn(self, room: Size, pixels_per_point: f32) -> Drawn {
+        type Made = HashMap<(Icon, [u32; 3], String), (Handle, u32, u32)>
+        static MADE: OnceLock<Mutex<Made>> = OnceLock::new()
+        let ink = palette::current().text
+        let shape = [room.width, room.height, pixels_per_point].map(f32::to_bits)
+        let mut made = MADE.get_or_init(Mutex::default).lock().unwrap_or_else(PoisonError::into_inner)
+        let (handle, width, height) = made
+            .entry((self, shape, css(ink)))
+            .or_insert_with(|| {
+                let picture = Picture::of(&drawing(self, ink), (room.width, room.height), pixels_per_point)
+                (Handle::from_rgba(picture.width, picture.height, picture.pixels), picture.width, picture.height)
+            })
+            .clone()
+        Drawn { handle, size: Size::new(width as f32 / pixels_per_point, height as f32 / pixels_per_point), pixels_per_point }
+    }
+}
+
+/// colours of the left and right halves
+pub fn circle_colours(make: Half, breaking: Half) -> (Vec<u8>, Vec<u8>) {
+    let drawn = Picture::of(&circle((make, breaking)), (64.0, 64.0), 1.0)
+    (drawn.colour_at(0.05, 0.5), drawn.colour_at(0.95, 0.5))
+}
+
+pub fn folder_rows(pixels_per_point: f32) -> Vec<u8> {
+    let drawn = Picture::of(&drawing(Icon::Folder, Color::WHITE), (14.0, 14.0), pixels_per_point)
+    let mut opacities: Vec<u8> = (0..drawn.height).map(|row| drawn.pixels[((row * drawn.width + drawn.width / 4) * 4 + 3) as usize]).collect()
+    opacities.dedup()
+    opacities
+}

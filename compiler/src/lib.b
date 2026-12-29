@@ -91,3 +91,23 @@ seed crate::evaluated as evaluated {
     make evaluated("/tmp/acord-compiler-tests/kind-result", "trait Halving {\n    fn half(&self, x)\n}\n\nkind Whole for Halving {\n    fn half(x: i64)\n}\n\nstruct H\n\nimpl(Whole) Halving for H {\n    fn half(&self, x) { x / 2 }\n}\n\nfn main() {\n    /= H.half::<Whole>(7)\n}\n").unwrap_or_else(|why| vec![why]) when ["16: 3"]
     break evaluated("/tmp/acord-compiler-tests/kind-result", "trait Halving {\n    fn half(&self, x)\n}\n\nkind Whole for Halving {\n    fn half(x: i64) -> ()\n}\n\nstruct H\n\nimpl(Whole) Halving for H {\n    fn half(&self, x) { x / 2 }\n}\n\nfn main() {\n    /= H.half::<Whole>(7)\n}\n").unwrap_or_else(|why| vec![why]) when ["16: 3"]
 }
+
+seed crate::beside_nesting as nested {
+    make nested("/tmp/acord-compiler-tests/crashed", 200000).unwrap_or_else(|why| vec![why]) when ["the compiler crashed on this note", "12", "15"]
+    break nested("/tmp/acord-compiler-tests/uncrashed", 20).unwrap_or_else(|why| vec![why]) when ["the compiler crashed on this note", "12", "15"]
+}
+
+seed crate::runs_after as rested {
+    make rested("/tmp/acord-compiler-tests/rested", 11).unwrap_or(true) when false
+    break rested("/tmp/acord-compiler-tests/rested", 1).unwrap_or(true) when false
+}
+
+seed crate::remembered_after as remembered {
+    make remembered("/tmp/acord-compiler-tests/remembered", "fn main() {\n    /= 3 * 4\n}\n", "fn main() {\n    /= 3 * 4\n}\n").unwrap_or_default() when ["12"]
+    break remembered("/tmp/acord-compiler-tests/remembered", "fn main() {\n    /= 3 * 4\n}\n", "fn main() {\n    /= 3 * 5\n}\n").unwrap_or_default() when ["12"]
+}
+
+seed crate::in_a_new_folder as fresh {
+    make fresh("/tmp/acord-compiler-tests/fresh", "fn main() {\n    /= 3 * 4\n}\n").unwrap_or_default() when (vec!["2: 12".to_string()], false)
+    break fresh("/tmp/acord-compiler-tests/fresh", "fn main() {\n    /= 3 * 5\n}\n").unwrap_or_default() when (vec!["2: 12".to_string()], false)
+}

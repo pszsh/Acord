@@ -1,0 +1,258 @@
+mod cache
+
+use std::collections::{HashMap, HashSet}
+use std::path::{Path, PathBuf}
+use std::sync::{mpsc, Arc}
+
+use acord_compiler::{Baseline, Compiler, Folder, Job, Level, Note, Outcome, Run}
+
+use super::types::{Anchor, InlineResult, LineDiagnostic, ResultKind, ERROR_PREFIX, RESULT_PREFIX}
+use crate::selection::BlockId
+
+/// an editor's line to its note's compiler: what it last sent for each program and what came back.
+pub(super) struct Compiled {
+    note: Note,
+    wake: Arc<dyn Fn() + Send + Sync>,
+    arrived: mpsc::Receiver<(PathBuf, String, Outcome)>,
+    answers: mpsc::Sender<(PathBuf, String, Outcome)>,
+    sent: HashMap<PathBuf, (Baseline, String)>,
+    pending: HashSet<PathBuf>,
+    /// programs showing what they gave last time, until their sister has compiled them again
+    remembered: HashSet<PathBuf>,
+    outcomes: HashMap<PathBuf, Outcome>,
+    root: PathBuf,
+    folder: Folder,
+}
+
+impl Compiled {
+    pub(super) fn new(compiler: Compiler, root: PathBuf, wake: Arc<dyn Fn() + Send + Sync>) -> Compiled {
+        let (answers, arrived) = mpsc::channel()
+        Compiled {
+            note: compiler.note(),
+            wake,
+            arrived,
+            answers,
+            sent: HashMap::new(),
+            pending: HashSet::new(),
+            remembered: HashSet::new(),
+            outcomes: HashMap::new(),
+            folder: cache::of(&root, None),
+            root,
+        }
+    }
+
+    fn program(&self, module: &str) -> PathBuf {
+        use std::hash::{Hash, Hasher}
+        let mut hasher = std::hash::DefaultHasher::new()
+        module.hash(&mut hasher)
+        self.folder.path.join(format!("{:016x}", hasher.finish()))
+    }
+
+    /// sends `code` unless it is what the program last compiled, and answers with the latest outcome.
+    pub(super) fn outcome(&mut self, module: &str, code: &str, baseline: Baseline) -> Option<&Outcome> {
+        let folder = self.program(module)
+        let sending = (baseline, code.to_string())
+        if self.sent.get(&folder) != Some(&sending) {
+            let first = self.sent.insert(folder.clone(), sending).is_none()
+            self.remembered.remove(&folder)
+            if first && let Some(last) = acord_compiler::remembered(&folder, code, baseline) {
+                self.outcomes.insert(folder.clone(), last)
+                self.remembered.insert(folder.clone());
+            }
+            self.pending.insert(folder.clone())
+            let answers = self.answers.clone()
+            let wake = self.wake.clone()
+            let (answered_folder, answered_code) = (folder.clone(), code.to_string())
+            self.note.send(Job {
+                folder: folder.clone(),
+                source: code.to_string(),
+                baseline,
+                answered: Box::new(move |outcome| {
+                    if answers.send((answered_folder, answered_code, outcome)).is_ok() {
+                        wake();
+                    }
+                }),
+            });
+        }
+        self.outcomes.get(&folder)
+    }
+
+    /// takes the outcomes that have arrived; false when none has.
+    pub(super) fn received(&mut self) -> bool {
+        let mut any = false
+        while let Ok((folder, code, outcome)) = self.arrived.try_recv() {
+            if self.sent.get(&folder).is_some_and(|(_, sent)| *sent == code) {
+                self.pending.remove(&folder)
+                self.remembered.remove(&folder)
+                self.outcomes.insert(folder, outcome)
+                any = true;
+            }
+        }
+        any
+    }
+}
+
+impl Compiled {
+    pub(super) fn settled(&self, module: &str) -> bool {
+        let folder = self.program(module)
+        !self.pending.contains(&folder) || self.remembered.contains(&folder)
+    }
+}
+
+fn byte_column(line: &str, column: usize) -> usize {
+    line.char_indices().nth(column.saturating_sub(1)).map_or(line.len(), |(at, _)| at)
+}
+
+fn result(anchor: Anchor, text: String, kind: ResultKind) -> InlineResult {
+    InlineResult { anchor, text, source: None, kind, page: None }
+}
+
+impl super::EditorState {
+    /// baseline for modules that choose none, dynamic unless set
+    pub fn set_baseline(&mut self, baseline: Baseline) {
+        self.baseline = baseline;
+    }
+
+    fn baseline_here(&self) -> Baseline {
+        match self.source_file {
+            true => Baseline::F64,
+            false => self.baseline,
+        }
+    }
+
+    pub fn start_compiler(&mut self, compiler: Compiler, wake: impl Fn() + Send + Sync + 'static) {
+        self.start_compiler_in(cache::root(), compiler, wake);
+    }
+
+    fn start_compiler_in(&mut self, root: PathBuf, compiler: Compiler, wake: impl Fn() + Send + Sync + 'static) {
+        self.compiled = Some(Compiled::new(compiler, root, Arc::new(wake)));
+    }
+
+    /// says which note the editor holds, whose cache its compiles use from here on
+    pub fn set_note(&mut self, note: Option<&Path>) {
+        if let Some(compiled) = self.compiled.as_mut() {
+            compiled.sent.clear()
+            compiled.pending.clear()
+            compiled.remembered.clear()
+            compiled.outcomes.clear()
+            compiled.folder = cache::of(&compiled.root, note);
+        }
+    }
+
+    pub(super) fn typing(&self) {
+        if let Some(compiled) = &self.compiled { compiled.note.typing() }
+    }
+
+    pub fn compiled_arrived(&mut self) {
+        let arrived = self.compiled.as_mut().is_some_and(Compiled::received)
+        if arrived && self.render_mode == super::RenderMode::Live {
+            self.run_eval_all()
+            if !self.kinds_asked.is_empty() {
+                self.run_eval_all();
+            }
+        }
+    }
+
+    /// places the outcome of the module's code by line; `code` has the module's lines, prose blanked.
+    pub(super) fn place_compiled(&mut self, module: &str, code: &str, boundaries: &[(usize, BlockId)], neighbours: &super::neighbours::Neighbours) {
+        let placed = neighbours.beside(code)
+        let baseline = self.baseline_here()
+        let Some(compiled) = self.compiled.as_mut() else { return }
+        let Some(outcome) = compiled.outcome(module, &placed.code, baseline).cloned() else { return }
+        let lines: Vec<&str> = code.lines().collect()
+        let at = |line: usize| Self::map_line_to_anchor(boundaries, line.saturating_sub(1))
+        match outcome {
+            Outcome::Unavailable(why) => {
+                let first = lines.iter().position(|line| line.trim_start().starts_with("/=")).unwrap_or(0)
+                self.eval_results.push(result(at(first + 1), format!("{ERROR_PREFIX}{why}"), ResultKind::Error));
+            }
+            Outcome::Refused(diagnostics) => {
+                for diagnostic in diagnostics.iter().filter(|d| d.level == Level::Error) {
+                    if let Some(name) = placed.neighbour_at(diagnostic.line) {
+                        let used = lines.iter().position(|line| line.contains(name)).unwrap_or(0)
+                        let told = format!("{ERROR_PREFIX}in {name}: {}", diagnostic.message)
+                        self.eval_results.push(result(at(used + 1), told, ResultKind::Error))
+                        continue
+                    }
+                    if let Some(asked) = super::kinded::wanted_from(&diagnostic.message)
+                        && !self.source_file
+                        && !self.kinds_asked.contains(&asked)
+                    {
+                        self.kinds_asked.push(asked);
+                    }
+                    let anchor = at(diagnostic.line)
+                    let text = lines.get(diagnostic.line.saturating_sub(1)).copied().unwrap_or("")
+                    self.diagnostics.push(LineDiagnostic {
+                        block_id: anchor.block_id,
+                        line: anchor.after_line,
+                        col_start: byte_column(text, diagnostic.column_start),
+                        col_end: byte_column(text, diagnostic.column_end),
+                        message: diagnostic.message.clone(),
+                        label: diagnostic.label.clone(),
+                    })
+                    let told = match self.expanded_errors.contains(&(anchor.block_id, anchor.after_line)) {
+                        true => &diagnostic.rendered,
+                        false => &diagnostic.message,
+                    }
+                    self.eval_results.push(result(anchor, format!("{ERROR_PREFIX}{}", told.trim_end()), ResultKind::Error));
+                }
+            }
+            Outcome::Ran(Run { shown, panicked, .. }) => {
+                let mut by_line: Vec<(usize, Vec<String>)> = Vec::new()
+                for value in shown {
+                    match by_line.iter_mut().find(|(line, _)| *line == value.line) {
+                        Some((_, values)) => values.push(value.text),
+                        None => by_line.push((value.line, vec![value.text])),
+                    }
+                }
+                for (line, values) in by_line {
+                    self.eval_results.push(result(at(line), format!("{RESULT_PREFIX}{}", values.join(", ")), ResultKind::Value));
+                }
+                if let Some(panicked) = panicked {
+                    let anchor = at(panicked.line.unwrap_or(1))
+                    self.eval_results.push(result(anchor, format!("{ERROR_PREFIX}{}", panicked.message), ResultKind::Error));
+                }
+            }
+        }
+    }
+}
+
+fn waiting(editor: &super::EditorState) -> bool {
+    editor.compiled.as_ref().is_some_and(|compiled| !compiled.pending.is_empty())
+}
+
+pub(super) fn settled(document: &str) -> Result<super::EditorState, String> {
+    settled_in(document, &std::env::temp_dir().join("acord-no-notes"))
+}
+
+pub(super) fn settled_in(document: &str, notes_dir: &std::path::Path) -> Result<super::EditorState, String> {
+    settled_as("md", document, notes_dir)
+}
+
+fn settled_as(extension: &str, document: &str, notes_dir: &std::path::Path) -> Result<super::EditorState, String> {
+    acord_compiler::compile_from_a_test()?
+    let (wake, woken) = mpsc::channel()
+    let mut editor = super::EditorState::new()
+    editor.set_lang_from_ext(extension)
+    editor.settings_view.auto_save_dir = notes_dir.display().to_string()
+    editor.load_doc(document, None)
+    editor.start_compiler_in(std::env::temp_dir().join("acord-viewport-seeds"), Compiler::started(), move || {
+        let _ = wake.send(())
+    })
+    editor.run_eval_all()
+    while waiting(&editor) {
+        woken.recv_timeout(std::time::Duration::from_secs(120)).map_err(|e| format!("no outcome arrived: {e}"))?
+        editor.compiled_arrived();
+    }
+    Ok(editor)
+}
+
+pub fn placed(document: &str) -> Result<Vec<String>, String> {
+    let editor = settled(document)?
+    Ok(editor.eval_results.iter().map(|result| result.text.clone()).collect())
+}
+
+pub fn placed_in_source(program: &str) -> Result<Vec<String>, String> {
+    let editor = settled_as(acord_core::doc::EXTENSION, program, &std::env::temp_dir().join("acord-no-notes"))?
+    Ok(editor.eval_results.iter().map(|result| result.text.clone()).collect())
+}

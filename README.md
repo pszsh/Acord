@@ -1,77 +1,63 @@
 # Acord
 
-Here's the 'sales' pitch:
+A native markdown editor with a compiler built in.
 
-"Hi there, do you enjoy casually solving project euler problems and are tired of using the spotlight bar as your primary calculator?" - Then this might be your kinda thing.
-
-First, but least importantly, Acord is a native markdown editor... with a 'small' expression language baked in. 
-
-- Lines starting with `/=` evaluate — the result is printed inline below it. 
-- Tables are real, editable, and can carry formulas. 
-- Runs on Rust + iced + wgpu in a Swift shell on macOS.
-- Sports my wicked cool Rust DSL, Cordial. Trust me, you'll love it. It's like Rust but you never have to remember any semi-colons. Don't panic - indentation, case, these things don't matter much either. It's a sensible, salad days sort of syntax. 
-
-The war - against the evil, as always.
-Here's an analogy. Against the evil that is unsavory programming languages and — things... those things I don't like. Just generally, "things," sucky things. Evil.
-Against this evil, let's say Rust is the best weapon made by humankind. It's what you need, it's the truth, it is the goodness within us all.
-Python sure wanted to help, and golly, in its own ways it has. It was something like... the hand grenade. Effective at the start of the war, devastating it both its sweeping victories and its massive shortcomings. But I am grateful nonetheless, they did the trick when they were most needed. Not evil. Just bad. Normal bad. If the enemy is evil and the other side is good, that makes warfare `just` bad. This is just an analogy. I'm no expert on wars, or analogies for that matter. So bear with me.
-Well, assuming everything I have said is true and just, then this, 
-- Cordial -
-...would be like a garden hoe. Sure, you'll find plenty of them in a war. But that's just cuz lots of the country is farmland. Sure, you could do some damage with it. But mostly, its a garden hoe. It just does its job. Its no swiss army knife, nor scalpel, or even X-acto. It's the pocket knife you have, the one in your hand cuz there's an apple to cut and there's no need to get out the good knife, both the tool and the tool-be'd are already in hand, they'll handle it... man.
-
-Happy? Me too.
-
-![Screenie](https://git.else-if.org/jess/Acord/raw/branch/main/Home.png)
+- Lines starting with `/=` evaluate. The result is printed inline below it.
+- Tables are real, editable, and can carry formulas.
+- Code in a note can be Cordial or Rust, and both are compiled.
+- Runs on Rust + iced + wgpu, on macOS, Windows and Linux.
 
 ## Quickstart
 
-- Download a pre-compiled binary from [Releases](../../../releases)
+Download a pre-compiled binary from [Releases](../../../releases). For 0.9.0 there's only one for macOS (Apple Silicon) so far. Windows and Linux are next.
 
-- Or build from source — one command, picks the right script for your platform:
+Or build it from source.
+
+### Building
+
+Acord is written in Cordial, so you need [Spore](https://git.else-if.org/jess/spore) and the [Cordial](https://git.else-if.org/jess/cordial) compiler to build it. If you don't have them yet, `bootstrap` builds them with cargo first:
 
 ```bash
-cargo xtask install
+git clone https://git.else-if.org/jess/Acord.git
+cd Acord
+cargo xtask bootstrap
+spore install
 ```
 
-On macOS this drops a release `.app` into `/Applications`. On Linux it installs the binary into `~/.local/bin`, drops a `.desktop` entry into `~/.local/share/applications`, and registers the icon. On Windows it builds the release exe.
+`bootstrap` pulls the submodules, builds Spore with cargo, builds Cordial, and installs both. `spore install` builds and installs Acord.
+
+You only need to run `bootstrap` once. After that, just use `spore`.
+
+You need:
+
+- git
+- [rustup](https://rustup.rs)
+- Python 3
+- On macOS, the Xcode command line tools
+- On Windows, Visual Studio with the C++ tools and the Windows SDK
+
+Where `spore install` puts it:
+
+| OS | Path |
+| --- | ---- |
+| macOS | `/Applications/Acord.app` |
+| Linux | `~/.local/bin/Acord`, with an entry in your app menu |
+| Windows | `%LOCALAPPDATA%\Programs\Acord`, with a Start menu shortcut |
 
 Other commands:
 
 ```bash
-cargo xtask build              # release build only
-cargo xtask debug              # debug build, foreground launch
-cargo xtask package --all      # cross-compile + zip all six distributables
+spore xtask build                     # release build only
+spore xtask debug                     # debug build, foreground launch
+cargo xtask bootstrap --toolchain=1   # build Spore and Cordial without installing them
 ```
-
-Append `-macos`, `-windows`, or `-linux` to force a platform (e.g. `cargo xtask build-universal-windows`).
 
 On Linux, both x11 and wayland backends are linked into the binary by default.
-Force one with `ACORD_FEATURES=wayland cargo xtask build`
-
-Cross-compile uses [`cargo-zigbuild`](https://github.com/rust-cross/cargo-zigbuild) (zig as the cross-linker) for the windows/linux targets — no Docker, no VMs. One-time setup:
-
-```bash
-brew install zig librsvg
-cargo install cargo-zigbuild
-```
-
-Or build a single target: `cargo xtask package --target windows-aarch64`.
-
-Or (on linux only) you can use the nix shell:
-
-```bash
-cd Acord
-nix-shell . --run "acord"
-```
-
----
-
-
-I built Acord because I needed something between vim and the IDE — not a webapp (VS Code), not a stack of plugins held together with hope. A real, focused, native tool for thinking in. Notes I write turn into running calculators turn into working code, all in the same file.
+Force one with `ACORD_FEATURES=wayland spore xtask build`
 
 ## What you can do here
 
-Math
+### Math
 
 ```cordial
 let m = 100
@@ -79,39 +65,73 @@ let v = 9.8
 /= 0.5 * m * v^2
 ```
 
-With `spice` enabled, write with units and standard SPICE with automatic conversions. 
+### Take any function and invert it on a chosen variable in one line:
 
 ```cordial
-enable spice
-
-fn L(f: Hz, c: F) -> H {
-    return 1 / (((2pi * f)^2) * c)
+fn L(f, c) {
+    1 / ((2 * 3.14159 * f)^2 * c)
 }
 
-/= L(1000, 22n)
-```
+/= L(1000, 22e-9)
 
-Take any function and invert it on a chosen variable in one line:
-
-```cordial
 let f0 = solve!(f, L)
 
-/= f0(1.15H, 22n)
+/= f0(1.15, 22e-9)
 ```
 
-Tables work the way you'd expect from Numbers or Excel: cells, formulas, ranges, references between tables, mutation from text blocks. Headings carry scope, so a table under `### Budget` becomes `@Budget` from anywhere in the document.
+### Rust in notes that compile:
+
+```cordial
+#[derive(Debug)]
+struct Notes {
+    name: String,
+    pages: u32,
+}
+
+let notes = [
+    Notes { name: "groceries".to_string(), pages: 1 },
+    Notes { name: "taxes".to_string(), pages: 12 },
+]
+
+let long: Vec<_> = notes.iter().filter(|note| note.pages > 10).collect()
+
+/= long
+```
+
+### The same thing in Cordial:
+
+```cordial
+let notes = [("groceries", 1), ("taxes", 12)]
+
+for (name, pages) in notes {
+    if pages > 10 {
+        /= name
+    }
+}
+```
+
+Tables work the way you'd expect from Numbers or Excel: cells, formulas, ranges, references between tables. Headings carry scope, so a table under `### Budget` becomes `@Budget` from anywhere in the document.
+
+## Spore and Cordial
+
+I took the entire cargo and rustc sources, renamed them to spore and cordial, and wrote Cordial directly into the compiler as a new edition.
+
+I kept Rust too. It can compile both, and they can use each other's modules within the same crate, and each other's crates too, with no boundaries or ABI layers required.
+
+`.a` files are Cordial and `.rs` files are Rust. Everything you know about cargo works the same with `spore`.
 
 ## Where to start
 
 - **Install** [Install](../../../wiki/Install) → [First Note](../../../wiki/First-Note)
 - **Cordial Language** [Cordial Quickstart](../../../wiki/Cordial-Quickstart) → [Cordial Reference](../../../wiki/Cordial-Reference)
   - [Tables and formulas](../../../wiki/Cordial-Tables)
-  - [SPICE notation for engineering values](../../../wiki/Cordial-SPICE)
   - [solve! for inverting functions](../../../wiki/Cordial-solve)
-  - [Architecture](../../../wiki/Architecture) → [Contributing](../../../wiki/Contributing)
+
+A lot of the wiki is from before the new compiler, so parts of it are out of date.
 
 ## Status
+    0.9.0 New compiler. Acord, Spore and Cordial can all be built from nothing with `bootstrap`.
     0.2.0 All platforms are fully supported. There's also been quite a bit of polish since 0.1.0.
     0.1.0 First Beta release. Primarily MacOS supported.
 
-Now, I'll be honest. I'm writing this first and foremost for myself, and I am a MacOS user. But I have been a Linux user, and I have been a Windows user, and I think it's important to aim to make things accessible for everyone. So with that said, if you come across a platform specific bug, please let me know. I probably just don't realize it exists, and I will fix it. MacOS is the best supported by default but not by design or intent. 
+If you come across a platform specific bug, please let me know.

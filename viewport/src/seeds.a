@@ -1,0 +1,76 @@
+use std::path::{Path, PathBuf}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Standing {
+    Absent,
+    Passing,
+    NotPassing,
+}
+
+impl Standing {
+    fn read(word: &str) -> Option<Standing> {
+        match word {
+            "absent" => Some(Standing::Absent),
+            "passing" => Some(Standing::Passing),
+            "not-passing" => Some(Standing::NotPassing),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SeedMark {
+    pub line: usize,
+    pub function: String,
+    pub seed: Standing,
+    pub breaking: Standing,
+    pub test: PathBuf,
+    pub test_line: usize,
+    pub test_end: usize,
+}
+
+pub fn read(said: &str) -> Vec<SeedMark> {
+    said.lines()
+        .filter_map(|row| {
+            let mut columns = row.split('\t')
+            let line: usize = columns.next()?.parse().ok()?
+            let function = columns.next()?.to_string()
+            let seed = Standing::read(columns.next()?)?
+            let breaking = Standing::read(columns.next()?)?
+            let test = PathBuf::from(columns.next()?)
+            let test_line = columns.next()?.parse().ok()?
+            let test_end = columns.next()?.parse().ok()?
+            Some(SeedMark { line: line.checked_sub(1)?, function, seed, breaking, test, test_line, test_end })
+        })
+        .collect()
+}
+
+fn defined(line: &str) -> Option<&str> {
+    let (before, named) = line.split_once("fn ")?
+    let is_definition = before.split_whitespace().all(|word| word.starts_with("pub") || matches!(word, "const" | "async" | "unsafe"))
+    let end = named.find(['(', '<']).filter(|_| is_definition)?
+    Some(&named[..end])
+}
+
+/// marks seeds from the test file alone
+pub fn unproven(test: &Path, tests: &str, source: &str) -> Vec<SeedMark> {
+    let lines: Vec<&str> = tests.lines().collect()
+    let mark = |(line, text): (usize, &str)| {
+        let name = defined(text)?
+        let seeded = |opening: &str| crate::verdicts::named(opening).filter(|path| path.rsplit("::").next() == Some(name))
+        let held = lines.iter().enumerate().filter(|(_, line)| line.starts_with("seed ")).find_map(|(at, line)| Some((at, seeded(line)?)))
+        let (function, standing, test_line, test_end) = match held {
+            Some((at, path)) => {
+                let rows = lines[at..].iter().position(|line| *line == "}").unwrap_or(lines.len() - at)
+                (path, Standing::NotPassing, at + 1, at + rows + 1)
+            }
+            None => (name.to_string(), Standing::Absent, lines.len() + 2, lines.len() + 2),
+        }
+        Some(SeedMark { line, function, seed: standing, breaking: standing, test: test.to_path_buf(), test_line, test_end })
+    }
+    source.split('\n').enumerate().filter_map(mark).collect()
+}
+
+pub fn places_unproven(tests: &str, source: &str) -> Vec<(usize, Standing, usize, usize)> {
+    unproven(Path::new("a.b"), tests, source).iter().map(|mark| (mark.line, mark.seed, mark.test_line, mark.test_end)).collect()
+}

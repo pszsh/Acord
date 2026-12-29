@@ -681,6 +681,18 @@ impl Buffer {
         shaping: Shaping,
         alignment: Option<Align>,
     ) {
+        self.set_lines(text, attrs, shaping, alignment);
+        self.shape_until_scroll(font_system, false);
+    }
+
+    /// Set text of buffer without shaping it
+    pub fn set_lines(
+        &mut self,
+        text: &str,
+        attrs: &Attrs,
+        shaping: Shaping,
+        alignment: Option<Align>,
+    ) {
         self.lines.clear();
         for (range, ending) in LineIter::new(text) {
             self.lines.push(BufferLine::new(
@@ -714,7 +726,6 @@ impl Buffer {
         }
 
         self.scroll = Scroll::default();
-        self.shape_until_scroll(font_system, false);
     }
 
     /// Set text of buffer, using an iterator of styled spans (pairs of text and attributes)

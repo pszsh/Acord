@@ -8,7 +8,8 @@ name = "sapling-view"
 path = "src/main.rs"
 
 [dependencies]
-sapling-cli = { path = "../sapling-cli" }
+sapling_plot = { path = "../cordial/src/tools/sapling/sapling_plot" }
+acord-core = { path = "../core" }
 acord-viewport = { path = "../viewport", features = ["winit"] }
 winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
 iced_wgpu = "0.14"

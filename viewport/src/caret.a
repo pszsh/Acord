@@ -1,0 +1,57 @@
+use std::ops::Range
+
+use iced_graphics::text::Editor
+use iced_wgpu::core::text::editor::{Action, Cursor, Editor as _, Position, Selection}
+use iced_wgpu::core::text::highlighter::{Format, Highlighter, PlainText}
+use iced_wgpu::core::text::{LineHeight, Wrapping}
+use iced_wgpu::core::{Font, Pixels, Size}
+
+const LINE: f32 = 20.0
+
+/// colours every line from the first, as an editor does when its colouring starts over
+struct FromTheTop(usize)
+
+impl Highlighter for FromTheTop {
+    type Settings = ();
+    type Highlight = ();
+    type Iterator<'a> = std::iter::Once<(Range<usize>, ())>;
+
+    fn new(_settings: &()) -> Self {
+        FromTheTop(0)
+    }
+
+    fn update(&mut self, _settings: &()) {}
+
+    fn change_line(&mut self, line: usize) {
+        self.0 = line;
+    }
+
+    fn highlight_line(&mut self, line: &str) -> Self::Iterator<'_> {
+        self.0 += 1
+        std::iter::once((0..line.len(), ()))
+    }
+
+    fn current_line(&self) -> usize {
+        self.0
+    }
+}
+
+/// how many lines below the top of the screen the caret is, once the colouring has started over
+pub fn row_once_recoloured(line: usize, scrolled: i32) -> i64 {
+    crate::fonts::install()
+    let words = (0u32..500).map(|i| format!("row {i}")).collect::<Vec<_>>().join("\n")
+    let mut editor = Editor::with_text(&words)
+    let shown = |editor: &mut Editor| {
+        editor.update(Size::new(900.0, 640.0), crate::fonts::TEXT_FONT, Pixels(14.0), LineHeight::Absolute(Pixels(LINE)), Wrapping::Word, &mut PlainText::new(&()));
+    }
+    shown(&mut editor)
+    editor.move_to(Cursor { position: Position { line, column: 2 }, selection: None })
+    shown(&mut editor)
+    editor.perform(Action::Scroll { lines: scrolled })
+    shown(&mut editor)
+    let bold = Font { weight: iced_wgpu::core::font::Weight::Bold, ..crate::fonts::TEXT_FONT }
+    editor.highlight(crate::fonts::TEXT_FONT, &mut FromTheTop(0), |_| Format { color: None, font: Some(bold) })
+    shown(&mut editor)
+    let Selection::Caret(at) = editor.selection() else { return i64::MAX }
+    (at.y / LINE).round() as i64
+}

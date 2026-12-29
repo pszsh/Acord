@@ -1,0 +1,194 @@
+use std::path::{Path, PathBuf}
+use std::time::SystemTime
+
+use crate::wire::Call
+
+pub const SOURCE: &str = "src/main.rs"
+const NAME: &str = "document"
+const EMPTY: &str = "fn main() {}\n"
+const MANIFEST: &str = "[package]\nname = \"document\"\nversion = \"0.1.0\"\nedition = \"cordial\"\n\n[workspace]\n"
+
+pub struct Toolchain {
+    bin: PathBuf,
+}
+
+impl Toolchain {
+    pub fn found() -> Result<Toolchain, String> {
+        let bin = acord_setup::places::spore_toolchain()?.join("bin")
+        let toolchain = Toolchain { bin }
+        for tool in [toolchain.rustc(), toolchain.library("cordial"), toolchain.library("spore")] {
+            if !tool.is_file() {
+                return Err(format!("the cordial toolchain has no {}", tool.display()))
+            }
+        }
+        Ok(toolchain)
+    }
+
+    fn tool(&self, name: &str) -> PathBuf {
+        self.bin.join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
+    }
+
+    fn sysroot(&self) -> &Path {
+        self.bin.parent().expect("a toolchain's bin sits in its sysroot")
+    }
+
+    /// a library of the toolchain, beside the `librustc_driver` it is linked to
+    pub fn library(&self, name: &str) -> PathBuf {
+        use std::env::consts::{DLL_PREFIX, DLL_SUFFIX}
+        self.sysroot().join(if cfg!(windows) { "bin" } else { "lib" }).join(format!("{DLL_PREFIX}{name}{DLL_SUFFIX}"))
+    }
+
+    /// where spore builds the empty program that every note's starts as
+    pub fn empty(&self) -> PathBuf {
+        self.sysroot().with_file_name("empty")
+    }
+
+    pub fn rustc(&self) -> PathBuf {
+        self.tool("rustc")
+    }
+
+    fn rustlib(&self) -> PathBuf {
+        self.sysroot().join("lib").join("rustlib")
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub fn target_libraries(&self, target: &str) -> PathBuf {
+        self.rustlib().join(target).join("lib")
+    }
+
+    fn libraries_modified(&self) -> Result<Option<SystemTime>, String> {
+        let mut newest = None
+        for target in listed(&self.rustlib())? {
+            let libraries = target.join("lib")
+            if libraries.is_dir() {
+                for library in listed(&libraries)? {
+                    newest = newest.max(Some(modified(&library)?));
+                }
+            }
+        }
+        Ok(newest)
+    }
+
+    /// which build of the compiler this is, since its version string is the same in every one
+    pub fn stamp(&self) -> Result<String, String> {
+        Ok(format!("{:?} {:?}", modified(&self.rustc())?, self.libraries_modified()?))
+    }
+}
+
+/// empties a build folder another compiler made
+pub fn emptied(target: &Path, stamp: &str) -> Result<(), String> {
+    let stamp_file = target.join("toolchain")
+    if std::fs::read_to_string(&stamp_file).is_ok_and(|held| held == stamp) { return Ok(()) }
+    if target.exists() {
+        std::fs::remove_dir_all(target).map_err(|e| format!("{}: {e}", target.display()))?;
+    }
+    std::fs::create_dir_all(target).map_err(|e| format!("{}: {e}", target.display()))?
+    std::fs::write(&stamp_file, stamp).map_err(|e| format!("{}: {e}", stamp_file.display()))
+}
+
+/// a document's crate on disk: its manifest, the compiler call spore makes for it, and the program built.
+pub struct Program {
+    pub folder: PathBuf,
+    pub source: PathBuf,
+    pub stamp: String,
+    pub call: Call,
+    pub binary: PathBuf,
+}
+
+fn modified(path: &Path) -> Result<SystemTime, String> {
+    std::fs::metadata(path).and_then(|metadata| metadata.modified()).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn listed(folder: &Path) -> Result<Vec<PathBuf>, String> {
+    let unread = |e: std::io::Error| format!("{}: {e}", folder.display())
+    std::fs::read_dir(folder).map_err(unread)?.map(|entry| entry.map(|entry| entry.path()).map_err(unread)).collect()
+}
+
+fn written(path: &Path, text: &str) -> Result<(), String> {
+    if std::fs::read_to_string(path).is_ok_and(|held| held == text) {
+        return Ok(())
+    }
+    if let Some(folder) = path.parent() {
+        std::fs::create_dir_all(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+    }
+    std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn recorded_by_spore(folder: &Path, calls: &Path) -> Result<(), String> {
+    let built = crate::sister::spore()?
+        .arg("build")
+        .arg("--manifest-path")
+        .arg(folder.join("Cargo.toml"))
+        .env("CORDIAL_CALLS", calls)
+        .env("CARGO_TARGET_DIR", folder.join("target"))
+        .env_remove("CARGO_BUILD_TARGET_DIR")
+        .current_dir(folder)
+        .output()
+        .map_err(|e| format!("spore would not start: {e}"))?
+    match calls.join(format!("{NAME}-bin")).is_file() {
+        true => Ok(()),
+        false => Err(format!("spore made no compiler call for the document:\n{}", String::from_utf8_lossy(&built.stderr).trim())),
+    }
+}
+
+/// the program spore builds once for a toolchain, which every note's starts as
+#[derive(Clone)]
+pub struct Empty {
+    pub stamp: String,
+    folder: String,
+    call: Call,
+}
+
+impl Empty {
+    pub fn of(toolchain: &Toolchain, stamp: String) -> Result<Empty, String> {
+        let folder = toolchain.empty()
+        written(&folder.join("Cargo.toml"), MANIFEST)?
+        written(&folder.join(SOURCE), EMPTY)?
+        let folder = std::fs::canonicalize(&folder).map_err(|e| format!("{}: {e}", folder.display()))?
+        let target = folder.join("target")
+        emptied(&target, &stamp)?
+        let calls = target.join("calls")
+        let recorded = calls.join(format!("{NAME}-bin"))
+        if !recorded.is_file() { recorded_by_spore(&folder, &calls)? }
+        Ok(Empty { stamp, folder: plain(&folder), call: Call::read(&recorded)? })
+    }
+
+    fn call_in(&self, folder: &Path) -> Result<Call, String> {
+        let call = self.call.moved(&self.folder, &plain(folder))
+        match call.args.iter().any(|arg| arg.contains(&self.folder)) || plain(&call.cwd) != plain(folder) {
+            true => Err(format!("the empty program's call would not move to {}", folder.display())),
+            false => Ok(call.in_full(SOURCE)),
+        }
+    }
+}
+
+/// a path without the prefix Windows gives a canonical one
+fn plain(path: &Path) -> String {
+    let path = path.display().to_string()
+    path.strip_prefix(r"\\?\").map(str::to_string).unwrap_or(path)
+}
+
+pub(crate) fn built_by_spore(folder: &Path) -> bool {
+    folder.join("target").join("CACHEDIR.TAG").is_file()
+}
+
+impl Program {
+    pub fn prepared(empty: &Empty, folder: &Path, first: &str) -> Result<Program, String> {
+        written(&folder.join(SOURCE), first)?
+        let folder = std::fs::canonicalize(folder).map_err(|e| format!("{}: {e}", folder.display()))?
+        emptied(&folder.join("target"), &empty.stamp)?
+        let call = empty.call_in(&folder)?
+        let out_dir = call.argument("--out-dir").ok_or("the empty program's call names no output folder")?
+        std::fs::create_dir_all(out_dir).map_err(|e| format!("{out_dir}: {e}"))?
+        let extra = call.codegen("extra-filename").unwrap_or("")
+        let binary = Path::new(out_dir).join(format!("{NAME}{extra}{}", std::env::consts::EXE_SUFFIX))
+        Ok(Program { source: folder.join(SOURCE), folder, stamp: empty.stamp.clone(), call, binary })
+    }
+
+    /// what was said about this program, naming its source as the note does
+    pub fn as_the_note_says(&self, said: &str) -> String {
+        let folder = format!("{}{}", self.folder.display(), std::path::MAIN_SEPARATOR)
+        let source = |separator: &str| SOURCE.replace('/', separator)
+        said.replace(&folder, "").replace(&folder.replace('\\', r"\\"), "").replace(&source(r"\\"), SOURCE).replace(&source(r"\"), SOURCE)
+    }
+}

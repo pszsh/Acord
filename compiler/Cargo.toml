@@ -3,6 +3,10 @@ name = "acord-compiler"
 version = "0.1.0"
 edition = "2024"
 
+[lib]
+path = "src/lib.a"
+
 [dependencies]
 acord-setup = { path = "../setup" }
+libloading = "0.8"
 serde_json = "1"

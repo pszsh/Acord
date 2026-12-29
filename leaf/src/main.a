@@ -5,8 +5,9 @@ use std::path::{Path, PathBuf}
 
 const GROUPED: [&str; 3] = ["Arguments", "Returns", "Locals"]
 
-const KINDS: [(&str, &str); 9] = [
+const KINDS: [(&str, &str); 10] = [
     ("module", "Modules"),
+    ("shape", "Shapes"),
     ("struct", "Structs"),
     ("enum", "Enums"),
     ("trait", "Traits"),
@@ -144,8 +145,20 @@ fn generics(of: &Value) -> String {
     if named.is_empty() { String::new() } else { format!("<{}>", named.join(", ")) }
 }
 
+/// the declaration as its source has it, for a shape or an enum with a width
+fn stated<'a>(item: &'a Value, word: &str) -> Option<&'a str> {
+    let head = format!("{word} {}: ", text(item, "name"))
+    let mut attrs = item["attrs"].as_array().into_iter().flatten().filter_map(|attr| attr["other"].as_str())
+    attrs.find(|attr| attr.starts_with(&head))
+}
+
+fn heading_of(item: &Value) -> &str {
+    if stated(item, "shape").is_some() { "shape" } else { kind(item) }
+}
+
 fn declared(item: &Value) -> String {
     let (kind, name) = (kind(item), text(item, "name"))
+    if let Some(written) = stated(item, "shape").or_else(|| stated(item, "enum")) { return written.to_string() }
     let inner = &item["inner"][kind]
     match kind {
         "function" => format!("fn {name}{}{}", generics(&inner["generics"]), signature(&inner["sig"])),
@@ -159,7 +172,7 @@ fn declared(item: &Value) -> String {
 }
 
 /// a sub-list entry, with its later lines kept inside it
-fn entry(lead: &str, says: &str) -> String {
+pub fn entry(lead: &str, says: &str) -> String {
     let says = says.trim().replace('\n', "\n      ")
     match (lead.is_empty(), says.is_empty()) {
         (true, _) => format!("    - {says}\n"),
@@ -169,7 +182,7 @@ fn entry(lead: &str, says: &str) -> String {
 }
 
 /// turns the Arguments, Returns and Locals sections into list groups, and sets other headings under the item's own
-fn described(docs: &str, depth: usize \\ how many `#` the item's heading has \\) -> String {
+pub fn described(docs: &str, depth: usize \\ how many `#` the item's heading has \\) -> String {
     let mut out = String::new()
     let mut group = ""
     let mut held = String::new()
@@ -216,8 +229,25 @@ fn grouped(name: &str, held: &str) -> String {
     out
 }
 
+fn arrangements(docs: &Docs, item: &Value, written: &str) -> String {
+    let lines = written.lines().skip(1).map(str::trim)
+    let mut out = String::from("- Arrangements\n")
+    for (line, arrangement) in lines.zip(docs.items(&item["inner"]["enum"]["variants"])) {
+        let fields = docs.items(&arrangement["inner"]["variant"]["kind"]["struct"]["fields"])
+        let says: Vec<String> = fields
+            .into_iter()
+            .filter(|field| !text(field, "docs").is_empty())
+            .map(|field| format!("`{}`: {}", text(field, "name"), text(field, "docs")))
+            .collect()
+        out.push_str(&entry(&format!("`{line}`"), &says.join("\n")))
+    }
+    out.push('\n')
+    out
+}
+
 fn members(docs: &Docs, item: &Value) -> String {
     let kind = kind(item)
+    if let ("enum", Some(written)) = (kind, stated(item, "shape")) { return arrangements(docs, item, written) }
     let inner = &item["inner"][kind]
     let (name, ids) = match kind {
         "struct" => ("Fields", &inner["kind"]["plain"]["fields"]),
@@ -265,7 +295,7 @@ fn pages(docs: &Docs, module: &Value, named: &str, into: &mut Vec<(String, Strin
     if !says.is_empty() { page.push_str(&format!("{says}\n\n")) }
     let items = docs.items(&module["inner"]["module"]["items"])
     for (of, heading) in KINDS {
-        let mut found: Vec<&Value> = items.iter().copied().filter(|item| kind(item) == of).collect()
+        let mut found: Vec<&Value> = items.iter().copied().filter(|item| heading_of(item) == of).collect()
         if found.is_empty() { continue }
         found.sort_by_key(|item| text(item, "name").to_string())
         page.push_str(&format!("## {heading}\n\n"))

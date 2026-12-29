@@ -10,5 +10,6 @@ path = "src/main.rs"
 
 [dependencies]
 acord-setup = { path = "../setup" }
-awoff2 = { path = "../awoff2" }
-foundry = { path = "../foundry" }
+sha2 = "0.10"
+
+[workspace]

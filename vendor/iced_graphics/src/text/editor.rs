@@ -92,11 +92,10 @@ impl editor::Editor for Editor {
             line_height: 1.0,
         });
 
-        let mut font_system =
-            text::font_system().write().expect("Write font system");
+        let font_system =
+            text::font_system().read().expect("Read font system");
 
-        buffer.set_text(
-            font_system.raw(),
+        buffer.set_lines(
             text,
             &cosmic_text::Attrs::new(),
             cosmic_text::Shaping::Advanced,
@@ -628,6 +627,7 @@ impl editor::Editor for Editor {
             }
 
             internal.editor.shape_as_needed(font_system.raw(), false);
+            lay_out_caret(&mut internal.editor, font_system.raw());
         });
     }
 
@@ -707,6 +707,7 @@ impl editor::Editor for Editor {
         }
 
         internal.editor.shape_as_needed(font_system.raw(), false);
+        lay_out_caret(&mut internal.editor, font_system.raw());
 
         self.0 = Some(Arc::new(internal));
     }
@@ -825,6 +826,15 @@ fn highlight_line(
     })
 }
 
+/// lays out the caret's line, which may be off the screen
+fn lay_out_caret(
+    editor: &mut cosmic_text::Editor<'static>,
+    font_system: &mut cosmic_text::FontSystem,
+) {
+    let line = editor.cursor().line;
+    let _ = buffer_mut_from_editor(editor).line_layout(font_system, line);
+}
+
 fn visual_lines_offset(line: usize, buffer: &cosmic_text::Buffer) -> i32 {
     let scroll = buffer.scroll();
 
@@ -834,7 +844,7 @@ fn visual_lines_offset(line: usize, buffer: &cosmic_text::Buffer) -> i32 {
     let visual_lines_offset: usize = buffer.lines[start..]
         .iter()
         .take(end - start)
-        .map(|line| line.layout_opt().map(Vec::len).unwrap_or_default())
+        .map(|line| line.layout_opt().map_or(1, Vec::len))
         .sum();
 
     visual_lines_offset as i32 * if scroll.line < line { 1 } else { -1 }

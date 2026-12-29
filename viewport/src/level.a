@@ -1,0 +1,154 @@
+/// line index and the empty height above it
+pub type Gap = (usize, f32)
+
+const NOTICEABLE: f32 = 0.05
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pair {
+    /// first line of the comments and attributes above the function
+    pub item: usize,
+    /// first line under the function
+    pub below: usize,
+    pub test: usize,
+    pub test_end: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Group {
+    pub first: usize,
+    pub end: usize,
+    pub is_tests: bool,
+}
+
+impl Group {
+    pub fn holds(&self, line: usize) -> bool {
+        (self.first..self.end).contains(&line)
+    }
+
+    pub fn has_tests_beside_gap_at(&self, line: usize) -> bool {
+        !self.is_tests && self.end == line
+    }
+}
+
+pub fn groups(pairs: &[Pair]) -> (Vec<Group>, Vec<Group>) {
+    let program = pairs.iter().map(|pair| Group { first: pair.item, end: pair.below, is_tests: false }).collect()
+    let tests = pairs.iter().map(|pair| Group { first: pair.test, end: pair.test_end, is_tests: true }).collect()
+    (program, tests)
+}
+
+fn name_at(text: &str) -> &str {
+    let end = text.find(|c: char| !(c.is_alphanumeric() || c == '_' || c == ':')).unwrap_or(text.len())
+    text[..end].rsplit("::").next().unwrap_or_default()
+}
+
+fn item_start(lines: &[&str], function: usize) -> usize {
+    let above = lines[..function].iter().rev()
+    function - above.take_while(|line| line.trim_start().starts_with("//") || line.trim_start().starts_with("#[")).count()
+}
+
+fn item_end(lines: &[&str], function: usize) -> usize {
+    let opening = lines[function]
+    let count = |of: char| opening.matches(of).count()
+    if count('{') > 0usize && count('{') == count('}') {
+        return function + 1
+    }
+    let indent = &opening[..opening.len() - opening.trim_start().len()]
+    let closing = lines.iter().skip(function + 1).position(|line| line.strip_prefix(indent).is_some_and(|rest| rest.starts_with('}')))
+    closing.map_or(function + 1, |rows| function + rows + 2)
+}
+
+fn tested<'a>(opening: &'a str, body: &[&'a str]) -> Option<&'a str> {
+    if let Some(named) = opening.strip_prefix("seed ") {
+        return Some(name_at(named))
+    }
+    opening.strip_prefix("branch ")?
+    body.iter().find_map(|line| line.trim_start().strip_prefix("make ")).map(name_at)
+}
+
+pub fn pairs(source: &str, tests: &str, functions: &[(String, usize)]) -> Vec<Pair> {
+    let (source, tests): (Vec<&str>, Vec<&str>) = (source.split('\n').collect(), tests.split('\n').collect())
+    let mut found: Vec<Pair> = Vec::new()
+    for (test, opening) in tests.iter().enumerate() {
+        let Some(name) = tested(opening, &tests[test + 1..]) else { continue }
+        let function = functions.iter().find(|(function, line)| name_at(function) == name && *line < source.len())
+        let Some((_, function)) = function else { continue }
+        let item = item_start(&source, *function)
+        if found.last().is_none_or(|above| above.below <= item) {
+            found.push(Pair { item, below: item_end(&source, *function), test, test_end: test + 1 });
+        }
+    }
+    let next: Vec<usize> = found.iter().skip(1).map(|pair| pair.test).chain(std::iter::once(tests.len())).collect()
+    for (pair, next) in found.iter_mut().zip(next) {
+        let last = tests[..next].iter().rposition(|line| !line.trim().is_empty())
+        pair.test_end = last.map_or(next, |last| last + 1);
+    }
+    found
+}
+
+pub fn without(heights: &[f32], gaps: &[Gap]) -> Vec<f32> {
+    let gap_at = |line: usize| gaps.iter().filter(|(at, _)| *at == line).map(|(_, height)| *height).sum::<f32>()
+    heights.iter().enumerate().map(|(line, height)| (height - gap_at(line)).max(0.0)).collect()
+}
+
+pub fn is_same(was: &[Gap], now: &[Gap]) -> bool {
+    was.len() == now.len() && was.iter().zip(now).all(|(a, b)| a.0 == b.0 && (a.1 - b.1).abs() < NOTICEABLE)
+}
+
+pub fn gaps(source_heights: &[f32], test_heights: &[f32], pairs: &[Pair], lower: f32) -> (Vec<Gap>, Vec<Gap>) {
+    let above = |heights: &[f32], line: usize| heights[..line.min(heights.len())].iter().sum::<f32>()
+    let (mut in_source, mut in_tests): (Vec<Gap>, Vec<Gap>) = (Vec::new(), Vec::new())
+    let (mut added_source, mut added_tests) = (0.0f32, lower)
+    for pair in pairs {
+        let lower_by = above(source_heights, pair.below) + added_source - above(test_heights, pair.test) - added_tests
+        if lower_by > NOTICEABLE {
+            in_tests.push((pair.test, lower_by))
+            added_tests += lower_by;
+        } else if lower_by < -NOTICEABLE {
+            in_source.push((pair.item, -lower_by))
+            added_source -= lower_by;
+        }
+        let beside = above(test_heights, pair.test_end) - above(test_heights, pair.test)
+        in_source.push((pair.below, beside))
+        added_source += beside;
+    }
+    let longer_by = above(source_heights, source_heights.len()) + added_source - above(test_heights, test_heights.len()) - added_tests
+    if longer_by > NOTICEABLE {
+        in_tests.push((test_heights.len(), longer_by));
+    } else if longer_by < -NOTICEABLE {
+        in_source.push((source_heights.len(), -longer_by));
+    }
+    (in_source, in_tests)
+}
+
+/// top of each gap and of the tests beside it
+pub fn set_level(source: &str, tests: &str, first: f32, lower: f32) -> Vec<(f32, f32)> {
+    let functions: Vec<(String, usize)> = source
+        .split('\n')
+        .enumerate()
+        .filter_map(|(line, text)| text.split_once("fn ").map(|(_, named)| (name_at(named).to_string(), line)))
+        .collect()
+    let pairs = pairs(source, tests, &functions)
+    let mut heights = vec![1.0f32; source.split('\n').count()]
+    heights[0] = first
+    let test_heights = vec![1.0f32; tests.split('\n').count()]
+    let (in_source, in_tests) = gaps(&heights, &test_heights, &pairs, lower)
+    let top = |heights: &[f32], line: usize, gaps: &[Gap], reached: &dyn Fn(usize) -> bool| {
+        heights[..line].iter().sum::<f32>() + gaps.iter().filter(|(at, _)| reached(*at)).map(|(_, height)| *height).sum::<f32>()
+    }
+    let gap_top = |pair: &Pair| top(&heights, pair.below, &in_source, &|at| at < pair.below)
+    let test_top = |pair: &Pair| top(&test_heights, pair.test, &in_tests, &|at| at <= pair.test) + lower
+    pairs.iter().map(|pair| (gap_top(pair), test_top(pair))).collect()
+}
+
+pub fn gap_heights(source: &str, tests: &str) -> Vec<(usize, f32)> {
+    let functions = [("one".to_string(), 0usize), ("two".to_string(), 4)]
+    let pairs = pairs(source, tests, &functions)
+    let heights = |text: &str| vec![1.0f32; text.split('\n').count()]
+    gaps(&heights(source), &heights(tests), &pairs, 0).0
+}
+
+/// true when only the tests scrolled
+pub fn tests_lead(last: Option<(f32, f32)>, now: (f32, f32)) -> bool {
+    let has_moved = |from: f32, to: f32| (to - from).abs() > 0.5
+    last.is_some_and(|last| has_moved(last.1, now.1) && !has_moved(last.0, now.0))
+}

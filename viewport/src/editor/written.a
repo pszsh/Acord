@@ -1,0 +1,356 @@
+use acord_core::doc::{classify_document, ClassifiedLine, LineKind}
+
+use crate::module::Module
+use crate::syntax::{SyntaxHighlighter, WrittenLine}
+use crate::text_block::TextBlock
+use crate::text_widget::Position
+
+use super::{kinded, RenderMode}
+
+const OPENING: &str = "fn main() {"
+const CLOSING: &str = "}"
+
+const ITEMS: [&str; 25] = [
+    "fn ", "pub ", "pub(", "struct ", "Struct ", "shape ", "enum ", "trait ", "impl ", "impl<", "impl(", "use ", "mod ",
+    "type ", "kind ", "const ", "static ", "extern ", "unsafe fn ", "async fn ", "#[", "#!", "enable ",
+    "disable ", "macro_rules!",
+]
+
+pub(crate) fn blanked(text: &str, written: &[usize]) -> String {
+    text.split('\n')
+        .enumerate()
+        .map(|(i, line)| match written.contains(&i) {
+            true => " ".repeat(line.len()),
+            false => line.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn classified(lines: &[&str], written: &[usize]) -> Vec<ClassifiedLine> {
+    classify_document(&blanked(&lines.join("\n"), written))
+}
+
+fn top_level_code(kinds: &[ClassifiedLine], i: usize) -> bool {
+    kinds.get(i).is_some_and(|line| line.kind == LineKind::Cordial && !line.nested)
+}
+
+/// opening and closing line of each main Acord wrote, in order.
+fn mains(lines: &[&str], kind_lines: &[usize]) -> Vec<usize> {
+    let mut written = Vec::new()
+    let mut from = 0usize
+    let blanked_with = |written: &[usize]| [kind_lines, written].concat()
+    loop {
+        if !lines[from..].contains(&OPENING) {
+            return written
+        }
+        let kinds = classified(lines, &blanked_with(&written))
+        let Some(opening) = (from..lines.len()).find(|&i| lines[i] == OPENING && top_level_code(&kinds, i)) else {
+            return written
+        }
+        written.push(opening)
+        let kinds = classified(lines, &blanked_with(&written))
+        let Some(closing) = (opening + 1..lines.len()).find(|&i| lines[i] == CLOSING && top_level_code(&kinds, i)) else {
+            written.pop()
+            return written
+        }
+        written.push(closing)
+        from = closing + 1;
+    }
+}
+
+fn starts_statement(kinds: &[ClassifiedLine], lines: &[&str], i: usize) -> bool {
+    let Some(line) = kinds.get(i) else { return false }
+    let trimmed = lines[i].trim()
+    !line.nested
+        && matches!(line.kind, LineKind::Cordial | LineKind::Eval)
+        && !trimmed.starts_with('}')
+        && !ITEMS.iter().any(|item| trimmed.starts_with(item))
+}
+
+fn statements(lines: &[&str], written: &[usize]) -> Option<(usize, usize)> {
+    let kinds = classified(lines, written)
+    let first = (0..lines.len()).find(|&i| starts_statement(&kinds, lines, i))?
+    let last = (0..lines.len()).rev().find(|&i| starts_statement(&kinds, lines, i))?
+    let end = (last + 1..lines.len())
+        .take_while(|&i| kinds.get(i).is_some_and(|line| line.nested))
+        .last()
+        .unwrap_or(last)
+    Some((first, end))
+}
+
+#[derive(Default)]
+struct Rewrap {
+    removed: Vec<usize>,
+    // first and last line of the statements the main wraps
+    around: Option<(usize, usize)>,
+}
+
+impl Rewrap {
+    fn of(lines: &[&str], mains: &[usize], written: &[usize]) -> Rewrap {
+        let Some((first, end)) = statements(lines, written) else {
+            return Rewrap { removed: mains.to_vec(), around: None }
+        }
+        match first.checked_sub(1).is_some_and(|opening| mains == [opening, end + 1]) {
+            true => Rewrap::default(),
+            false => Rewrap { removed: mains.to_vec(), around: Some((first, end)) },
+        }
+    }
+
+    fn insertions(&self, global: impl Fn(usize) -> usize) -> Vec<Inserted> {
+        match self.around {
+            Some((first, end)) => vec![
+                Inserted { before: global(first), rank: Rank::Opening, line: OPENING.to_string() },
+                Inserted { before: global(end) + 1, rank: Rank::Closing, line: CLOSING.to_string() },
+            ],
+            None => Vec::new(),
+        }
+    }
+}
+
+/// the order of lines inserted before the same line.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Rank {
+    KindsBelow,
+    Closing,
+    KindsAbove,
+    Opening,
+}
+
+struct Inserted {
+    before: usize,
+    rank: Rank,
+    line: String,
+}
+
+fn kind_insertions(rekind: kinded::Rekind, global: impl Fn(usize) -> usize, total: usize) -> Vec<Inserted> {
+    let at = |local: usize| global(local.min(total.saturating_sub(1))) + usize::from(local >= total)
+    let below = rekind.below.into_iter().map(|(before, line)| Inserted { before: at(before), rank: Rank::KindsBelow, line })
+    let above = rekind.above.into_iter().map(|(before, line)| Inserted { before: at(before), rank: Rank::KindsAbove, line })
+    below.chain(above).collect()
+}
+
+/// rewritten lines and the new index of each old line.
+fn applied(lines: &[&str], removed: &[usize], mut inserted: Vec<Inserted>) -> (Vec<String>, Vec<usize>) {
+    inserted.sort_by_key(|insertion| (insertion.before, insertion.rank))
+    let mut out = Vec::with_capacity(lines.len() + inserted.len())
+    let mut moved = Vec::with_capacity(lines.len())
+    for i in 0..=lines.len() {
+        out.extend(inserted.iter().filter(|insertion| insertion.before == i).map(|insertion| insertion.line.clone()))
+        if let Some(line) = lines.get(i) {
+            moved.push(out.len())
+            if !removed.contains(&i) {
+                out.push(line.to_string());
+            }
+        }
+    }
+    (out, moved)
+}
+
+fn compiled(lines: &[&str], written: &[usize]) -> String {
+    let kinds = classified(lines, written)
+    lines
+        .iter()
+        .enumerate()
+        .map(|(i, line)| {
+            let code = written.contains(&i)
+                || kinds.get(i).is_some_and(|kind| matches!(kind.kind, LineKind::Cordial | LineKind::Eval))
+            match code {
+                true => *line,
+                false => "",
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// the lines Acord wrote in a module: its kind lines, and its mains' opening and closing lines.
+struct Owned {
+    mains: Vec<usize>,
+    all: Vec<usize>,
+}
+
+fn owned(lines: &[&str], wrote_main: bool) -> Owned {
+    if !wrote_main {
+        return Owned { mains: Vec::new(), all: Vec::new() }
+    }
+    let kind_lines = kinded::kind_lines(lines)
+    let mains = mains(lines, &kind_lines)
+    let mut all = [kind_lines, mains.clone()].concat()
+    all.sort_unstable()
+    Owned { mains, all }
+}
+
+pub fn written_lines(module: &str) -> Vec<usize> {
+    owned(&module.split('\n').collect::<Vec<_>>(), true).all
+}
+
+pub fn rewrapped(module: &str, wrote_main: bool) -> String {
+    let lines: Vec<&str> = module.split('\n').collect()
+    let owned = owned(&lines, wrote_main)
+    let rewrap = Rewrap::of(&lines, &owned.mains, &owned.all)
+    applied(&lines, &rewrap.removed, rewrap.insertions(|i| i)).0.join("\n")
+}
+
+pub fn compiled_code(module: &str, wrote_main: bool) -> String {
+    let lines: Vec<&str> = module.split('\n').collect()
+    compiled(&lines, &owned(&lines, wrote_main).all)
+}
+
+pub(super) struct ModuleLines {
+    pub(super) global: Vec<usize>,
+    pub(super) boundaries: Vec<(usize, crate::selection::BlockId)>,
+}
+
+impl super::EditorState {
+    pub(super) fn module_lines(&self, module: &Module) -> ModuleLines {
+        let mut lines = ModuleLines { global: Vec::new(), boundaries: Vec::new() }
+        for id in &module.block_ids {
+            let Some(tb) = self.registry.get(id).and_then(|block| block.as_any().downcast_ref::<TextBlock>()) else {
+                continue
+            }
+            let start = self.markup_starts[id]
+            lines.boundaries.push((lines.global.len(), *id))
+            lines.global.extend(start..start + tb.content.text().split('\n').count());
+        }
+        lines
+    }
+
+    fn written_among(&self, global: &[usize]) -> Vec<usize> {
+        (0..global.len()).filter(|&i| self.written.binary_search(&global[i]).is_ok()).collect()
+    }
+
+    pub(super) fn recognize_written(&mut self, text: &str) {
+        if !self.wrote_main || self.is_code() {
+            self.written = Vec::new()
+            self.mains = Vec::new()
+            return
+        }
+        let lines: Vec<&str> = text.split('\n').collect()
+        let mut written = Vec::new()
+        let mut mains = Vec::new()
+        for module in &self.modules {
+            let global = self.module_lines(module).global
+            let local: Vec<&str> = global.iter().map(|&g| lines[g]).collect()
+            let owned = owned(&local, true)
+            written.extend(owned.all.into_iter().map(|i| global[i]))
+            mains.extend(owned.mains.into_iter().map(|i| global[i]));
+        }
+        written.sort_unstable()
+        self.written = written
+        self.mains = mains;
+    }
+
+    pub(super) fn written_in(&self, block_id: crate::selection::BlockId) -> Vec<usize> {
+        let Some(&start) = self.markup_starts.get(&block_id) else { return Vec::new() }
+        let Some(tb) = self.registry.get(&block_id).and_then(|block| block.as_any().downcast_ref::<TextBlock>()) else {
+            return Vec::new()
+        }
+        let end = start + tb.content.text().split('\n').count()
+        self.written.iter().filter(|&&line| (start..end).contains(&line)).map(|&line| line - start).collect()
+    }
+
+    fn is_faded(&self, line: usize) -> bool {
+        let cursor = self.cursor_global_line()
+        !self.mains.chunks(2).any(|main| main.contains(&line) && cursor.is_some_and(|at| main.contains(&at)))
+    }
+
+    pub(super) fn written_shown_in(&self, block_id: crate::selection::BlockId) -> Vec<WrittenLine> {
+        let start = self.markup_starts.get(&block_id).copied().unwrap_or_default()
+        self.written_in(block_id)
+            .into_iter()
+            .map(|line| match self.mains.contains(&(start + line)) {
+                true => WrittenLine::Main { line, is_faded: self.is_faded(start + line) },
+                false => WrittenLine::Kinds(line),
+            })
+            .collect()
+    }
+
+    pub(super) fn note_text(&self, tb: &TextBlock) -> String {
+        blanked(&tb.content.text(), &self.written_in(tb.id))
+    }
+
+    pub(super) fn module_code(&self, module: &Module) -> (String, Vec<(usize, crate::selection::BlockId)>) {
+        let text = self.get_clean_text()
+        let lines: Vec<&str> = text.split('\n').collect()
+        let module_lines = self.module_lines(module)
+        let local: Vec<&str> = module_lines.global.iter().map(|&g| lines[g]).collect()
+        let code = match self.source_file {
+            true => local.join("\n"),
+            false => compiled(&local, &self.written_among(&module_lines.global)),
+        }
+        (code, module_lines.boundaries)
+    }
+
+    pub(super) fn maintain_mains(&mut self) {
+        if self.render_mode != RenderMode::Live || self.is_code() {
+            return
+        }
+        let text = self.get_clean_text()
+        let lines: Vec<&str> = text.split('\n').collect()
+        let asked = std::mem::take(&mut self.kinds_asked)
+        let mut removed = Vec::new()
+        let mut inserted = Vec::new()
+        for module in &self.modules {
+            let global = self.module_lines(module).global
+            let local: Vec<&str> = global.iter().map(|&g| lines[g]).collect()
+            let written = self.written_among(&global)
+            let kind_lines = kinded::kind_lines(&local)
+            let mains: Vec<usize> = written.iter().copied().filter(|i| !kind_lines.contains(i)).collect()
+            let rewrap = Rewrap::of(&local, &mains, &written)
+            removed.extend(rewrap.removed.iter().map(|&i| global[i]))
+            inserted.extend(rewrap.insertions(|i| global[i]))
+            let rekind = kinded::rekinded(&local, &written, &asked)
+            removed.extend(rekind.removed.iter().map(|&i| global[i]))
+            inserted.extend(kind_insertions(rekind, |i| global[i], global.len()));
+        }
+        if removed.is_empty() && inserted.is_empty() {
+            return
+        }
+        let (rewritten, moved) = applied(&lines, &removed, inserted)
+        let place = self.cursor_place()
+        self.wrote_main = true
+        self.replace_text_no_undo(&rewritten.join("\n"))
+        if let Some(place) = place {
+            self.restore_place(place.moved(|at| Position { line: moved[at.line], column: at.column }))
+            self.focus_cursor_block();
+        }
+    }
+}
+
+pub fn mains_shown(document: &str, cursor: usize) -> Vec<String> {
+    use iced_wgpu::core::text::highlighter::Highlighter as _
+    let mut editor = super::EditorState::new()
+    editor.load_doc(document, None)
+    editor.maintain_mains()
+    let at = Position { line: cursor, column: 0 }
+    editor.select_global(at, at, true)
+    let mut shown = Vec::new()
+    for id in &editor.layout {
+        let Some(tb) = editor.registry.get(id).and_then(|block| block.as_any().downcast_ref::<TextBlock>()) else {
+            continue
+        }
+        let start = editor.markup_starts[id]
+        let mut highlighter = SyntaxHighlighter::new(&editor.syntax_settings(tb))
+        for (i, line) in tb.content.text().split('\n').enumerate() {
+            let spans: Vec<_> = highlighter.highlight_line(line).collect()
+            if !editor.mains.contains(&(start + i)) {
+                continue
+            }
+            let mut opacities: Vec<u32> = line
+                .char_indices()
+                .filter(|(_, c)| !c.is_whitespace())
+                .map(|(byte, _)| {
+                    let span = spans.iter().find(|(range, _)| range.contains(&byte))
+                    span.map_or(100, |(_, highlight)| (highlight.color().a * 100.0).round() as u32)
+                })
+                .collect()
+            opacities.dedup()
+            shown.push(match editor.markup.lines[start + i].collapse {
+                true => format!("{line} hidden"),
+                false => format!("{line} {opacities:?}"),
+            });
+        }
+    }
+    shown
+}

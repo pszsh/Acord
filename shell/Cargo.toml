@@ -8,7 +8,7 @@ path = "src/lib.rs"
 
 [[bin]]
 name = "acord"
-path = "src/main.rs"
+path = "src/main.a"
 
 [features]
 default = ["x11", "wayland"]

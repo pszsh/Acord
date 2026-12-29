@@ -26,3 +26,14 @@ seed rewrapped as wrapped {
     make wrapped("let x = 4\nif x > 1 {\n/= x\n}\nThe end.\n", false) when "fn main() {\nlet x = 4\nif x > 1 {\n/= x\n}\n}\nThe end.\n"
     break wrapped("let x = 4\nif x > 1 {\n/= x\nThe end.\n", false) when "fn main() {\nlet x = 4\nif x > 1 {\n/= x\n}\n}\nThe end.\n"
 }
+
+seed mains_shown as shown {
+    make shown("A note.\n\nlet x = 4\n/= x * 3\n", 0) when ["fn main() { [50]", "} [50]"]
+    break shown("A note.\n\nlet x = 4\n/= x * 3\n", 2) when ["fn main() { [50]", "} [50]"]
+
+    make shown("A note.\n\nlet x = 4\n/= x * 3\n", 5) when ["fn main() { [100]", "} [100]"]
+    break shown("A note.\n\nlet x = 4\n/= x * 3\n", 4) when ["fn main() { [100]", "} [100]"]
+
+    make shown("# one\n\n/= 1 + 1\n\n# two\n\n/= 2 + 2\n", 2) when ["fn main() { [100]", "} [100]", "fn main() { [50]", "} [50]"]
+    break shown("# one\n\n/= 1 + 1\n\n# two\n\n/= 2 + 2\n", 8) when ["fn main() { [100]", "} [100]", "fn main() { [50]", "} [50]"]
+}
