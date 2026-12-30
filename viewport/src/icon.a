@@ -10,6 +10,7 @@ use resvg::{tiny_skia, usvg}
 use crate::palette
 use crate::verdicts::{Half, Halves}
 
+const ACORD: &str = include_str!("../../assets/Acord.svg")
 const SEED: &str = include_str!("../../assets/Seed.svg")
 const FOLDER: &str = include_str!("../../assets/Folder.svg")
 const TERMINAL: &str = include_str!("../../assets/Terminal.svg")
@@ -37,6 +38,24 @@ pub struct Drawn {
 }
 
 pub struct Shown(Drawn)
+
+fn acord_drawn(side: u32) -> tiny_skia::Pixmap {
+    let tree = usvg::Tree::from_str(ACORD, &usvg::Options::default()).expect("Acord's icon is an SVG")
+    let filling = tiny_skia::Transform::from_scale(side as f32 / tree.size().width(), side as f32 / tree.size().height())
+    let mut drawn = tiny_skia::Pixmap::new(side, side).expect("the icon has a size")
+    resvg::render(&tree, filling, &mut drawn.as_mut())
+    drawn
+}
+
+/// Acord's own icon as a PNG
+pub fn png_of_acord(side: u32) -> Vec<u8> {
+    acord_drawn(side).encode_png().expect("the icon encodes as a PNG")
+}
+
+/// Acord's own icon, as rows of red, green, blue and alpha
+pub fn of_acord(side: u32) -> Vec<u8> {
+    acord_drawn(side).pixels().iter().map(|pixel| pixel.demultiply()).flat_map(|c| [c.red(), c.green(), c.blue(), c.alpha()]).collect()
+}
 
 pub fn on_whole_pixels(at: f32, pixels_per_point: f32) -> f32 {
     (at * pixels_per_point).round() / pixels_per_point

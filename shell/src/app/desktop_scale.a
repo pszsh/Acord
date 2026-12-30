@@ -1,0 +1,67 @@
+//! how large an X11 desktop draws its programs, where winit reads only the text's resolution
+
+const WINDOWS: &str = "Gdk/WindowScalingFactor"
+const TEXT: &str = "Xft/DPI"
+const USUAL_TEXT: f64 = 96.0 * 1024.0
+
+/// the numbers among a desktop's settings, as an XSETTINGS manager publishes them
+pub fn numbers_in(published: &[u8]) -> Option<Vec<(String, i32)>> {
+    let is_little = *published.first()? != b'B'
+    let short = |at: usize| {
+        let bytes: [u8; 2] = published.get(at..at + 2)?.try_into().ok()?
+        Some(if is_little { u16::from_le_bytes(bytes) } else { u16::from_be_bytes(bytes) } as usize)
+    }
+    let long = |at: usize| {
+        let bytes: [u8; 4] = published.get(at..at + 4)?.try_into().ok()?
+        Some(if is_little { u32::from_le_bytes(bytes) } else { u32::from_be_bytes(bytes) })
+    }
+    let mut at = 12usize
+    let mut numbers = Vec::new()
+    for _ in 0..long(8usize)? {
+        let kind = *published.get(at)?
+        let name_len = short(at + 2)?
+        let name = String::from_utf8_lossy(published.get(at + 4..at + 4 + name_len)?).into_owned()
+        at += 4 + name_len.next_multiple_of(4) + 4
+        match kind {
+            0 => {
+                numbers.push((name, long(at)? as i32))
+                at += 4;
+            }
+            1 => at += 4 + (long(at)? as usize).next_multiple_of(4),
+            _ => at += 8,
+        }
+    }
+    Some(numbers)
+}
+
+/// how much larger than usual to draw, where the text's resolution alone would say less
+pub fn scale_of(numbers: &[(String, i32)]) -> Option<f64> {
+    let number = |wanted: &str| numbers.iter().find(|(name, number)| name == wanted && *number > 0).map(|(_, number)| f64::from(*number))
+    let windows = number(WINDOWS)?
+    let text = number(TEXT).map_or(1.0, |text| text / USUAL_TEXT)
+    (windows > text).then_some(windows * text)
+}
+
+#[cfg(target_os = "linux")]
+fn published() -> Option<Vec<u8>> {
+    use x11rb::protocol::xproto::ConnectionExt
+    let (connection, screen) = x11rb::connect(None).ok()?
+    let atom = |name: String| Some(connection.intern_atom(false, name.as_bytes()).ok()?.reply().ok()?.atom)
+    let manager = connection.get_selection_owner(atom(format!("_XSETTINGS_S{screen}"))?).ok()?.reply().ok()?.owner
+    let settings = atom("_XSETTINGS_SETTINGS".to_string())?
+    let held = connection.get_property(false, manager, settings, settings, 0u32, u32::MAX / 4).ok()?.reply().ok()?.value
+    if held.is_empty() { None } else { Some(held) }
+}
+
+/// tells winit the desktop's own scale, unless someone has set one for it
+#[cfg(target_os = "linux")]
+pub(super) fn told_to_winit() {
+    const SCALE: &str = "WINIT_X11_SCALE_FACTOR"
+    if std::env::var_os(SCALE).is_some() || std::env::var_os("DISPLAY").is_none() {
+        return
+    }
+    if let Some(scale) = published().and_then(|settings| numbers_in(&settings)).and_then(|numbers| scale_of(&numbers)) {
+        // SAFETY: the first thing Acord's window side does, before it starts a thread.
+        unsafe { std::env::set_var(SCALE, scale.to_string()) }
+    }
+}

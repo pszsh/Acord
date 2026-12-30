@@ -42,9 +42,22 @@ fn program() -> Result<&'static Path, String> {
     PROGRAM.get().map(PathBuf::as_path).ok_or_else(|| "this program's `main` does not call `acord_compiler::serve_if_sister`".to_string())
 }
 
+/// memory glibc sets aside for libraries loaded late, of which the compiler takes 13592 bytes
+const ROOM: &str = "glibc.rtld.optional_static_tls=65536"
+
+pub fn with_room(tunables: Option<&str>) -> String {
+    match tunables {
+        Some(held) if !held.is_empty() => format!("{held}:{ROOM}"),
+        _ => ROOM.to_string(),
+    }
+}
+
 fn sister(role: &str) -> Result<Command, String> {
     let mut command = Command::new(program()?)
     command.env(SISTER, role)
+    if cfg!(target_os = "linux") {
+        command.env("GLIBC_TUNABLES", with_room(std::env::var("GLIBC_TUNABLES").ok().as_deref()));
+    }
     unseen(&mut command)
     Ok(command)
 }
@@ -91,7 +104,7 @@ fn served(role: &OsStr) -> Result<i32, String> {
         return Ok(0)
     }
     shown_no_further()
-    answering(&loaded(&toolchain.library("cordial"))?)?
+    answering(loaded(&toolchain.library("cordial"))?)?
     Ok(0)
 }
 
@@ -100,17 +113,22 @@ fn shown_no_further() {
     unsafe { std::env::remove_var(SISTER) }
 }
 
+/// its threads outlive the call into it, so its code stays until the process ends
+fn kept_loaded(library: Library) -> &'static Library {
+    Box::leak(Box::new(library))
+}
+
 #[cfg(not(windows))]
-fn loaded(library: &Path) -> Result<Library, String> {
+fn loaded(library: &Path) -> Result<&'static Library, String> {
     // SAFETY: the toolchain's own library, whose start-up code only sets up Rust.
-    unsafe { Library::new(library) }.map_err(|e| format!("{}: {e}", library.display()))
+    unsafe { Library::new(library) }.map(kept_loaded).map_err(|e| format!("{}: {e}", library.display()))
 }
 
 #[cfg(windows)]
-fn loaded(library: &Path) -> Result<Library, String> {
+fn loaded(library: &Path) -> Result<&'static Library, String> {
     use libloading::os::windows::{Library as Dll, LOAD_WITH_ALTERED_SEARCH_PATH}
     // SAFETY: the toolchain's own library, whose start-up code only sets up Rust.
-    unsafe { Dll::load_with_flags(library, LOAD_WITH_ALTERED_SEARCH_PATH) }.map(Library::from).map_err(|e| format!("{}: {e}", library.display()))
+    unsafe { Dll::load_with_flags(library, LOAD_WITH_ALTERED_SEARCH_PATH) }.map(|dll| kept_loaded(Library::from(dll))).map_err(|e| format!("{}: {e}", library.display()))
 }
 
 /// compiles each request on a thread of its own until Acord closes the pipe

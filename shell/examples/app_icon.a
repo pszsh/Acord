@@ -1,0 +1,10 @@
+//! writes Acord's icon as the pictures macOS makes an app's icon from
+
+fn main() {
+    let folder = std::path::PathBuf::from(std::env::args().nth(1).expect("the folder to write the pictures in"))
+    for side in [16u32, 32, 128, 256, 512] {
+        for (name, pixels) in [(format!("icon_{side}x{side}.png"), side), (format!("icon_{side}x{side}@2x.png"), side * 2)] {
+            std::fs::write(folder.join(name), acord_viewport::icon::png_of_acord(pixels)).expect("a picture is written");
+        }
+    }
+}

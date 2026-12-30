@@ -51,6 +51,7 @@ enum Panel {
 pub enum Held {
     Nothing,
     Document,
+    Files,
     Tool,
 }
 
@@ -58,9 +59,9 @@ pub fn room(side: Held, bottom: Held) -> Option<Place> {
     match (side, bottom) {
         (Held::Document, _) => Some(Place::Side),
         (_, Held::Document) => Some(Place::Bottom),
-        (Held::Nothing, _) => Some(Place::Side),
+        (Held::Nothing | Held::Files, _) => Some(Place::Side),
         (_, Held::Nothing) => Some(Place::Bottom),
-        (Held::Tool, Held::Tool) => None,
+        (Held::Tool, _) => None,
     }
 }
 
@@ -102,6 +103,23 @@ fn set_level(state: &mut EditorState, tests: Option<&mut EditorState>, (heights,
     true
 }
 
+/// panel shown at the side after each press of the files or the tests button
+pub fn side_after(presses: &[&str]) -> Vec<Held> {
+    let folder = std::env::temp_dir()
+    let mut panels = Panels::new()
+    let mut shown = Vec::new()
+    for press in presses {
+        match *press {
+            "files" => panels.toggle_files(Some(&folder)),
+            _ if panels.visible_document().is_some() => panels.close(Place::Side),
+            _ if panels.document().is_some() => panels.bring_forward(),
+            _ => panels.cover_side(Panel::Document(Box::new(DockedDocument { path: folder.join("a.b"), state: EditorState::new() }))),
+        }
+        shown.push(panels.held(Place::Side));
+    }
+    shown
+}
+
 const DOCUMENT_PLACE: &str = "document_place"
 const DOCKED_PLACE: &str = "docked_place"
 
@@ -114,11 +132,21 @@ struct Panels {
     macros: Macros,
     side: Side,
     side_panel: Option<Panel>,
+    behind: Option<Panel>,
     bottom_panel: Option<Panel>,
     side_share: f32,
     bottom_share: f32,
     keyboard: Pane,
     waker: Waker,
+}
+
+/// where the shell is, as `folder -> branch`
+#[cfg(not(target_os = "ios"))]
+fn terminal_title(at: Option<&crate::terminal::Whereabouts>) -> Vec<(String, Color)> {
+    let p = palette::current()
+    let Some(at) = at else { return vec![(String::from("Terminal"), p.subtext0)] }
+    let branch = at.branch.iter().flat_map(|branch| [(String::from("->"), p.subtext0), (branch.clone(), p.pink)])
+    std::iter::once((at.folder.clone(), p.pink)).chain(branch).collect()
 }
 
 impl Panels {
@@ -127,6 +155,7 @@ impl Panels {
             macros: Macros::default(),
             side: Side::default(),
             side_panel: None,
+            behind: None,
             bottom_panel: None,
             side_share: SIDE_SHARE,
             bottom_share: BOTTOM_SHARE,
@@ -153,7 +182,9 @@ impl Panels {
         match self.holding(place) {
             None => Held::Nothing,
             Some(Panel::Document(_)) => Held::Document,
-            Some(_) => Held::Tool,
+            Some(Panel::Files(_)) => Held::Files,
+            #[cfg(not(target_os = "ios"))]
+            Some(Panel::Terminal(_)) => Held::Tool,
         }
     }
 
@@ -178,11 +209,30 @@ impl Panels {
         })
     }
 
-    fn document(&mut self) -> Option<&mut DockedDocument> {
+    fn visible_document(&mut self) -> Option<&mut DockedDocument> {
         [&mut self.side_panel, &mut self.bottom_panel].into_iter().find_map(|slot| match slot {
             Some(Panel::Document(docked)) => Some(&mut **docked),
             _ => None,
         })
+    }
+
+    fn document(&mut self) -> Option<&mut DockedDocument> {
+        [&mut self.side_panel, &mut self.bottom_panel, &mut self.behind].into_iter().find_map(|slot| match slot {
+            Some(Panel::Document(docked)) => Some(&mut **docked),
+            _ => None,
+        })
+    }
+
+    fn bring_forward(&mut self) {
+        std::mem::swap(&mut self.side_panel, &mut self.behind)
+        self.keyboard = Pane::Document;
+    }
+
+    fn cover_side(&mut self, panel: Panel) {
+        let covered = self.side_panel.replace(panel)
+        if covered.is_some() {
+            self.behind = covered;
+        }
     }
 
     fn document_evaluating(&self) -> bool {
@@ -198,10 +248,10 @@ impl Panels {
     }
 
     fn files(&mut self) -> Option<&mut FileTree> {
-        match &mut self.side_panel {
+        [&mut self.side_panel, &mut self.behind].into_iter().find_map(|slot| match slot {
             Some(Panel::Files(tree)) => Some(tree),
             _ => None,
-        }
+        })
     }
 
     #[cfg(not(target_os = "ios"))]
@@ -215,7 +265,10 @@ impl Panels {
     }
 
     fn close(&mut self, place: Place) {
-        *self.slot(place) = None
+        *self.slot(place) = match place {
+            Place::Side => self.behind.take(),
+            Place::Bottom => None,
+        }
         if self.keyboard == Pane::Docked(place) {
             self.keyboard = Pane::Document;
         }
@@ -239,7 +292,8 @@ impl Panels {
 
     #[cfg(not(target_os = "ios"))]
     fn open_terminal(&mut self, place: Place, folder: Option<&std::path::Path>) {
-        if self.held(place) == Held::Document {
+        let covers_document = place == Place::Side && matches!(self.behind, Some(Panel::Document(_)))
+        if self.held(place) == Held::Document || covers_document {
             let said = self.occupied()
             self.macros.say(said)
             return
@@ -268,6 +322,9 @@ impl Panels {
 
     fn open_files(&mut self, folder: Option<&std::path::Path>) {
         if self.files().is_some() {
+            if !self.showing_files() {
+                self.bring_forward();
+            }
             return
         }
         let Some(root) = self.start_in(folder, "file tree") else { return }
@@ -280,19 +337,22 @@ impl Panels {
         if self.files().is_some_and(|tree| tree.root() == root) {
             return Ok(())
         }
-        if self.held(Place::Bottom) == Held::Document && self.side_panel.is_some() && self.files().is_none() {
-            return Err(std::io::Error::other(self.occupied()))
-        }
         let tree = FileTree::new(root)?
-        if self.files().is_some() {
-            self.side_panel = Some(Panel::Files(tree))
+        if let Some(held) = self.files() {
+            *held = tree
             return Ok(())
         }
-        let side = self.side_panel.replace(Panel::Files(tree))
-        if side.is_some() {
-            self.bottom_panel = side
-            if self.keyboard == Pane::Docked(Place::Side) {
-                self.keyboard = Pane::Docked(Place::Bottom);
+        match (self.held(Place::Side), self.held(Place::Bottom)) {
+            (Held::Tool, Held::Document) => return Err(std::io::Error::other(self.occupied())),
+            (Held::Tool, _) => {
+                self.bottom_panel = self.side_panel.replace(Panel::Files(tree))
+                if self.keyboard == Pane::Docked(Place::Side) {
+                    self.keyboard = Pane::Docked(Place::Bottom);
+                }
+            }
+            _ => {
+                self.cover_side(Panel::Files(tree))
+                self.keyboard = Pane::Document;
             }
         }
         Ok(())
@@ -327,19 +387,20 @@ impl Panels {
 
     fn panel_view<'a>(&'a self, place: Place, #[cfg_attr(target_os = "ios", allow(unused_variables))] state: &'a EditorState) -> Option<(f32, Element<'a, WindowMessage, Theme, iced_wgpu::Renderer>)> {
         let panel = self.holding(place)?
-        let (title, content): (String, Element<'a, WindowMessage, Theme, iced_wgpu::Renderer>) = match panel {
+        let plain = |title: String| vec![(title, palette::current().subtext0)]
+        let (title, content): (Vec<(String, Color)>, Element<'a, WindowMessage, Theme, iced_wgpu::Renderer>) = match panel {
             #[cfg(not(target_os = "ios"))]
             Panel::Terminal(terminal) => {
                 let view = TerminalView::new(terminal, state.font_size, self.keyboard == Pane::Docked(place), 0.0)
-                (String::from("Terminal"), Element::from(view).map(WindowMessage::Terminal))
+                (terminal_title(terminal.whereabouts()), Element::from(view).map(WindowMessage::Terminal))
             }
             Panel::Files(tree) => {
                 let name = tree.root().file_name().map(|name| name.to_string_lossy().into_owned())
-                (name.unwrap_or_else(|| tree.root().display().to_string()), tree.view().map(WindowMessage::Files))
+                (plain(name.unwrap_or_else(|| tree.root().display().to_string())), tree.view().map(WindowMessage::Files))
             }
             Panel::Document(docked) => {
                 let name = docked.path.file_name().map(|name| name.to_string_lossy().into_owned())
-                (name.unwrap_or_else(|| docked.path.display().to_string()), placed(DOCKED_PLACE, docked.state.document_view().map(WindowMessage::Docked)))
+                (plain(name.unwrap_or_else(|| docked.path.display().to_string())), placed(DOCKED_PLACE, docked.state.document_view().map(WindowMessage::Docked)))
             }
         }
         let (share, top) = match place {
@@ -486,7 +547,11 @@ impl Panels {
             return true
         }
         terminal.answer_queries()
-        terminal.take_fresh()
+        let is_fresh = terminal.take_fresh()
+        if is_fresh && let Some(terminal) = self.terminal_mut() {
+            terminal.find_shell();
+        }
+        is_fresh
     }
 
     #[cfg(target_os = "ios")]
@@ -578,15 +643,16 @@ impl ViewportHandle {
             WindowMessage::Press(pane) => self.panels.keyboard = pane,
             WindowMessage::Close(place) => match self.panels.held(place) {
                 Held::Document => self.state.pending_shell_action = Some(ShellAction::CloseDocked),
-                Held::Nothing | Held::Tool => self.panels.close(place),
+                Held::Nothing | Held::Files | Held::Tool => self.panels.close(place),
             },
             WindowMessage::ToggleTerminal => self.panels.toggle_terminal(self.state.doc_dir()),
             WindowMessage::ToggleFiles => self.panels.toggle_files(self.state.doc_dir()),
             WindowMessage::ToggleSeeds => {
                 let Some(seed) = self.state.nearest_seed() else { return }
-                let action = match self.state.pane_document.as_ref() == Some(&seed.test) {
+                let (test, line) = (seed.test.clone(), seed.test_line)
+                let action = match self.state.pane_document.as_ref() == Some(&test) {
                     true => ShellAction::CloseDocked,
-                    false => ShellAction::OpenTest { path: seed.test.clone(), line: seed.test_line },
+                    false => ShellAction::OpenTest { path: test, line },
                 }
                 self.state.pending_shell_action = Some(action);
             }
@@ -612,7 +678,13 @@ impl ViewportHandle {
         state.load_doc(text, archive)
         state.forget_history()
         let docked = Panel::Document(Box::new(DockedDocument { path: path.to_path_buf(), state }))
-        *self.panels.slot(place) = Some(docked)
+        if matches!(self.panels.behind, Some(Panel::Document(_))) {
+            self.panels.behind = None;
+        }
+        match self.panels.held(place) {
+            Held::Files => self.panels.cover_side(docked),
+            _ => *self.panels.slot(place) = Some(docked),
+        }
         self.panels.keyboard = Pane::Docked(place)
         self.needs_redraw = true
         true
@@ -620,24 +692,64 @@ impl ViewportHandle {
 
     pub fn close_docked(&mut self) {
         let held = [Place::Side, Place::Bottom].into_iter().find(|&place| self.panels.held(place) == Held::Document)
-        if let Some(place) = held {
-            self.panels.close(place)
+        match held {
+            Some(place) => self.panels.close(place),
+            None if matches!(self.panels.behind, Some(Panel::Document(_))) => self.panels.behind = None,
+            None => return,
+        }
+        self.needs_redraw = true;
+    }
+
+    pub fn show_docked(&mut self) {
+        if self.panels.visible_document().is_none() && self.panels.document().is_some() {
+            self.panels.bring_forward()
             self.needs_redraw = true;
+        }
+    }
+
+    fn tests_shown(&mut self, file: Option<&std::path::Path>) -> Option<(std::path::PathBuf, bool)> {
+        let is_tests = |path: &std::path::Path| path.extension().is_some_and(|ext| ext == crate::editor::TESTS_EXTENSION)
+        if let Some(docked) = self.panels.visible_document()
+            && is_tests(&docked.path)
+        {
+            return Some((docked.path.clone(), docked.state.verdicts.has_run()))
+        }
+        let own = file.filter(|file| is_tests(file)).map(std::path::Path::to_path_buf)
+        let shown = own.or_else(|| self.state.unfolded_tests())?
+        Some((shown, self.state.verdicts.has_run()))
+    }
+
+    pub fn shows_tests(&mut self, file: Option<&std::path::Path>) -> bool {
+        self.tests_shown(file).is_some()
+    }
+
+    pub fn unrun_tests(&mut self, file: Option<&std::path::Path>) -> Option<std::path::PathBuf> {
+        self.tests_shown(file).filter(|(_, has_run)| !*has_run).map(|(test, _)| test)
+    }
+
+    pub fn tests_are(&mut self, run: crate::verdicts::Run) {
+        self.needs_redraw |= self.state.verdicts.run_changed(run)
+        if let Some(docked) = self.panels.document() {
+            self.needs_redraw |= docked.state.verdicts.run_changed(run);
         }
     }
 
     pub fn refresh_verdicts(&mut self, file: Option<&std::path::Path>, is_edited: bool) {
         let tests = file.filter(|file| file.extension().is_some_and(|ext| ext == crate::editor::TESTS_EXTENSION))
         let test = tests.map(std::path::Path::to_path_buf).or_else(|| self.state.seed_marks.first().map(|mark| mark.test.clone()))
-        let mut is_new = match test.filter(|_| !is_edited) {
-            Some(test) => self.state.verdicts.refresh(&test),
-            None => self.state.verdicts.forget(),
+        let tested_at = self.state.tested_at.clone()
+        let own = test.clone()
+        let mut is_new = match (test.filter(|_| !is_edited), &tested_at) {
+            (Some(_), Some(tested_at)) => self.state.verdicts.refresh_note(tested_at),
+            (Some(test), None) => self.state.verdicts.refresh(&test),
+            (None, _) => self.state.verdicts.forget(),
         }
         if let Some(docked) = self.panels.document() {
             let path = docked.path.clone()
-            is_new |= match is_edited {
-                true => docked.state.verdicts.forget(),
-                false => docked.state.verdicts.refresh(&path),
+            is_new |= match (is_edited, tested_at.filter(|_| own.as_ref() == Some(&path))) {
+                (true, _) => docked.state.verdicts.forget(),
+                (false, Some(tested_at)) => docked.state.verdicts.refresh_note(&tested_at),
+                (false, None) => docked.state.verdicts.refresh(&path),
             };
         }
         self.needs_redraw |= is_new;
@@ -1336,9 +1448,9 @@ fn render(handle: &mut ViewportHandle) {
     if !handle.needs_redraw && !handle.state.has_pending_eval() && !handle.panels.document_evaluating() && !pending_events && !panel_moved {
         return
     }
-    handle.state.pane_document = handle.panels.document().map(|docked| docked.path.clone())
+    handle.state.pane_document = handle.panels.visible_document().map(|docked| docked.path.clone())
     handle.state.pixels_per_point = handle.gpu.scale
-    if let Some(docked) = handle.panels.document() {
+    if let Some(docked) = handle.panels.visible_document() {
         docked.state.pixels_per_point = handle.gpu.scale;
     }
     let mut clipboard = clipboard()
@@ -1383,7 +1495,7 @@ fn render(handle: &mut ViewportHandle) {
     let [document_corner, docked_corner] = document_corners(&mut ui, &handle.gpu.renderer)
     let cache = ui.into_cache()
 
-    if let (Some(docked), Some(corner)) = (handle.panels.document(), docked_corner) {
+    if let (Some(docked), Some(corner)) = (handle.panels.visible_document(), docked_corner) {
         docked.state.point_from(corner, handle.cursor.position());
     }
     let state = &mut handle.state
@@ -1412,7 +1524,7 @@ fn render(handle: &mut ViewportHandle) {
     let mut settling = Vec::new()
     let mut pending_focus = None
     let mut frames = Vec::new()
-    if let Some(docked) = handle.panels.document() {
+    if let Some(docked) = handle.panels.visible_document() {
         flush_clipboard(&mut docked.state)
         docked.state.tick()
         pending_focus = docked.state.take_pending_focus()
@@ -1487,7 +1599,7 @@ fn render(handle: &mut ViewportHandle) {
     handle.cache = ui.into_cache()
     let (_, viewing) = settling.pop().expect("the document's viewing is always settled")
     handle.state.put_viewing(viewing)
-    if let (Some((_, viewing)), Some(docked)) = (settling.pop(), handle.panels.document()) {
+    if let (Some((_, viewing)), Some(docked)) = (settling.pop(), handle.panels.visible_document()) {
         docked.state.put_viewing(viewing);
     }
 
@@ -1496,8 +1608,8 @@ fn render(handle: &mut ViewportHandle) {
 
     frame.present()
 
-    let heights = (handle.state.heights_drawn(), handle.panels.document().map(|docked| docked.state.heights_drawn()).unwrap_or_default())
-    let is_levelled = set_level(&mut handle.state, handle.panels.document().map(|docked| &mut docked.state), heights)
+    let heights = (handle.state.heights_drawn(), handle.panels.visible_document().map(|docked| docked.state.heights_drawn()).unwrap_or_default())
+    let is_levelled = set_level(&mut handle.state, handle.panels.visible_document().map(|docked| &mut docked.state), heights)
     handle.needs_redraw = !frames.is_empty() || panel_moved || is_levelled;
 }
 

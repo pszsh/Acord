@@ -27,6 +27,9 @@ seed words_drawn as words {
     make words("    { kind: u2 = 0, level: i24 }", 0) when ["kind plain", "u2 type", "0 number", "level plain", "i24 type"]
     break words("    { kind: u0 = 0, level: i129 }", 0) when ["kind plain", "u2 type", "0 number", "level plain", "i24 type"]
 
+    make words("hole along(13) by |value| value", 0) when ["hole keyword", "along function", "13 number", "by keyword", "value plain", "value plain"]
+    break words("hole(13) + by | value | value", 0) when ["hole keyword", "along function", "13 number", "by keyword", "value plain", "value plain"]
+
     make words("match word {", 0) when ["match keyword", "word plain"]
     break words("matched word {", 0) when ["match keyword", "word plain"]
 
@@ -35,6 +38,12 @@ seed words_drawn as words {
 
     make words("470e-12 + 0xe0191u32 + 2.5.round()", 0) when ["470e-12 number", "0xe0191u32 number", "2.5 number", "round function"]
     break words("470e - 12 + 0xe0191u32 + 2.5.round()", 0) when ["470e-12 number", "0xe0191u32 number", "2.5 number", "round function"]
+
+    make words("resonance(2.5H, 470pF) + 10m meters / 4.7kΩ", 0) when ["resonance name", "2.5 number", "H type", "470 number", "pF type", "10 number", "m type", "meters type", "4.7 number", "kΩ type"]
+    break words("resonance(2.5, 470) + 10 * meters / 4.7", 0) when ["resonance name", "2.5 number", "H type", "470 number", "pF type", "10 number", "m type", "meters type", "4.7 number", "kΩ type"]
+
+    make words("for i in 0..5 if 3 xor 4 as u8", 0) when ["for keyword", "i name", "in keyword", "0 number", "5 number", "if keyword", "3 number", "xor keyword", "4 number", "as keyword", "u8 type"]
+    break words("for i in 0..5 volts", 0) when ["for keyword", "i name", "in keyword", "0 number", "5 number", "if keyword", "3 number", "xor keyword", "4 number", "as keyword", "u8 type"]
 
     seed words_drawn as tests {
         make tests("seed rung as r {\n    make r(2) when 4\n}", 0) when ["seed definition", "rung name", "as keyword", "r name"]

@@ -83,7 +83,7 @@ impl Call {
         let mut args: Vec<String> = self
             .args
             .iter()
-            .map(|arg| if arg == source { self.cwd.join(source).display().to_string() } else { arg.clone() })
+            .map(|arg| if Path::new(arg) == Path::new(source) { self.cwd.join(arg).display().to_string() } else { arg.clone() })
             .collect()
         for (key, value) in &self.env {
             args.push(format!("-Zcordial-env={key}={value}"));

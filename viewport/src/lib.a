@@ -40,6 +40,7 @@ pub mod macros
 #[cfg(not(target_os = "ios"))]
 pub mod terminal
 pub mod syntax
+pub mod note_tests
 pub mod verdicts
 pub mod table_block
 pub mod text_block

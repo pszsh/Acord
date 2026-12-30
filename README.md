@@ -15,18 +15,17 @@ Or build it from source.
 
 ### Building
 
-Acord is written in Cordial, so you need [Spore](https://git.else-if.org/jess/spore) and the [Cordial](https://git.else-if.org/jess/cordial) compiler to build it. If you don't have them yet, `bootstrap` builds them with cargo first:
+Acord is written in Cordial, so you need [Spore](https://git.else-if.org/jess/spore) and the [Cordial](https://git.else-if.org/jess/cordial) compiler to build it. Spore is built with Spore, so if you don't have one yet, start with `bootstrap`:
 
 ```bash
 git clone https://git.else-if.org/jess/Acord.git
 cd Acord
 cargo xtask bootstrap
-spore install
 ```
 
-`bootstrap` pulls the submodules, builds Spore with cargo, builds Cordial, and installs both. `spore install` builds and installs Acord.
+`bootstrap` is the chain build that makes a Spore binary on any OS. It starts from the version cargo can build, uses that Spore to build the next one, and so on until the current version can be built. It only builds the versions it needs to get there, not every commit. At the end, Spore, Cordial and Acord are installed.
 
-You only need to run `bootstrap` once. After that, just use `spore`.
+You only need to run `bootstrap` once. After that, just use `spore`. `spore install` builds and installs Acord.
 
 You need:
 

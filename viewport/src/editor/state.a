@@ -92,6 +92,7 @@ pub struct EditorState {
     pub changed_lines: Vec<(usize, crate::workspace::LineChange)>,
     pub seed_marks: Vec<crate::seeds::SeedMark>,
     pub sapling: bool,
+    pub tested_at: Option<std::path::PathBuf>,
     pub inline_tests: Vec<(usize, String)>,
     pub tests_inline: bool,
     /// document open in the pane beside this one
@@ -240,8 +241,9 @@ impl EditorState {
             changed_lines: Vec::new(),
             seed_marks: Vec::new(),
             sapling: false,
+            tested_at: None,
             inline_tests: Vec::new(),
-            tests_inline: false,
+            tests_inline: true,
             pane_document: None,
             gaps: Vec::new(),
             groups: Vec::new(),

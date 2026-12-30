@@ -318,16 +318,14 @@ impl<'a, M: 'a + Clone> From<Dock<'a, M>> for Element<'a, M, Theme, iced_wgpu::R
     }
 }
 
-pub fn panel_header<'a, M: 'a + Clone>(title: String, top: f32, height: f32, on_close: M) -> Element<'a, M, Theme, iced_wgpu::Renderer> {
+pub fn panel_header<'a, M: 'a + Clone>(title: Vec<(String, iced_wgpu::core::Color)>, top: f32, height: f32, on_close: M) -> Element<'a, M, Theme, iced_wgpu::Renderer> {
     let p = palette::current()
     let close = button(text("×").font(crate::fonts::TEXT_FONT).size(crate::file_tree::ROW_TEXT + 2.0).color(p.overlay2))
         .padding(Padding { top: 0.0, right: 6.0, bottom: 0.0, left: 6.0 })
         .style(crate::widgets::style::menu_item)
         .on_press(on_close)
-    let strip = row![
-        text(title).font(crate::fonts::TEXT_FONT).size(crate::file_tree::ROW_TEXT - 1.0).color(p.subtext0).width(Length::Fill),
-        close,
-    ]
+    let words = title.into_iter().map(|(word, color)| text(word).font(crate::fonts::TEXT_FONT).size(crate::file_tree::ROW_TEXT - 1.0).color(color).into())
+    let strip = row![container(iced_widget::Row::with_children(words).spacing(6.0f32)).width(Length::Fill).clip(true), close]
     .align_y(iced_wgpu::core::alignment::Vertical::Center)
     container(strip)
         .width(Length::Fill)

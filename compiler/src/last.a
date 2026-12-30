@@ -23,8 +23,8 @@ impl Answer {
 
     pub fn outcome(&self) -> Outcome {
         if let Some(bug) = compiler_bug(&self.diagnostics) { return Outcome::Unavailable(bug) }
+        if self.failed { return Outcome::Refused(diagnostics::refusals(&self.diagnostics, SOURCE)) }
         let diagnostics = diagnostics::in_source(&self.diagnostics, SOURCE)
-        if self.failed { return Outcome::Refused(diagnostics) }
         let (shown, printed) = output::framed(&self.stdout)
         let panicked = (!self.succeeded).then(|| output::panicked(&self.stderr, SOURCE))
         let warnings = diagnostics.into_iter().filter(|d| d.level == Level::Warning).collect()

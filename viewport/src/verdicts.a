@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf}
 use std::time::SystemTime
 
 const RECORD: &str = ".sapling/verdicts.tsv"
+const REPORT: &str = ".sapling/report.txt"
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Half {
@@ -22,10 +23,105 @@ struct Claim {
     verdict: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Said {
+    pub line: usize,
+    pub text: String,
+    pub tone: Tone,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tone {
+    Right,
+    Wrong,
+    Note,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Reading {
+    test: PathBuf,
+    record: Option<SystemTime>,
+    report: Option<SystemTime>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Verdicts {
-    read_from: Option<(PathBuf, SystemTime)>,
+    read_from: Option<Reading>,
     claims: Vec<Claim>,
+    said: Vec<Said>,
+    run: Run,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Run {
+    #[default]
+    Idle,
+    Going,
+    Waiting,
+}
+
+const ENDS_A_FAILED_BUILD: [&str; 3] = ["could not compile", "test failed", "aborting due to"]
+
+fn case_said(line: &str, file: &str) -> Option<Said> {
+    let (_, rest) = line.split_once(&format!("{file}:"))?
+    let (number, text) = rest.split_once(": ")?
+    let text = match text {
+        "the breaking case passed" => "This gives the same answer as the make. A break has to give a different one.".to_string(),
+        _ => outcome(text),
+    }
+    Some(Said { line: number.parse::<usize>().ok()?.checked_sub(1)?, text, tone: Tone::Right })
+}
+
+/// value that came out and the one it differs from
+fn outcome(said: &str) -> String {
+    let Some(got) = said.strip_prefix("got ") else { return said.to_string() }
+    let Some((got, wanted)) = got.rsplit_once(", wanted ") else { return got.to_string() }
+    let got = match wanted.contains('.') {
+        true => got.to_string(),
+        false => got.replace(".0,", ",").replace(".0]", "]").replace(".0)", ")").trim_end_matches(".0").to_string(),
+    }
+    format!("{got}, not {wanted}")
+}
+
+fn made_value(line: &str) -> Option<&str> {
+    let claim = line.trim().strip_prefix("make ")?
+    Some(claim.rsplit_once(" when ").map_or("true", |(_, wanted)| wanted.trim()))
+}
+
+fn build_error(message: &str, place: Option<&str>, file: &str) -> Said {
+    let place = place.unwrap_or_default().trim().trim_start_matches("--> ").replace(['<', '>'], "")
+    let mut parts = place.rsplitn(3, ':')
+    let (_, line, path) = (parts.next(), parts.next().and_then(|line| line.parse::<usize>().ok()), parts.next().unwrap_or_default())
+    match line {
+        Some(line) if path.ends_with(file) => Said { line: line.saturating_sub(1), text: message.to_string(), tone: Tone::Wrong },
+        Some(line) => {
+            let name = path.rsplit('/').next().unwrap_or(path)
+            Said { line: 0, text: format!("{name}:{line}: {message}"), tone: Tone::Wrong }
+        }
+        None => Said { line: 0, text: message.to_string(), tone: Tone::Wrong },
+    }
+}
+
+pub fn said(report: &str, file: &str) -> Vec<Said> {
+    let lines: Vec<&str> = report.lines().collect()
+    let has_run = lines.iter().any(|line| line.starts_with("result: "))
+    let mut out = Vec::new()
+    for (at, line) in lines.iter().enumerate() {
+        if let Some(case) = ["broke: ", "held: ", "hole: "].iter().find_map(|word| line.trim_start().strip_prefix(word)) {
+            out.extend(case_said(case, file));
+        } else if let Some(why) = [" failed  ", " rejected  "].iter().find_map(|word| line.split_once(word)).map(|(_, why)| why) {
+            out.extend(case_said(why, file).map(|said| Said { tone: Tone::Wrong, ..said }));
+        } else if !has_run
+            && let Some((_, message)) = line.strip_prefix("error").and_then(|rest| rest.split_once(": "))
+            && !ENDS_A_FAILED_BUILD.iter().any(|ends| message.starts_with(ends))
+        {
+            out.push(build_error(message, lines.get(at + 1).copied().filter(|next| next.contains("--> ")), file));
+        }
+    }
+    if out.is_empty() && !has_run && !report.trim().is_empty() {
+        out.push(Said { line: 0, text: report.trim().to_string(), tone: Tone::Wrong });
+    }
+    out
 }
 
 fn halves(verdict: &str) -> Halves {
@@ -92,24 +188,73 @@ impl Verdicts {
 
     pub fn forget(&mut self) -> bool {
         self.claims.clear()
+        self.said.clear()
         self.read_from.take().is_some()
     }
 
+    pub fn refresh_note(&mut self, tested_at: &Path) -> bool {
+        let is_new = self.refresh(tested_at)
+        if is_new {
+            let name = tested_at.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default()
+            for said in &mut self.said {
+                said.text = said.text.replace(&format!("{name}.{}:", acord_core::doc::EXTENSION), &format!("{name}.md:"));
+            }
+        }
+        is_new
+    }
+
     pub fn refresh(&mut self, test: &Path) -> bool {
+        let written = |at: PathBuf| std::fs::metadata(at).and_then(|about| about.modified()).ok()
         let found = test.ancestors().skip(1).find_map(|root| {
-            let record = root.join(RECORD)
-            let written = std::fs::metadata(&record).ok()?.modified().ok()?
-            Some((record, written, test.strip_prefix(root).ok()?.display().to_string()))
+            let (record, report) = (written(root.join(RECORD)), written(root.join(REPORT)))
+            (record.is_some() || report.is_some()).then_some((root, Reading { test: test.to_path_buf(), record, report }))
         })
-        let Some((record, written, file)) = found else { return self.forget() }
-        let reading = (test.to_path_buf(), written)
+        let Some((root, reading)) = found else { return self.forget() }
         if self.read_from.as_ref() == Some(&reading) {
             return false
         }
-        let Ok(text) = std::fs::read_to_string(&record) else { return self.forget() }
-        self.claims = Verdicts::read(&text, &file)
+        let file = test.strip_prefix(root).unwrap_or(test).display().to_string().replace('\\', "/")
+        let text = |at: &str| std::fs::read_to_string(root.join(at)).unwrap_or_default().replace('\\', "/")
+        self.claims = Verdicts::read(&text(RECORD), &file)
+        self.said = said(&text(REPORT), &file)
         self.read_from = Some(reading)
         true
+    }
+
+    pub fn run_changed(&mut self, run: Run) -> bool {
+        std::mem::replace(&mut self.run, run) != run
+    }
+
+    pub fn has_run(&self) -> bool {
+        !self.claims.iter().all(|claim| claim.verdict == "not run") || !self.said.is_empty()
+    }
+
+    /// one line for each case of the tests starting at a line of their file
+    pub fn said_beside(&self, tests: &str, first: usize) -> Vec<Said> {
+        let mut out = self.said()
+        if self.run == Run::Going {
+            return out
+        }
+        let lines: Vec<&str> = tests.split('\n').collect()
+        let mut has_passed = false
+        for (at, line) in lines.iter().enumerate() {
+            if let Some(function) = function_at(&lines, at) {
+                has_passed = self.claimed(first + at, &function).0 == Half::Passed;
+            } else if let Some(value) = made_value(line).filter(|_| has_passed && out.iter().all(|said| said.line != first + at)) {
+                out.push(Said { line: first + at, text: value.to_string(), tone: Tone::Right });
+            }
+        }
+        out.sort_by_key(|said| said.line)
+        out
+    }
+
+    fn said(&self) -> Vec<Said> {
+        let note = |text: &str| vec![Said { line: 0, text: text.to_string(), tone: Tone::Note }]
+        match self.run {
+            Run::Going => note("Running"),
+            Run::Waiting if !self.has_run() => note("Not run since the last change. Close these tests and open them again to run them."),
+            _ => self.said.clone(),
+        }
     }
 
     pub fn of(&self, line: usize, opening: &str) -> Halves {
@@ -127,5 +272,14 @@ impl Verdicts {
 }
 
 pub fn tests_shown(record: &str, file: &str, tests: &str) -> Vec<(usize, Halves)> {
-    Verdicts { read_from: None, claims: Verdicts::read(record, file) }.in_file(tests)
+    Verdicts { claims: Verdicts::read(record, file), ..Verdicts::default() }.in_file(tests)
+}
+
+pub fn cases_shown(record: &str, report: &str, file: &str, tests: &str) -> Vec<(usize, String)> {
+    let verdicts = Verdicts { claims: Verdicts::read(record, file), said: said(report, file), ..Verdicts::default() }
+    verdicts.said_beside(tests, 0usize).into_iter().map(|said| (said.line, said.text)).collect()
+}
+
+pub fn said_shown(report: &str, file: &str) -> Vec<(usize, String, bool)> {
+    said(report, file).into_iter().map(|said| (said.line, said.text, said.tone == Tone::Wrong)).collect()
 }

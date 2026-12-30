@@ -15,7 +15,7 @@ bash "$ROOT/scripts/linux/build.sh"
 # XDG-correct install: binary, icon, and .desktop entry into ~/.local/.
 BIN_DIR="${XDG_BIN_HOME:-$HOME/.local/bin}"
 APP_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
-ICON_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/256x256/apps"
+ICON_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/scalable/apps"
 
 mkdir -p "$BIN_DIR" "$APP_DIR" "$ICON_DIR"
 
@@ -25,9 +25,7 @@ sleep 0.3
 
 install -m 755 "$ROOT/build/bin/Acord" "$BIN_DIR/Acord"
 
-if [ -f "$ROOT/build/bin/icon.png" ]; then
-    install -m 644 "$ROOT/build/bin/icon.png" "$ICON_DIR/acord.png"
-fi
+install -m 644 "$ROOT/build/bin/acord.svg" "$ICON_DIR/acord.svg"
 
 cat > "$APP_DIR/acord.desktop" <<EOF
 [Desktop Entry]
@@ -48,7 +46,7 @@ fi
 
 echo "Installed:"
 echo "  binary  → $BIN_DIR/Acord"
-echo "  icon    → $ICON_DIR/acord.png"
+echo "  icon    → $ICON_DIR/acord.svg"
 echo "  desktop → $APP_DIR/acord.desktop"
 
 case ":$PATH:" in

@@ -23,13 +23,18 @@ use crate::{Action, Wake}
 use crate::dialog::{Asked, Dialogs}
 
 mod diffs
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod desktop_scale
 mod opening
 mod seeds
+pub(crate) use seeds::Runs
 mod workspaces
 
 const TICK: Duration = Duration::from_millis(100)
 
 pub fn event_loop() -> EventLoop<Wake> {
+    #[cfg(target_os = "linux")]
+    desktop_scale::told_to_winit()
     let mut builder = EventLoop::<Wake>::with_user_event()
     #[cfg(target_os = "macos")]
     {
@@ -174,7 +179,7 @@ impl App {
     }
 
     fn note_recent(&mut self, opened: &Path) {
-        let Ok(opened) = opened.canonicalize() else { return }
+        let Ok(opened) = acord_core::persist::real_path(opened) else { return }
         let recent = crate::recent::noted(&self.config.recent(), &opened)
         self.show_recent(recent);
     }
@@ -1075,24 +1080,29 @@ fn show(editor: &mut Editor) {
     crate::macos::window::listed(&editor.window, true);
 }
 
+/// a window with Acord's icon, named after its entry in a Linux app menu
+fn window_of(title: impl Into<String>, size: LogicalSize<f64>) -> WindowAttributes {
+    let attributes = WindowAttributes::default().with_title(title).with_inner_size(size)
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    let attributes = attributes.with_window_icon(icon::load())
+    #[cfg(target_os = "linux")]
+    let attributes = winit::platform::wayland::WindowAttributesExtWayland::with_name(attributes, "acord", "Acord")
+    attributes
+}
+
 fn editor_attributes() -> WindowAttributes {
-    let attributes = WindowAttributes::default().with_title("Acord").with_inner_size(LogicalSize::new(1200.0, 800.0))
+    let attributes = window_of("Acord", LogicalSize::new(1200.0, 800.0))
     #[cfg(target_os = "macos")]
     let attributes = {
         use winit::platform::macos::WindowAttributesExtMacOS
         attributes.with_titlebar_transparent(true).with_title_hidden(true).with_fullsize_content_view(true)
     }
-    #[cfg(any(target_os = "windows", target_os = "linux"))]
-    let attributes = attributes.with_window_icon(icon::load())
     attributes
 }
 
 fn browser_attributes() -> WindowAttributes {
     let title = if cfg!(target_os = "macos") { "Documents" } else { "Documents - Acord" }
-    let attributes = WindowAttributes::default().with_title(title).with_inner_size(LogicalSize::new(900.0, 650.0))
-    #[cfg(any(target_os = "windows", target_os = "linux"))]
-    let attributes = attributes.with_window_icon(icon::load())
-    attributes
+    window_of(title, LogicalSize::new(900.0, 650.0))
 }
 
 fn launch_files() -> Vec<PathBuf> {
@@ -1100,7 +1110,7 @@ fn launch_files() -> Vec<PathBuf> {
     #[cfg(target_os = "macos")]
     let named = named.chain(crate::macos::launch_files())
     let mut files: Vec<PathBuf> = Vec::new()
-    for path in named.map(|path| std::fs::canonicalize(&path).unwrap_or(path)) {
+    for path in named.map(|path| acord_core::persist::real_path(&path).unwrap_or(path)) {
         if !files.contains(&path) {
             files.push(path);
         }
@@ -1228,11 +1238,9 @@ mod opener {
 
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 mod icon {
+    const SIDE: u32 = 256
+
     pub fn load() -> Option<winit::window::Icon> {
-        let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf()
-        let bytes = std::fs::read(exe_dir.join("icon.png")).ok()?
-        let image = image::load_from_memory(&bytes).ok()?.into_rgba8()
-        let (width, height) = image.dimensions()
-        winit::window::Icon::from_rgba(image.into_raw(), width, height).ok()
+        winit::window::Icon::from_rgba(acord_viewport::icon::of_acord(SIDE), SIDE, SIDE).ok()
     }
 }

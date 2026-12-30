@@ -25,6 +25,18 @@ fn now_epoch() -> u64 {
         .as_secs()
 }
 
+/// a path without the prefix Windows gives one it has looked up, which other programs show or refuse
+pub fn without_lookup_prefix(path: &str) -> &str {
+    let plain = path.strip_prefix(r"\\?\").filter(|rest| rest.as_bytes().get(1usize) == Some(&b':'))
+    plain.unwrap_or(path)
+}
+
+/// where a path really is, through every link
+pub fn real_path(path: &Path) -> std::io::Result<PathBuf> {
+    let found = std::fs::canonicalize(path)?
+    Ok(found.to_str().map(|found| PathBuf::from(without_lookup_prefix(found))).unwrap_or(found))
+}
+
 fn title_from_text(text: &str) -> String {
     for line in text.lines() {
         let trimmed = line.trim()

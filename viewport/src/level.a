@@ -18,6 +18,7 @@ pub struct Group {
     pub first: usize,
     pub end: usize,
     pub is_tests: bool,
+    pub order: usize,
 }
 
 impl Group {
@@ -31,8 +32,9 @@ impl Group {
 }
 
 pub fn groups(pairs: &[Pair]) -> (Vec<Group>, Vec<Group>) {
-    let program = pairs.iter().map(|pair| Group { first: pair.item, end: pair.below, is_tests: false }).collect()
-    let tests = pairs.iter().map(|pair| Group { first: pair.test, end: pair.test_end, is_tests: true }).collect()
+    let ordered = || pairs.iter().enumerate()
+    let program = ordered().map(|(order, pair)| Group { first: pair.item, end: pair.below, is_tests: false, order }).collect()
+    let tests = ordered().map(|(order, pair)| Group { first: pair.test, end: pair.test_end, is_tests: true, order }).collect()
     (program, tests)
 }
 
@@ -46,7 +48,7 @@ fn item_start(lines: &[&str], function: usize) -> usize {
     function - above.take_while(|line| line.trim_start().starts_with("//") || line.trim_start().starts_with("#[")).count()
 }
 
-fn item_end(lines: &[&str], function: usize) -> usize {
+pub(crate) fn item_end(lines: &[&str], function: usize) -> usize {
     let opening = lines[function]
     let count = |of: char| opening.matches(of).count()
     if count('{') > 0usize && count('{') == count('}') {

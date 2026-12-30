@@ -1,8 +1,11 @@
 use std::collections::HashMap
 use std::path::{Path, PathBuf}
+use std::sync::mpsc::{Receiver, TryRecvError}
+use std::time::{Duration, Instant}
 
 use acord_viewport::editor::{OpenPlace, Opened}
 use acord_viewport::seeds::{SeedMark, Standing}
+use acord_viewport::verdicts::Run
 use winit::event_loop::ActiveEventLoop
 use winit::window::WindowId
 
@@ -13,19 +16,117 @@ const SEEDED: &[&str] = &["rs", "a", TESTS]
 const TESTS: &str = "b"
 
 fn sapling() -> Option<PathBuf> {
-    let installed = dirs::home_dir().map(|home| home.join(".cargo/bin/sapling")).filter(|path| path.is_file())
+    let name = format!("sapling{}", std::env::consts::EXE_SUFFIX)
+    let installed = dirs::home_dir().map(|home| home.join(".cargo/bin").join(&name)).filter(|path| path.is_file())
     installed.or_else(|| {
         let path = std::env::var_os("PATH")?
-        std::env::split_paths(&path).map(|dir| dir.join("sapling")).find(|candidate| candidate.is_file())
+        std::env::split_paths(&path).map(|dir| dir.join(&name)).find(|candidate| candidate.is_file())
     })
+}
+
+/// note and test file when the open file is either one
+fn tested_note(file: &Path) -> Option<(PathBuf, PathBuf)> {
+    let file = acord_core::persist::real_path(file).ok()?
+    let (note, tests) = (file.with_extension("md"), file.with_extension(TESTS))
+    let has_program = ["a", "rs"].iter().any(|ext| file.with_extension(ext).is_file())
+    let is_either = file == note || (file == tests && !has_program)
+    (is_either && note.is_file() && tests.is_file()).then_some((note, tests))
+}
+
+fn mark_note(editor: &mut crate::editor::Editor, sapling: &Path, note: &Path, tests: &Path) {
+    let text = std::fs::read_to_string(note).unwrap_or_default()
+    let held = std::fs::read_to_string(tests).unwrap_or_default()
+    let root = acord_core::persist::acord_dir().join("tests")
+    let Ok((source, tested_at)) = acord_viewport::note_tests::prepared(&root, note, &text, &held) else { return }
+    let at = source.parent().unwrap_or(&root).to_path_buf()
+    let marks: Vec<SeedMark> = match asked(sapling, &at, &["marks", &source.display().to_string()]) {
+        Ok(said) => {
+            let read = acord_viewport::seeds::read(&said)
+            read.into_iter().map(|mark| SeedMark { test: tests.to_path_buf(), ..mark }).collect()
+        }
+        Err(_) => acord_viewport::seeds::unproven(tests, &held, &text),
+    }
+    let state = editor.viewport.edit()
+    state.tested_at = Some(tested_at)
+    state.sapling = false
+    if editor.file.as_deref().and_then(|file| acord_core::persist::real_path(file).ok()).as_deref() == Some(note) {
+        state.inline_tests = inline_tests(&marks)
+        state.seed_marks = marks;
+    }
 }
 
 fn seeded(path: &Path) -> bool {
     path.extension().and_then(|e| e.to_str()).is_some_and(|ext| SEEDED.contains(&ext))
 }
 
+const SLOW: Duration = Duration::from_secs(10)
+
+#[derive(Default)]
+pub(crate) struct Runs {
+    running: Option<Receiver<Duration>>,
+    tried: Option<u64>,
+    is_slow: bool,
+}
+
+pub fn runs_again(tried: Option<u64>, text: u64, is_slow: bool) -> bool {
+    tried.is_none_or(|tried| tried != text && !is_slow)
+}
+
+impl Runs {
+    pub(crate) fn now(&mut self) -> Run {
+        let resting = if self.is_slow { Run::Waiting } else { Run::Idle }
+        let Some(running) = &self.running else { return resting }
+        match running.try_recv() {
+            Err(TryRecvError::Empty) => Run::Going,
+            done => {
+                self.is_slow = done.is_ok_and(|took| took > SLOW)
+                self.running = None
+                Run::Idle
+            }
+        }
+    }
+
+    pub(crate) fn reread(&mut self) {
+        if !self.is_slow {
+            self.tried = None;
+        }
+    }
+
+    pub(crate) fn hidden(&mut self) {
+        self.tried = None
+        self.is_slow = false;
+    }
+
+    pub(crate) fn start(&mut self, test: PathBuf, text: u64) {
+        if !runs_again(self.tried, text, self.is_slow) {
+            return
+        }
+        let Some(sapling) = sapling() else { return }
+        self.tried = Some(text)
+        let (done, running) = std::sync::mpsc::channel()
+        self.running = Some(running)
+        std::thread::spawn(move || {
+            let began = Instant::now()
+            let at = test.parent().unwrap_or(Path::new("/")).to_path_buf()
+            let _ = asked(&sapling, &at, &["test", &test.display().to_string()])
+            let _ = done.send(began.elapsed())
+        });
+    }
+}
+
+fn quietly(program: &Path) -> std::process::Command {
+    #[allow(unused_mut)]
+    let mut command = std::process::Command::new(program)
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _
+        command.creation_flags(0x0800_0000u32);
+    }
+    command
+}
+
 fn asked(sapling: &Path, at: &Path, args: &[&str]) -> Result<String, String> {
-    let ran = std::process::Command::new(sapling)
+    let ran = quietly(sapling)
         .args(args)
         .current_dir(at)
         .env("SAPLING_HEADLESS", "1")
@@ -51,12 +152,17 @@ fn inline_tests(marks: &[SeedMark]) -> Vec<(usize, String)> {
 impl App {
     pub(super) fn refresh_seeds(&mut self, id: WindowId) {
         let Some(editor) = self.editor(id) else { return }
+        editor.tests_reread()
         let state = editor.viewport.edit()
         state.seed_marks.clear()
         state.inline_tests.clear()
+        state.tested_at = None
         let (Some(file), Some(sapling)) = (editor.file.clone(), sapling()) else {
             editor.viewport.edit().sapling = false
             return
+        }
+        if let Some((note, tests)) = tested_note(&file) {
+            return mark_note(editor, &sapling, &note, &tests)
         }
         if !seeded(&file) {
             editor.viewport.edit().sapling = false
@@ -90,6 +196,7 @@ impl App {
         let Some(editor) = self.front.filter(|_| opened).and_then(|front| self.editor(front)) else { return }
         let line = line.saturating_sub(1)
         if editor.docked_path() == Some(path) {
+            editor.viewport.show_docked()
             if let Some(docked) = editor.viewport.docked() {
                 docked.state.go_to_line(line);
             }

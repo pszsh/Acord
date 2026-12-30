@@ -50,6 +50,9 @@ arboard = { version = "3", optional = true }
 trash = { version = "5", optional = true }
 alacritty_terminal = { version = "0.26", default-features = false }
 
+[target.'cfg(all(unix, not(target_os = "ios")))'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 naga = { version = "27", features = ["wgsl-in"] }
 

@@ -32,3 +32,14 @@ seed circle_colours as circle {
     make circle(Half::Failed, Half::Unknown) when (vec![255u8, 4, 4, 255], vec![128u8, 128, 128, 255])
     break circle(Half::Failed, Half::Failed) when (vec![255u8, 4, 4, 255], vec![128u8, 128, 128, 255])
 }
+
+seed png_of_acord as png {
+    let sides = |drawn: Vec<u8>| tiny_skia::Pixmap::decode_png(&drawn).map(|picture| (picture.width(), picture.height())).unwrap_or_default()
+    make sides(png(32)) when (32u32, 32u32)
+    break sides(png(64)) when (32u32, 32u32)
+}
+
+seed of_acord as icon {
+    make icon(64)[(32 * 64 + 32) * 4 + 3] when 255
+    break icon(64)[3] when 255
+}

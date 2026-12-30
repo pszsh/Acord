@@ -7,6 +7,7 @@ use acord_core::persist
 use acord_viewport::companion
 use acord_viewport::disk::{Conflict, DiskWatch}
 use acord_viewport::editor::{Choice, EditorState, SettingsView}
+use acord_viewport::verdicts::Run
 use acord_viewport::{Message, RenderMode, ViewportHandle}
 use winit::window::Window
 
@@ -35,6 +36,7 @@ pub struct Editor {
     autosaved: Option<u64>,
     checking: bool,
     pub(crate) docked: Option<crate::docked::Docked>,
+    test_runs: crate::app::Runs,
     #[cfg(target_os = "macos")]
     pub title: crate::macos::title::TitleBar,
 }
@@ -61,6 +63,7 @@ impl Editor {
             autosaved: None,
             checking: false,
             docked: None,
+            test_runs: Default::default(),
             #[cfg(target_os = "macos")]
             title,
         }
@@ -256,10 +259,32 @@ impl Editor {
         }
     }
 
+    pub(crate) fn tests_reread(&mut self) {
+        self.test_runs.reread();
+    }
+
+    fn run_shown_tests(&mut self, text: &str, is_edited: bool) {
+        let run = self.test_runs.now()
+        self.viewport.tests_are(run)
+        if run == Run::Going || is_edited {
+            return
+        }
+        match self.viewport.unrun_tests(self.file.as_deref()) {
+            Some(test) => {
+                let tests = std::fs::read_to_string(&test).unwrap_or_default()
+                let at = self.viewport.state().tested_at.clone().unwrap_or(test)
+                self.test_runs.start(at, hash(&format!("{text}\0{tests}")));
+            }
+            None if !self.viewport.shows_tests(self.file.as_deref()) => self.test_runs.hidden(),
+            None => {}
+        }
+    }
+
     pub fn tick(&mut self) -> Option<Check> {
         let text = self.text()
         let is_edited = self.clean.as_deref() != Some(text.as_str()) || self.docked_edited()
         self.viewport.refresh_verdicts(self.file.as_deref(), is_edited)
+        self.run_shown_tests(&text, is_edited)
         if is_effectively_blank(&text) {
             return None
         }

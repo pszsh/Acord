@@ -28,7 +28,8 @@ pub struct Place {
 pub const BUILT_BY: Option<Place> = None;
 
 const HOST: &str = "https://git.else-if.org/jess";
-const EARLIER: &str = "/tmp/acord/bootstrap";
+/// where 0.9.0 and its first patch build spore and Cordial, whatever folder they are cloned into
+const BUILT_IN: [&str; 2] = ["/tmp/spore/target", "/tmp/cordial/build"];
 
 fn failed(why: String) -> ExitCode {
     eprintln!("{why}");
@@ -55,6 +56,52 @@ fn emptied(folder: &Path) -> Result<(), ExitCode> {
     std::fs::create_dir_all(folder).map_err(|why| failed(format!("{}: {why}", folder.display())))
 }
 
+/// how a clone stands beside the branch it follows
+pub struct Clone<'a> {
+    pub branch: &'a str,
+    pub is_edited: bool,
+    pub ahead: u32,
+    pub behind: u32,
+}
+
+/// whether bootstrap moves a clone to the latest commit, or why it builds the clone as it is
+pub fn catches_up(clone: &Clone) -> Result<bool, String> {
+    match clone {
+        Clone { branch: "HEAD", .. } => Err("This clone is on a commit of its own, not on a branch, so that commit is what gets built.".to_string()),
+        Clone { behind: 0, .. } => Ok(false),
+        Clone { is_edited: true, behind, .. } => Err(format!("This clone has edits in it, so it stays {} behind and is built as it is.", crate::progress::counted(u64::from(*behind), "commit"))),
+        Clone { ahead: 1.., behind, .. } => Err(format!("This clone has commits of its own, so it stays {} behind and is built as it is.", crate::progress::counted(u64::from(*behind), "commit"))),
+        _ => Ok(true),
+    }
+}
+
+/// moves the clone to the latest commit of its branch, and says whether it moved
+pub fn caught_up(repo_root: &Path) -> Result<bool, ExitCode> {
+    let asked = |args: &[&str]| told(repo_root, args).map_err(failed);
+    let branch = asked(&["rev-parse", "--abbrev-ref", "HEAD"])?;
+    if branch != "HEAD" {
+        if told(repo_root, &["rev-parse", "--abbrev-ref", "@{upstream}"]).is_err() {
+            eprintln!("The branch {branch} follows no other, so it is built as it is.");
+            return Ok(false);
+        }
+        if let Err(why) = told(repo_root, &["fetch"]) {
+            eprintln!("The latest commits could not be fetched, so this clone is built as it is. {why}");
+            return Ok(false);
+        }
+    }
+    let count = |range: &str| told(repo_root, &["rev-list", "--count", range]).ok().and_then(|count| count.parse().ok()).unwrap_or(0);
+    let edits = asked(&["status", "--porcelain", "--untracked-files=no", "--ignore-submodules=all"])?;
+    let clone = Clone { branch: &branch, is_edited: !edits.is_empty(), ahead: count("@{upstream}..HEAD"), behind: count("HEAD..@{upstream}") };
+    match catches_up(&clone) {
+        Ok(false) => Ok(false),
+        Ok(true) => in_folder("git", repo_root, &["merge", "--ff-only", "@{upstream}"]).map(|()| true),
+        Err(why) => {
+            eprintln!("{why}");
+            Ok(false)
+        }
+    }
+}
+
 /// what bootstrap does with a submodule, given git's status line for it
 pub fn fetches(status: &str, is_ahead: bool, is_edited: bool) -> Result<bool, String> {
     match (status.chars().next(), is_ahead, is_edited) {
@@ -65,10 +112,13 @@ pub fn fetches(status: &str, is_ahead: bool, is_edited: bool) -> Result<bool, St
 }
 
 /// brings the submodules to the commits this clone names, leaving anyone's own work where it is
-pub fn submodules_ready(repo_root: &Path) -> Result<(), ExitCode> {
+pub fn submodules_ready(repo_root: &Path, unneeded: &[&str]) -> Result<(), ExitCode> {
     let listed = told(repo_root, &["submodule", "status"]).map_err(|why| failed(format!("{why}\nthis needs a git clone of {HOST}/Acord, not a downloaded copy of its files")))?;
     for status in listed.lines() {
         let path = status[1..].split_whitespace().nth(1).ok_or_else(|| failed(format!("git gave an unreadable submodule status: {status}")))?;
+        if unneeded.contains(&path) {
+            continue;
+        }
         let folder = repo_root.join(path);
         let is_there = !status.starts_with('-');
         let staged = told(repo_root, &["ls-files", "-s", "--", path]).map_err(failed)?;
@@ -107,9 +157,41 @@ fn unpacked(archive: &Path, folder: &Path) -> Result<PathBuf, ExitCode> {
     entries.flatten().map(|entry| entry.path()).find(|path| path.is_dir()).ok_or_else(|| failed(format!("{} holds no folder", archive.display())))
 }
 
+const OWNER: &str = "built-from";
+/// downloads, each named by its hash
+const DOWNLOADS: &str = "cache";
+
+/// whether what a build folder holds came from another source, whose files' dates say nothing about this one's
+pub fn is_anothers(held: Option<&str>, owner: &str) -> bool {
+    held != Some(owner)
+}
+
+/// a build folder holding nothing from another source
+pub fn claimed(folder: &Path, owner: &str) -> Result<(), ExitCode> {
+    let refused = |why: std::io::Error| failed(format!("{}: {why}", folder.display()));
+    std::fs::create_dir_all(folder).map_err(refused)?;
+    let held = std::fs::read_to_string(folder.join(OWNER)).ok();
+    if is_anothers(held.as_deref(), owner) {
+        for entry in std::fs::read_dir(folder).map_err(refused)? {
+            let entry = entry.map_err(refused)?;
+            if entry.file_name() == DOWNLOADS {
+                continue;
+            }
+            let (path, kind) = (entry.path(), entry.file_type().map_err(refused)?);
+            let removed = match (kind.is_symlink(), kind.is_dir()) {
+                (true, _) => std::fs::remove_file(&path).or_else(|_| std::fs::remove_dir(&path)),
+                (_, true) => std::fs::remove_dir_all(&path),
+                _ => std::fs::remove_file(&path),
+            };
+            removed.map_err(refused)?;
+        }
+    }
+    std::fs::write(folder.join(OWNER), owner).map_err(refused)
+}
+
 /// installs an earlier release's spore and Cordial: published ones, or built by its own bootstrap
-pub fn installed(place: &Place) -> Result<(), ExitCode> {
-    let folder = Path::new(EARLIER).join(place.tag);
+pub fn installed(place: &Place, builds: &Path) -> Result<(), ExitCode> {
+    let folder = builds.join("bootstrap").join(place.tag);
     emptied(&folder)?;
     eprintln!("this release is built by {}'s spore, so that comes first", place.tag);
     let published = place.binaries.iter().find(|built| built.os == std::env::consts::OS && built.arch == std::env::consts::ARCH);
@@ -122,6 +204,9 @@ pub fn installed(place: &Place) -> Result<(), ExitCode> {
     let commit = told(&folder, &["rev-parse", "HEAD"]).map_err(failed)?;
     if commit != place.commit {
         return Err(failed(format!("{} is at {commit}, and this release was made with it at {}", place.tag, place.commit)));
+    }
+    for built in BUILT_IN {
+        claimed(Path::new(built), place.tag)?;
     }
     let mut bootstrap = Command::new("cargo");
     bootstrap.args(["xtask", "bootstrap", "--toolchain=2"]).current_dir(&folder).env_remove("RUSTUP_TOOLCHAIN").env_remove("CARGO_TARGET_DIR");

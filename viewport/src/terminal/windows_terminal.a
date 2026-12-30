@@ -1,0 +1,160 @@
+use alacritty_terminal::vte::ansi::{CursorShape, NamedColor, Rgb}
+use serde_json::Value
+
+/// what Windows Terminal's default profile says about a terminal
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Profile {
+    pub command: Option<String>,
+    pub cursor: Option<CursorShape>,
+    pub colors: Vec<(usize, Rgb)>,
+}
+
+const POWERSHELL: &str = "{61c54bbd-c2c6-5271-96e7-009a87ff44bf}"
+const COMMAND_PROMPT: &str = "{0caa0dad-35be-5f56-a8ff-afceeeaa6101}"
+
+const COLORS: [(&str, NamedColor); 19] = [
+    ("black", NamedColor::Black),
+    ("red", NamedColor::Red),
+    ("green", NamedColor::Green),
+    ("yellow", NamedColor::Yellow),
+    ("blue", NamedColor::Blue),
+    ("purple", NamedColor::Magenta),
+    ("cyan", NamedColor::Cyan),
+    ("white", NamedColor::White),
+    ("brightBlack", NamedColor::BrightBlack),
+    ("brightRed", NamedColor::BrightRed),
+    ("brightGreen", NamedColor::BrightGreen),
+    ("brightYellow", NamedColor::BrightYellow),
+    ("brightBlue", NamedColor::BrightBlue),
+    ("brightPurple", NamedColor::BrightMagenta),
+    ("brightCyan", NamedColor::BrightCyan),
+    ("brightWhite", NamedColor::BrightWhite),
+    ("foreground", NamedColor::Foreground),
+    ("background", NamedColor::Background),
+    ("cursorColor", NamedColor::Cursor),
+]
+
+/// the settings as plain JSON, without the comments and last commas Windows Terminal allows
+fn plain(settings: &str) -> String {
+    let mut out = String::with_capacity(settings.len())
+    let mut chars = settings.trim_start_matches('\u{feff}').chars().peekable()
+    let mut is_quoted = false
+    while let Some(c) = chars.next() {
+        match (is_quoted, c, chars.peek()) {
+            (true, '\\', Some(_)) => {
+                out.push(c)
+                out.extend(chars.next());
+            }
+            (_, '"', _) => {
+                is_quoted = !is_quoted
+                out.push(c);
+            }
+            (false, '/', Some('/')) => while chars.peek().is_some_and(|c| *c != '\n') { chars.next(); },
+            (false, '/', Some('*')) => {
+                chars.next()
+                let mut last = ' '
+                for c in chars.by_ref() {
+                    if last == '*' && c == '/' { break }
+                    last = c;
+                }
+            }
+            (false, '}' | ']', _) => {
+                let end = out.trim_end().trim_end_matches(',').len()
+                out.truncate(end)
+                out.push(c);
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn rgb(written: &str) -> Option<Rgb> {
+    let hex = written.strip_prefix('#')?
+    let value = u32::from_str_radix(hex, 16u32).ok()?
+    match hex.len() {
+        6 => Some(Rgb { r: (value >> 16) as u8, g: (value >> 8) as u8, b: value as u8 }),
+        3 => {
+            let part = |at: u32| ((value >> at) as u8 & 15u8) * 17u8
+            Some(Rgb { r: part(8u32), g: part(4u32), b: part(0u32) })
+        }
+        _ => None,
+    }
+}
+
+fn shape(written: &str) -> Option<CursorShape> {
+    match written {
+        "bar" => Some(CursorShape::Beam),
+        "underscore" | "doubleUnderscore" => Some(CursorShape::Underline),
+        "filledBox" | "vintage" => Some(CursorShape::Block),
+        "emptyBox" => Some(CursorShape::HollowBlock),
+        _ => None,
+    }
+}
+
+/// a command with each `%NAME%` replaced by its value
+fn expanded(command: &str, value: &dyn Fn(&str) -> Option<String>) -> String {
+    let mut out = String::new()
+    let mut rest = command
+    while let Some((before, after)) = rest.split_once('%') {
+        out.push_str(before)
+        match after.split_once('%').and_then(|(name, after)| Some((value(name)?, after))) {
+            Some((held, after)) => {
+                out.push_str(&held)
+                rest = after;
+            }
+            None => {
+                out.push('%')
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest)
+    out
+}
+
+fn command_of(profile: &Value, guid: &str, said: &dyn Fn(&str) -> Option<Value>, value: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    if let Some(command) = said("commandline").as_ref().and_then(Value::as_str) {
+        return Some(expanded(command, value))
+    }
+    match (profile["source"].as_str(), guid) {
+        (Some("Windows.Terminal.PowershellCore"), _) => Some(String::from("pwsh.exe")),
+        (Some("Windows.Terminal.Wsl"), _) => profile["name"].as_str().map(|name| format!("wsl.exe -d \"{name}\"")),
+        (_, POWERSHELL) => Some(String::from("powershell.exe")),
+        (_, COMMAND_PROMPT) => Some(String::from("cmd.exe")),
+        _ => None,
+    }
+}
+
+/// what the default profile in Windows Terminal's settings asks for
+pub fn default_profile(settings: &str, value: &dyn Fn(&str) -> Option<String>) -> Option<Profile> {
+    let settings: Value = serde_json::from_str(&plain(settings)).ok()?
+    let wanted = settings["defaultProfile"].as_str()?
+    let profiles = settings["profiles"]["list"].as_array().or_else(|| settings["profiles"].as_array())?
+    let profile = profiles.iter().find(|profile| profile["guid"].as_str() == Some(wanted) || profile["name"].as_str() == Some(wanted))?
+    let said = |name: &str| profile.get(name).or_else(|| settings["profiles"]["defaults"].get(name)).filter(|value| !value.is_null()).cloned()
+    let scheme = said("colorScheme").and_then(|scheme| scheme.as_str().or_else(|| scheme["dark"].as_str()).map(str::to_string))
+    let schemes = settings["schemes"].as_array().into_iter().flatten()
+    let scheme = schemes.into_iter().find(|held| scheme.is_some() && held["name"].as_str() == scheme.as_deref())
+    let color = |name: &str| {
+        let own = said(name)
+        own.as_ref().and_then(Value::as_str).or_else(|| scheme?.get(name)?.as_str()).and_then(rgb)
+    }
+    Some(Profile {
+        command: command_of(profile, profile["guid"].as_str().unwrap_or_default(), &said, value),
+        cursor: said("cursorShape").as_ref().and_then(Value::as_str).and_then(shape),
+        colors: COLORS.iter().filter_map(|(name, at)| Some((*at as usize, color(name)?))).collect(),
+    })
+}
+
+/// the settings of the Windows Terminal installed here, the released one before its preview
+pub fn installed() -> Option<Profile> {
+    let local = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
+    let places = [
+        "Packages\\Microsoft.WindowsTerminal_8wekyb3d8bbwe\\LocalState\\settings.json",
+        "Microsoft\\Windows Terminal\\settings.json",
+        "Packages\\Microsoft.WindowsTerminalPreview_8wekyb3d8bbwe\\LocalState\\settings.json",
+    ]
+    let settings = places.iter().find_map(|place| std::fs::read_to_string(local.join(place)).ok())?
+    default_profile(&settings, &|name| std::env::var(name).ok())
+}

@@ -39,12 +39,7 @@ mkdir -p "$STAGE"
 cp "$CARGO_TARGET_DIR/release/acord" "$STAGE/Acord"
 chmod +x "$STAGE/Acord"
 
-# rasterize the SVG icon next to the binary.
-if command -v rsvg-convert >/dev/null 2>&1 && [ -f "$ROOT/assets/Acord.svg" ]; then
-    rsvg-convert --width 256 --height 256 "$ROOT/assets/Acord.svg" -o "$STAGE/icon.png"
-else
-    echo "rsvg-convert not found or assets/Acord.svg missing — skipping icon"
-fi
+cp "$ROOT/assets/Acord.svg" "$STAGE/acord.svg"
 
 [ -f "$ROOT/LICENCE" ] && cp "$ROOT/LICENCE" "$STAGE/LICENCE"
 

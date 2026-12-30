@@ -14,12 +14,11 @@ if ($running) {
 }
 
 New-Item -ItemType Directory -Force -Path $appDir | Out-Null
+$old = Join-Path $appDir "Acord.old.exe"
+Remove-Item $old -Force -ErrorAction SilentlyContinue
+if (Test-Path $exe) { Move-Item $exe -Destination $old -Force }
 Copy-Item (Join-Path $release "acord.exe") -Destination $exe -Force
-
-$icon = Join-Path $release "icon.png"
-if (Test-Path $icon) {
-    Copy-Item $icon -Destination (Join-Path $appDir "icon.png") -Force
-}
+Remove-Item $old -Force -ErrorAction SilentlyContinue
 
 $link = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcut)
 $link.TargetPath = $exe

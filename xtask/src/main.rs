@@ -1,7 +1,10 @@
 mod chain;
+mod console;
 mod fonts;
+mod progress;
 
 use std::env;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, ExitStatus};
 
@@ -11,13 +14,21 @@ const IOS: [&str; 2] = ["aarch64-apple-ios", "aarch64-apple-ios-sim"];
 
 enum Source {
     Members(&'static [&'static str]),
-    Fork { dir: &'static str, target: &'static str },
+    Fork { dir: &'static str },
     Compiler { dir: &'static str, stage: &'static str },
 }
 
 impl Source {
     fn is_fork(&self) -> bool {
         !matches!(self, Source::Members(_))
+    }
+
+    fn title(&self) -> &'static str {
+        match self {
+            Source::Members(_) => "Sapling",
+            Source::Fork { .. } => "Spore",
+            Source::Compiler { .. } => "Cordial",
+        }
     }
 }
 
@@ -28,13 +39,9 @@ struct Tool {
     binaries: &'static [&'static str],
 }
 
-const SPORE_TARGET: &str = "/tmp/spore/target";
-
-const CORDIAL_BUILD: &str = "/tmp/cordial/build";
-
 const TOOLS: &[Tool] = &[
     Tool { var: "ACORD_SAPLING", command: "install-sapling", source: Source::Members(&["sapling-view"]), binaries: &["sapling-view"] },
-    Tool { var: "ACORD_SPORE", command: "install-spore", source: Source::Fork { dir: "spore", target: SPORE_TARGET }, binaries: &["spore"] },
+    Tool { var: "ACORD_SPORE", command: "install-spore", source: Source::Fork { dir: "spore" }, binaries: &["spore"] },
     Tool {
         var: "ACORD_SPORE",
         command: "install-cordial",
@@ -57,6 +64,7 @@ enum Step {
 }
 
 fn main() -> ExitCode {
+    let _unpaused = console::Unpaused::new();
     let args: Vec<String> = env::args().skip(1).collect();
     let cmd = args.first().map(String::as_str).unwrap_or("");
 
@@ -75,10 +83,9 @@ fn main() -> ExitCode {
 
     if action == "bootstrap" {
         let environment = env::var("ACORD_SPORE").ok();
-        return match toolchain_asked(&args[1..], environment.as_deref()) {
-            Ok(0) => ExitCode::SUCCESS,
-            Ok(1) => finished(bootstrapped(&repo_root, Step::Build)),
-            Ok(_) => finished(bootstrapped(&repo_root, Step::Install)),
+        return match bootstrap_asked(&args[1..], environment.as_deref()) {
+            Ok(Asked { level: 0, .. }) => ExitCode::SUCCESS,
+            Ok(asked) => finished(bootstrapped(&repo_root, &asked)),
             Err(why) => {
                 eprintln!("{why}");
                 ExitCode::from(2)
@@ -150,7 +157,7 @@ fn main() -> ExitCode {
         return ExitCode::from(1);
     }
 
-    if let Err(code) = chain::submodules_ready(&repo_root).and_then(|()| build_forks(&repo_root, &tool_steps)) {
+    if let Err(code) = chain::submodules_ready(&repo_root, &[]).and_then(|()| build_forks(&repo_root, &|dir| repo_root.join(dir), &tool_steps)) {
         return code;
     }
     if let Err(code) = install_tools(&repo_root, &tool_steps, Source::is_fork) {
@@ -213,18 +220,73 @@ pub fn toolchain_asked(args: &[String], environment: Option<&str>) -> Result<u8,
     Ok(level as u8)
 }
 
-/// builds spore, then Cordial, from nothing but cargo
-fn bootstrapped(repo_root: &Path, step: Step) -> Result<(), ExitCode> {
-    chain::submodules_ready(repo_root)?;
+/// what `bootstrap` was asked for: how far to go, and the clone of spore's or Cordial's it was started from
+#[derive(Debug, PartialEq, Eq)]
+pub struct Asked {
+    pub level: u8,
+    pub started_in: Option<(&'static str, PathBuf)>,
+}
+
+impl Asked {
+    fn step(&self) -> Step {
+        if self.level == 1 { Step::Build } else { Step::Install }
+    }
+
+    /// where a fork's source is
+    fn source(&self, repo_root: &Path, dir: &str) -> PathBuf {
+        match &self.started_in {
+            Some((started, folder)) if *started == dir => folder.clone(),
+            _ => repo_root.join(dir),
+        }
+    }
+}
+
+pub fn bootstrap_asked(args: &[String], environment: Option<&str>) -> Result<Asked, String> {
+    let forks = [("--spore=", "spore"), ("--cordial=", "cordial")];
+    let started = |arg: &String| forks.iter().find_map(|(flag, dir)| Some((*dir, PathBuf::from(arg.strip_prefix(flag)?))));
+    let others: Vec<String> = args.iter().filter(|arg| started(arg).is_none()).cloned().collect();
+    Ok(Asked { level: toolchain_asked(&others, environment)?, started_in: args.iter().find_map(started) })
+}
+
+/// brings this clone to the latest commit, then builds and installs all of it, from nothing but cargo
+fn bootstrapped(repo_root: &Path, asked: &Asked) -> Result<(), ExitCode> {
+    let step = asked.step();
+    if let Some((_, folder)) = &asked.started_in {
+        chain::caught_up(folder)?;
+    }
+    if chain::caught_up(repo_root)? {
+        eprintln!("This clone is now at the latest commit. Starting again from there.");
+        let mut again = Command::new("cargo");
+        again.args(["xtask", "bootstrap", &format!("--toolchain={}", asked.level)]).current_dir(repo_root);
+        if let Some((dir, folder)) = &asked.started_in {
+            again.arg(format!("--{dir}={}", folder.display()));
+        }
+        return outcome(again.status(), "cargo");
+    }
+    let forks: Vec<&Tool> = TOOLS.iter().filter(|tool| tool.source.is_fork()).collect();
+    let installs_acord = step == Step::Install && asked.started_in.is_none();
+    let unneeded: Vec<&str> = asked.started_in.iter().flat_map(|(dir, _)| [*dir, "benchmarks"]).collect();
+    let mut steps = progress::Steps::new(1 + usize::from(chain::BUILT_BY.is_some()) + forks.len() + usize::from(installs_acord));
+    eprintln!("Building everything from source. This can take more than an hour.");
+    steps.step("Downloading the source", || chain::submodules_ready(repo_root, &unneeded))?;
     if let Some(place) = &chain::BUILT_BY {
-        chain::installed(place)?;
+        steps.step(&format!("Installing Spore and Cordial {}", place.tag), || chain::installed(place, &target_dir(repo_root)))?;
     }
-    for tool in TOOLS.iter().filter(|tool| tool.source.is_fork()) {
-        build_forks(repo_root, &[(tool, step)])?;
-        install_tools(repo_root, &[(tool, step)], Source::is_fork)?;
+    for tool in forks {
+        steps.step(&format!("Building {}", tool.source.title()), || {
+            build_forks(repo_root, &|dir| asked.source(repo_root, dir), &[(tool, step)])?;
+            install_tools(repo_root, &[(tool, step)], Source::is_fork)
+        })?;
     }
-    if step == Step::Install {
-        eprintln!("spore and Cordial are installed. `spore install` builds and installs Acord.");
+    if installs_acord {
+        steps.step("Building Acord", || handed_to_spore(repo_root, &["install".to_string()]))?;
+    }
+    eprintln!("\nFinished in {}.", steps.taken());
+    if installs_acord {
+        eprintln!("Spore, Cordial and Acord are installed.");
+    }
+    if step == Step::Install && !installs_acord {
+        eprintln!("Spore and Cordial are installed.");
     }
     Ok(())
 }
@@ -338,25 +400,28 @@ fn build_tools(repo_root: &Path, tool_steps: &[(&Tool, Step)]) -> Result<(), Exi
         eprintln!("→ cargo {}", args.join(" "));
         outcome(cargo(repo_root, &args).status(), "cargo")?;
     }
-    build_forks(repo_root, tool_steps)
+    build_forks(repo_root, &|dir| repo_root.join(dir), tool_steps)
 }
 
-fn build_forks(repo_root: &Path, tool_steps: &[(&Tool, Step)]) -> Result<(), ExitCode> {
+fn build_forks(repo_root: &Path, source: &dyn Fn(&str) -> PathBuf, tool_steps: &[(&Tool, Step)]) -> Result<(), ExitCode> {
     for (tool, _) in tool_steps {
         match tool.source {
             Source::Members(_) => {}
-            Source::Fork { dir, target } => {
-                eprintln!("→ cargo build --release --locked (in {dir}, into {target})");
+            Source::Fork { dir } => {
+                let target = target_dir(repo_root).join(dir);
+                eprintln!("→ cargo build --release --locked (in {dir}, into {})", target.display());
                 let mut command = match chain::BUILT_BY {
                     Some(_) if !run_by_spore() => installed_spore()?,
                     _ => Command::new("cargo"),
                 };
-                command.args(["build", "--release", "--locked"]).current_dir(repo_root.join(dir)).env("CARGO_TARGET_DIR", target);
+                chain::claimed(&target, &source(dir).display().to_string())?;
+                command.args(["build", "--release", "--locked"]).current_dir(source(dir)).env("CARGO_TARGET_DIR", &target);
                 outcome(command.status(), "cargo")?;
             }
             Source::Compiler { dir, .. } => {
+                let builds = target_dir(repo_root).join(dir);
                 let mut args: Vec<String> = ["build", "--stage", "1", "library", "src/tools/cordial-driver", "src/tools/sapling", "rustdoc"].map(String::from).into();
-                args.extend(["--build-dir", CORDIAL_BUILD, "--set", "llvm.download-ci-llvm=true"].map(String::from));
+                args.extend(["--build-dir", &builds.display().to_string(), "--set", "llvm.download-ci-llvm=true"].map(String::from));
                 if cfg!(target_os = "macos") {
                     let host = format!("{}-apple-darwin", env::consts::ARCH);
                     let targets = [host.as_str(), IOS[0], IOS[1]].join(",");
@@ -364,7 +429,8 @@ fn build_forks(repo_root: &Path, tool_steps: &[(&Tool, Step)]) -> Result<(), Exi
                 }
                 eprintln!("→ ./x {} (in {dir})", args.join(" "));
                 let mut command = bootstrap();
-                command.args(&args).current_dir(repo_root.join(dir)).env_remove("RUSTC").env_remove("RUSTDOC");
+                chain::claimed(&builds, &source(dir).display().to_string())?;
+                command.args(&args).current_dir(source(dir)).env_remove("RUSTC").env_remove("RUSTDOC");
                 outcome(command.status(), "x")?;
             }
         }
@@ -390,9 +456,9 @@ fn install_tools(repo_root: &Path,tool_steps: &[(&Tool, Step)], wanted: impl Fn(
 
 fn install_tool(repo_root: &Path, tool: &Tool) -> Result<(), ExitCode> {
     let placed = match tool.source {
-        Source::Members(_) => target_dir(repo_root).and_then(|built| install_binaries(&built, tool.binaries)),
-        Source::Fork { target, .. } => install_binaries(Path::new(target), tool.binaries).and_then(|()| install_spore_library()),
-        Source::Compiler { stage, .. } => install_compiler(repo_root, &Path::new(CORDIAL_BUILD).join(stage)).and_then(|bin| install_from(&bin, tool.binaries)),
+        Source::Members(_) => install_binaries(&target_dir(repo_root), tool.binaries),
+        Source::Fork { dir } => install_binaries(&target_dir(repo_root).join(dir), tool.binaries).and_then(|()| install_spore_library(repo_root)),
+        Source::Compiler { dir, stage } => install_compiler(repo_root, &target_dir(repo_root).join(dir).join(stage)).and_then(|bin| install_from(&bin, tool.binaries)),
     };
     placed.map_err(|why| {
         eprintln!("{why}");
@@ -432,16 +498,16 @@ fn install_compiler(repo_root: &Path, stage: &Path) -> Result<PathBuf, String> {
     }
     copy_tree(stage, &dest)?;
     std::fs::write(dest.join("built"), fingerprint(&dest)?).map_err(|why| format!("{}: {why}", dest.display()))?;
-    install_spore_library()?;
+    install_spore_library(repo_root)?;
     install_leaf(repo_root, &dest.join("bin"))?;
     eprintln!("installed the cordial toolchain at {}", dest.display());
     Ok(dest.join("bin"))
 }
 
 /// puts spore's library beside the compiler's, once both have been built
-fn install_spore_library() -> Result<(), String> {
+fn install_spore_library(repo_root: &Path) -> Result<(), String> {
     use env::consts::{DLL_PREFIX, DLL_SUFFIX};
-    let built = Path::new(SPORE_TARGET).join("release").join(format!("{DLL_PREFIX}cargo{DLL_SUFFIX}"));
+    let built = target_dir(repo_root).join("spore").join("release").join(format!("{DLL_PREFIX}cargo{DLL_SUFFIX}"));
     let beside = acord_setup::places::spore_toolchain()?.join(if cfg!(windows) { "bin" } else { "lib" });
     if !built.is_file() || !beside.is_dir() {
         return Ok(());
@@ -472,18 +538,18 @@ fn fingerprint(toolchain: &Path) -> Result<String, String> {
 
 /// builds the Markdown writer `spore doc` runs, with the toolchain just installed
 fn install_leaf(repo_root: &Path, bin: &Path) -> Result<(), String> {
-    const TARGET: &str = "/tmp/acord/leaf-target";
+    let target = target_dir(repo_root).join("leaf");
     let spore = cargo_bin()?.join(format!("spore{}", env::consts::EXE_SUFFIX));
-    eprintln!("→ spore build --release (in leaf, into {TARGET})");
-    let _ = std::fs::remove_dir_all(TARGET);
-    let built = Command::new(&spore).args(["build", "--release"]).current_dir(repo_root.join("leaf")).env("CARGO_TARGET_DIR", TARGET).status();
+    eprintln!("→ spore build --release (in leaf, into {})", target.display());
+    let _ = std::fs::remove_dir_all(&target);
+    let built = Command::new(&spore).args(["build", "--release"]).current_dir(repo_root.join("leaf")).env("CARGO_TARGET_DIR", &target).status();
     match built {
         Ok(status) if status.success() => {}
         Ok(status) => return Err(format!("leaf did not build: {status}")),
         Err(why) => return Err(format!("{}: {why}", spore.display())),
     }
     let file = format!("leaf{}", env::consts::EXE_SUFFIX);
-    install_binary(&Path::new(TARGET).join("release").join(&file), &bin.join(&file))
+    install_binary(&target.join("release").join(&file), &bin.join(&file))
 }
 
 fn copy_tree(from: &Path, to: &Path) -> Result<(), String> {
@@ -515,20 +581,13 @@ fn cargo_bin() -> Result<PathBuf, String> {
     env::var_os(user).map(|home| PathBuf::from(home).join(".cargo").join("bin")).ok_or_else(|| format!("neither CARGO_HOME nor {user} is set"))
 }
 
-fn target_dir(repo_root: &Path) -> Result<PathBuf, String> {
-    if cfg!(windows) {
-        let drive = repo_root.ancestors().last().expect("a path has a root");
-        return Ok(env::var_os("CARGO_TARGET_DIR").map_or_else(|| drive.join("tmp").join("acord").join("target"), PathBuf::from));
-    }
-    let output = Command::new("bash")
-        .args(["-c", "source scripts/_build-dirs.sh && printf %s \"$CARGO_TARGET_DIR\""])
-        .current_dir(repo_root)
-        .output()
-        .map_err(|why| format!("bash: {why}"))?;
-    match output.status.success() && !output.stdout.is_empty() {
-        true => Ok(PathBuf::from(String::from_utf8_lossy(&output.stdout).into_owned())),
-        false => Err("scripts/_build-dirs.sh named no build directory".to_string()),
-    }
+/// the folder everything is built in, as cargo finds it
+fn target_dir(repo_root: &Path) -> PathBuf {
+    built_in(repo_root, env::var_os("CARGO_TARGET_DIR").as_deref())
+}
+
+pub fn built_in(repo_root: &Path, named: Option<&OsStr>) -> PathBuf {
+    repo_root.join(named.unwrap_or(OsStr::new("target")))
 }
 
 fn cargo(repo_root: &Path, args: &[String]) -> Command {
@@ -594,8 +653,8 @@ fn print_help() {
     eprintln!("usage: cargo xtask <command>");
     eprintln!();
     eprintln!("commands:");
-    eprintln!("  bootstrap          builds spore and the cordial compiler with cargo and installs them;");
-    eprintln!("                     `spore install` can then build Acord");
+    eprintln!("  bootstrap          the chain build: starts from the spore cargo can build, and uses it");
+    eprintln!("                     to build and install the latest spore, cordial compiler and Acord");
     eprintln!("                       --toolchain=2      0=nothing 1=build 2=build and install: default");
     eprintln!("  build              release build for the current platform");
     eprintln!("  install            release build + install (macOS: /Applications)");

@@ -1,8 +1,8 @@
-use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::collections::BTreeMap
+use std::path::PathBuf
 
-use acord_viewport::editor::{OpenPlace, Opened};
-use acord_viewport::palette::Tint;
+use acord_viewport::editor::{OpenPlace, Opened}
+use acord_viewport::palette::Tint
 
 pub struct Config {
     path: PathBuf,
@@ -11,20 +11,20 @@ pub struct Config {
 
 impl Config {
     pub fn load() -> Config {
-        let dir = acord_dir();
-        let _ = std::fs::create_dir_all(dir.join("notes"));
-        let path = dir.join("config.json");
+        let dir = acord_dir()
+        let _ = std::fs::create_dir_all(dir.join("notes"))
+        let path = dir.join("config.json")
         let data = std::fs::read_to_string(&path)
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
+            .unwrap_or_default()
         Config { path, data }
     }
 
     pub fn set(&mut self, key: &str, value: &str) {
-        self.data.insert(key.to_string(), value.to_string());
+        self.data.insert(key.to_string(), value.to_string())
         if let Ok(json) = serde_json::to_string_pretty(&self.data) {
-            let _ = std::fs::write(&self.path, json);
+            let _ = std::fs::write(&self.path, json)
         }
     }
 
@@ -61,7 +61,7 @@ impl Config {
     }
 
     pub fn tests_inline(&self) -> bool {
-        self.get("saplingTestsInline", "false") == "true"
+        self.get("saplingTestsInline", "true") != "false"
     }
 
     pub fn macros_wait_for_enter(&self) -> bool {
@@ -85,12 +85,12 @@ impl Config {
     }
 
     pub fn recent(&self) -> Vec<PathBuf> {
-        let kept: Vec<String> = serde_json::from_str(self.get("recent", "[]")).unwrap_or_default();
+        let kept: Vec<String> = serde_json::from_str(self.get("recent", "[]")).unwrap_or_default()
         kept.into_iter().map(PathBuf::from).collect()
     }
 
     pub fn set_recent(&mut self, recent: &[PathBuf]) {
-        let kept: Vec<&str> = recent.iter().filter_map(|path| path.to_str()).collect();
+        let kept: Vec<&str> = recent.iter().filter_map(|path| path.to_str()).collect()
         self.set("recent", &serde_json::to_string(&kept).expect("a list of strings is JSON"));
     }
 

@@ -42,10 +42,15 @@ fn register(_dir: &Path, _written: &[(&str, PathBuf)]) -> Result<(), String> {
 
 #[cfg(target_os = "linux")]
 fn register(dir: &Path, _written: &[(&str, PathBuf)]) -> Result<(), String> {
-    let status = Command::new("fc-cache").arg("-f").arg(dir).status();
-    match status {
-        Ok(status) if status.success() => Ok(()),
-        Ok(_) => Err("fc-cache could not index the fonts".to_string()),
+    indexed(Command::new("fc-cache").arg("-f").arg(dir).status().map(|status| status.success()))
+}
+
+/// what became of refreshing the list of fonts, where a system without `fc-cache` keeps none
+pub fn indexed(ran: std::io::Result<bool>) -> Result<(), String> {
+    match ran {
+        Ok(true) => Ok(()),
+        Ok(false) => Err("fc-cache could not index the fonts".to_string()),
+        Err(why) if why.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(why) => Err(format!("failed to run fc-cache: {why}")),
     }
 }
@@ -59,6 +64,7 @@ fn register(_dir: &Path, written: &[(&str, PathBuf)]) -> Result<(), String> {
             .args(["/t", "REG_SZ", "/d"])
             .arg(path)
             .arg("/f")
+            .stdout(std::process::Stdio::null())
             .status();
         match status {
             Ok(status) if status.success() => {}

@@ -812,6 +812,12 @@ fn highlight_cordial(line: &str, user_idents: &HashMap<String, u8>, rules: &Synt
                 i += number_suffix(&line[i..]);
             }
             spans.push((start..i, SyntaxHighlight::of(COR_NUMBER)))
+            if rules.include_cordial {
+                for written in unit_written(&line[i..]).into_iter().flatten() {
+                    spans.push((i + written.start..i + written.end, SyntaxHighlight::of(COR_TYPE_ANN)));
+                }
+                i = spans.last().map_or(i, |(last, _)| last.end);
+            }
             continue
         }
 
@@ -1000,7 +1006,9 @@ fn word_in_place(line: &str, start: usize, word: &str) -> Option<u8> {
         "shape" | "kind" | "seed" | "branch" if is_first && is_named => Some(COR_DEFINITION),
         _ if matches!(before, "enable" | "disable") && acord_core::doc::ENABLED.contains(&word) => Some(COR_TYPE_ANN),
         "make" if before.is_empty() && !after.is_empty() => Some(COR_KEYWORD),
-        "when" if ["make ", "break "].iter().any(|opens| before.starts_with(opens)) => Some(COR_KEYWORD),
+        "hole" if before.is_empty() && after.contains(" by |") => Some(COR_KEYWORD),
+        "by" if before.starts_with("hole ") && after.starts_with('|') => Some(COR_KEYWORD),
+        "when" if ["make ", "break ", "hole "].iter().any(|opens| before.starts_with(opens)) => Some(COR_KEYWORD),
         _ => None,
     }
 }
@@ -1038,6 +1046,20 @@ fn number_len(rest: &str) -> usize {
         }
     }
     end
+}
+
+/// a prefix or a unit against a number, and a unit after a space
+fn unit_written(rest: &str) -> [Option<Range<usize>>; 2] {
+    let word_at = |from: usize| {
+        let word = rest[from..].split(|c: char| !c.is_alphanumeric() && c != '_').next().unwrap_or_default()
+        let is_unit = word.starts_with(|c: char| c.is_alphabetic()) && !is_cordial_keyword(word) && !matches!(word, "when" | "by")
+        is_unit.then(|| from..from + word.len())
+    }
+    let against = word_at(0)
+    let after = against.as_ref().map_or(0, |unit| unit.end)
+    let spaces = rest[after..].len() - rest[after..].trim_start_matches(' ').len()
+    let beside = if spaces > 0 { word_at(after + spaces) } else { None }
+    [against, beside]
 }
 
 fn number_suffix(rest: &str) -> usize {

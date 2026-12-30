@@ -17,19 +17,29 @@ pub struct Diagnostic {
     pub rendered: String,
 }
 
+/// where a span is in `source`, or where the macro it is inside was called there
+fn placed_in<'a>(span: &'a serde_json::Value, source: &str) -> Option<&'a serde_json::Value> {
+    let mut span = span
+    while span["file_name"].is_string() {
+        if span["file_name"] == source { return Some(span) }
+        span = &span["expansion"]["span"];
+    }
+    None
+}
+
 fn at_primary_span(record: &serde_json::Value, source: &str) -> Option<Diagnostic> {
     let level = match record["level"].as_str()? {
         "error" => Level::Error,
         "warning" => Level::Warning,
         _ => return None,
-    };
-    let span = record["spans"].as_array()?.iter().find(|span| span["is_primary"] == true && span["file_name"] == source)?;
-    let line = span["line_start"].as_u64()? as usize;
-    let column_start = span["column_start"].as_u64()? as usize;
+    }
+    let span = record["spans"].as_array()?.iter().filter(|span| span["is_primary"] == true).find_map(|span| placed_in(span, source))?
+    let line = span["line_start"].as_u64()? as usize
+    let column_start = span["column_start"].as_u64()? as usize
     let column_end = match span["line_end"].as_u64()? as usize == line {
         true => span["column_end"].as_u64()? as usize,
-        false => span["text"].get(0).and_then(|text| text["text"].as_str()).map_or(column_start, |text| text.chars().count() + 1),
-    };
+        false => span["text"].get(0usize).and_then(|text| text["text"].as_str()).map_or(column_start, |text| text.chars().count() + 1),
+    }
     Some(Diagnostic {
         level,
         message: record["message"].as_str()?.to_string(),
@@ -50,7 +60,22 @@ pub fn in_source(records: &str, source: &str) -> Vec<Diagnostic> {
         .collect()
 }
 
-const COMPILER_BUG: &str = "error: internal compiler error";
+/// why a program was refused: what lies in `source`, or the first error that lies nowhere in it, on line 1
+pub fn refusals(records: &str, source: &str) -> Vec<Diagnostic> {
+    let mut placed = in_source(records, source)
+    if placed.iter().any(|diagnostic| diagnostic.level == Level::Error) { return placed }
+    let unplaced = records
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find(|record| record["level"] == "error")
+        .and_then(|record| Some((record["message"].as_str()?.to_string(), record["rendered"].as_str().unwrap_or("").to_string())))
+    if let Some((message, rendered)) = unplaced {
+        placed.push(Diagnostic { level: Level::Error, message, label: None, line: 1, column_start: 1, column_end: 1, rendered });
+    }
+    placed
+}
+
+const COMPILER_BUG: &str = "error: internal compiler error"
 
 pub fn compiler_bug(records: &str) -> Option<String> {
     records

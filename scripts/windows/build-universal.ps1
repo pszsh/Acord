@@ -19,16 +19,4 @@ $exeArm64 = Join-Path $env:CARGO_TARGET_DIR "aarch64-pc-windows-msvc\release\aco
 Copy-Item $exeX64 -Destination (Join-Path $buildDir "acord_x64.exe")
 Copy-Item $exeArm64 -Destination (Join-Path $buildDir "acord_arm64.exe")
 
-$svg = Join-Path $root "assets\Acord.svg"
-$png = Join-Path $buildDir "icon.png"
-
-if (Test-Path $svg) {
-    if (Get-Command rsvg-convert -ErrorAction SilentlyContinue) {
-        Write-Host "Rasterizing icon..."
-        rsvg-convert --width 256 --height 256 $svg -o $png
-    } else {
-        Write-Host "rsvg-convert not found; skipping icon rasterization"
-    }
-}
-
 Write-Host "Built binaries to: $buildDir"

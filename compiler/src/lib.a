@@ -296,11 +296,18 @@ impl Note {
     }
 }
 
+/// where the notes that tests compile are kept, in the target folder
+const TESTS: &str = "acord-compiler-tests"
+
+fn test_folder(name: &str) -> Result<PathBuf, String> {
+    Ok(plot::in_the_target(TESTS)?.join(name))
+}
+
 /// the `/=` values a program shows, each as `line: value`, or what stopped it.
 pub fn evaluated(folder: &str, source: &str) -> Result<Vec<String>, String> {
     compile_from_a_test()?
     let mut session = Session::started()?
-    match session.outcome(Path::new(folder), source, Baseline::F64, &mut || false) {
+    match session.outcome(&test_folder(folder)?, source, Baseline::F64, &mut || false) {
         Some(Outcome::Ran(Run { shown, panicked: None, .. })) => {
             Ok(shown.into_iter().map(|shown| format!("{}: {}", shown.line, shown.text)).collect())
         }
@@ -318,9 +325,10 @@ pub fn beside_nesting(folder: &str, depth: usize) -> Result<Vec<String>, String>
     compile_from_a_test()?
     let nested = format!("fn main() {{ /= {}7{} }}", "(".repeat(depth), ")".repeat(depth))
     let sources = [nested, "fn main() {\n    /= 3 * 4\n}\n".to_string(), "fn main() {\n    /= 3 * 5\n}\n".to_string()]
+    let notes = test_folder(folder)?
     let told = |(at, source): (usize, &String)| {
         let mut session = Session::started().expect("the toolchain was just found")
-        match session.outcome(&Path::new(folder).join(at.to_string()), source, Baseline::F64, &mut || false) {
+        match session.outcome(&notes.join(at.to_string()), source, Baseline::F64, &mut || false) {
             Some(Outcome::Ran(run)) => run.shown.into_iter().map(|shown| shown.text).collect(),
             Some(Outcome::Unavailable(why)) => why.split(" (").next().unwrap_or_default().to_string(),
             other => format!("{other:?}"),
@@ -343,7 +351,7 @@ pub fn runs_after(folder: &str, seconds: u64) -> Result<bool, String> {
 /// the values remembered for `later` in a folder that last compiled `first`
 pub fn remembered_after(folder: &str, first: &str, later: &str) -> Result<Vec<String>, String> {
     evaluated(folder, first)?
-    match remembered(Path::new(folder), later, Baseline::F64) {
+    match remembered(&test_folder(folder)?, later, Baseline::F64) {
         Some(Outcome::Ran(run)) => Ok(run.shown.into_iter().map(|shown| shown.text).collect()),
         _ => Ok(Vec::new()),
     }
@@ -351,7 +359,7 @@ pub fn remembered_after(folder: &str, first: &str, later: &str) -> Result<Vec<St
 
 /// what a note in a new folder shows, and whether spore built that folder itself
 pub fn in_a_new_folder(folder: &str, source: &str) -> Result<(Vec<String>, bool), String> {
-    let _ = std::fs::remove_dir_all(folder)
+    let _ = std::fs::remove_dir_all(test_folder(folder)?)
     let shown = evaluated(folder, source)?
-    Ok((shown, program::built_by_spore(Path::new(folder))))
+    Ok((shown, program::built_by_spore(&test_folder(folder)?)))
 }

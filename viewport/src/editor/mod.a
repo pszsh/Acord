@@ -780,6 +780,9 @@ impl EditorState {
         &'a self,
         block_id: crate::selection::BlockId,
     ) -> Vec<AnchoredItem<'a, Message>> {
+        if self.ext == TESTS_EXTENSION {
+            return self.said_under(block_id)
+        }
         let p = palette::current()
         let lh = self.line_height()
         let items = self.collect_layer_items(block_id)
@@ -1239,8 +1242,47 @@ impl EditorState {
         self.verdicts.in_file(&tb.content.text()).into_iter().map(|(line, halves)| (line, self.test_icon(halves))).collect()
     }
 
+    fn said_line(&self, said: &crate::verdicts::Said) -> (String, Color) {
+        let p = palette::current()
+        let (mark, color) = match said.tone {
+            crate::verdicts::Tone::Right => ("→", p.green),
+            crate::verdicts::Tone::Wrong => ("⚠", p.red),
+            crate::verdicts::Tone::Note => ("→", p.overlay1),
+        }
+        (format!("        {mark} {}", said.text), oklab::lighten_for_size(color, self.font_size))
+    }
+
+    fn said_under<'a>(&self, block_id: crate::selection::BlockId) -> Vec<AnchoredItem<'a, Message>> {
+        let Some(tb) = self.registry.get(&block_id).and_then(|block| block.as_any().downcast_ref::<TextBlock>()) else { return Vec::new() }
+        let last = tb.content.line_count().saturating_sub(1)
+        let item = |said: crate::verdicts::Said| {
+            let (text, color) = self.said_line(&said)
+            AnchoredItem {
+                after_line: said.line.min(last),
+                height: self.line_height() * said.text.lines().count().max(1) as f32,
+                element: iced_widget::text(text)
+                    .font(crate::fonts::CODE_FONT)
+                    .size(self.font_size)
+                    .line_height(crate::spacing::Spacing::LINE_HEIGHT)
+                    .color(color)
+                    .into(),
+                placement: text_widget::Placement::Below,
+            }
+        }
+        let mut under: Vec<AnchoredItem<'a, Message>> = self.verdicts.said_beside(&tb.content.text(), 0usize).into_iter().map(item).collect()
+        under.sort_by_key(|item| item.after_line)
+        under
+    }
+
+    pub(crate) fn unfolded_tests(&self) -> Option<std::path::PathBuf> {
+        let unfolded = |mark: &&crate::seeds::SeedMark| self.tests_inline && self.unfolded_seeds.contains(&mark.function)
+        self.seed_marks.iter().find(unfolded).map(|mark| mark.test.clone())
+    }
+
     fn seed_leads_in<'a>(&self, first: usize, count: usize) -> Vec<text_widget::SeedLead<'a>> {
         let rules = syntax::SyntaxRules::cordial()
+        let whole = self.whole_text()
+        let program: Vec<&str> = whole.split('\n').collect()
         self.seed_marks
             .iter()
             .filter(|mark| mark.seed != crate::seeds::Standing::Absent && mark.line >= first && mark.line < first + count)
@@ -1257,12 +1299,21 @@ impl EditorState {
                 if is_open {
                     let mut idents = syntax::scan_user_idents_in(test)
                     idents.extend(self.cached_user_idents.clone())
-                    rows.extend(test.lines().map(|row| coloured_spans(row, syntax::highlight_code_spans(row, &idents, &rules), crate::fonts::CODE_FONT)))
-                    rows.push(Vec::new());
+                    let first_line = mark.test_line.saturating_sub(1)
+                    let said = self.verdicts.said_beside(test, first_line)
+                    for (at, row) in test.lines().enumerate() {
+                        rows.push(coloured_spans(row, syntax::highlight_code_spans(row, &idents, &rules), crate::fonts::CODE_FONT))
+                        let here = said.iter().filter(|said| said.line == first_line + at || (at == 0usize && said.line == 0usize))
+                        rows.extend(here.map(|said| {
+                            let (text, color) = self.said_line(said)
+                            vec![iced_widget::span(text).color(color).font(crate::fonts::CODE_FONT)]
+                        }));
+                    }
                 }
                 let halves = self.verdicts.of(mark.test_line.saturating_sub(1), test.lines().next().unwrap_or_default())
                 let icon = self.test_icon(halves)
-                text_widget::SeedLead { mark: crate::seeds::SeedMark { line: mark.line - first, ..mark.clone() }, rows, icon }
+                let below = crate::level::item_end(&program, mark.line)
+                text_widget::SeedLead { mark: crate::seeds::SeedMark { line: mark.line - first, ..mark.clone() }, rows, icon, below: below - first }
             })
             .collect()
     }
@@ -2110,7 +2161,6 @@ pub fn seed_pressed(marks: &str, test: &str, pane: Option<&str>, presses: usize)
     editor.load_doc("fn half(x) { x / 2 }\nfn twice(x) { x * 2 }", None)
     editor.seed_marks = crate::seeds::read(marks)
     editor.inline_tests = editor.seed_marks.iter().map(|mark| (mark.line, test.to_string())).collect()
-    editor.tests_inline = true
     editor.pane_document = pane.map(std::path::PathBuf::from)
     let first = editor.seed_marks[0].clone()
     for _ in 0..presses {

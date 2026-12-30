@@ -619,7 +619,7 @@ impl Default for SettingsView {
             find_highlight: crate::palette::Tint::Peach,
             search_highlight: crate::palette::Tint::Yellow,
             open_in: super::Opened::ALL.map(super::Opened::usual),
-            tests_inline: false,
+            tests_inline: true,
         }
     }
 }

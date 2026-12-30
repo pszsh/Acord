@@ -93,6 +93,7 @@ fn draw_icon(renderer: &mut iced_wgpu::Renderer, drawn: &Drawn, square: Point, l
 
 const SEED_PAD: f32 = 10.0
 const SEED_INSET: f32 = 2.0
+const SEED_EDGE: f32 = 5.0
 const ICON_INSET: f32 = 2.0
 const SEED_RADIUS: f32 = 4.0
 
@@ -100,6 +101,26 @@ pub struct SeedLead<'a> {
     pub mark: crate::seeds::SeedMark,
     pub rows: Vec<Vec<Span<'a, usize, Font>>>,
     pub icon: Drawn,
+    pub below: usize,
+}
+
+const BESIDE_GAP: f32 = 32.0
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Unfolded {
+    line: usize,
+    below: usize,
+    across: Option<f32>,
+    extra: f32,
+}
+
+/// distance across when both fit side by side and the height added under the function
+pub fn unfolded_place(room: f32, function: (f32, f32), tests: (f32, f32)) -> (Option<f32>, f32) {
+    let across = function.0 + BESIDE_GAP
+    match across + tests.0 <= room {
+        true => (Some(across), (tests.1 - function.1).max(0.0)),
+        false => (None, tests.1),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -239,7 +260,9 @@ fn gap_above(text: &str, collapsed: bool, accent_gap: f32) -> f32 {
 }
 
 const GROUP_FILL: f32 = 0.55
+const GROUP_SHADE: f32 = 0.06
 const GROUP_EDGE: f32 = 2.0
+const GROUP_BACK: f32 = 3.0
 
 #[allow(clippy::too_many_arguments)]
 fn line_spans(
@@ -770,6 +793,7 @@ pub struct TextEditor<
     markup: &'a [LineMarkup],
     on_note: Option<Box<dyn Fn(NoteEvent) -> Message + 'a>>,
     seed_leads: Vec<SeedLead<'a>>,
+    unfolded: Vec<Unfolded>,
     gaps: Vec<crate::level::Gap>,
     groups: Vec<crate::level::Group>,
     line_icons: Vec<(usize, Drawn)>,
@@ -831,6 +855,7 @@ where
             markup: &[],
             on_note: None,
             seed_leads: Vec::new(),
+            unfolded: Vec::new(),
             gaps: Vec::new(),
             groups: Vec::new(),
             line_icons: Vec::new(),
@@ -978,6 +1003,7 @@ where
             markup: self.markup,
             on_note: self.on_note,
             seed_leads: self.seed_leads,
+            unfolded: self.unfolded,
             gaps: self.gaps,
             groups: self.groups,
             line_icons: self.line_icons,
@@ -1238,27 +1264,763 @@ where
         self
     }
 
+    fn draw_rows(
+        &self,
+        tree: &widget::Tree,
+        renderer: &mut iced_wgpu::Renderer,
+        theme: &Theme,
+        (defaults, cursor): (&renderer::Style, mouse::Cursor),
+        layout: Layout<'_>,
+        viewport: &Rectangle,
+    ) {
+        let bounds = layout.bounds()
+
+        let mut internal = self.content.0.borrow_mut()
+        let state = tree.state.downcast_ref::<State<Highlighter>>()
+
+        let font = self.font.unwrap_or_else(|| renderer.default_font())
+
+        let theme_name = theme.name()
+
+        if state
+            .last_theme
+            .borrow()
+            .as_ref()
+            .is_none_or(|last_theme| last_theme != theme_name)
+        {
+            state.highlighter.borrow_mut().change_line(0)
+            let _ =
+                state.last_theme.borrow_mut().replace(theme_name.to_owned());
+        }
+
+        internal.editor.highlight(
+            font,
+            state.highlighter.borrow_mut().deref_mut(),
+            |highlight| (self.highlighter_format)(highlight, theme, font),
+        )
+
+        let style = theme
+            .style(&self.class, self.last_status.unwrap_or(Status::Active))
+
+        renderer.fill_quad(
+            renderer::Quad {
+                bounds,
+                border: style.border,
+                ..renderer::Quad::default()
+            },
+            style.background,
+        )
+
+        state.last_bounds.set(Some(bounds))
+        let gw = state.gutter_width.get()
+        let effective_padding = Padding {
+            left: self.padding.left + gw,
+            ..self.padding
+        }
+        let text_bounds = bounds.shrink(effective_padding)
+
+        let text_size = self.text_size.unwrap_or_else(|| renderer.default_size())
+        let line_h: f32 = self.line_height.to_absolute(text_size).into()
+
+        if self.show_gutter && self.padding.top < bounds.height {
+            let p = crate::palette::current()
+            renderer.fill_quad(
+                renderer::Quad {
+                    bounds: Rectangle::new(
+                        Point::new(bounds.x, bounds.y + self.padding.top),
+                        Size::new(gw + self.padding.left, bounds.height - self.padding.top),
+                    ),
+                    border: Border::default(),
+                    ..renderer::Quad::default()
+                },
+                Background::Color(p.crust),
+            );
+        }
+
+        if internal.editor.is_empty() {
+            if let Some(placeholder) = self.placeholder.clone() {
+                renderer.fill_text(
+                    Text {
+                        content: placeholder.into_owned(),
+                        bounds: text_bounds.size(),
+                        size: text_size,
+                        line_height: self.line_height,
+                        font,
+                        align_x: text::Alignment::Default,
+                        align_y: alignment::Vertical::Top,
+                        shaping: text::Shaping::Advanced,
+                        wrapping: self.wrapping,
+                    },
+                    text_bounds.position(),
+                    style.placeholder,
+                    text_bounds,
+                );
+            }
+        } else {
+            let buffer = internal.editor.buffer()
+            let line_count = buffer.lines.len()
+            let mut child_idx = 0usize
+            let children_layouts: Vec<_> = layout.children().collect()
+            debug_assert_eq!(
+                children_layouts.len(),
+                self.anchored_children.len(),
+                "one layout node per anchored child, or every later child draws on the wrong rectangle",
+            )
+
+            let highlighter_borrow = state.highlighter.borrow()
+            let highlighter_any: &dyn std::any::Any = &*highlighter_borrow
+            let syntax_highlighter = highlighter_any.downcast_ref::<crate::syntax::SyntaxHighlighter>()
+
+            let p = crate::palette::current()
+            let font_size_px: f32 = f32::from(text_size)
+            let metrics = state.line_metrics.borrow()
+            let plan_map = state.flow_plans.borrow()
+            let mut paras = state.retained_paragraphs.borrow_mut()
+            paras.clear()
+            state.note_regions.borrow_mut().clear()
+            state.seed_regions.borrow_mut().clear()
+            let span_ink = SpanInk { size: font_size_px, line_h, fallback: style.value }
+            let below_after = |line: usize| {
+                self.anchored_children.iter().any(|c| c.after_line == line && c.placement == Placement::Below)
+            }
+            for (i, child) in self.anchored_children.iter().enumerate() {
+                let Some(band) = self.band_of(child.after_line) else { continue }
+                let node = children_layouts[i].bounds()
+                if child.placement != Placement::Below || node.height <= 0.0 {
+                    continue
+                }
+                let last = !self.anchored_children[i + 1..].iter().any(|c| c.after_line == child.after_line)
+                let row = Rectangle::new(
+                    Point::new(text_bounds.x - BAND_PAD, node.y),
+                    Size::new(text_bounds.width + BAND_PAD, node.height),
+                )
+                let stripe = self.stripe_x(buffer, child.after_line, font_size_px).map(|x| text_bounds.x + x)
+                self.draw_band(renderer, Band { top: false, ..band }, row, stripe, band.bottom && last);
+            }
+
+            let view_top = viewport.y
+            let view_bot = viewport.y + viewport.height
+            self.draw_unfolded(renderer, &mut paras, buffer, &metrics, text_bounds, line_h, (text_size, style.value))
+
+            for (line_i, text_line) in buffer.lines.iter().enumerate().take(line_count) {
+                let m = match metrics.get(line_i) {
+                    Some(m) => m,
+                    None => continue,
+                }
+                if m.visual_rows == 0 {
+                    continue
+                }
+                let top = text_bounds.y + m.widget_y
+                let full_h = m.height(line_h)
+                let seed_lead = self.seed_lead(line_i).filter(|_| m.shift > 0.0)
+                let gap_h = self.gap_height(line_i)
+                let lead_h = if seed_lead.is_some() || gap_h > 0.0 { m.shift } else { 0.0 }
+                let (y, row_h) = (top + lead_h, full_h - lead_h)
+
+                let visible = top + full_h > view_top && top < view_bot
+
+                if visible {
+                    let to_next = metrics.get(line_i + 1).map_or(full_h, |next| next.widget_y - m.widget_y)
+                    self.draw_group(renderer, line_i, text_bounds, top, (gap_h, to_next.max(full_h)));
+                }
+                if visible && let Some(lead) = seed_lead {
+                    let area = self.draw_seed_lead(renderer, &mut paras, lead, text_bounds, top + gap_h, line_h, text_size, style.value)
+                    state.seed_regions.borrow_mut().push((area, lead.mark.test.clone(), lead.mark.test_line));
+                }
+
+                if visible {
+                    let line_text = text_line.text()
+                    let attrs_list = text_line.attrs_list()
+                    let glyphs: Vec<cosmic_text::LayoutGlyph> =
+                        text_line.layout_opt()
+                            .map(|layouts| layouts.iter().flat_map(|l| l.glyphs.iter().cloned()).collect())
+                            .unwrap_or_default()
+                    let concealed = self.conceals_line(line_i)
+                    let marker_ranges = self.hidden_ranges(line_i, line_text, syntax_highlighter)
+                    let line_marks = self.marks_with_found(line_i, line_text.len())
+                    if self.is_focused_block
+                        && self.cursor_line == Some(line_i)
+                        && self.line_indicator != crate::editor::LineIndicator::Off
+                    {
+                        let band = Color { a: CURSOR_LINE_ALPHA, ..p.text }
+                        renderer.fill_quad(
+                            renderer::Quad {
+                                bounds: Rectangle::new(
+                                    Point::new(bounds.x, y),
+                                    Size::new(bounds.width, row_h),
+                                ),
+                                border: Border::default(),
+                                ..renderer::Quad::default()
+                            },
+                            Background::Color(band),
+                        );
+                    }
+                    if let Some((_, change)) = self.changed_lines.iter().find(|(line, _)| *line == line_i) {
+                        let tint = match change {
+                            crate::workspace::LineChange::Gone => p.red,
+                            crate::workspace::LineChange::Came => p.green,
+                        }
+                        renderer.fill_quad(
+                            renderer::Quad {
+                                bounds: Rectangle::new(Point::new(bounds.x, y), Size::new(bounds.width, row_h)),
+                                border: Border::default(),
+                                ..renderer::Quad::default()
+                            },
+                            Background::Color(Color { a: LINK_BAND_ALPHA, ..tint }),
+                        )
+                        renderer.fill_quad(
+                            renderer::Quad {
+                                bounds: Rectangle::new(Point::new(bounds.x, y), Size::new(LINK_BAR_WIDTH, row_h)),
+                                border: Border::default(),
+                                ..renderer::Quad::default()
+                            },
+                            Background::Color(tint),
+                        );
+                    }
+                    if self.link_line == Some(line_i) {
+                        renderer.fill_quad(
+                            renderer::Quad {
+                                bounds: Rectangle::new(Point::new(bounds.x, y), Size::new(bounds.width, row_h)),
+                                border: Border::default(),
+                                ..renderer::Quad::default()
+                            },
+                            Background::Color(Color { a: LINK_BAND_ALPHA, ..p.teal }),
+                        )
+                        renderer.fill_quad(
+                            renderer::Quad {
+                                bounds: Rectangle::new(Point::new(bounds.x, y), Size::new(LINK_BAR_WIDTH, row_h)),
+                                border: Border::default(),
+                                ..renderer::Quad::default()
+                            },
+                            Background::Color(p.teal),
+                        );
+                    }
+
+                    if let Some(band) = self.band_of(line_i) {
+                        let row = Rectangle::new(
+                            Point::new(text_bounds.x - BAND_PAD, y),
+                            Size::new(text_bounds.width + BAND_PAD, row_h),
+                        )
+                        let stripe = self.stripe_x(buffer, line_i, font_size_px).map(|x| text_bounds.x + x)
+                        self.draw_band(renderer, band, row, stripe, band.bottom && !below_after(line_i));
+                    }
+
+                    if self.show_gutter {
+                        self.draw_gutter_line(renderer, line_i, bounds, y, line_h, gw, p, font_size_px);
+                    }
+
+                    let line_len = line_text.len()
+                    match plan_map.get(&line_i) {
+                        Some(segs) if !segs.is_empty() => {
+                            for seg in segs {
+                                let mut markers = marker_ranges.clone()
+                                if seg.start > 0 { markers.push(0..seg.start); }
+                                if seg.end < line_len { markers.push(seg.end..line_len); }
+                                let seg_marks: Vec<Mark> = line_marks
+                                    .iter()
+                                    .filter(|mark| match mark {
+                                        Mark::Hide(r) | Mark::Replace { range: r, .. } | Mark::Paint { range: r, .. } => {
+                                            r.start >= seg.start && r.start < seg.end
+                                        }
+                                    })
+                                    .cloned()
+                                    .collect()
+                                let spans = build_color_spans(
+                                    line_text, &glyphs, attrs_list, font_size_px, &markers, &seg_marks,
+                                )
+                                let justify = seg.end != line_len
+                                let (align, seg_w) = if justify {
+                                    (text::Alignment::Justified, seg.width)
+                                } else {
+                                    (text::Alignment::Default, text_bounds.width)
+                                }
+                                paras.push(iced_graphics::text::Paragraph::with_spans(Text {
+                                    content: spans.as_slice(),
+                                    bounds: Size::new(seg_w, line_h),
+                                    size: text_size,
+                                    line_height: self.line_height,
+                                    font,
+                                    align_x: align,
+                                    align_y: alignment::Vertical::Top,
+                                    shaping: text::Shaping::Advanced,
+                                    wrapping: self.wrapping,
+                                }))
+                                let origin = Point::new(text_bounds.x + seg.x, y + seg.row as f32 * line_h)
+                                decorate_spans(renderer, paras.last().unwrap(), &spans, origin, span_ink, &mut state.note_regions.borrow_mut())
+                                renderer.fill_paragraph(
+                                    paras.last().unwrap(),
+                                    origin,
+                                    style.value,
+                                    text_bounds,
+                                );
+                            }
+                        }
+                        _ => {
+                            let lead = (lead_h == 0.0 && m.shift > 0.0).then(|| self.markup.get(line_i).and_then(|lm| lm.lead.clone())).flatten()
+                            let starts_in = |mark: &Mark, window: &ops::Range<usize>| match mark {
+                                Mark::Hide(r) | Mark::Replace { range: r, .. } | Mark::Paint { range: r, .. } => window.contains(&r.start),
+                            }
+                            let rows: Vec<(ops::Range<usize>, Point, Size)> = match &lead {
+                                Some(lead) => {
+                                    let indent = glyphs.iter().find(|g| g.start >= lead.start).map_or(0.0, |g| g.x)
+                                    vec![
+                                        (0..lead.end, Point::new(text_bounds.x, y), Size::new(text_bounds.width, line_h)),
+                                        (
+                                            lead.end..line_len,
+                                            Point::new(text_bounds.x + indent, y + m.shift),
+                                            Size::new((text_bounds.width - indent).max(1.0), row_h - m.shift),
+                                        ),
+                                    ]
+                                }
+                                None => vec![(0..line_len, Point::new(text_bounds.x, y), Size::new(text_bounds.width, row_h))],
+                            }
+                            for (window, origin, size) in rows {
+                                let mut hidden = marker_ranges.clone()
+                                hidden.extend([0..window.start, window.end..line_len])
+                                let marks: Vec<Mark> = line_marks.iter().filter(|mk| starts_in(mk, &window)).cloned().collect()
+                                let spans = build_color_spans(line_text, &glyphs, attrs_list, font_size_px, &hidden, &marks)
+                                paras.push(iced_graphics::text::Paragraph::with_spans(Text {
+                                    content: spans.as_slice(),
+                                    bounds: size,
+                                    size: text_size,
+                                    line_height: self.line_height,
+                                    font,
+                                    align_x: text::Alignment::Default,
+                                    align_y: alignment::Vertical::Top,
+                                    shaping: text::Shaping::Advanced,
+                                    wrapping: self.wrapping,
+                                }))
+                                decorate_spans(renderer, paras.last().unwrap(), &spans, origin, span_ink, &mut state.note_regions.borrow_mut())
+                                renderer.fill_paragraph(
+                                    paras.last().unwrap(),
+                                    origin,
+                                    style.value,
+                                    text_bounds,
+                                );
+                            }
+                        }
+                    }
+
+                    if let Some((_, icon)) = self.line_icons.iter().find(|(line, _)| *line == line_i) {
+                        let rows = text_line.layout_opt().map(Vec::as_slice).unwrap_or_default()
+                        let text_end = rows.last().map_or(0.0, |row| row.w)
+                        let x = (text_end + line_h / 2.0).min(text_bounds.width - line_h).max(0.0)
+                        let last_row_y = y + rows.len().saturating_sub(1) as f32 * line_h
+                        draw_icon(renderer, icon, Point::new(text_bounds.x + x, last_row_y), line_h, text_bounds);
+                    }
+
+                    // erases the raw math glyphs and draws the fragment on the baseline
+                    // skipped on the cursor line, where raw source stays editable
+                    if concealed
+                        && self.inline_math.iter().any(|im| im.line == line_i)
+                    {
+                        use iced_wgpu::core::image::{Image as MathImage, Renderer as _}
+                        for im in self.inline_math.iter().filter(|m| m.line == line_i) {
+                            let mut span: Option<(f32, f32, usize, f32)> = None
+                            if let Some(lines) = text_line.layout_opt() {
+                                for (row, lline) in lines.iter().enumerate() {
+                                    for g in lline.glyphs.iter() {
+                                        if g.start >= im.byte_start && g.start < im.byte_end {
+                                            let (lo, hi, _, _) = span
+                                                .unwrap_or((g.x, g.x + g.w, row, lline.max_ascent))
+                                            span = Some((lo.min(g.x), hi.max(g.x + g.w), row, lline.max_ascent));
+                                        }
+                                    }
+                                    if span.is_some() {
+                                        break
+                                    }
+                                }
+                            }
+                            let Some((min_x, max_xw, row, max_ascent)) = span else { continue }
+                            let raw_w = (max_xw - min_x).max(0.0)
+                            let row_top = y + row as f32 * line_h
+                            let frag_x = text_bounds.x + min_x
+                            renderer.fill_quad(
+                                renderer::Quad {
+                                    bounds: Rectangle::new(
+                                        Point::new(frag_x, row_top),
+                                        Size::new(raw_w, line_h),
+                                    ),
+                                    border: Border::default(),
+                                    ..renderer::Quad::default()
+                                },
+                                style.background,
+                            )
+                            let baseline = row_top + max_ascent
+                            let frag_top = baseline - im.ascent
+                            renderer.draw_image(
+                                MathImage {
+                                    handle: im.handle.clone(),
+                                    filter_method: iced_wgpu::core::image::FilterMethod::Linear,
+                                    rotation: iced_wgpu::core::Radians(0.0),
+                                    border_radius: iced_wgpu::core::border::Radius::default(),
+                                    opacity: 1.0,
+                                    snap: true,
+                                },
+                                Rectangle::new(
+                                    Point::new(frag_x, frag_top),
+                                    Size::new(im.width, im.height),
+                                ),
+                                text_bounds,
+                            );
+                        }
+                    }
+
+                    if concealed
+                        && self.tasks.iter().any(|t| t.line == line_i)
+                    {
+                        for tb in self.tasks.iter().filter(|t| t.line == line_i) {
+                            let mut span: Option<(f32, f32, usize, f32)> = None
+                            if let Some(lines) = text_line.layout_opt() {
+                                for (row, lline) in lines.iter().enumerate() {
+                                    for g in lline.glyphs.iter() {
+                                        if g.start >= tb.byte_start && g.start < tb.byte_end {
+                                            let (lo, hi, _, _) = span
+                                                .unwrap_or((g.x, g.x + g.w, row, lline.max_ascent))
+                                            span = Some((lo.min(g.x), hi.max(g.x + g.w), row, lline.max_ascent));
+                                        }
+                                    }
+                                    if span.is_some() {
+                                        break
+                                    }
+                                }
+                            }
+                            let Some((min_x, max_xw, row, max_ascent)) = span else { continue }
+                            let raw_w = (max_xw - min_x).max(0.0)
+                            let row_top = y + row as f32 * line_h
+                            let cell_x = text_bounds.x + min_x
+                            renderer.fill_quad(
+                                renderer::Quad {
+                                    bounds: Rectangle::new(
+                                        Point::new(cell_x, row_top),
+                                        Size::new(raw_w, line_h),
+                                    ),
+                                    border: Border::default(),
+                                    ..renderer::Quad::default()
+                                },
+                                style.background,
+                            )
+                            let side = (font_size_px * 0.68).floor().max(6.0)
+                            let baseline = row_top + max_ascent
+                            let box_x = cell_x + ((raw_w - side) * 0.5).max(0.0)
+                            let box_y = baseline - side * 0.85
+                            let edge = if tb.checked { p.green } else { p.overlay2 }
+                            renderer.fill_quad(
+                                renderer::Quad {
+                                    bounds: Rectangle::new(
+                                        Point::new(box_x, box_y),
+                                        Size::new(side, side),
+                                    ),
+                                    border: Border {
+                                        color: edge,
+                                        width: 1.0,
+                                        radius: (side * 0.22).into(),
+                                    },
+                                    ..renderer::Quad::default()
+                                },
+                                Background::Color(Color::TRANSPARENT),
+                            )
+                            if tb.checked {
+                                let inset = (side * 0.28).floor().max(2.0)
+                                let inner = side - inset * 2.0
+                                renderer.fill_quad(
+                                    renderer::Quad {
+                                        bounds: Rectangle::new(
+                                            Point::new(box_x + inset, box_y + inset),
+                                            Size::new(inner, inner),
+                                        ),
+                                        border: Border {
+                                            color: Color::TRANSPARENT,
+                                            width: 0.0,
+                                            radius: (inner * 0.28).into(),
+                                        },
+                                        ..renderer::Quad::default()
+                                    },
+                                    Background::Color(p.green),
+                                );
+                            }
+                        }
+                    }
+
+                    for diag in self.diagnostics.iter().filter(|d| d.line == line_i) {
+                        let mut span: Option<(f32, f32, usize)> = None
+                        let mut anchor: Option<(f32, usize)> = None
+                        let mut line_end: Option<(f32, usize)> = None
+                        if let Some(lines) = text_line.layout_opt() {
+                            for (row, lline) in lines.iter().enumerate() {
+                                for g in lline.glyphs.iter() {
+                                    if anchor.is_none() && g.start >= diag.col_start {
+                                        anchor = Some((g.x, row));
+                                    }
+                                    line_end = Some((g.x + g.w, row))
+                                    if g.start >= diag.col_start && g.start < diag.col_end {
+                                        let (lo, hi, _) = span.unwrap_or((g.x, g.x + g.w, row))
+                                        span = Some((lo.min(g.x), hi.max(g.x + g.w), row));
+                                    }
+                                }
+                                if span.is_some() { break; }
+                            }
+                        }
+                        let (min_x, max_x, row) = match span.or_else(|| {
+                            anchor.or(line_end).map(|(x, row)| (x, x + font_size_px * 0.5, row))
+                        }) {
+                            Some(v) => v,
+                            None => continue,
+                        }
+                        let uy = y + row as f32 * line_h + line_h - 1.5
+                        renderer.fill_quad(
+                            renderer::Quad {
+                                bounds: Rectangle::new(
+                                    Point::new(text_bounds.x + min_x, uy),
+                                    Size::new((max_x - min_x).max(2.0), 1.5),
+                                ),
+                                border: Border::default(),
+                                ..renderer::Quad::default()
+                            },
+                            Background::Color(p.red),
+                        );
+                    }
+                }
+
+                while child_idx < self.anchored_children.len()
+                    && self.anchored_children[child_idx].after_line == line_i
+                {
+                    self.anchored_children[child_idx].element.as_widget().draw(
+                        &tree.children[child_idx],
+                        renderer,
+                        theme,
+                        defaults,
+                        children_layouts[child_idx],
+                        cursor,
+                        viewport,
+                    )
+                    child_idx += 1;
+                }
+            }
+
+            while child_idx < self.anchored_children.len() {
+                self.anchored_children[child_idx].element.as_widget().draw(
+                    &tree.children[child_idx],
+                    renderer,
+                    theme,
+                    defaults,
+                    children_layouts[child_idx],
+                    cursor,
+                    viewport,
+                )
+                child_idx += 1;
+            }
+        }
+
+        let translation = text_bounds.position() - Point::ORIGIN
+
+        let focus = state.focus.as_ref()
+        if focus.is_some() || self.is_focused_block {
+            let metrics_for_cursor = state.line_metrics.borrow()
+            let plan_map = state.flow_plans.borrow()
+            let adjust_y = |pos: Point| -> Point {
+                Point::new(pos.x, cosmic_y_to_widget_y(&metrics_for_cursor, pos.y, line_h))
+            }
+
+            let cursor_shaped = self.cursor_line
+                .and_then(|cl| internal.editor.buffer().lines.get(cl))
+                .and_then(|l| l.layout_opt())
+                .is_some()
+
+            if cursor_shaped {
+            let reflow_caret: Option<Point> = self.cursor_line.and_then(|cline| {
+                let segs = plan_map.get(&cline)?
+                if segs.is_empty() { return None; }
+                let cbyte = internal.editor.cursor().position.column
+                let seg = segs.iter()
+                    .find(|s| cbyte >= s.start && cbyte <= s.end)
+                    .or_else(|| segs.last())?
+                let m = metrics_for_cursor.get(cline)?
+                let advance: f32 = internal.editor.buffer().lines.get(cline)
+                    .and_then(|l| l.layout_opt())
+                    .map(|ls| ls.iter()
+                        .flat_map(|l| l.glyphs.iter())
+                        .filter(|g| g.start >= seg.start && g.start < cbyte)
+                        .map(|g| g.w)
+                        .sum())
+                    .unwrap_or(0.0)
+                Some(Point::new(seg.x + advance, m.widget_y + seg.row as f32 * line_h))
+            })
+
+            match internal.editor.selection() {
+                Selection::Caret(position) if focus.is_some_and(Focus::is_cursor_visible) => {
+                    let position = reflow_caret.unwrap_or_else(|| adjust_y(position))
+                    let cursor =
+                        Rectangle::new(
+                            position + translation,
+                            Size::new(1.0, line_h),
+                        )
+
+                    if let Some(clipped_cursor) =
+                        text_bounds.intersection(&cursor)
+                    {
+                        renderer.fill_quad(
+                            renderer::Quad {
+                                bounds: clipped_cursor,
+                                ..renderer::Quad::default()
+                            },
+                            style.value,
+                        );
+                    }
+                }
+                Selection::Range(ranges) => {
+                    let shown = ranges.into_iter().filter(|r| !collapsed_at(&metrics_for_cursor, r.y + line_h * 0.5))
+                    for range in shown.map(|r| {
+                        let adjusted = Rectangle::new(
+                            adjust_y(r.position()),
+                            r.size(),
+                        )
+                        adjusted + translation
+                    }).filter_map(|r| text_bounds.intersection(&r)) {
+                        renderer.fill_quad(
+                            renderer::Quad {
+                                bounds: range,
+                                ..renderer::Quad::default()
+                            },
+                            style.selection,
+                        );
+                    }
+                }
+                Selection::Caret(_) => {}
+            }
+            }
+        }
+
+        if matches!(self.height, Length::Fill | Length::FillPortion(_)) {
+            let buffer = internal.editor.buffer()
+            let line_count = buffer.lines.len()
+            let scroll = buffer.scroll()
+            if let Some((rail, thumb)) =
+                scrollbar_rects(text_bounds, line_h, line_count, scroll.line, scroll.vertical)
+            {
+                let recent = state.scrollbar_shown_at.get()
+                    .is_some_and(|t| t.elapsed().as_millis() < SCROLLBAR_REVEAL_MS)
+                let active = state.scrollbar_drag.get().is_some() || state.scrollbar_hover.get()
+                if active || recent {
+                    let p = crate::palette::current()
+                    let radius = (SCROLLBAR_WIDTH / 2.0).into()
+                    renderer.fill_quad(
+                        renderer::Quad {
+                            bounds: rail,
+                            border: Border { radius, ..Border::default() },
+                            ..renderer::Quad::default()
+                        },
+                        Background::Color(Color { a: 0.06, ..p.text }),
+                    )
+                    renderer.fill_quad(
+                        renderer::Quad {
+                            bounds: thumb,
+                            border: Border { radius, ..Border::default() },
+                            ..renderer::Quad::default()
+                        },
+                        Background::Color(Color { a: if active { 0.85 } else { 0.5 }, ..p.overlay1 }),
+                    );
+                }
+            }
+        }
+    }
+
     fn draw_group(&self, renderer: &mut iced_wgpu::Renderer, line_i: usize, text_bounds: Rectangle, top: f32, (gap_h, full_h): (f32, f32)) {
         let p = crate::palette::current()
         let mut fill = |x: f32, y: f32, width: f32, height: f32, color: Color| {
             let bounds = Rectangle::new(Point::new(x, y), Size::new(width, height))
             renderer.fill_quad(renderer::Quad { bounds, ..renderer::Quad::default() }, Background::Color(color));
         }
-        let beside = Color { a: GROUP_FILL, ..p.surface0 }
-        let edge = text_bounds.x - GROUP_EDGE
+        let beside = Color { a: GROUP_SHADE, ..p.text }
+        let edge = text_bounds.x - GROUP_EDGE - GROUP_BACK
+        let hues = [p.teal, p.mauve, p.peach, p.blue, p.pink, p.yellow]
+        let hue = |group: Option<&crate::level::Group>| hues[group.map_or(0, |group| group.order) % hues.len()]
         if gap_h > 0.0 && self.groups.iter().any(|group| group.has_tests_beside_gap_at(line_i)) {
             fill(text_bounds.x, top, text_bounds.width, gap_h, beside)
-            fill(edge, top, GROUP_EDGE, gap_h, p.teal);
+            let beside_gap = self.groups.iter().find(|group| group.has_tests_beside_gap_at(line_i))
+            fill(edge, top, GROUP_EDGE, gap_h, hue(beside_gap));
         }
         let Some(group) = self.groups.iter().find(|group| group.holds(line_i)) else { return }
         if group.is_tests {
             fill(text_bounds.x, top + gap_h, text_bounds.width, full_h - gap_h, beside);
         }
-        fill(edge, top + gap_h, GROUP_EDGE, full_h - gap_h, p.teal);
+        fill(edge, top + gap_h, GROUP_EDGE, full_h - gap_h, hue(Some(group)));
     }
 
     fn gap_height(&self, line_i: usize) -> f32 {
-        self.gaps.iter().filter(|(line, _)| *line == line_i).map(|(_, height)| *height).sum()
+        let gaps = self.gaps.iter().filter(|(line, _)| *line == line_i).map(|(_, height)| *height)
+        gaps.chain(self.unfolded.iter().filter(|open| open.below == line_i).map(|open| open.extra)).sum()
+    }
+
+    fn places_unfolded(&self, buffer: &cosmic_text::Buffer, room: f32, text_size: f32, line_h: f32) -> Vec<Unfolded> {
+        let cell = crate::fonts::monospace_cell(crate::fonts::CODE_FONT, text_size)
+        let columns = |spans: &Vec<Span<'a, usize, Font>>| spans.iter().map(|span| span.text.chars().count()).sum::<usize>()
+        let place = |lead: &SeedLead<'a>| {
+            let below = lead.below.min(buffer.lines.len())
+            let function = lead.mark.line..below
+            let widths = function.clone().filter_map(|line| buffer.lines[line].layout_opt()).flatten().map(|row| row.w)
+            let height = function.map(|line| rows_of(buffer, line)).sum::<usize>() as f32 * line_h
+            let wide = lead.rows[1..].iter().map(columns).max().unwrap_or(0) as f32 * cell + SEED_PAD
+            let tall = (lead.rows.len() - 1) as f32 * line_h + SEED_PAD
+            let (across, extra) = unfolded_place(room, (widths.fold(0.0f32, f32::max), height), (wide, tall))
+            Unfolded { line: lead.mark.line, below, across, extra }
+        }
+        self.seed_leads.iter().filter(|lead| lead.rows.len() > 1).map(place).collect()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_unfolded(
+        &self,
+        renderer: &mut iced_wgpu::Renderer,
+        paras: &mut Vec<iced_graphics::text::Paragraph>,
+        buffer: &cosmic_text::Buffer,
+        metrics: &[LineMetric],
+        text_bounds: Rectangle,
+        line_h: f32,
+        ink: (Pixels, Color),
+    ) {
+        let p = crate::palette::current()
+        let scrolled = buffer.scroll().line
+        let top_of = |line: usize| {
+            let above = line.min(scrolled)..scrolled
+            let hidden: f32 = above.map(|line| rows_of(buffer, line) as f32 * line_h + self.lift_height(line, line_h)).sum()
+            text_bounds.y + metrics.get(line.max(scrolled)).map_or(0.0, |metric| metric.widget_y) - hidden
+        }
+        for open in &self.unfolded {
+            let Some(lead) = self.seed_lead(open.line) else { continue }
+            let header = top_of(open.line) + self.lift_height(open.line, line_h) - line_h
+            let bottom = top_of(open.below) + open.extra
+            if bottom < text_bounds.y || header > text_bounds.y + text_bounds.height {
+                continue
+            }
+            let corner = Point::new(text_bounds.x - SEED_EDGE, header + SEED_INSET)
+            let outline = Rectangle::new(corner, Size::new(text_bounds.width + SEED_EDGE, bottom - header - SEED_INSET))
+            let border = Border { color: p.surface2, width: 1.0, radius: SEED_RADIUS.into() }
+            renderer.fill_quad(renderer::Quad { bounds: outline, border, ..renderer::Quad::default() }, Background::Color(Color { a: GROUP_FILL, ..p.crust }))
+            let corner = match open.across {
+                Some(across) => Point::new(text_bounds.x + across, header + line_h),
+                None => Point::new(text_bounds.x + SEED_PAD, top_of(open.below)),
+            }
+            for (row, spans) in lead.rows[1..].iter().enumerate() {
+                paras.push(self.seed_row(spans, text_bounds.width, line_h, ink.0))
+                let at = Point::new(corner.x, corner.y + row as f32 * line_h)
+                renderer.fill_paragraph(paras.last().expect("a test row was just pushed"), at, ink.1, text_bounds);
+            }
+        }
+    }
+
+    fn seed_row(&self, spans: &[Span<'a, usize, Font>], width: f32, line_h: f32, size: Pixels) -> iced_graphics::text::Paragraph {
+        iced_graphics::text::Paragraph::with_spans(Text {
+            content: spans,
+            bounds: Size::new(width, line_h),
+            size,
+            line_height: self.line_height,
+            font: crate::fonts::CODE_FONT,
+            align_x: text::Alignment::Default,
+            align_y: alignment::Vertical::Top,
+            shaping: text::Shaping::Advanced,
+            wrapping: Wrapping::None,
+        })
     }
 
     fn seed_lead(&self, line_i: usize) -> Option<&SeedLead<'a>> {
@@ -1267,7 +2029,7 @@ where
 
     fn lift_height(&self, line_i: usize, line_h: f32) -> f32 {
         let lifted = match self.seed_lead(line_i) {
-            Some(lead) => lead.rows.len(),
+            Some(_) => 1usize,
             None => usize::from(self.lifts_line(line_i)),
         }
         lifted as f32 * line_h + self.gap_height(line_i)
@@ -1298,37 +2060,17 @@ where
     ) -> Rectangle {
         let p = crate::palette::current()
         let first = paras.len()
-        for (row, spans) in lead.rows.iter().enumerate() {
-            paras.push(iced_graphics::text::Paragraph::with_spans(Text {
-                content: spans.as_slice(),
-                bounds: Size::new(text_bounds.width, line_h),
-                size: text_size,
-                line_height: self.line_height,
-                font: crate::fonts::CODE_FONT,
-                align_x: text::Alignment::Default,
-                align_y: alignment::Vertical::Top,
-                shaping: text::Shaping::Advanced,
-                wrapping: Wrapping::None,
-            }))
-            let origin = Point::new(text_bounds.x + SEED_PAD, top + row as f32 * line_h)
-            renderer.fill_paragraph(paras.last().expect("a seed lead row was just pushed"), origin, fallback, text_bounds);
-        }
+        paras.push(self.seed_row(&lead.rows[0], text_bounds.width, line_h, text_size))
+        renderer.fill_paragraph(&paras[first], Point::new(text_bounds.x + SEED_PAD, top), fallback, text_bounds)
         let is_open = lead.rows.len() > 1
         let width = match is_open {
             true => text_bounds.width,
             false => (paras[first].min_bounds().width + line_h + SEED_PAD * 2.0).min(text_bounds.width),
         }
-        let corner = Point::new(text_bounds.x, top + SEED_INSET)
-        let head = Rectangle::new(corner, Size::new(width, line_h - SEED_INSET * 2.0))
-        let card = Rectangle::new(corner, Size::new(width, lead.rows.len() as f32 * line_h - SEED_INSET * 2.0))
+        let edge = if is_open { SEED_EDGE } else { 0.0 }
+        let head = Rectangle::new(Point::new(text_bounds.x - edge, top + SEED_INSET), Size::new(width + edge, line_h - SEED_INSET * 2.0))
         let border = Border { color: p.surface2, width: 1.0, radius: SEED_RADIUS.into() }
-        let mut filled = |bounds: Rectangle, border: Border, color: Color| {
-            renderer.fill_quad(renderer::Quad { bounds, border, ..renderer::Quad::default() }, Background::Color(color));
-        }
-        if is_open {
-            filled(card, border, p.crust);
-        }
-        filled(head, border, p.surface0)
+        renderer.fill_quad(renderer::Quad { bounds: head, border, ..renderer::Quad::default() }, Background::Color(p.surface0))
         draw_icon(renderer, &lead.icon, Point::new(text_bounds.x + SEED_PAD + paras[first].min_bounds().width, top), line_h, text_bounds)
         head
     }
@@ -1349,9 +2091,10 @@ where
         use crate::editor::LineIndicator
 
         let widget_bottom = bounds.y + bounds.height - self.padding.bottom
-        if y + line_h > widget_bottom {
+        if y >= widget_bottom {
             return
         }
+        let shown_h = line_h.min(widget_bottom - y)
 
         let gutter_left = bounds.x + self.padding.left
         let gutter_right = gutter_left + gw
@@ -1364,7 +2107,7 @@ where
                     renderer::Quad {
                         bounds: Rectangle::new(
                             Point::new(gutter_left, y),
-                            Size::new(gw, line_h),
+                            Size::new(gw, shown_h),
                         ),
                         border: Border::default(),
                         ..renderer::Quad::default()
@@ -1377,7 +2120,7 @@ where
                     renderer::Quad {
                         bounds: Rectangle::new(
                             Point::new(gutter_right - 3.0, y),
-                            Size::new(3.0, line_h),
+                            Size::new(3.0, shown_h),
                         ),
                         border: Border::default(),
                         ..renderer::Quad::default()
@@ -1385,7 +2128,7 @@ where
                     Background::Color(p.lavender),
                 );
             }
-            LineDecor::HorizontalRule => {
+            LineDecor::HorizontalRule if line_h / 2.0 < shown_h => {
                 let mid_y = y + line_h / 2.0
                 let stroke_color = crate::oklab::lighten_for_size(p.overlay1, 1.0)
                 renderer.fill_quad(
@@ -1400,7 +2143,7 @@ where
                     Background::Color(stroke_color),
                 );
             }
-            LineDecor::None => {}
+            LineDecor::HorizontalRule | LineDecor::None => {}
         }
 
         if self.line_indicator == LineIndicator::Off {
@@ -1454,7 +2197,7 @@ where
             crate::oklab::lighten_for_size(raw_color, font_size),
             Rectangle::new(
                 Point::new(gutter_left, y),
-                Size::new(gw, line_h),
+                Size::new(gw, shown_h),
             ),
         );
     }
@@ -1841,6 +2584,7 @@ where
             state.highlighter.borrow_mut().deref_mut(),
         )
         let line_h: f32 = self.line_height.to_absolute(text_size).into()
+        self.unfolded = self.places_unfolded(internal.editor.buffer(), text_limits.width, text_size.into(), line_h)
         if let Some(offset) = state.geometry.requested.take() {
             let tops: Vec<f32> = state.geometry.lines.iter().map(|span| span.top - self.padding.top).collect()
             let buffer = internal.editor.buffer()
@@ -2455,659 +3199,17 @@ where
         tree: &widget::Tree,
         renderer: &mut iced_wgpu::Renderer,
         theme: &Theme,
-        _defaults: &renderer::Style,
+        defaults: &renderer::Style,
         layout: Layout<'_>,
-        _cursor: mouse::Cursor,
+        cursor: mouse::Cursor,
         viewport: &Rectangle,
     ) {
-        let bounds = layout.bounds()
-
-        let mut internal = self.content.0.borrow_mut()
-        let state = tree.state.downcast_ref::<State<Highlighter>>()
-
-        let font = self.font.unwrap_or_else(|| renderer.default_font())
-
-        let theme_name = theme.name()
-
-        if state
-            .last_theme
-            .borrow()
-            .as_ref()
-            .is_none_or(|last_theme| last_theme != theme_name)
-        {
-            state.highlighter.borrow_mut().change_line(0)
-            let _ =
-                state.last_theme.borrow_mut().replace(theme_name.to_owned());
+        if self.height != Length::Fill {
+            self.draw_rows(tree, renderer, theme, (defaults, cursor), layout, viewport)
+            return
         }
-
-        internal.editor.highlight(
-            font,
-            state.highlighter.borrow_mut().deref_mut(),
-            |highlight| (self.highlighter_format)(highlight, theme, font),
-        )
-
-        let style = theme
-            .style(&self.class, self.last_status.unwrap_or(Status::Active))
-
-        renderer.fill_quad(
-            renderer::Quad {
-                bounds,
-                border: style.border,
-                ..renderer::Quad::default()
-            },
-            style.background,
-        )
-
-        state.last_bounds.set(Some(bounds))
-        let gw = state.gutter_width.get()
-        let effective_padding = Padding {
-            left: self.padding.left + gw,
-            ..self.padding
-        }
-        let text_bounds = bounds.shrink(effective_padding)
-
-        let text_size = self.text_size.unwrap_or_else(|| renderer.default_size())
-        let line_h: f32 = self.line_height.to_absolute(text_size).into()
-
-        if self.show_gutter && self.padding.top < bounds.height {
-            let p = crate::palette::current()
-            renderer.fill_quad(
-                renderer::Quad {
-                    bounds: Rectangle::new(
-                        Point::new(bounds.x, bounds.y + self.padding.top),
-                        Size::new(gw + self.padding.left, bounds.height - self.padding.top),
-                    ),
-                    border: Border::default(),
-                    ..renderer::Quad::default()
-                },
-                Background::Color(p.crust),
-            );
-        }
-
-        if internal.editor.is_empty() {
-            if let Some(placeholder) = self.placeholder.clone() {
-                renderer.fill_text(
-                    Text {
-                        content: placeholder.into_owned(),
-                        bounds: text_bounds.size(),
-                        size: text_size,
-                        line_height: self.line_height,
-                        font,
-                        align_x: text::Alignment::Default,
-                        align_y: alignment::Vertical::Top,
-                        shaping: text::Shaping::Advanced,
-                        wrapping: self.wrapping,
-                    },
-                    text_bounds.position(),
-                    style.placeholder,
-                    text_bounds,
-                );
-            }
-        } else {
-            let buffer = internal.editor.buffer()
-            let line_count = buffer.lines.len()
-            let mut child_idx = 0usize
-            let children_layouts: Vec<_> = layout.children().collect()
-            debug_assert_eq!(
-                children_layouts.len(),
-                self.anchored_children.len(),
-                "one layout node per anchored child, or every later child draws on the wrong rectangle",
-            )
-
-            let highlighter_borrow = state.highlighter.borrow()
-            let highlighter_any: &dyn std::any::Any = &*highlighter_borrow
-            let syntax_highlighter = highlighter_any.downcast_ref::<crate::syntax::SyntaxHighlighter>()
-
-            let p = crate::palette::current()
-            let font_size_px: f32 = f32::from(text_size)
-            let metrics = state.line_metrics.borrow()
-            let plan_map = state.flow_plans.borrow()
-            let mut paras = state.retained_paragraphs.borrow_mut()
-            paras.clear()
-            state.note_regions.borrow_mut().clear()
-            state.seed_regions.borrow_mut().clear()
-            let span_ink = SpanInk { size: font_size_px, line_h, fallback: style.value }
-            let below_after = |line: usize| {
-                self.anchored_children.iter().any(|c| c.after_line == line && c.placement == Placement::Below)
-            }
-            for (i, child) in self.anchored_children.iter().enumerate() {
-                let Some(band) = self.band_of(child.after_line) else { continue }
-                let node = children_layouts[i].bounds()
-                if child.placement != Placement::Below || node.height <= 0.0 {
-                    continue
-                }
-                let last = !self.anchored_children[i + 1..].iter().any(|c| c.after_line == child.after_line)
-                let row = Rectangle::new(
-                    Point::new(text_bounds.x - BAND_PAD, node.y),
-                    Size::new(text_bounds.width + BAND_PAD, node.height),
-                )
-                let stripe = self.stripe_x(buffer, child.after_line, font_size_px).map(|x| text_bounds.x + x)
-                self.draw_band(renderer, Band { top: false, ..band }, row, stripe, band.bottom && last);
-            }
-
-            let view_top = viewport.y
-            let view_bot = viewport.y + viewport.height
-
-            for (line_i, text_line) in buffer.lines.iter().enumerate().take(line_count) {
-                let m = match metrics.get(line_i) {
-                    Some(m) => m,
-                    None => continue,
-                }
-                if m.visual_rows == 0 {
-                    continue
-                }
-                let top = text_bounds.y + m.widget_y
-                let full_h = m.height(line_h)
-                let seed_lead = self.seed_lead(line_i).filter(|_| m.shift > 0.0)
-                let gap_h = self.gap_height(line_i)
-                let lead_h = if seed_lead.is_some() || gap_h > 0.0 { m.shift } else { 0.0 }
-                let (y, row_h) = (top + lead_h, full_h - lead_h)
-
-                let visible = top + full_h > view_top && top < view_bot
-
-                if visible {
-                    self.draw_group(renderer, line_i, text_bounds, top, (gap_h, full_h));
-                }
-                if visible && let Some(lead) = seed_lead {
-                    let area = self.draw_seed_lead(renderer, &mut paras, lead, text_bounds, top + gap_h, line_h, text_size, style.value)
-                    state.seed_regions.borrow_mut().push((area, lead.mark.test.clone(), lead.mark.test_line));
-                }
-
-                if visible {
-                    let line_text = text_line.text()
-                    let attrs_list = text_line.attrs_list()
-                    let glyphs: Vec<cosmic_text::LayoutGlyph> =
-                        text_line.layout_opt()
-                            .map(|layouts| layouts.iter().flat_map(|l| l.glyphs.iter().cloned()).collect())
-                            .unwrap_or_default()
-                    let concealed = self.conceals_line(line_i)
-                    let marker_ranges = self.hidden_ranges(line_i, line_text, syntax_highlighter)
-                    let line_marks = self.marks_with_found(line_i, line_text.len())
-                    if self.is_focused_block
-                        && self.cursor_line == Some(line_i)
-                        && self.line_indicator != crate::editor::LineIndicator::Off
-                    {
-                        let band = Color { a: CURSOR_LINE_ALPHA, ..p.text }
-                        renderer.fill_quad(
-                            renderer::Quad {
-                                bounds: Rectangle::new(
-                                    Point::new(bounds.x, y),
-                                    Size::new(bounds.width, row_h),
-                                ),
-                                border: Border::default(),
-                                ..renderer::Quad::default()
-                            },
-                            Background::Color(band),
-                        );
-                    }
-                    if let Some((_, change)) = self.changed_lines.iter().find(|(line, _)| *line == line_i) {
-                        let tint = match change {
-                            crate::workspace::LineChange::Gone => p.red,
-                            crate::workspace::LineChange::Came => p.green,
-                        }
-                        renderer.fill_quad(
-                            renderer::Quad {
-                                bounds: Rectangle::new(Point::new(bounds.x, y), Size::new(bounds.width, row_h)),
-                                border: Border::default(),
-                                ..renderer::Quad::default()
-                            },
-                            Background::Color(Color { a: LINK_BAND_ALPHA, ..tint }),
-                        )
-                        renderer.fill_quad(
-                            renderer::Quad {
-                                bounds: Rectangle::new(Point::new(bounds.x, y), Size::new(LINK_BAR_WIDTH, row_h)),
-                                border: Border::default(),
-                                ..renderer::Quad::default()
-                            },
-                            Background::Color(tint),
-                        );
-                    }
-                    if self.link_line == Some(line_i) {
-                        renderer.fill_quad(
-                            renderer::Quad {
-                                bounds: Rectangle::new(Point::new(bounds.x, y), Size::new(bounds.width, row_h)),
-                                border: Border::default(),
-                                ..renderer::Quad::default()
-                            },
-                            Background::Color(Color { a: LINK_BAND_ALPHA, ..p.teal }),
-                        )
-                        renderer.fill_quad(
-                            renderer::Quad {
-                                bounds: Rectangle::new(Point::new(bounds.x, y), Size::new(LINK_BAR_WIDTH, row_h)),
-                                border: Border::default(),
-                                ..renderer::Quad::default()
-                            },
-                            Background::Color(p.teal),
-                        );
-                    }
-
-                    if let Some(band) = self.band_of(line_i) {
-                        let row = Rectangle::new(
-                            Point::new(text_bounds.x - BAND_PAD, y),
-                            Size::new(text_bounds.width + BAND_PAD, row_h),
-                        )
-                        let stripe = self.stripe_x(buffer, line_i, font_size_px).map(|x| text_bounds.x + x)
-                        self.draw_band(renderer, band, row, stripe, band.bottom && !below_after(line_i));
-                    }
-
-                    if self.show_gutter {
-                        self.draw_gutter_line(renderer, line_i, bounds, y, line_h, gw, p, font_size_px);
-                    }
-
-                    let line_len = line_text.len()
-                    match plan_map.get(&line_i) {
-                        Some(segs) if !segs.is_empty() => {
-                            for seg in segs {
-                                let mut markers = marker_ranges.clone()
-                                if seg.start > 0 { markers.push(0..seg.start); }
-                                if seg.end < line_len { markers.push(seg.end..line_len); }
-                                let seg_marks: Vec<Mark> = line_marks
-                                    .iter()
-                                    .filter(|mark| match mark {
-                                        Mark::Hide(r) | Mark::Replace { range: r, .. } | Mark::Paint { range: r, .. } => {
-                                            r.start >= seg.start && r.start < seg.end
-                                        }
-                                    })
-                                    .cloned()
-                                    .collect()
-                                let spans = build_color_spans(
-                                    line_text, &glyphs, attrs_list, font_size_px, &markers, &seg_marks,
-                                )
-                                let justify = seg.end != line_len
-                                let (align, seg_w) = if justify {
-                                    (text::Alignment::Justified, seg.width)
-                                } else {
-                                    (text::Alignment::Default, text_bounds.width)
-                                }
-                                paras.push(iced_graphics::text::Paragraph::with_spans(Text {
-                                    content: spans.as_slice(),
-                                    bounds: Size::new(seg_w, line_h),
-                                    size: text_size,
-                                    line_height: self.line_height,
-                                    font,
-                                    align_x: align,
-                                    align_y: alignment::Vertical::Top,
-                                    shaping: text::Shaping::Advanced,
-                                    wrapping: self.wrapping,
-                                }))
-                                let origin = Point::new(text_bounds.x + seg.x, y + seg.row as f32 * line_h)
-                                decorate_spans(renderer, paras.last().unwrap(), &spans, origin, span_ink, &mut state.note_regions.borrow_mut())
-                                renderer.fill_paragraph(
-                                    paras.last().unwrap(),
-                                    origin,
-                                    style.value,
-                                    text_bounds,
-                                );
-                            }
-                        }
-                        _ => {
-                            let lead = (lead_h == 0.0 && m.shift > 0.0).then(|| self.markup.get(line_i).and_then(|lm| lm.lead.clone())).flatten()
-                            let starts_in = |mark: &Mark, window: &ops::Range<usize>| match mark {
-                                Mark::Hide(r) | Mark::Replace { range: r, .. } | Mark::Paint { range: r, .. } => window.contains(&r.start),
-                            }
-                            let rows: Vec<(ops::Range<usize>, Point, Size)> = match &lead {
-                                Some(lead) => {
-                                    let indent = glyphs.iter().find(|g| g.start >= lead.start).map_or(0.0, |g| g.x)
-                                    vec![
-                                        (0..lead.end, Point::new(text_bounds.x, y), Size::new(text_bounds.width, line_h)),
-                                        (
-                                            lead.end..line_len,
-                                            Point::new(text_bounds.x + indent, y + m.shift),
-                                            Size::new((text_bounds.width - indent).max(1.0), row_h - m.shift),
-                                        ),
-                                    ]
-                                }
-                                None => vec![(0..line_len, Point::new(text_bounds.x, y), Size::new(text_bounds.width, row_h))],
-                            }
-                            for (window, origin, size) in rows {
-                                let mut hidden = marker_ranges.clone()
-                                hidden.extend([0..window.start, window.end..line_len])
-                                let marks: Vec<Mark> = line_marks.iter().filter(|mk| starts_in(mk, &window)).cloned().collect()
-                                let spans = build_color_spans(line_text, &glyphs, attrs_list, font_size_px, &hidden, &marks)
-                                paras.push(iced_graphics::text::Paragraph::with_spans(Text {
-                                    content: spans.as_slice(),
-                                    bounds: size,
-                                    size: text_size,
-                                    line_height: self.line_height,
-                                    font,
-                                    align_x: text::Alignment::Default,
-                                    align_y: alignment::Vertical::Top,
-                                    shaping: text::Shaping::Advanced,
-                                    wrapping: self.wrapping,
-                                }))
-                                decorate_spans(renderer, paras.last().unwrap(), &spans, origin, span_ink, &mut state.note_regions.borrow_mut())
-                                renderer.fill_paragraph(
-                                    paras.last().unwrap(),
-                                    origin,
-                                    style.value,
-                                    text_bounds,
-                                );
-                            }
-                        }
-                    }
-
-                    if let Some((_, icon)) = self.line_icons.iter().find(|(line, _)| *line == line_i) {
-                        let rows = text_line.layout_opt().map(Vec::as_slice).unwrap_or_default()
-                        let text_end = rows.last().map_or(0.0, |row| row.w)
-                        let x = (text_end + line_h / 2.0).min(text_bounds.width - line_h).max(0.0)
-                        let last_row_y = y + rows.len().saturating_sub(1) as f32 * line_h
-                        draw_icon(renderer, icon, Point::new(text_bounds.x + x, last_row_y), line_h, text_bounds);
-                    }
-
-                    // erases the raw math glyphs and draws the fragment on the baseline
-                    // skipped on the cursor line, where raw source stays editable
-                    if concealed
-                        && self.inline_math.iter().any(|im| im.line == line_i)
-                    {
-                        use iced_wgpu::core::image::{Image as MathImage, Renderer as _}
-                        for im in self.inline_math.iter().filter(|m| m.line == line_i) {
-                            let mut span: Option<(f32, f32, usize, f32)> = None
-                            if let Some(lines) = text_line.layout_opt() {
-                                for (row, lline) in lines.iter().enumerate() {
-                                    for g in lline.glyphs.iter() {
-                                        if g.start >= im.byte_start && g.start < im.byte_end {
-                                            let (lo, hi, _, _) = span
-                                                .unwrap_or((g.x, g.x + g.w, row, lline.max_ascent))
-                                            span = Some((lo.min(g.x), hi.max(g.x + g.w), row, lline.max_ascent));
-                                        }
-                                    }
-                                    if span.is_some() {
-                                        break
-                                    }
-                                }
-                            }
-                            let Some((min_x, max_xw, row, max_ascent)) = span else { continue }
-                            let raw_w = (max_xw - min_x).max(0.0)
-                            let row_top = y + row as f32 * line_h
-                            let frag_x = text_bounds.x + min_x
-                            renderer.fill_quad(
-                                renderer::Quad {
-                                    bounds: Rectangle::new(
-                                        Point::new(frag_x, row_top),
-                                        Size::new(raw_w, line_h),
-                                    ),
-                                    border: Border::default(),
-                                    ..renderer::Quad::default()
-                                },
-                                style.background,
-                            )
-                            let baseline = row_top + max_ascent
-                            let frag_top = baseline - im.ascent
-                            renderer.draw_image(
-                                MathImage {
-                                    handle: im.handle.clone(),
-                                    filter_method: iced_wgpu::core::image::FilterMethod::Linear,
-                                    rotation: iced_wgpu::core::Radians(0.0),
-                                    border_radius: iced_wgpu::core::border::Radius::default(),
-                                    opacity: 1.0,
-                                    snap: true,
-                                },
-                                Rectangle::new(
-                                    Point::new(frag_x, frag_top),
-                                    Size::new(im.width, im.height),
-                                ),
-                                text_bounds,
-                            );
-                        }
-                    }
-
-                    if concealed
-                        && self.tasks.iter().any(|t| t.line == line_i)
-                    {
-                        for tb in self.tasks.iter().filter(|t| t.line == line_i) {
-                            let mut span: Option<(f32, f32, usize, f32)> = None
-                            if let Some(lines) = text_line.layout_opt() {
-                                for (row, lline) in lines.iter().enumerate() {
-                                    for g in lline.glyphs.iter() {
-                                        if g.start >= tb.byte_start && g.start < tb.byte_end {
-                                            let (lo, hi, _, _) = span
-                                                .unwrap_or((g.x, g.x + g.w, row, lline.max_ascent))
-                                            span = Some((lo.min(g.x), hi.max(g.x + g.w), row, lline.max_ascent));
-                                        }
-                                    }
-                                    if span.is_some() {
-                                        break
-                                    }
-                                }
-                            }
-                            let Some((min_x, max_xw, row, max_ascent)) = span else { continue }
-                            let raw_w = (max_xw - min_x).max(0.0)
-                            let row_top = y + row as f32 * line_h
-                            let cell_x = text_bounds.x + min_x
-                            renderer.fill_quad(
-                                renderer::Quad {
-                                    bounds: Rectangle::new(
-                                        Point::new(cell_x, row_top),
-                                        Size::new(raw_w, line_h),
-                                    ),
-                                    border: Border::default(),
-                                    ..renderer::Quad::default()
-                                },
-                                style.background,
-                            )
-                            let side = (font_size_px * 0.68).floor().max(6.0)
-                            let baseline = row_top + max_ascent
-                            let box_x = cell_x + ((raw_w - side) * 0.5).max(0.0)
-                            let box_y = baseline - side * 0.85
-                            let edge = if tb.checked { p.green } else { p.overlay2 }
-                            renderer.fill_quad(
-                                renderer::Quad {
-                                    bounds: Rectangle::new(
-                                        Point::new(box_x, box_y),
-                                        Size::new(side, side),
-                                    ),
-                                    border: Border {
-                                        color: edge,
-                                        width: 1.0,
-                                        radius: (side * 0.22).into(),
-                                    },
-                                    ..renderer::Quad::default()
-                                },
-                                Background::Color(Color::TRANSPARENT),
-                            )
-                            if tb.checked {
-                                let inset = (side * 0.28).floor().max(2.0)
-                                let inner = side - inset * 2.0
-                                renderer.fill_quad(
-                                    renderer::Quad {
-                                        bounds: Rectangle::new(
-                                            Point::new(box_x + inset, box_y + inset),
-                                            Size::new(inner, inner),
-                                        ),
-                                        border: Border {
-                                            color: Color::TRANSPARENT,
-                                            width: 0.0,
-                                            radius: (inner * 0.28).into(),
-                                        },
-                                        ..renderer::Quad::default()
-                                    },
-                                    Background::Color(p.green),
-                                );
-                            }
-                        }
-                    }
-
-                    for diag in self.diagnostics.iter().filter(|d| d.line == line_i) {
-                        let mut span: Option<(f32, f32, usize)> = None
-                        let mut anchor: Option<(f32, usize)> = None
-                        let mut line_end: Option<(f32, usize)> = None
-                        if let Some(lines) = text_line.layout_opt() {
-                            for (row, lline) in lines.iter().enumerate() {
-                                for g in lline.glyphs.iter() {
-                                    if anchor.is_none() && g.start >= diag.col_start {
-                                        anchor = Some((g.x, row));
-                                    }
-                                    line_end = Some((g.x + g.w, row))
-                                    if g.start >= diag.col_start && g.start < diag.col_end {
-                                        let (lo, hi, _) = span.unwrap_or((g.x, g.x + g.w, row))
-                                        span = Some((lo.min(g.x), hi.max(g.x + g.w), row));
-                                    }
-                                }
-                                if span.is_some() { break; }
-                            }
-                        }
-                        let (min_x, max_x, row) = match span.or_else(|| {
-                            anchor.or(line_end).map(|(x, row)| (x, x + font_size_px * 0.5, row))
-                        }) {
-                            Some(v) => v,
-                            None => continue,
-                        }
-                        let uy = y + row as f32 * line_h + line_h - 1.5
-                        renderer.fill_quad(
-                            renderer::Quad {
-                                bounds: Rectangle::new(
-                                    Point::new(text_bounds.x + min_x, uy),
-                                    Size::new((max_x - min_x).max(2.0), 1.5),
-                                ),
-                                border: Border::default(),
-                                ..renderer::Quad::default()
-                            },
-                            Background::Color(p.red),
-                        );
-                    }
-                }
-
-                while child_idx < self.anchored_children.len()
-                    && self.anchored_children[child_idx].after_line == line_i
-                {
-                    self.anchored_children[child_idx].element.as_widget().draw(
-                        &tree.children[child_idx],
-                        renderer,
-                        theme,
-                        _defaults,
-                        children_layouts[child_idx],
-                        _cursor,
-                        viewport,
-                    )
-                    child_idx += 1;
-                }
-            }
-
-            while child_idx < self.anchored_children.len() {
-                self.anchored_children[child_idx].element.as_widget().draw(
-                    &tree.children[child_idx],
-                    renderer,
-                    theme,
-                    _defaults,
-                    children_layouts[child_idx],
-                    _cursor,
-                    viewport,
-                )
-                child_idx += 1;
-            }
-        }
-
-        let translation = text_bounds.position() - Point::ORIGIN
-
-        let focus = state.focus.as_ref()
-        if focus.is_some() || self.is_focused_block {
-            let metrics_for_cursor = state.line_metrics.borrow()
-            let plan_map = state.flow_plans.borrow()
-            let adjust_y = |pos: Point| -> Point {
-                Point::new(pos.x, cosmic_y_to_widget_y(&metrics_for_cursor, pos.y, line_h))
-            }
-
-            let cursor_shaped = self.cursor_line
-                .and_then(|cl| internal.editor.buffer().lines.get(cl))
-                .and_then(|l| l.layout_opt())
-                .is_some()
-
-            if cursor_shaped {
-            let reflow_caret: Option<Point> = self.cursor_line.and_then(|cline| {
-                let segs = plan_map.get(&cline)?
-                if segs.is_empty() { return None; }
-                let cbyte = internal.editor.cursor().position.column
-                let seg = segs.iter()
-                    .find(|s| cbyte >= s.start && cbyte <= s.end)
-                    .or_else(|| segs.last())?
-                let m = metrics_for_cursor.get(cline)?
-                let advance: f32 = internal.editor.buffer().lines.get(cline)
-                    .and_then(|l| l.layout_opt())
-                    .map(|ls| ls.iter()
-                        .flat_map(|l| l.glyphs.iter())
-                        .filter(|g| g.start >= seg.start && g.start < cbyte)
-                        .map(|g| g.w)
-                        .sum())
-                    .unwrap_or(0.0)
-                Some(Point::new(seg.x + advance, m.widget_y + seg.row as f32 * line_h))
-            })
-
-            match internal.editor.selection() {
-                Selection::Caret(position) if focus.is_some_and(Focus::is_cursor_visible) => {
-                    let position = reflow_caret.unwrap_or_else(|| adjust_y(position))
-                    let cursor =
-                        Rectangle::new(
-                            position + translation,
-                            Size::new(1.0, line_h),
-                        )
-
-                    if let Some(clipped_cursor) =
-                        text_bounds.intersection(&cursor)
-                    {
-                        renderer.fill_quad(
-                            renderer::Quad {
-                                bounds: clipped_cursor,
-                                ..renderer::Quad::default()
-                            },
-                            style.value,
-                        );
-                    }
-                }
-                Selection::Range(ranges) => {
-                    let shown = ranges.into_iter().filter(|r| !collapsed_at(&metrics_for_cursor, r.y + line_h * 0.5))
-                    for range in shown.map(|r| {
-                        let adjusted = Rectangle::new(
-                            adjust_y(r.position()),
-                            r.size(),
-                        )
-                        adjusted + translation
-                    }).filter_map(|r| text_bounds.intersection(&r)) {
-                        renderer.fill_quad(
-                            renderer::Quad {
-                                bounds: range,
-                                ..renderer::Quad::default()
-                            },
-                            style.selection,
-                        );
-                    }
-                }
-                Selection::Caret(_) => {}
-            }
-            }
-        }
-
-        if matches!(self.height, Length::Fill | Length::FillPortion(_)) {
-            let buffer = internal.editor.buffer()
-            let line_count = buffer.lines.len()
-            let scroll = buffer.scroll()
-            if let Some((rail, thumb)) =
-                scrollbar_rects(text_bounds, line_h, line_count, scroll.line, scroll.vertical)
-            {
-                let recent = state.scrollbar_shown_at.get()
-                    .is_some_and(|t| t.elapsed().as_millis() < SCROLLBAR_REVEAL_MS)
-                let active = state.scrollbar_drag.get().is_some() || state.scrollbar_hover.get()
-                if active || recent {
-                    let p = crate::palette::current()
-                    let radius = (SCROLLBAR_WIDTH / 2.0).into()
-                    renderer.fill_quad(
-                        renderer::Quad {
-                            bounds: rail,
-                            border: Border { radius, ..Border::default() },
-                            ..renderer::Quad::default()
-                        },
-                        Background::Color(Color { a: 0.06, ..p.text }),
-                    )
-                    renderer.fill_quad(
-                        renderer::Quad {
-                            bounds: thumb,
-                            border: Border { radius, ..Border::default() },
-                            ..renderer::Quad::default()
-                        },
-                        Background::Color(Color { a: if active { 0.85 } else { 0.5 }, ..p.overlay1 }),
-                    );
-                }
-            }
-        }
+        let Some(shown) = layout.bounds().intersection(viewport) else { return }
+        renderer.with_layer(shown, |renderer| self.draw_rows(tree, renderer, theme, (defaults, cursor), layout, viewport));
     }
 
     fn mouse_interaction(

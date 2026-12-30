@@ -1,0 +1,61 @@
+use std::hash::{DefaultHasher, Hash, Hasher}
+use std::path::{Path, PathBuf}
+
+use acord_core::doc::EXTENSION
+
+use crate::editor::TESTS_EXTENSION
+
+const BASELINES: [&str; 3] = ["f64", "i64", "dynamic"]
+const NOTES_BASELINE: &str = "dynamic"
+
+fn baseline(program: &str) -> &str {
+    let chosen = program.lines().filter_map(|line| line.trim().strip_prefix("enable ")).map(str::trim)
+    chosen.into_iter().find(|name| BASELINES.contains(name)).unwrap_or(NOTES_BASELINE)
+}
+
+fn module_name(note: &Path) -> String {
+    let stem = note.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default()
+    match !stem.is_empty() && stem.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+        true => stem,
+        false => "note".to_string(),
+    }
+}
+
+/// path and text of each file in the crate a note is tested in
+pub fn crate_files(name: &str, program: &str, tests: &str) -> Vec<(String, String)> {
+    let manifest = format!(
+        "[package]\nname = \"note\"\nversion = \"0.0.0\"\nedition = \"cordial\"\n\n[[bin]]\nname = \"note\"\npath = \"src/{name}.{EXTENSION}\"\n\n[workspace]\n"
+    )
+    let config = format!("[build]\nrustflags = [\"-Zcordial-baseline={}\"]\ntarget-dir = \"../target\"\n", baseline(program))
+    vec![
+        ("Cargo.toml".to_string(), manifest),
+        (".cargo/config.toml".to_string(), config),
+        (format!("src/{name}.{EXTENSION}"), program.to_string()),
+        (format!("src/{name}.{TESTS_EXTENSION}"), tests.to_string()),
+    ]
+}
+
+pub fn program_of(note: &str) -> String {
+    crate::editor::compiled_code(note, true)
+}
+
+fn write_changed(at: &Path, text: &str) -> std::io::Result<()> {
+    if std::fs::read_to_string(at).is_ok_and(|held| held == text) {
+        return Ok(())
+    }
+    std::fs::create_dir_all(at.parent().unwrap_or(Path::new("/")))?
+    std::fs::write(at, text)
+}
+
+/// program and test files of the crate written for a note
+pub fn prepared(root: &Path, note: &Path, text: &str, tests: &str) -> std::io::Result<(PathBuf, PathBuf)> {
+    let mut hasher = DefaultHasher::new()
+    std::fs::canonicalize(note).unwrap_or_else(|_| note.to_path_buf()).hash(&mut hasher)
+    let folder = root.join(format!("{:016x}", hasher.finish()))
+    let name = module_name(note)
+    for (path, written) in crate_files(&name, &program_of(text), tests) {
+        write_changed(&folder.join(path), &written)?;
+    }
+    let source = folder.join("src").join(&name)
+    Ok((source.with_extension(EXTENSION), source.with_extension(TESTS_EXTENSION)))
+}

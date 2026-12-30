@@ -4,7 +4,6 @@ use std::process::Command
 use crate::program::Toolchain
 
 const HOST: &str = "host"
-const TARGET: &str = "/tmp/acord/placing-host"
 
 fn spore() -> Result<PathBuf, String> {
     let cargo_home = match std::env::var_os("CARGO_HOME") {
@@ -14,25 +13,33 @@ fn spore() -> Result<PathBuf, String> {
     Ok(cargo_home.join("bin").join(format!("spore{}", std::env::consts::EXE_SUFFIX)))
 }
 
+/// a folder of that name in the target folder cargo built this program into
+pub fn in_the_target(name: &str) -> Result<PathBuf, String> {
+    let program = std::env::current_exe().map_err(|e| format!("this program's own path could not be read: {e}"))?
+    let target = program.ancestors().find(|folder| folder.join("CACHEDIR.TAG").is_file())
+    Ok(target.ok_or_else(|| format!("{} is in no target folder", program.display()))?.join(name))
+}
+
 /// a small program that compiles through its sister, for tests, whose own program cannot
 pub(crate) fn host() -> Result<PathBuf, String> {
     static BUILDING: std::sync::Mutex<()> = std::sync::Mutex::new(())
     let _building = BUILDING.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     let toolchain = Toolchain::found()?
-    crate::program::emptied(Path::new(TARGET), &toolchain.stamp()?)?
+    let target = in_the_target("placing-host")?
+    crate::program::emptied(&target, &toolchain.stamp()?)?
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("plots").join(HOST).join("Cargo.toml")
     let built = Command::new(spore()?)
         .arg("build")
         .arg("--manifest-path")
         .arg(&manifest)
-        .env("CARGO_TARGET_DIR", TARGET)
+        .env("CARGO_TARGET_DIR", &target)
         .env_remove("RUSTC_WRAPPER")
         .env_remove("RUSTC_WORKSPACE_WRAPPER")
         .env_remove("CARGO_BUILD_TARGET_DIR")
         .output()
         .map_err(|e| format!("spore would not start: {e}"))?
     match built.status.success() {
-        true => Ok(Path::new(TARGET).join("debug").join(format!("{HOST}{}", std::env::consts::EXE_SUFFIX))),
+        true => Ok(target.join("debug").join(format!("{HOST}{}", std::env::consts::EXE_SUFFIX))),
         false => Err(format!("the host did not build:\n{}", String::from_utf8_lossy(&built.stderr).trim())),
     }
 }

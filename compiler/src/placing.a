@@ -4,7 +4,7 @@ use std::process::{Command, Stdio}
 use crate::place::{self, Image, Library, Placed}
 use crate::program::{Program, Toolchain}
 use crate::program::SOURCE
-use crate::{diagnostics, Baseline, Session}
+use crate::{diagnostics, Baseline, Session, TESTS}
 
 const TARGET: &str = "aarch64-apple-darwin"
 const PLACED: &str = "placed"
@@ -70,7 +70,7 @@ pub fn answered(folder: &str, source: &str) -> Result<i64, String> {
 pub fn hosted(folder: &str, source: &str) -> Result<i64, String> {
     let host = crate::plot::host()?
     let mut child = Command::new(&host)
-        .arg(folder)
+        .arg(crate::plot::in_the_target(TESTS)?.join(folder))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -82,6 +82,9 @@ pub fn hosted(folder: &str, source: &str) -> Result<i64, String> {
     let stdout = String::from_utf8_lossy(&ran.stdout).trim().to_string()
     match ran.status.success() {
         true => stdout.parse().map_err(|_| format!("the host answered {stdout:?}")),
-        false => Err(String::from_utf8_lossy(&ran.stderr).trim().to_string()),
+        false => Err(match String::from_utf8_lossy(&ran.stderr).trim() {
+            "" => format!("the host said nothing and ended with {}", ran.status),
+            said => said.to_string(),
+        }),
     }
 }
