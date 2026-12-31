@@ -80,7 +80,7 @@ impl Gpu {
             },
         )
 
-        let engine = Engine::new(&adapter, device.clone(), queue.clone(), format, None, Shell::headless())
+        let engine = Engine::new(&adapter, device.clone(), queue.clone(), format, Some(iced_wgpu::graphics::Antialiasing::MSAAx4), Shell::headless())
 
         crate::fonts::install()
         crate::ios_dlog!("renderer init font={:?}", crate::fonts::TEXT_FONT)

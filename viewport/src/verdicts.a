@@ -62,25 +62,50 @@ pub enum Run {
 
 const ENDS_A_FAILED_BUILD: [&str; 3] = ["could not compile", "test failed", "aborting due to"]
 
-fn case_said(line: &str, file: &str) -> Option<Said> {
+const BREAK_PASSED: &str = "the breaking case passed"
+
+fn case_said(line: &str, file: &str, tone: Tone) -> Option<Said> {
     let (_, rest) = line.split_once(&format!("{file}:"))?
     let (number, text) = rest.split_once(": ")?
-    let text = match text {
-        "the breaking case passed" => "This gives the same answer as the make. A break has to give a different one.".to_string(),
-        _ => outcome(text),
-    }
-    Some(Said { line: number.parse::<usize>().ok()?.checked_sub(1)?, text, tone: Tone::Right })
+    Some(Said { line: number.parse::<usize>().ok()?.checked_sub(1)?, text: outcome(text, tone), tone })
 }
 
-/// value that came out and the one it differs from
-fn outcome(said: &str) -> String {
+/// a value and the input it came from
+fn from_input(said: &str) -> (&str, String) {
+    match said.rsplit_once(" for ") {
+        Some((value, input)) if input.contains(" = ") => (value, format!("  {input}")),
+        _ => (said, String::new()),
+    }
+}
+
+/// value that came out, beside the one it had to equal or differ from
+fn outcome(said: &str, tone: Tone) -> String {
+    if let Some(held) = said.strip_prefix("true for ") {
+        return format!("= true  {held}")
+    }
     let Some(got) = said.strip_prefix("got ") else { return said.to_string() }
-    let Some((got, wanted)) = got.rsplit_once(", wanted ") else { return got.to_string() }
+    let Some((got, wanted)) = got.rsplit_once(", wanted ") else {
+        let (got, input) = from_input(got)
+        let expected = if tone == Tone::Wrong { "  expected true" } else { "" }
+        return format!("= {}{input}{expected}", got.trim_end_matches(".0"))
+    }
+    let (wanted, input) = from_input(wanted)
     let got = match wanted.contains('.') {
         true => got.to_string(),
         false => got.replace(".0,", ",").replace(".0]", "]").replace(".0)", ")").trim_end_matches(".0").to_string(),
     }
-    format!("{got}, not {wanted}")
+    let beside = if tone == Tone::Wrong { "expected" } else { "≠" }
+    format!("= {got}  {beside} {wanted}{input}")
+}
+
+/// what a `break` that passed gave, beside what it had to differ from
+fn passed_break(line: &str) -> Option<String> {
+    let claim = line.trim().strip_prefix("break ")?
+    let claim = claim.rsplit_once(" for ").filter(|(_, inputs)| inputs.contains(" in ")).map_or(claim, |(claim, _)| claim)
+    Some(match claim.rsplit_once(" when ") {
+        Some((_, wanted)) => format!("= {0}  expected ≠ {0}", wanted.trim()),
+        None => "= true  expected false".to_string(),
+    })
 }
 
 fn made_value(line: &str) -> Option<&str> {
@@ -108,9 +133,9 @@ pub fn said(report: &str, file: &str) -> Vec<Said> {
     let mut out = Vec::new()
     for (at, line) in lines.iter().enumerate() {
         if let Some(case) = ["broke: ", "held: ", "hole: "].iter().find_map(|word| line.trim_start().strip_prefix(word)) {
-            out.extend(case_said(case, file));
+            out.extend(case_said(case, file, Tone::Right));
         } else if let Some(why) = [" failed  ", " rejected  "].iter().find_map(|word| line.split_once(word)).map(|(_, why)| why) {
-            out.extend(case_said(why, file).map(|said| Said { tone: Tone::Wrong, ..said }));
+            out.extend(case_said(why, file, Tone::Wrong));
         } else if !has_run
             && let Some((_, message)) = line.strip_prefix("error").and_then(|rest| rest.split_once(": "))
             && !ENDS_A_FAILED_BUILD.iter().any(|ends| message.starts_with(ends))
@@ -143,7 +168,7 @@ pub(crate) fn named(opening: &str) -> Option<String> {
     Some(rest.split(" as ").next()?.trim().to_string())
 }
 
-fn indent(line: &str) -> usize {
+pub(crate) fn indent(line: &str) -> usize {
     line.len() - line.trim_start().len()
 }
 
@@ -153,13 +178,13 @@ fn renamed(line: &str) -> Option<(&str, &str)> {
     (is_name(named) && is_name(name)).then_some((named, name))
 }
 
-fn alias(line: &str) -> Option<&str> {
+pub(crate) fn alias(line: &str) -> Option<&str> {
     let opening = line.trim().trim_end_matches('{').trim()
     opening.strip_prefix("as ").or_else(|| opening.split_once(" as ").map(|(_, name)| name))
 }
 
 /// function tested by the test opened on a line
-fn function_at(lines: &[&str], at: usize) -> Option<String> {
+pub(crate) fn function_at(lines: &[&str], at: usize) -> Option<String> {
     let line = lines[at]
     if let Some(function) = named(line) {
         return Some(function)
@@ -174,6 +199,11 @@ fn function_at(lines: &[&str], at: usize) -> Option<String> {
         function.is_some_and(|function| function == seeded || alias(lines[*above]) == Some(seeded))
     }
     (0..at).rev().find(is_seeded).and_then(|above| function_at(lines, above))
+}
+
+pub fn in_the_note(said: &str, tested_at: &Path) -> String {
+    let folder = tested_at.parent().map(|folder| folder.display().to_string().replace('\\', "/")).unwrap_or_default()
+    said.replace(&format!("{folder}/"), "")
 }
 
 impl Verdicts {
@@ -197,7 +227,7 @@ impl Verdicts {
         if is_new {
             let name = tested_at.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default()
             for said in &mut self.said {
-                said.text = said.text.replace(&format!("{name}.{}:", acord_core::doc::EXTENSION), &format!("{name}.md:"));
+                said.text = in_the_note(&said.text, tested_at).replace(&format!("{name}.{}:", acord_core::doc::EXTENSION), &format!("{name}.md:"));
             }
         }
         is_new
@@ -225,6 +255,10 @@ impl Verdicts {
         std::mem::replace(&mut self.run, run) != run
     }
 
+    pub fn is_running(&self) -> bool {
+        self.run == Run::Going
+    }
+
     pub fn has_run(&self) -> bool {
         !self.claims.iter().all(|claim| claim.verdict == "not run") || !self.said.is_empty()
     }
@@ -236,12 +270,17 @@ impl Verdicts {
             return out
         }
         let lines: Vec<&str> = tests.split('\n').collect()
+        for said in out.iter_mut().filter(|said| said.text == BREAK_PASSED) {
+            if let Some(text) = said.line.checked_sub(first).and_then(|at| passed_break(lines.get(at)?)) {
+                said.text = text;
+            }
+        }
         let mut has_passed = false
         for (at, line) in lines.iter().enumerate() {
             if let Some(function) = function_at(&lines, at) {
                 has_passed = self.claimed(first + at, &function).0 == Half::Passed;
             } else if let Some(value) = made_value(line).filter(|_| has_passed && out.iter().all(|said| said.line != first + at)) {
-                out.push(Said { line: first + at, text: value.to_string(), tone: Tone::Right });
+                out.push(Said { line: first + at, text: format!("= {value}"), tone: Tone::Right });
             }
         }
         out.sort_by_key(|said| said.line)

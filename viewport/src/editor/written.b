@@ -27,6 +27,16 @@ seed rewrapped as wrapped {
     break wrapped("let x = 4\nif x > 1 {\n/= x\nThe end.\n", false) when "fn main() {\nlet x = 4\nif x > 1 {\n/= x\n}\n}\nThe end.\n"
 }
 
+let whole = "fn coil(r) {\n    let hz = 1000\n    let twice = r * hz\n    twice\n}\n\nfn main() {\n/= coil(2)\n}\n"
+
+seed rewrapped as untouched {
+    make untouched(&whole.replace("1000", "if r > 0 { 1000 }}"), true) when whole.replace("1000", "if r > 0 { 1000 }}")
+    break untouched(&whole.replace("let twice", "}\n    let twice").replace("twice\n}", "twice"), true) when whole.replace("let twice", "}\n    let twice").replace("twice\n}", "twice")
+
+    make untouched(&whole.replace("1000", "if r > 0 { 1000"), true) when whole.replace("1000", "if r > 0 { 1000")
+    break untouched(&whole.replace("/= coil(2)\n}\n", "}\n/= coil(2)\n"), true) when whole.replace("/= coil(2)\n}\n", "}\n/= coil(2)\n")
+}
+
 seed mains_shown as shown {
     make shown("A note.\n\nlet x = 4\n/= x * 3\n", 0) when ["fn main() { [50]", "} [50]"]
     break shown("A note.\n\nlet x = 4\n/= x * 3\n", 2) when ["fn main() { [50]", "} [50]"]

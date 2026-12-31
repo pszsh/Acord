@@ -54,8 +54,11 @@ pub mod fonts
 pub mod spacing
 pub mod scroll
 pub mod icon
-pub mod level
+pub mod grown
+pub mod pages
+pub mod plot
 pub mod seeds
+pub mod symbol
 
 pub use acord_core::*
 

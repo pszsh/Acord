@@ -1,0 +1,201 @@
+use std::collections::HashMap
+
+use crate::grown::{Test, Word}
+use crate::pages::Page
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Block {
+    Page(usize),
+    Test(usize),
+}
+
+/// a function's line where it crosses one block
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rail {
+    pub lane: usize,
+    pub function: usize,
+    pub comes_from_above: bool,
+    pub goes_on_below: bool,
+    pub joins: bool,
+}
+
+/// how far a function's tests above a place have got
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reach {
+    Untested,
+    Proven,
+    Waiting,
+    Broken,
+}
+
+fn reach(results: &[Option<bool>]) -> Reach {
+    match results {
+        [] => Reach::Untested,
+        _ if results.contains(&Some(false)) => Reach::Broken,
+        _ if results.contains(&None) => Reach::Waiting,
+        _ => Reach::Proven,
+    }
+}
+
+/// for each block, how far each function had got above it and has below it
+pub fn reaches(strips: &[Strip], results: &[Option<bool>]) -> Vec<HashMap<usize, (Reach, Reach)>> {
+    let mut so_far: HashMap<usize, Vec<Option<bool>>> = HashMap::new()
+    let mut own = 0usize
+    let mut out = Vec::new()
+    for strip in strips {
+        let now = |so_far: &HashMap<usize, Vec<Option<bool>>>, function: usize| reach(so_far.get(&function).map_or(&[], Vec::as_slice))
+        let above: Vec<(usize, Reach)> = strip.rails.iter().map(|rail| (rail.function, now(&so_far, rail.function))).collect()
+        match strip.block {
+            Block::Page(page) => own = page,
+            Block::Test(test) => so_far.entry(own).or_default().push(results[test]),
+        }
+        out.push(above.into_iter().map(|(function, above)| (function, (above, now(&so_far, function)))).collect());
+    }
+    out
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Strip {
+    pub block: Block,
+    pub lane: usize,
+    pub rails: Vec<Rail>,
+}
+
+fn is_named(page: &Page, function: &str) -> bool {
+    function.rsplit("::").next() == Some(page.name.as_str())
+}
+
+fn called_at(claim: &str, name: &str) -> Option<usize> {
+    let is_part = |letter: char| letter.is_alphanumeric() || letter == '_'
+    let is_call = |at: &usize| claim[at + name.len()..].starts_with('(') && !claim[..*at].ends_with(is_part)
+    claim.match_indices(name).map(|(at, _)| at).find(is_call)
+}
+
+/// function a test is drawn under: the one it is a seed of, or the one a branch's first `make` calls
+fn home(test: &Test, pages: &[Page]) -> Option<usize> {
+    let seeded = |function: &String| pages.iter().position(|page| is_named(page, function))
+    if !test.is_branch {
+        return test.functions.first().and_then(seeded)
+    }
+    let claim = &test.cases.iter().find(|case| case.word == Word::Make)?.claim
+    let is_joined = |page: &Page| test.functions.iter().any(|function| is_named(page, function))
+    let met = pages.iter().enumerate().filter(|(_, page)| !is_joined(page)).filter_map(|(page, about)| Some((called_at(claim, &about.name)?, page)))
+    met.min().map(|(_, page)| page).or_else(|| test.functions.last().and_then(seeded))
+}
+
+/// a test's name, a branch having the name of the function its tests meet in
+pub fn named(test: &Test, pages: &[Page]) -> String {
+    match home(test, pages).filter(|_| test.is_branch) {
+        Some(page) => pages[page].name.clone(),
+        None => test.name.clone(),
+    }
+}
+
+/// functions with tests in the order written, each followed by its tests
+pub fn blocks(pages: &[Page], tests: &[Test]) -> Vec<Block> {
+    let homes: Vec<Option<usize>> = tests.iter().map(|test| home(test, pages)).collect()
+    let mut out = Vec::new()
+    for page in 0..pages.len() {
+        let own: Vec<Block> = homes.iter().enumerate().filter(|(_, home)| **home == Some(page)).map(|(test, _)| Block::Test(test)).collect()
+        if !own.is_empty() {
+            out.push(Block::Page(page))
+            out.extend(own);
+        }
+    }
+    out
+}
+
+struct Line {
+    function: usize,
+    from: usize,
+    tested_by: usize,
+    joins: Vec<usize>,
+    lane: usize,
+}
+
+impl Line {
+    fn to(&self) -> usize {
+        self.joins.iter().copied().max().unwrap_or(0).max(self.tested_by)
+    }
+}
+
+/// each block with the lines beside it, a lane being free again once its line has ended
+pub fn strips(pages: &[Page], tests: &[Test]) -> Vec<Strip> {
+    let blocks = blocks(pages, tests)
+    let mut lines: Vec<Line> = Vec::new()
+    for (at, block) in blocks.iter().enumerate() {
+        match block {
+            Block::Page(page) => {
+                lines.push(Line { function: *page, from: at, tested_by: at, joins: Vec::new(), lane: 0 });
+            }
+            Block::Test(_) => {
+                if let Some(line) = lines.last_mut() {
+                    line.tested_by = at;
+                }
+            }
+        }
+    }
+    let homes: Vec<Option<usize>> = tests.iter().map(|test| home(test, pages)).collect()
+    for (at, block) in blocks.iter().enumerate() {
+        let Block::Test(test) = block else { continue }
+        for line in &mut lines {
+            let is_under = tests[*test].is_branch && tests[*test].depends_on.iter().any(|under| homes[*under] == Some(line.function))
+            if is_under && line.tested_by < at {
+                line.joins.push(at);
+            }
+        }
+    }
+    for at in 0..lines.len() {
+        let taken: Vec<usize> = lines[..at].iter().filter(|line| line.to() >= lines[at].from).map(|line| line.lane).collect()
+        lines[at].lane = (0..).find(|lane| !taken.contains(lane)).unwrap_or_default();
+    }
+    let strip = |(at, block): (usize, &Block)| {
+        let own = lines.iter().rfind(|line| line.from <= at)
+        let crossing = lines.iter().filter(|line| (line.from..=line.to()).contains(&at))
+        let rail = |line: &Line| Rail {
+            lane: line.lane,
+            function: line.function,
+            comes_from_above: line.from < at,
+            goes_on_below: line.to() > at,
+            joins: line.joins.contains(&at),        }
+        Strip { block: *block, lane: own.map(|line| line.lane).unwrap_or_default(), rails: crossing.map(rail).collect() }
+    }
+    blocks.iter().enumerate().map(strip).collect()
+}
+
+/// the lines beside each block, drawn in letters: `#` a function, `o` a test, `|` a line going past, `\` one that joins
+/// each line above and below each block: `.` untested, `|` proven, `:` waiting, `x` broken
+pub fn lines_drawn(functions: &[&str], tests: &str, results: &[Option<bool>]) -> Vec<String> {
+    let pages: Vec<Page> = functions.iter().map(|name| Page { name: name.to_string(), ..Page::default() }).collect()
+    let strips = strips(&pages, &crate::grown::tests(tests))
+    let mark = |reach: Reach| match reach {
+        Reach::Untested => '.',
+        Reach::Proven => '|',
+        Reach::Waiting => ':',
+        Reach::Broken => 'x',
+    }
+    let row = |(strip, reached): (&Strip, &HashMap<usize, (Reach, Reach)>)| {
+        let line = |rail: &Rail| {
+            let (above, below) = reached[&rail.function]
+            format!("{}{}", mark(above), mark(below))
+        }
+        strip.rails.iter().map(line).collect::<Vec<String>>().join(" ")
+    }
+    strips.iter().zip(&reaches(&strips, results)).map(row).collect()
+}
+
+pub fn sketched(functions: &[&str], tests: &str) -> Vec<String> {
+    let pages: Vec<Page> = functions.iter().map(|name| Page { name: name.to_string(), ..Page::default() }).collect()
+    let mark = |strip: Strip| {
+        let width = strip.rails.iter().map(|rail| rail.lane + 1).max().unwrap_or(0)
+        let lane = |lane: usize| match (strip.rails.iter().find(|rail| rail.lane == lane), strip.block) {
+            (Some(_), Block::Page(_)) if lane == strip.lane => '#',
+            (Some(_), Block::Test(_)) if lane == strip.lane => 'o',
+            (Some(rail), _) if rail.joins => '\\',
+            (Some(_), _) => '|',
+            (None, _) => ' ',
+        }
+        (0..width).map(lane).collect::<String>()
+    }
+    strips(&pages, &crate::grown::tests(tests)).into_iter().map(mark).collect()
+}

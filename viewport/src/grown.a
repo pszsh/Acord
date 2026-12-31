@@ -1,0 +1,136 @@
+use crate::verdicts::{alias, function_at, indent}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Word {
+    Make,
+    Break,
+    Hole,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Case {
+    pub line: usize,
+    pub word: Word,
+    pub claim: String,
+    pub wanted: Option<String>,
+    pub inputs: Option<String>,
+    pub by: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Test {
+    pub line: usize,
+    pub functions: Vec<String>,
+    pub name: String,
+    pub is_branch: bool,
+    pub depends_on: Vec<usize>,
+    pub cases: Vec<Case>,
+}
+
+fn last_of<'a>(text: &'a str, word: &str) -> (&'a str, Option<String>) {
+    match text.rsplit_once(word) {
+        Some((before, after)) => (before.trim_end(), Some(after.trim().to_string())),
+        None => (text, None),
+    }
+}
+
+fn case(line: usize, text: &str) -> Option<Case> {
+    let words = [("make ", Word::Make), ("break ", Word::Break), ("hole ", Word::Hole)]
+    let (word, rest) = words.iter().find_map(|(said, word)| Some((*word, text.trim().strip_prefix(said)?)))?
+    let (rest, by) = if word == Word::Hole { last_of(rest, " by ") } else { (rest, None) }
+    let (rest, inputs) = match last_of(rest, " for ") {
+        (before, Some(inputs)) if inputs.contains(" in ") => (before, Some(inputs)),
+        _ => (rest, None),
+    }
+    let (claim, wanted) = last_of(rest, " when ")
+    Some(Case { line, word, claim: claim.trim().to_string(), wanted, inputs, by })
+}
+
+/// tests of a file in the order written, each with the places of the tests it depends on
+pub fn tests(text: &str) -> Vec<Test> {
+    let lines: Vec<&str> = text.split('\n').collect()
+    let mut out: Vec<Test> = Vec::new()
+    let mut around: Vec<(usize, usize)> = Vec::new()
+    for (at, line) in lines.iter().enumerate() {
+        if line.trim().is_empty() {
+            continue
+        }
+        if let Some(function) = function_at(&lines, at) {
+            around.retain(|(depth, _)| *depth < indent(line))
+            let functions: Vec<String> = function.split(',').map(|name| name.trim().to_string()).collect()
+            let is_branch = line.trim().starts_with("branch ")
+            let is_renamed = line.trim().starts_with("as ")
+            let depends_on = around.last().filter(|_| !is_renamed).map(|(_, test)| *test).into_iter().collect()
+            let name = alias(line).filter(|_| !is_branch).unwrap_or(&function).to_string()
+            around.push((indent(line), out.len()))
+            out.push(Test { line: at, functions, name, is_branch, depends_on, cases: Vec::new() });
+        } else if let (Some(case), Some(test)) = (case(at, line), out.last_mut()) {
+            test.cases.push(case);
+        }
+    }
+    let grown: Vec<(usize, Vec<usize>)> = out
+        .iter()
+        .enumerate()
+        .filter(|(_, test)| test.is_branch)
+        .map(|(at, branch)| {
+            let is_joined = |test: &Test| !test.is_branch && test.functions.iter().all(|function| branch.functions.contains(function))
+            (at, out.iter().enumerate().filter(|(_, test)| is_joined(test)).map(|(under, _)| under).collect())
+        })
+        .collect()
+    for (at, under) in grown {
+        out[at].depends_on.extend(under);
+    }
+    out
+}
+
+/// each test's name with the names of the tests it depends on
+pub fn lineage(text: &str) -> Vec<(String, Vec<String>)> {
+    let tests = tests(text)
+    tests.iter().map(|test| (test.name.clone(), test.depends_on.iter().map(|under| tests[*under].name.clone()).collect())).collect()
+}
+
+/// arguments of a claim that is one call of a function, and what follows the call
+pub fn called_with(claim: &str, name: &str) -> Option<(Vec<String>, String)> {
+    let inside = claim.strip_prefix(name)?.strip_prefix('(')?
+    let mut depth = 1i32
+    let mut start = 0usize
+    let mut arguments = Vec::new()
+    for (at, letter) in inside.char_indices() {
+        match letter {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            ',' if depth == 1 => {
+                arguments.push(inside[start..at].trim().to_string())
+                start = at + 1;
+            }
+            _ => {}
+        }
+        if depth == 0 {
+            let rest = inside[at + 1..].to_string()
+            let is_one_call = rest.is_empty() || (rest.starts_with(['.', '[']) && !rest.contains([' ', '\t']))
+            arguments.push(inside[start..at].trim().to_string())
+            return is_one_call.then_some((arguments, rest))
+        }
+    }
+    None
+}
+
+/// what follows the call in every case of a test, when its cases read as rows of one table
+pub fn table_tail(test: &Test) -> Option<String> {
+    let mut tails = test.cases.iter().map(|case| {
+        case.wanted.as_ref().filter(|_| case.inputs.is_none() && case.by.is_none())?
+        called_with(&case.claim, &test.name).map(|(_, tail)| tail)
+    })
+    let first = tails.next()??
+    tails.all(|tail| tail.as_ref() == Some(&first)).then_some(first)
+}
+
+/// table tail of each test of a file
+pub fn tables(text: &str) -> Vec<Option<String>> {
+    tests(text).iter().map(table_tail).collect()
+}
+
+/// place, word, claim, wanted value, inputs and closure of each case of a file
+pub fn cases(text: &str) -> Vec<(usize, Word, String, [Option<String>; 3])> {
+    tests(text).into_iter().flat_map(|test| test.cases).map(|case| (case.line, case.word, case.claim, [case.wanted, case.inputs, case.by])).collect()
+}

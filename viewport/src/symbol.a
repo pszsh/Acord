@@ -1,0 +1,106 @@
+use iced_wgpu::core::{Color, Size}
+
+use crate::icon::{colours_at, css, drawn_from, Drawn}
+use crate::oklab::mix
+use crate::palette
+use crate::verdicts::{Half, Halves}
+
+const OCTAGON: &str = "M -278.23 137.944 L -169.372 183.034 L -124.282 291.892 L -169.372 400.75 L -278.23 445.84 L -387.088 400.75 L -432.178 291.892 L -387.088 183.034 Z"
+const CAP: &str = "M -177.99 231.29 L -133.49 339.515 L -152.54 385.864 C -158.99 371.122 -167.13 358.132 -177.18 351.367 C -194.76 339.525 -215.49 331.136 -237.5 326.199 L -286.04 305.947 L -334.57 326.199 C -356.58 331.136 -377.31 339.525 -394.89 351.367 C -404.63 357.916 -412.56 370.294 -418.89 384.448 L -437.38 339.515 L -392.87 231.29 L -333.33 206.447 C -302.27 199.486 -268.57 199.486 -237.53 206.447 L -177.99 231.29 Z M -133.49 477.804 L -136.82 485.918 C -135.94 481.998 -135.19 478.378 -134.56 475.184 L -133.49 477.804 Z M -177.99 586.03 L -237.53 610.868 C -253.25 614.395 -269.64 616.137 -286.04 616.092 L -237.5 595.842 C -215.49 590.904 -194.76 582.516 -177.18 570.674 C -174.07 568.589 -171.16 565.914 -168.43 562.778 L -177.99 586.03 Z M -333.33 610.868 L -392.87 586.03 L -401.45 565.149 C -399.37 567.277 -397.18 569.137 -394.89 570.674 C -377.31 582.516 -356.58 590.904 -334.57 595.842 L -286.04 616.092 C -302.02 616.049 -318 614.307 -333.33 610.868 Z M -437.38 477.804 L -437.12 477.167 C -436.94 477.989 -436.77 478.835 -436.6 479.704 L -437.38 477.804 Z"
+const BODY: &str = "M -159.19 406.322 L -131.33 473.595 C -131.97 476.826 -132.73 480.486 -133.63 484.45 L -165.82 562.179 C -168.62 565.35 -171.58 568.054 -174.74 570.163 C -192.66 582.138 -213.76 590.622 -236.18 595.614 L -285.63 616.093 C -285.63 616.093 -285.63 616.093 -285.63 616.093 L -335.08 595.614 C -357.5 590.622 -378.6 582.138 -396.52 570.163 C -398.85 568.608 -401.07 566.728 -403.2 564.576 L -439 478.167 C -439.18 477.289 -439.36 476.433 -439.53 475.602 L -410.83 406.322 L -420.97 381.837 C -414.51 367.524 -406.42 355.003 -396.52 348.382 C -378.6 336.403 -357.5 327.927 -335.08 322.936 L -285.63 302.451 L -236.18 322.936 C -213.76 327.927 -192.66 336.403 -174.74 348.382 C -164.5 355.228 -156.21 368.362 -149.65 383.269 L -159.19 406.322 Z"
+const RIGHT: &str = "M -155.75 429.897 L -136.33 476.731 L -155.75 523.565 L -227.61 553.328 C -246.143 557.455 -265.454 559.542 -284.773 559.589 L -284.773 393.873 C -265.454 393.92 -246.143 396.007 -227.61 400.134 L -155.75 429.897 Z"
+const LEFT: &str = "M -343.26 553.328 L -415.12 523.565 L -434.53 476.731 L -415.12 429.897 L -343.26 400.134 C -324.303 395.912 -304.534 393.825 -284.773 393.873 L -284.773 559.589 C -304.534 559.637 -324.303 557.55 -343.26 553.328 Z"
+const RIGHT_RIM: &str = "M -128.211 476.731 L -150.012 529.306 L -225.348 560.509 L -225.981 560.649 C -244.926 564.844 -265.043 567.021 -284.756 567.089 L -292.274 567.115 L -292.274 386.347 L -284.756 386.373 C -265.043 386.442 -244.926 388.618 -225.981 392.813 L -225.348 392.953 L -150.012 424.156 Z"
+const LEFT_RIM: &str = "M -420.859 529.306 L -442.648 476.731 L -420.859 424.156 L -345.523 392.953 L -344.89 392.813 C -325.511 388.522 -304.918 386.345 -284.754 386.373 L -277.272 386.383 L -277.272 567.079 L -284.754 567.089 C -304.918 567.116 -325.511 564.94 -344.89 560.649 L -345.523 560.509 Z"
+
+const LENS_AT: f32 = 476.731
+const TOP: f32 = 201.226
+const BOTTOM: f32 = 616.093
+const EDGE: f32 = 80.0
+const GAP: f32 = 42.0
+const TALLEST: f32 = 200.0
+
+const WIDTH: f32 = 27.0
+const FUNCTION_SIDE: f32 = 15.0
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Face {
+    pub halves: Halves,
+    pub is_branch: bool,
+    pub has_hole: bool,
+    pub is_running: bool,
+}
+
+impl Face {
+    fn color(&self, half: Half) -> Color {
+        let p = palette::current()
+        match half {
+            Half::Passed => p.green,
+            Half::Failed => p.red,
+            Half::Unknown if self.is_running => p.yellow,
+            Half::Unknown => p.overlay1,
+        }
+    }
+}
+
+fn drawing(inside: &str) -> String {
+    format!("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"-500 100 500 700\"><defs><clipPath id=\"top\"><rect x=\"-700\" y=\"0\" width=\"900\" height=\"{}\"/></clipPath></defs>{inside}</svg>", LENS_AT + 2.0)
+}
+
+fn test_drawing(face: Face, edge: Color, ink: &dyn Fn(Color) -> Color) -> String {
+    let (make, breaking) = (face.color(face.halves.0), face.color(face.halves.1))
+    let ground = palette::current().base
+    let part = |path: &str, fill: Color, rim: Color, width: f32| format!("<path d=\"{path}\" fill=\"{}\" stroke=\"{}\" stroke-width=\"{width}\"/>", css(ink(fill)), css(ink(rim)))
+    let around = |color: Color, width: f32| format!("<path d=\"{CAP} {BODY}\" fill=\"{0}\" stroke=\"{0}\" stroke-width=\"{width}\" stroke-linejoin=\"round\"/>", css(color))
+    let both = |half: String| match face.is_branch {
+        true => format!("<g transform=\"translate(0 {}) scale(1 -1)\"><g clip-path=\"url(#top)\">{half}</g></g><g clip-path=\"url(#top)\">{half}</g>", 2.0 * LENS_AT),
+        false => half,
+    }
+    let cap = part(CAP, mix(ground, make, 0.5), mix(make, Color::WHITE, 0.25), 15.0)
+    let body = part(BODY, mix(ground, breaking, 0.38), mix(ground, breaking, 0.8), 13.0)
+    let (lit, shaded) = (mix(ground, make, 0.45), mix(ground, breaking, 0.35))
+    let mut inside = both(around(edge, EDGE)) + &both(around(ground, GAP)) + &both(cap + &body)
+    inside += &part(RIGHT_RIM, shaded, mix(shaded, Color::BLACK, 0.48), 9.0)
+    inside += &part(LEFT_RIM, lit, mix(lit, Color::WHITE, 0.52), 9.0)
+    inside += &part(RIGHT, breaking, breaking, 0.0)
+    inside += &part(LEFT, make, make, 0.0)
+    if face.has_hole {
+        inside += &format!("<circle cx=\"-212\" cy=\"{LENS_AT}\" r=\"40\" fill=\"{}\"/>", css(ground));
+    }
+    drawing(&inside)
+}
+
+/// how far down its picture the lens of a test's symbol is
+fn lens_down(is_branch: bool) -> f32 {
+    let above = LENS_AT - TOP + EDGE * 0.5
+    let below = if is_branch { above } else { BOTTOM - LENS_AT + EDGE * 0.5 }
+    above / (above + below)
+}
+
+/// a test's symbol, and how far its lens is from the top of it
+pub fn of_test(face: Face, edge: Color, ink: &dyn Fn(Color) -> Color, pixels_per_point: f32) -> (Drawn, f32) {
+    let drawn = drawn_from(test_drawing(face, edge, ink), Size::new(WIDTH, TALLEST), pixels_per_point)
+    let down = drawn.size.height * lens_down(face.is_branch)
+    (drawn, down)
+}
+
+pub fn of_function(color: Color, pixels_per_point: f32) -> (Drawn, f32) {
+    let drawn = drawn_from(drawing(&format!("<path d=\"{OCTAGON}\" fill=\"{}\"/>", css(color))), Size::new(FUNCTION_SIDE, FUNCTION_SIDE), pixels_per_point)
+    let down = drawn.size.height * 0.5
+    (drawn, down)
+}
+
+/// what the left and right of the lens, the top and the bottom of a test's symbol show
+pub fn parts_seen(halves: Halves, is_branch: bool, has_hole: bool, is_running: bool) -> Vec<&'static str> {
+    let face = Face { halves, is_branch, has_hole, is_running }
+    let lens = lens_down(is_branch)
+    let places: [(f32, f32); 4] = [(0.3, lens), (0.69, lens), (0.5, 0.16), (0.5, 0.86)]
+    let named = |[r, g, b]: [u8; 3]| match (r, g, b) {
+        _ if palette::current().base.into_rgba8()[..3] == [r, g, b] => "hole",
+        _ if g > r && g > b => "passed",
+        _ if r > g && g > b => "running",
+        _ if r > g && r > b => "failed",
+        _ => "not run",
+    }
+    colours_at(&test_drawing(face, Color::WHITE, &|color| color), 200.0, &places).into_iter().map(named).collect()
+}

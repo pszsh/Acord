@@ -12,6 +12,16 @@ seed seed_pressed as pressed {
     break pressed(marks, test, Some("/t/other.b"), 1) when (0usize, Some(7usize))
 }
 
+let unmatched = "6\tmain\tabsent\tabsent\t/t/a.b\t26\t26"
+
+seed tests_offered as offered {
+    make offered(unmatched, Some("/t/a.b")) when Some(("/t/a.b".to_string(), 1usize))
+    break offered(unmatched, None) when Some(("/t/a.b".to_string(), 1usize))
+
+    make offered(marks, Some("/t/a.b")) when Some(("/t/a.b".to_string(), 7usize))
+    break offered(unmatched, Some("/t/a.b")) when Some(("/t/a.b".to_string(), 7usize))
+}
+
 seed line_gone_to as gone {
     make gone("one\ntwo\nthree", 2) when Some(2usize)
     break gone("one\ntwo", 2) when Some(2usize)

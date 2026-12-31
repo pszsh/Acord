@@ -17,6 +17,7 @@ mod notes_view
 pub mod pattern
 mod vim
 mod placement
+pub mod plot_view
 mod review
 mod styles
 mod sections
@@ -379,8 +380,6 @@ impl EditorState {
                         .link_line(self.link_line)
                         .changed_lines(self.changed_lines.clone())
                         .seed_leads(self.seed_leads_in(0, tb.content.line_count()))
-                        .gaps(self.gaps.clone())
-                        .groups(self.groups.clone())
                         .line_icons(self.test_icons(tb))
                         .on_seed(Message::PressSeed)
                         .line_indicator(self.line_indicator)
@@ -982,27 +981,6 @@ impl EditorState {
     }
 
     /// builds the text-editor widget for a text block at a layout index.
-    fn gaps_in(&self, block: crate::selection::BlockId, first: usize, count: usize) -> Vec<crate::level::Gap> {
-        let is_last = self.layout.last() == Some(&block)
-        let end = first + count + usize::from(is_last)
-        self.gaps.iter().filter(|(line, _)| (first..end).contains(line)).map(|(line, rows)| (line - first, *rows)).collect()
-    }
-
-    fn groups_in(&self, first: usize, count: usize) -> Vec<crate::level::Group> {
-        self.groups
-            .iter()
-            .filter(|group| group.end >= first && group.first < first + count)
-            .map(|group| crate::level::Group { first: group.first.saturating_sub(first), end: group.end - first, ..*group })
-            .collect()
-    }
-
-    pub(crate) fn can_hold_gap(&self, line: usize) -> bool {
-        if self.render_mode == RenderMode::Editor || line >= self.whole_text().split('\n').count() {
-            return true
-        }
-        self.block_index_at_line(line).and_then(|at| self.block_at(at)).is_some_and(|block| block.kind_tag() == "text")
-    }
-
     fn build_text_block_widget<'a>(
         &'a self,
         tb: &'a TextBlock,
@@ -1037,8 +1015,6 @@ impl EditorState {
             .focused(is_focused)
             .cursor_line(if is_focused { Some(cursor_line) } else { None })
             .seed_leads(self.seed_leads_in(this_global_line, tb.content.line_count()))
-            .gaps(self.gaps_in(tb.id, this_global_line, tb.content.line_count()))
-            .groups(self.groups_in(this_global_line, tb.content.line_count()))
             .on_seed(Message::PressSeed)
             .line_indicator(self.line_indicator)
             .gutter_rainbow(self.gutter_rainbow)
@@ -1196,11 +1172,12 @@ impl EditorState {
     }
 
     pub(crate) fn shows_its_tests(&self) -> bool {
-        self.seed_marks.iter().any(|mark| self.is_in_pane(&mark.test))
+        self.tests_here().is_some_and(|(test, _)| self.is_in_pane(test))
     }
 
-    pub(crate) fn heights_drawn(&self) -> Vec<f32> {
-        self.viewing.heights()
+    pub(crate) fn tests_here(&self) -> Option<(&std::path::Path, usize)> {
+        let nearest = self.nearest_seed().map(|seed| (seed.test.as_path(), seed.test_line))
+        nearest.or_else(|| self.tests_file.as_deref().map(|test| (test, 1usize)))
     }
 
     fn is_in_pane(&self, test: &std::path::Path) -> bool {
@@ -1312,7 +1289,7 @@ impl EditorState {
                 }
                 let halves = self.verdicts.of(mark.test_line.saturating_sub(1), test.lines().next().unwrap_or_default())
                 let icon = self.test_icon(halves)
-                let below = crate::level::item_end(&program, mark.line)
+                let below = crate::seeds::item_end(&program, mark.line)
                 text_widget::SeedLead { mark: crate::seeds::SeedMark { line: mark.line - first, ..mark.clone() }, rows, icon, below: below - first }
             })
             .collect()
@@ -2152,6 +2129,13 @@ mod find_label {
         let long = "0123456789012345678\u{e9} and more"
         assert_eq!([shortened(long), shortened("short error")], ["0123456789012345678\u{e9}...".to_string(), "short error".to_string()]);
     }
+}
+
+pub fn tests_offered(marks: &str, tests_file: Option<&str>) -> Option<(String, usize)> {
+    let mut editor = EditorState::new()
+    editor.seed_marks = crate::seeds::read(marks)
+    editor.tests_file = tests_file.map(std::path::PathBuf::from)
+    editor.tests_here().map(|(test, line)| (test.display().to_string(), line))
 }
 
 /// rows of the first seed and the test line it opens

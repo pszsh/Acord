@@ -1,0 +1,523 @@
+use std::collections::HashMap
+
+use iced_wgpu::core::font::{Style as FontStyle, Weight}
+use iced_wgpu::core::text::{Span, Wrapping}
+use iced_wgpu::core::widget::operation::scrollable::{scroll_to, AbsoluteOffset}
+use iced_wgpu::core::widget::operation::{Operation, Scrollable}
+use iced_wgpu::core::widget::Id as WidgetId
+use iced_wgpu::core::{mouse, Border, Color, Element, Font, Length, Padding, Point, Rectangle, Theme}
+use iced_widget::canvas::{self, Path, Stroke}
+
+use super::EditorState
+use crate::fonts::{CODE_FONT, TEXT_FONT}
+use crate::grown::{called_with, table_tail, Case, Test, Word}
+use crate::oklab
+use crate::pages::{signature, Member, Page}
+use crate::palette
+use crate::plot::{reaches, strips, Block, Rail, Reach, Strip}
+use crate::symbol
+use crate::syntax
+use crate::verdicts::{Half, Halves, Said, Tone}
+
+const LANE: f32 = 18.0
+const FIRST_LANE: f32 = 14.5
+const AFTER_LANES: f32 = 20.5
+const PAST_EDGE: f32 = 1.0
+const CARD_PADDING: f32 = 10.0
+const BETWEEN: f32 = 12.0
+const FADED: f32 = 0.25
+/// most letters of a table's heading that share a line with its arguments
+const HEADING_LETTERS: usize = 44
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum PlotMessage {
+    Hover(Option<usize>),
+    Select(usize),
+    Show(usize),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PlotState {
+    pub hovered: Option<usize>,
+    pub selected: Option<usize>,
+}
+
+type Shown<'a> = Element<'a, PlotMessage, Theme, iced_wgpu::Renderer>
+
+fn span<'a>(text: impl Into<String>, color: Color, font: Font) -> Span<'a, ()> {
+    iced_widget::span(text.into()).color(color).font(font)
+}
+
+fn faded(color: Color) -> Color {
+    Color { a: color.a * FADED, ..color }
+}
+
+fn has_passed((make, breaking): Halves) -> Option<bool> {
+    match (make, breaking) {
+        (Half::Passed, Half::Passed) => Some(true),
+        (Half::Failed, _) | (_, Half::Failed) => Some(false),
+        _ => None,
+    }
+}
+
+fn verdict((make, breaking): Halves) -> (&'static str, Color) {
+    let p = palette::current()
+    match (make, breaking) {
+        (Half::Passed, Half::Passed) => ("passed", p.green),
+        (Half::Failed, _) => ("failed", p.red),
+        (Half::Passed, Half::Failed) => ("rejected", p.red),
+        _ => ("not run", p.overlay1),
+    }
+}
+
+/// how many tests passed, failed, were rejected and did not run
+pub fn tallied(halves: &[Halves]) -> [usize; 4] {
+    let mut counts = [0usize; 4]
+    for one in halves {
+        let place = match one {
+            (Half::Passed, Half::Passed) => 0usize,
+            (Half::Failed, _) => 1,
+            (Half::Passed, Half::Failed) => 2,
+            _ => 3,
+        }
+        counts[place] += 1;
+    }
+    counts
+}
+
+pub fn outcome([passed, failed, rejected, not_run]: [usize; 4]) -> &'static str {
+    match (failed + rejected, not_run) {
+        (0, 0) if passed > 0 => "ok",
+        (0, _) => "not run",
+        _ => "failed",
+    }
+}
+
+pub fn said_of_the_file(said: &[Said], tests: &[Test]) -> Vec<Said> {
+    let is_a_case = |line: usize| tests.iter().any(|test| test.cases.iter().any(|case| case.line == line))
+    said.iter().filter(|said| !is_a_case(said.line)).cloned().collect()
+}
+
+const MESSAGES_HEIGHT: f32 = 240.0
+
+fn tone_color(tone: Tone) -> Color {
+    let p = palette::current()
+    match tone {
+        Tone::Right => p.green,
+        Tone::Wrong => p.red,
+        Tone::Note => p.overlay1,
+    }
+}
+
+struct Rails {
+    strip: Strip,
+    colors: HashMap<usize, Color>,
+    reached: HashMap<usize, (Reach, Reach)>,
+    face: Option<symbol::Face>,
+    pixels_per_point: f32,
+    node_at: f32,
+    is_faded: bool,
+    is_selected: bool,
+}
+
+fn lane_at(lane: usize) -> f32 {
+    FIRST_LANE + lane as f32 * LANE
+}
+
+impl Rails {
+    fn color(&self, color: Color) -> Color {
+        if self.is_faded { faded(color) } else { color }
+    }
+
+    fn stroke(&self, rail: &Rail, reach: Reach) -> Stroke<'static> {
+        let p = palette::current()
+        let own = self.colors.get(&rail.function).copied().unwrap_or(p.text)
+        let dim = |much: f32| oklab::mix(p.base, own, much)
+        let (color, width, segments, line_cap): (Color, f32, &'static [f32], canvas::LineCap) = match reach {
+            Reach::Untested => (dim(0.55), 1.0, &[], canvas::LineCap::Butt),
+            Reach::Proven => (own, 3.0, &[], canvas::LineCap::Butt),
+            Reach::Waiting => (dim(0.7), 2.0, &[1.0, 5.0], canvas::LineCap::Round),
+            Reach::Broken => (p.red, 3.0, &[5.0, 4.0], canvas::LineCap::Butt),
+        }
+        let line_dash = canvas::LineDash { segments, offset: 0usize }
+        Stroke { line_dash, line_cap, ..Stroke::default().with_color(self.color(color)).with_width(width) }
+    }
+
+    fn over_ground(&self, color: Color) -> Color {
+        if self.is_faded { oklab::mix(palette::current().base, color, FADED) } else { color }
+    }
+
+    fn symbol(&self, own: Color) -> (crate::icon::Drawn, f32) {
+        let Some(face) = self.face else { return symbol::of_function(self.over_ground(own), self.pixels_per_point) }
+        let edge = if self.is_selected { palette::current().text } else { self.over_ground(own) }
+        symbol::of_test(face, edge,&|color| self.over_ground(color), self.pixels_per_point)
+    }
+}
+
+impl canvas::Program<PlotMessage, Theme, iced_wgpu::Renderer> for Rails {
+    type State = ()
+
+    fn draw(&self, _state: &(), renderer: &iced_wgpu::Renderer, _theme: &Theme, bounds: Rectangle, _cursor: mouse::Cursor) -> Vec<canvas::Geometry<iced_wgpu::Renderer>> {
+        let mut frame = canvas::Frame::new(renderer, bounds.size())
+        let node = Point::new(lane_at(self.strip.lane), self.node_at)
+        for rail in &self.strip.rails {
+            let x = lane_at(rail.lane)
+            let is_own = rail.lane == self.strip.lane
+            let (above, below) = self.reached.get(&rail.function).copied().unwrap_or((Reach::Untested, Reach::Untested))
+            if rail.comes_from_above && (is_own || !rail.joins || rail.goes_on_below) {
+                frame.stroke(&Path::line(Point::new(x, -PAST_EDGE), Point::new(x, node.y)), self.stroke(rail, above));
+            }
+            if rail.goes_on_below {
+                frame.stroke(&Path::line(Point::new(x, node.y), Point::new(x, bounds.height + PAST_EDGE)), self.stroke(rail, below));
+            }
+            if rail.joins {
+                let bend = Path::new(|path| {
+                    path.move_to(Point::new(x, -PAST_EDGE))
+                    path.line_to(Point::new(x, 0.0))
+                    path.bezier_curve_to(Point::new(x, node.y * 0.8), Point::new((x + node.x) * 0.5, node.y), node);
+                })
+                frame.stroke(&bend, self.stroke(rail, above));
+            }
+        }
+        let p = palette::current()
+        let own = self.strip.rails.iter().find(|rail| rail.lane == self.strip.lane).and_then(|rail| self.colors.get(&rail.function)).copied().unwrap_or(p.text)
+        if self.face.is_some() {
+            let across = Path::line(node, Point::new(bounds.width, node.y))
+            frame.stroke(&across, Stroke::default().with_color(self.color(own)).with_width(2.0));
+        }
+        let (drawn, down) = self.symbol(own)
+        let corner = Point::new(node.x - drawn.size.width * 0.5, node.y - down)
+        frame.draw_image(Rectangle::new(corner, drawn.size), drawn.image())
+        vec![frame.into_geometry()]
+    }
+}
+
+struct Plot<'a> {
+    state: &'a EditorState,
+    pages: &'a [Page],
+    tests: Vec<Test>,
+    names: Vec<String>,
+    halves: Vec<Halves>,
+    said: Vec<Said>,
+    colors: HashMap<String, u8>,
+    lit: Option<Vec<usize>>,
+    selected: Option<usize>,
+}
+
+impl<'a> Plot<'a> {
+    fn size(&self) -> f32 {
+        self.state.font_size
+    }
+
+    fn name_color(&self, name: &str) -> Color {
+        self.colors.get(name).map_or(palette::current().text, |slot| syntax::ident_color(*slot))
+    }
+
+    fn is_faded(&self, test: usize) -> bool {
+        self.lit.as_ref().is_some_and(|lit| !lit.contains(&test))
+    }
+
+    fn rich(&self, spans: Vec<Span<'a, ()>>, is_faded: bool) -> Shown<'a> {
+        let spans = spans.into_iter().map(|span| match (is_faded, span.color) {
+            (true, Some(color)) => span.color(faded(color)),
+            _ => span,
+        })
+        iced_widget::text::Rich::with_spans(spans.collect::<Vec<Span<'a, ()>>>())
+            .size(self.size())
+            .line_height(crate::spacing::Spacing::LINE_HEIGHT)
+            .wrapping(Wrapping::WordOrGlyph)
+            .into()
+    }
+
+    fn code(&self, text: &str) -> Vec<Span<'a, ()>> {
+        super::coloured_spans(text, syntax::highlight_code_spans(text, &self.colors, &syntax::SyntaxRules::cordial()), CODE_FONT)
+    }
+
+    fn heading(&self, text: &str) -> Shown<'a> {
+        let font = Font { weight: Weight::Bold, ..TEXT_FONT }
+        iced_widget::container(self.rich(vec![span(text, palette::current().teal, font)], false)).padding(Padding { top: 8.0, ..Padding::ZERO }).into()
+    }
+
+    fn members(&self, members: &[Member]) -> Shown<'a> {
+        let p = palette::current()
+        let column = |cells: Vec<Span<'a, ()>>| iced_widget::column(cells.into_iter().map(|cell| self.rich(vec![cell], false)))
+        let has_names = members.iter().any(|member| !member.name.is_empty())
+        let names = members.iter().map(|member| span(member.name.clone(), self.name_color(&member.name), TEXT_FONT)).collect()
+        let kinds = members.iter().map(|member| span(member.kind.clone(), p.subtext0, Font { style: FontStyle::Italic, ..TEXT_FONT })).collect()
+        let said = members.iter().map(|member| span(member.description.clone(), p.text, Font { weight: Weight::Bold, ..TEXT_FONT })).collect()
+        let shown = iced_widget::Row::new().push(has_names.then(|| column(names))).push(column(kinds)).push(column(said))
+        shown.spacing(self.size()).padding(Padding { left: self.size(), ..Padding::ZERO }).into()
+    }
+
+    fn named(&self, names: &[String]) -> Shown<'a> {
+        let p = palette::current()
+        if names.is_empty() {
+            return self.rich(vec![span("None", p.overlay1, TEXT_FONT)], false)
+        }
+        let mut spans = Vec::new()
+        for (at, name) in names.iter().enumerate() {
+            if at > 0 {
+                spans.push(span(", ", p.subtext1, TEXT_FONT));
+            }
+            spans.push(span(name.clone(), self.name_color(name), TEXT_FONT));
+        }
+        self.rich(spans, false)
+    }
+
+    fn page(&self, page: &Page) -> Shown<'a> {
+        let p = palette::current()
+        let mut shown = iced_widget::column![self.rich(self.code(&signature(page)), false)]
+        if !page.description.is_empty() {
+            let font = Font { weight: Weight::Bold, style: FontStyle::Italic, ..TEXT_FONT }
+            shown = shown.push(self.rich(vec![span(page.description.clone(), p.text, font)], false));
+        }
+        if !page.arguments.is_empty() {
+            shown = shown.push(self.heading("Arguments")).push(self.members(&page.arguments));
+        }
+        if page.returns.kind != "void" {
+            shown = shown.push(self.heading("Returns")).push(self.members(std::slice::from_ref(&page.returns)));
+        }
+        let listed = |heading: &str, names: &[String]| {
+            let named = iced_widget::container(self.named(names)).padding(Padding { left: self.size(), ..Padding::ZERO })
+            iced_widget::column![self.heading(heading), named].width(Length::Fill)
+        }
+        shown = shown.push(iced_widget::row![listed("Calls", &page.calls), listed("Called by", &page.called_by)])
+        iced_widget::mouse_area(shown.width(Length::Fill)).on_press(PlotMessage::Show(page.line)).interaction(mouse::Interaction::Pointer).into()
+    }
+
+    fn result(&self, case: &Case) -> Vec<Span<'a, ()>> {
+        match self.said.iter().find(|said| said.line == case.line) {
+            Some(said) => vec![span(said.text.replacen("= ", "=\u{a0}", 1), tone_color(said.tone), CODE_FONT)],
+            None => vec![span("not run", palette::current().overlay1, CODE_FONT)],
+        }
+    }
+
+    fn table(&self, test: &Test, page: &Page, tail: &str, is_faded: bool) -> Shown<'a> {
+        let rows: Vec<(Vec<String>, &Case)> = test.cases.iter().filter_map(|case| Some((called_with(&case.claim, &test.name)?.0, case))).collect()
+        let cell = |spans: Vec<Span<'a, ()>>| self.rich(spans, is_faded)
+        let mut table = iced_widget::Row::new().spacing(self.size())
+        for (at, argument) in page.arguments.iter().enumerate() {
+            let mut column = iced_widget::column![cell(vec![span(argument.name.clone(), self.name_color(&argument.name), CODE_FONT)])]
+            for (given, _) in &rows {
+                column = column.push(cell(self.code(given.get(at).map_or("", String::as_str))));
+            }
+            table = table.push(column);
+        }
+        let names: Vec<&str> = page.arguments.iter().map(|argument| argument.name.as_str()).collect()
+        let call = format!("{}({}){tail}", page.name, names.join(", "))
+        let given = rows.iter().map(|(given, _)| given.iter().map(|text| text.chars().count() + 2).sum::<usize>()).max().unwrap_or(0)
+        let is_beside = given + call.chars().count() <= HEADING_LETTERS
+        let mut results = iced_widget::column![cell(self.code(if is_beside { &call } else { " " }))]
+        for (_, case) in &rows {
+            results = results.push(cell(self.result(case)));
+        }
+        let table = table.push(results)
+        match is_beside {
+            true => table.into(),
+            false => iced_widget::column![cell(self.code(&call)), table].into(),
+        }
+    }
+
+    fn cases(&self, test: &Test, is_faded: bool) -> Shown<'a> {
+        let line = |case: &Case| {
+            let word = match case.word {
+                Word::Make => "make",
+                Word::Break => "break",
+                Word::Hole => "hole",
+            }
+            let part = |word: &str, said: &Option<String>| said.as_ref().map(|said| format!(" {word} {said}")).unwrap_or_default()
+            let written = format!("{word} {}{}{}{}", case.claim, part("when", &case.wanted), part("for", &case.inputs), part("by", &case.by))
+            let mut spans = self.code(&written)
+            spans.push(span("  ", palette::current().text, CODE_FONT))
+            spans.extend(self.result(case))
+            self.rich(spans, is_faded)
+        }
+        iced_widget::column(test.cases.iter().map(line)).into()
+    }
+
+    fn lineage(&self, word: &'static str, tests: Vec<usize>, is_faded: bool) -> Shown<'a> {
+        let p = palette::current()
+        let mut spans = vec![span(format!("{word} "), p.overlay1, CODE_FONT)]
+        if tests.is_empty() {
+            spans.push(span("None", p.overlay1, CODE_FONT));
+        }
+        for (at, test) in tests.into_iter().enumerate() {
+            if at > 0 {
+                spans.push(span(", ", p.overlay1, CODE_FONT));
+            }
+            let name = self.names[test].clone()
+            let color = self.name_color(&name)
+            spans.push(span(name, color, CODE_FONT))
+            if has_passed(self.halves[test]) == Some(false) {
+                let (said, color) = verdict(self.halves[test])
+                spans.push(span(format!(" {said}"), color, CODE_FONT));
+            }
+        }
+        self.rich(spans, is_faded)
+    }
+
+    fn result_line(&self) -> Shown<'a> {
+        let p = palette::current()
+        let counts = tallied(&self.halves)
+        let [passed, failed, rejected, not_run] = counts
+        let said = outcome(counts)
+        let color = match said {
+            "ok" => p.green,
+            "failed" => p.red,
+            _ => p.overlay1,
+        }
+        let counted = format!(". {passed} passed; {failed} failed; {rejected} rejected; {not_run} not run")
+        let spans = vec![span("result: ", p.subtext1, CODE_FONT), span(said, color, CODE_FONT), span(counted, p.subtext1, CODE_FONT)]
+        let told = said_of_the_file(&self.said, &self.tests).into_iter().map(|said| self.rich(vec![span(said.text, tone_color(said.tone), CODE_FONT)], false))
+        let around = Padding { top: 6.0, right: 14.0, bottom: 8.0, left: FIRST_LANE }
+        let messages = iced_widget::scrollable(iced_widget::column(told).padding(Padding { bottom: 0.0, ..around }).width(Length::Fill))
+        let messages = iced_widget::container(messages).max_height(MESSAGES_HEIGHT)
+        iced_widget::column![messages, iced_widget::container(self.rich(spans, false)).padding(around).width(Length::Fill)].into()
+    }
+
+    fn test(&self, at: usize) -> Shown<'a> {
+        let p = palette::current()
+        let test = &self.tests[at]
+        let is_faded = self.is_faded(at)
+        let (said, color) = verdict(self.halves[at])
+        let named = format!("{} {}", if test.is_branch { "branch" } else { "seed" }, self.names[at])
+        let header = iced_widget::row![
+            iced_widget::container(self.rich(vec![span(named, p.text, CODE_FONT)], is_faded)).width(Length::Fill),
+            self.rich(vec![span(said, color, CODE_FONT)], is_faded)
+        ]
+        let page = self.pages.iter().find(|page| test.functions.first().is_some_and(|name| name.rsplit("::").next() == Some(page.name.as_str())))
+        let body = match (table_tail(test), page) {
+            (Some(tail), Some(page)) => self.table(test, page, &tail, is_faded),
+            _ => self.cases(test, is_faded),
+        }
+        let required_by = (0..self.tests.len()).filter(|other| self.tests[*other].depends_on.contains(&at)).collect()
+        let lineage = iced_widget::column![self.lineage("depends on", test.depends_on.clone(), is_faded), self.lineage("required by", required_by, is_faded)]
+        let shown = iced_widget::column![header, body, lineage].spacing(self.size() * 0.5)
+        let edge = if self.selected == Some(at) { p.overlay1 } else { Color::TRANSPARENT }
+        let card = iced_widget::container(shown).padding(CARD_PADDING).width(Length::Fill).style(move |_| iced_widget::container::Style {
+            background: Some(p.surface0.into()),
+            border: Border { color: edge, width: 1.0, radius: 8.0f32.into() },
+            ..iced_widget::container::Style::default()
+        })
+        iced_widget::mouse_area(card)
+            .on_enter(PlotMessage::Hover(Some(at)))
+            .on_exit(PlotMessage::Hover(None))
+            .on_press(PlotMessage::Select(at))
+            .interaction(mouse::Interaction::Pointer)
+            .into()
+    }
+}
+
+const SCROLL: &str = "plot"
+
+fn page_id(page: usize) -> WidgetId {
+    WidgetId::from(format!("{SCROLL}/{page}"))
+}
+
+struct Finding {
+    page: WidgetId,
+    around: Option<(Rectangle, Rectangle)>,
+    found: Option<Rectangle>,
+}
+
+impl Operation for Finding {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+        operate(self);
+    }
+
+    fn container(&mut self, id: Option<&WidgetId>, bounds: Rectangle) {
+        if id == Some(&self.page) {
+            self.found = Some(bounds);
+        }
+    }
+
+    fn scrollable(&mut self, id: Option<&WidgetId>, bounds: Rectangle, content: Rectangle, _translation: iced_wgpu::core::Vector, _state: &mut dyn Scrollable) {
+        if id == Some(&WidgetId::new(SCROLL)) {
+            self.around = Some((bounds, content));
+        }
+    }
+}
+
+/// brings a function's page to the top of the panel
+pub(crate) fn scroll_to_page<M>(ui: &mut iced_runtime::UserInterface<'_, M, Theme, iced_wgpu::Renderer>, renderer: &iced_wgpu::Renderer, page: usize) {
+    let mut finding = Finding { page: page_id(page), around: None, found: None }
+    ui.operate(renderer, &mut finding)
+    if let (Some((_, content)), Some(found)) = (finding.around, finding.found) {
+        let offset = AbsoluteOffset { x: None, y: Some((found.y - content.y - BETWEEN).max(0.0)) }
+        ui.operate(renderer, &mut scroll_to::<()>(WidgetId::new(SCROLL), offset));
+    }
+}
+
+/// the function each line is in, from the lines the functions start on and the text
+pub fn functions_of(text: &str, starts: &[usize]) -> Vec<Option<usize>> {
+    let lines: Vec<&str> = text.split('\n').collect()
+    let spans: Vec<std::ops::Range<usize>> = starts.iter().map(|start| crate::seeds::item_start(&lines, *start)..crate::seeds::item_end(&lines, *start)).collect()
+    (0..lines.len()).map(|line| spans.iter().position(|span| span.contains(&line))).collect()
+}
+
+impl EditorState {
+    pub(crate) fn function_at_cursor(&self) -> Option<usize> {
+        let line = self.cursor_global_line().filter(|_| !self.pages.is_empty())?
+        let text = self.whole_text()
+        let count = text.split('\n').count()
+        let starts: Vec<usize> = self.pages.iter().map(|page| page.line.min(count - 1)).collect()
+        functions_of(&text, &starts).get(line).copied().flatten()
+    }
+
+    /// functions with tests, their tests, and the lines between them
+    pub(crate) fn plot_view<'a>(&'a self, tests: &EditorState) -> Shown<'a> {
+        let text = tests.whole_text()
+        let read = crate::grown::tests(&text)
+        let halves: HashMap<usize, Halves> = tests.verdicts.in_file(&text).into_iter().collect()
+        let mut colors = syntax::scan_user_idents_in(&text)
+        colors.extend(self.cached_user_idents.clone())
+        let plot = Plot {
+            state: self,
+            pages: &self.pages,
+            halves: read.iter().map(|test| halves.get(&test.line).copied().unwrap_or((Half::Unknown, Half::Unknown))).collect(),
+            said: tests.verdicts.said_beside(&text, 0usize),
+            colors,
+            lit: self.plot.hovered.and_then(|at| read.get(at).map(|test| std::iter::once(at).chain(test.depends_on.iter().copied()).collect())),
+            selected: self.plot.selected,
+            names: read.iter().map(|test| crate::plot::named(test, &self.pages)).collect(),
+            tests: read,
+        }
+        let strips = strips(plot.pages, &plot.tests)
+        let lanes = strips.iter().flat_map(|strip| strip.rails.iter().map(|rail| rail.lane + 1)).max().unwrap_or(1)
+        let across = lane_at(lanes - 1) + AFTER_LANES
+        let results: Vec<Option<bool>> = plot.halves.iter().map(|halves| has_passed(*halves)).collect()
+        let reached = reaches(&strips, &results)
+        let is_running = tests.verdicts.is_running()
+        let page_colors: HashMap<usize, Color> = plot.pages.iter().enumerate().map(|(at, page)| (at, oklab::lighten_for_size(plot.name_color(&page.name), self.font_size))).collect()
+        let half_line = self.line_height() * 0.5
+        let result = plot.result_line()
+        let block = |(strip, reached): (Strip, HashMap<usize, (Reach, Reach)>)| {
+            let (content, face, node_at, after) = match strip.block {
+                Block::Page(at) => (plot.page(&plot.pages[at]), None, half_line, 0.0f32),
+                Block::Test(at) => {
+                    let has_hole = plot.tests[at].cases.iter().any(|case| case.word == Word::Hole)
+                    let face = symbol::Face { halves: plot.halves[at], is_branch: plot.tests[at].is_branch, has_hole, is_running }
+                    (plot.test(at), Some(face),BETWEEN + CARD_PADDING + half_line, BETWEEN)
+                }
+            }
+            let strip_block = strip.block
+            let is_test = matches!(strip.block, Block::Test(_))
+            let is_faded = match strip.block {
+                Block::Test(at) => plot.is_faded(at),
+                Block::Page(_) => false,
+            }
+            let is_selected = matches!(strip.block, Block::Test(at) if plot.selected == Some(at))
+            let rails = Rails { strip, colors: page_colors.clone(), reached, face, pixels_per_point: self.pixels_per_point, node_at, is_faded, is_selected }
+            let above = if is_test { BETWEEN } else { 0.0 }
+            let id = match strip_block {
+                Block::Page(at) => page_id(at),
+                Block::Test(at) => WidgetId::from(format!("{SCROLL}/test/{at}")),
+            }
+            let held = iced_widget::container(content).id(id).padding(Padding { top: above, bottom: after, ..Padding::ZERO }).width(Length::Fill)
+            Element::from(iced_widget::row![canvas::Canvas::new(rails).width(Length::Fixed(across)).height(Length::Fill), held].height(Length::Shrink))
+        }
+        let shown = iced_widget::column(strips.into_iter().zip(reached).map(block)).padding(Padding { top: 6.0, right: 14.0, bottom: 24.0, left: 4.0 })
+        let scrolled = iced_widget::scrollable(shown).id(WidgetId::new(SCROLL)).width(Length::Fill).height(Length::Fill)
+        iced_widget::column![scrolled, iced_widget::rule::horizontal(1.0f32), result].into()
+    }
+}

@@ -1,4 +1,4 @@
-use acord_core::doc::{classify_document, ClassifiedLine, LineKind}
+use acord_core::doc::{classify_document, is_whole, ClassifiedLine, LineKind}
 
 use crate::module::Module
 use crate::syntax::{SyntaxHighlighter, WrittenLine}
@@ -15,6 +15,10 @@ const ITEMS: [&str; 25] = [
     "type ", "kind ", "const ", "static ", "extern ", "unsafe fn ", "async fn ", "#[", "#!", "enable ",
     "disable ", "macro_rules!",
 ]
+
+fn starts_item(line: &str) -> bool {
+    ITEMS.iter().any(|item| line.trim().starts_with(item))
+}
 
 pub(crate) fn blanked(text: &str, written: &[usize]) -> String {
     text.split('\n')
@@ -65,7 +69,7 @@ fn starts_statement(kinds: &[ClassifiedLine], lines: &[&str], i: usize) -> bool 
     !line.nested
         && matches!(line.kind, LineKind::Cordial | LineKind::Eval)
         && !trimmed.starts_with('}')
-        && !ITEMS.iter().any(|item| trimmed.starts_with(item))
+        && !starts_item(trimmed)
 }
 
 fn statements(lines: &[&str], written: &[usize]) -> Option<(usize, usize)> {
@@ -88,6 +92,9 @@ struct Rewrap {
 
 impl Rewrap {
     fn of(lines: &[&str], mains: &[usize], written: &[usize]) -> Rewrap {
+        if !is_whole(&blanked(&lines.join("\n"), written)) {
+            return Rewrap::default()
+        }
         let Some((first, end)) = statements(lines, written) else {
             return Rewrap { removed: mains.to_vec(), around: None }
         }
@@ -295,6 +302,9 @@ impl super::EditorState {
             let global = self.module_lines(module).global
             let local: Vec<&str> = global.iter().map(|&g| lines[g]).collect()
             let written = self.written_among(&global)
+            if !is_whole(&blanked(&local.join("\n"), &written)) {
+                continue
+            }
             let kind_lines = kinded::kind_lines(&local)
             let mains: Vec<usize> = written.iter().copied().filter(|i| !kind_lines.contains(i)).collect()
             let rewrap = Rewrap::of(&local, &mains, &written)

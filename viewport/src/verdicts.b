@@ -8,28 +8,37 @@ let unbuilt = "error: `;;` needs `enable complex`\n  --> src/a.a:11:17\n   |\ner
 let cases = "seed half as h {\n    make h(7) when 3\n    break h(8) when 3\n}\n\nseed half {\n    make half(7) when 4\n    break half(8) when 3\n}"
 
 seed cases_shown as cases_of {
-    make cases_of("src/a.b:1 half\tpassed\nsrc/a.b:6 half\tfailed", ran, "src/a.b", cases) when [(1usize, "3".to_string()), (2, "4, not 3".to_string()), (6, "3, not 4".to_string())]
-    break cases_of("src/a.b:1 half\tfailed\nsrc/a.b:6 half\tfailed", ran, "src/a.b", cases) when [(1usize, "3".to_string()), (2, "4, not 3".to_string()), (6, "3, not 4".to_string())]
+    make cases_of("src/a.b:1 half\tpassed\nsrc/a.b:6 half\tfailed", ran, "src/a.b", cases) when [(1usize, "= 3".to_string()), (2, "= 4  ≠ 3".to_string()), (6, "= 3  expected 4".to_string())]
+    break cases_of("src/a.b:1 half\tfailed\nsrc/a.b:6 half\tfailed", ran, "src/a.b", cases) when [(1usize, "= 3".to_string()), (2, "= 4  ≠ 3".to_string()), (6, "= 3  expected 4".to_string())]
 
     let holed = "seed along {\n    make along(5) when 0.5\n    hole along(13) <= 1 by |value| value / 10\n}"
-    make cases_of("src/a.b:1 along\tpassed", "        hole: src/a.b:3: got 1.3\nresult: ok", "src/a.b", holed) when [(1usize, "0.5".to_string()), (2, "1.3".to_string())]
-    break cases_of("src/a.b:1 along\tpassed", "        hole: src/b.b:3: got 1.3\nresult: ok", "src/a.b", holed) when [(1usize, "0.5".to_string()), (2, "1.3".to_string())]
+    make cases_of("src/a.b:1 along\tpassed", "        hole: src/a.b:3: got 1.3\nresult: ok", "src/a.b", holed) when [(1usize, "= 0.5".to_string()), (2, "= 1.3".to_string())]
+    break cases_of("src/a.b:1 along\tpassed", "        hole: src/b.b:3: got 1.3\nresult: ok", "src/a.b", holed) when [(1usize, "= 0.5".to_string()), (2, "= 1.3".to_string())]
+
+    let same = "seed half {\n    make half(7) when 4\n    break half(8) when 4\n}"
+    make cases_of("src/a.b:1 half\trejected", "seed    src/a.b:1 half                 rejected  src/a.b:3: the breaking case passed\nresult: failed", "src/a.b", same) when [(1usize, "= 4".to_string()), (2, "= 4  expected ≠ 4".to_string())]
+    break cases_of("src/a.b:1 half\tfailed", "seed    src/a.b:1 half                 failed  src/a.b:2: got 3, wanted 4\nresult: failed", "src/a.b", same) when [(1usize, "= 4".to_string()), (2, "= 4  expected ≠ 4".to_string())]
 
     let over = "seed half {\n    make half(n) <= 127 for n in 0..=255\n    break half(n) when 3 for n in 6..=9\n}"
     let swept = "        held: src/a.b:2: true for all 256 values of u8\n        broke: src/a.b:3: got 4, wanted 3 for n = 8\nresult: ok"
-    make cases_of("src/a.b:1 half\tpassed", swept, "src/a.b", over) when [(1usize, "true for all 256 values of u8".to_string()), (2, "4, not 3 for n = 8".to_string())]
-    break cases_of("src/a.b:1 half\tpassed", ran, "src/a.b", over) when [(1usize, "true for all 256 values of u8".to_string()), (2, "4, not 3 for n = 8".to_string())]
+    make cases_of("src/a.b:1 half\tpassed", swept, "src/a.b", over) when [(1usize, "= true  all 256 values of u8".to_string()), (2, "= 4  ≠ 3  n = 8".to_string())]
+    break cases_of("src/a.b:1 half\tpassed", ran, "src/a.b", over) when [(1usize, "= true  all 256 values of u8".to_string()), (2, "= 4  ≠ 3  n = 8".to_string())]
 }
 
 seed said_shown as said {
-    make said(ran, "src/a.b") when [(2usize, "4, not 3".to_string(), false), (6, "3, not 4".to_string(), true)]
-    break said(ran, "src/b.b") when [(2usize, "4, not 3".to_string(), false), (6, "3, not 4".to_string(), true)]
+    make said(ran, "src/a.b") when [(2usize, "= 4  ≠ 3".to_string(), false), (6, "= 3  expected 4".to_string(), true)]
+    break said(ran, "src/b.b") when [(2usize, "= 4  ≠ 3".to_string(), false), (6, "= 3  expected 4".to_string(), true)]
 
-    make said("broke: a.b:3: got [12020.0, 7.5], wanted [8792, 16254]", "a.b") when [(2usize, "[12020, 7.5], not [8792, 16254]".to_string(), false)]
-    break said("broke: a.b:3: got [12020.0, 7.5], wanted [8792.0, 16254.0]", "a.b") when [(2usize, "[12020, 7.5], not [8792, 16254]".to_string(), false)]
+    make said("broke: a.b:3: got [12020.0, 7.5], wanted [8792, 16254]", "a.b") when [(2usize, "= [12020, 7.5]  ≠ [8792, 16254]".to_string(), false)]
+    break said("broke: a.b:3: got [12020.0, 7.5], wanted [8792.0, 16254.0]", "a.b") when [(2usize, "= [12020, 7.5]  ≠ [8792, 16254]".to_string(), false)]
 
     make said(unbuilt, "src/a.b") when [(0usize, "a.a:11: `;;` needs `enable complex`".to_string(), true), (1, "cannot find value `x`".to_string(), true)]
     break said(ran, "src/a.b") when [(0usize, "a.a:11: `;;` needs `enable complex`".to_string(), true), (1, "cannot find value `x`".to_string(), true)]
+}
+
+seed in_the_note as noted {
+    make noted("/t/src/a.b:21: branch [half, twice]", Path::new("/t/src/a.b")) when "a.b:21: branch [half, twice]"
+    break noted("/t/src/a.b:21: branch [half, twice]", Path::new("/u/src/a.b")) when "a.b:21: branch [half, twice]"
 }
 
 seed tests_shown as shown {

@@ -37,6 +37,7 @@ pub struct Editor {
     checking: bool,
     pub(crate) docked: Option<crate::docked::Docked>,
     test_runs: crate::app::Runs,
+    pub(crate) pages_asked: Option<std::sync::mpsc::Receiver<Vec<acord_viewport::pages::Page>>>,
     #[cfg(target_os = "macos")]
     pub title: crate::macos::title::TitleBar,
 }
@@ -64,6 +65,7 @@ impl Editor {
             checking: false,
             docked: None,
             test_runs: Default::default(),
+            pages_asked: None,
             #[cfg(target_os = "macos")]
             title,
         }
@@ -263,6 +265,14 @@ impl Editor {
         self.test_runs.reread();
     }
 
+    fn take_pages(&mut self) {
+        let Some(told) = &self.pages_asked else { return }
+        while let Ok(pages) = told.try_recv() {
+            let state = self.viewport.edit()
+            state.pages = acord_viewport::pages::keeping(pages, &state.pages);
+        }
+    }
+
     fn run_shown_tests(&mut self, text: &str, is_edited: bool) {
         let run = self.test_runs.now()
         self.viewport.tests_are(run)
@@ -285,6 +295,7 @@ impl Editor {
         let is_edited = self.clean.as_deref() != Some(text.as_str()) || self.docked_edited()
         self.viewport.refresh_verdicts(self.file.as_deref(), is_edited)
         self.run_shown_tests(&text, is_edited)
+        self.take_pages()
         if is_effectively_blank(&text) {
             return None
         }

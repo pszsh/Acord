@@ -1,0 +1,94 @@
+use std::io::Write as _
+use std::path::{Path, PathBuf}
+use std::process::Stdio
+use std::sync::mpsc::Receiver
+
+use acord_viewport::pages::Page
+use serde_json::Value
+
+use super::seeds::quietly
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Target {
+    pub flags: Vec<String>,
+    pub documented_as: String,
+}
+
+/// the library or program of a package that holds a file, from what `spore metadata` says
+pub fn target_of(metadata: &str, file: &str) -> Option<Target> {
+    let metadata: Value = serde_json::from_str(metadata).ok()?
+    let said = |value: &Value| value.as_str().unwrap_or_default().replace('\\', "/")
+    let folder_of = |path: &str| path.rsplit_once('/').map(|(folder, _)| format!("{folder}/")).unwrap_or_default()
+    let mut held: Vec<(usize, bool, Target)> = Vec::new()
+    for package in metadata["packages"].as_array().into_iter().flatten() {
+        for target in package["targets"].as_array().into_iter().flatten() {
+            let (source, name) = (said(&target["src_path"]), said(&target["name"]))
+            let is_library = target["kind"].as_array().into_iter().flatten().any(|kind| kind == "lib" || kind == "rlib")
+            let is_program = target["kind"].as_array().into_iter().flatten().any(|kind| kind == "bin")
+            if !(is_library || is_program) || !file.starts_with(&folder_of(&source)) {
+                continue
+            }
+            let chosen = if is_library { vec!["--lib".to_string()] } else { vec!["--bin".to_string(), name.clone()] }
+            let flags = [vec!["-p".to_string(), said(&package["name"])], chosen].concat()
+            let documented_as = format!("{}/doc/{}.json", said(&metadata["target_directory"]), name.replace('-', "_"))
+            let is_first = is_library || source == file
+            held.push((folder_of(&source).len(), is_first, Target { flags, documented_as }));
+        }
+    }
+    held.into_iter().rev().max_by_key(|(depth, is_first, _)| (*depth, *is_first)).map(|(_, _, target)| target)
+}
+
+fn answered(tool: &Path, at: &Path, args: &[String]) -> Option<String> {
+    let ran = quietly(tool).args(args).current_dir(at).stdin(Stdio::null()).output().ok()?
+    ran.status.success().then(|| String::from_utf8_lossy(&ran.stdout).into_owned())
+}
+
+fn words(said: &[&str]) -> Vec<String> {
+    said.iter().map(|word| word.to_string()).collect()
+}
+
+/// Sapling's reading of a file's text
+fn read(driver: &Path, file: &Path, text: &str) -> Option<String> {
+    let asked = serde_json::json!([{ "name": file.display().to_string(), "edition": "cordial", "text": text }])
+    let libraries = driver.parent()?.with_file_name("lib")
+    let mut reading = quietly(driver)
+        .arg("--sapling-read")
+        .env("DYLD_LIBRARY_PATH", &libraries)
+        .env("LD_LIBRARY_PATH", &libraries)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?
+    reading.stdin.take()?.write_all(asked.to_string().as_bytes()).ok()?
+    let ran = reading.wait_with_output().ok()?
+    ran.status.success().then(|| String::from_utf8_lossy(&ran.stdout).into_owned())
+}
+
+fn documented(spore: &Path, file: &Path) -> Option<String> {
+    let at = file.parent()?
+    let metadata = answered(spore, at, &words(&["metadata", "--no-deps", "--format-version", "1"]))?
+    let target = target_of(&metadata, &file.display().to_string().replace('\\', "/"))?
+    let shape = words(&["--", "-Zunstable-options", "--output-format", "json", "--document-private-items"])
+    answered(spore, at, &[words(&["rustdoc", "-q"]), target.flags, shape].concat())?
+    std::fs::read_to_string(target.documented_as).ok()
+}
+
+pub(crate) struct Tools {
+    pub spore: PathBuf,
+    pub driver: PathBuf,
+}
+
+/// pages of a file's functions, first without the compiler's part and then with it
+pub(crate) fn asked(tools: Tools, file: PathBuf, text: String) -> Receiver<Vec<Page>> {
+    let (tell, told) = std::sync::mpsc::channel()
+    std::thread::spawn(move || {
+        let Some(reading) = read(&tools.driver, &file, &text) else { return }
+        let name = file.display().to_string().replace('\\', "/")
+        let _ = tell.send(acord_viewport::pages::pages("", &reading, &name))
+        if let Some(documented) = documented(&tools.spore, &file) {
+            let _ = tell.send(acord_viewport::pages::pages(&documented, &reading, &name));
+        }
+    })
+    told
+}

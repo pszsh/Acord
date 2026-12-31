@@ -7,6 +7,7 @@ use acord_core::encoding::Layout
 
 use crate::dock::{panel_header, Dock, Pane, Place, Side}
 use crate::file_tree::{FileTree, FileTreeMessage}
+use crate::editor::plot_view::PlotMessage
 use crate::editor::{EditorState, Message, RenderMode, ShellAction}
 use crate::gpu::Gpu
 use crate::macros::{Fed, Macro, Macros}
@@ -33,10 +34,13 @@ pub enum WindowMessage {
     ToggleFiles,
     ToggleSeeds,
     Docked(Message),
+    Plot(PlotMessage),
 }
 
 pub struct DockedDocument {
     pub path: std::path::PathBuf,
+    /// drawn as the panel of tests, so no key reaches its text
+    pub is_plotted: bool,
     pub state: EditorState,
 }
 
@@ -71,38 +75,6 @@ fn header_height(state: &EditorState) -> f32 {
     (HEADER_LEAST / state.line_height()).ceil() * state.line_height()
 }
 
-/// returns true when either document needs a redraw
-fn set_level(state: &mut EditorState, tests: Option<&mut EditorState>, (heights, test_heights): (Vec<f32>, Vec<f32>)) -> bool {
-    use crate::level::{is_same, without}
-    let tests = match tests {
-        Some(tests) if state.shows_its_tests() => tests,
-        other => {
-            state.groups.clear()
-            let source_gaps = std::mem::take(&mut state.gaps)
-            let test_gaps = other.map(|other| {
-                other.groups.clear()
-                std::mem::take(&mut other.gaps)
-            }).unwrap_or_default()
-            return !(source_gaps.is_empty() && test_gaps.is_empty())
-        }
-    }
-    let functions: Vec<(String, usize)> = state.seed_marks.iter().map(|mark| (mark.function.clone(), mark.line)).collect()
-    let mut pairs = crate::level::pairs(&state.whole_text(), &tests.whole_text(), &functions)
-    pairs.retain(|pair| state.can_hold_gap(pair.below))
-    let (program, beside) = crate::level::groups(&pairs)
-    let is_regrouped = state.groups != program || tests.groups != beside
-    state.groups = program
-    tests.groups = beside
-    let (heights, test_heights) = (without(&heights, &state.gaps), without(&test_heights, &tests.gaps))
-    let (gaps, test_gaps) = crate::level::gaps(&heights, &test_heights, &pairs, header_height(state))
-    if is_same(&state.gaps, &gaps) && is_same(&tests.gaps, &test_gaps) {
-        return is_regrouped
-    }
-    state.gaps = gaps
-    tests.gaps = test_gaps
-    true
-}
-
 /// panel shown at the side after each press of the files or the tests button
 pub fn side_after(presses: &[&str]) -> Vec<Held> {
     let folder = std::env::temp_dir()
@@ -113,7 +85,7 @@ pub fn side_after(presses: &[&str]) -> Vec<Held> {
             "files" => panels.toggle_files(Some(&folder)),
             _ if panels.visible_document().is_some() => panels.close(Place::Side),
             _ if panels.document().is_some() => panels.bring_forward(),
-            _ => panels.cover_side(Panel::Document(Box::new(DockedDocument { path: folder.join("a.b"), state: EditorState::new() }))),
+            _ => panels.cover_side(Panel::Document(Box::new(DockedDocument { path: folder.join("a.b"), is_plotted: false, state: EditorState::new() }))),
         }
         shown.push(panels.held(Place::Side));
     }
@@ -242,7 +214,7 @@ impl Panels {
     fn typing_in_document(&self) -> Option<&EditorState> {
         let Pane::Docked(place) = self.keyboard else { return None }
         match self.holding(place) {
-            Some(Panel::Document(docked)) => Some(&docked.state),
+            Some(Panel::Document(docked)) if !docked.is_plotted => Some(&docked.state),
             _ => None,
         }
     }
@@ -398,6 +370,10 @@ impl Panels {
                 let name = tree.root().file_name().map(|name| name.to_string_lossy().into_owned())
                 (plain(name.unwrap_or_else(|| tree.root().display().to_string())), tree.view().map(WindowMessage::Files))
             }
+            Panel::Document(docked) if docked.is_plotted => {
+                let name = docked.path.file_name().map(|name| name.to_string_lossy().into_owned())
+                (plain(name.unwrap_or_default()), state.plot_view(&docked.state).map(WindowMessage::Plot))
+            }
             Panel::Document(docked) => {
                 let name = docked.path.file_name().map(|name| name.to_string_lossy().into_owned())
                 (plain(name.unwrap_or_else(|| docked.path.display().to_string())), placed(DOCKED_PLACE, docked.state.document_view().map(WindowMessage::Docked)))
@@ -464,10 +440,7 @@ impl Panels {
             crate::dock::gutter_tool(icon, is_open, state.line_height(), state.pixels_per_point, pressed)
         }
         let files = tool(Icon::Folder, self.showing_files(), WindowMessage::ToggleFiles)
-        let seeds = state.nearest_seed().map(|seed| {
-            let is_open = state.pane_document.as_ref() == Some(&seed.test)
-            tool(Icon::Seed, is_open, WindowMessage::ToggleSeeds)
-        })
+        let seeds = state.tests_here().map(|_| tool(Icon::Seed, state.shows_its_tests(), WindowMessage::ToggleSeeds))
         std::iter::once(files).chain(seeds).collect()
     }
 
@@ -571,7 +544,7 @@ impl Panels {
 }
 
 pub struct ViewportHandle {
-    level_at: Option<(f32, f32)>,
+    plot_at: Option<usize>,
     gpu: Gpu,
     cache: user_interface::Cache,
     state: EditorState,
@@ -590,7 +563,7 @@ impl ViewportHandle {
         let mut state = EditorState::new()
         state.viewport_size = (width, height)
         Some(ViewportHandle {
-            level_at: None,
+            plot_at: None,
             gpu,
             cache: user_interface::Cache::new(),
             state,
@@ -648,14 +621,18 @@ impl ViewportHandle {
             WindowMessage::ToggleTerminal => self.panels.toggle_terminal(self.state.doc_dir()),
             WindowMessage::ToggleFiles => self.panels.toggle_files(self.state.doc_dir()),
             WindowMessage::ToggleSeeds => {
-                let Some(seed) = self.state.nearest_seed() else { return }
-                let (test, line) = (seed.test.clone(), seed.test_line)
-                let action = match self.state.pane_document.as_ref() == Some(&test) {
+                let Some((test, line)) = self.state.tests_here() else { return }
+                let action = match self.state.shows_its_tests() {
                     true => ShellAction::CloseDocked,
-                    false => ShellAction::OpenTest { path: test, line },
+                    false => ShellAction::OpenTest { path: test.to_path_buf(), line },
                 }
                 self.state.pending_shell_action = Some(action);
             }
+            WindowMessage::Plot(message) => match message {
+                PlotMessage::Hover(test) => self.state.plot.hovered = test,
+                PlotMessage::Select(test) => self.state.plot.selected = Some(test),
+                PlotMessage::Show(line) => self.state.go_to_line(line),
+            },
             WindowMessage::Docked(message) => {
                 let Some(docked) = self.panels.document() else { return }
                 docked.state.update(message)
@@ -677,7 +654,7 @@ impl ViewportHandle {
         state.set_doc_dir(path.parent().map(std::path::Path::to_path_buf))
         state.load_doc(text, archive)
         state.forget_history()
-        let docked = Panel::Document(Box::new(DockedDocument { path: path.to_path_buf(), state }))
+        let docked = Panel::Document(Box::new(DockedDocument { path: path.to_path_buf(), is_plotted: false, state }))
         if matches!(self.panels.behind, Some(Panel::Document(_))) {
             self.panels.behind = None;
         }
@@ -736,7 +713,7 @@ impl ViewportHandle {
 
     pub fn refresh_verdicts(&mut self, file: Option<&std::path::Path>, is_edited: bool) {
         let tests = file.filter(|file| file.extension().is_some_and(|ext| ext == crate::editor::TESTS_EXTENSION))
-        let test = tests.map(std::path::Path::to_path_buf).or_else(|| self.state.seed_marks.first().map(|mark| mark.test.clone()))
+        let test = tests.map(std::path::Path::to_path_buf).or_else(|| self.state.tests_here().map(|(test, _)| test.to_path_buf()))
         let tested_at = self.state.tested_at.clone()
         let own = test.clone()
         let mut is_new = match (test.filter(|_| !is_edited), &tested_at) {
@@ -1450,7 +1427,9 @@ fn render(handle: &mut ViewportHandle) {
     }
     handle.state.pane_document = handle.panels.visible_document().map(|docked| docked.path.clone())
     handle.state.pixels_per_point = handle.gpu.scale
+    let is_plotted = handle.state.shows_its_tests() && !handle.state.pages.is_empty()
     if let Some(docked) = handle.panels.visible_document() {
+        docked.is_plotted = is_plotted
         docked.state.pixels_per_point = handle.gpu.scale;
     }
     let mut clipboard = clipboard()
@@ -1573,19 +1552,12 @@ fn render(handle: &mut ViewportHandle) {
     for (outline, viewing) in &mut settling {
         moved |= viewing.settle(outline, &mut ui, &handle.gpu.renderer);
     }
-    if let [(test_outline, tests), (outline, document)] = settling.as_mut_slice()
-        && handle.state.shows_its_tests()
-    {
-        let (at, tests_at) = (document.offset(), tests.offset())
-        let (outline, follower, to) = match crate::level::tests_lead(handle.level_at, (at, tests_at)) {
-            true => (&*outline, &mut *document, tests_at),
-            false => (&*test_outline, &mut *tests, at),
+    let shown = handle.state.function_at_cursor()
+    if shown != handle.plot_at {
+        handle.plot_at = shown
+        if let Some(page) = shown {
+            crate::editor::plot_view::scroll_to_page(&mut ui, &handle.gpu.renderer, page);
         }
-        follower.follow(to)
-        moved |= follower.settle(outline, &mut ui, &handle.gpu.renderer)
-        handle.level_at = Some((document.offset(), tests.offset()));
-    } else {
-        handle.level_at = None;
     }
     if moved {
         ui = ui.relayout(size, &mut handle.gpu.renderer);
@@ -1608,9 +1580,7 @@ fn render(handle: &mut ViewportHandle) {
 
     frame.present()
 
-    let heights = (handle.state.heights_drawn(), handle.panels.visible_document().map(|docked| docked.state.heights_drawn()).unwrap_or_default())
-    let is_levelled = set_level(&mut handle.state, handle.panels.visible_document().map(|docked| &mut docked.state), heights)
-    handle.needs_redraw = !frames.is_empty() || panel_moved || is_levelled;
+    handle.needs_redraw = !frames.is_empty() || panel_moved;
 }
 
 #[cfg(test)]

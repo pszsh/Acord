@@ -33,6 +33,19 @@ fn tested_note(file: &Path) -> Option<(PathBuf, PathBuf)> {
     (is_either && note.is_file() && tests.is_file()).then_some((note, tests))
 }
 
+fn page_tools() -> Option<super::pages::Tools> {
+    let bin = acord_setup::places::spore_toolchain().ok()?.join("bin")
+    let named = |name: &str| format!("{name}{}", std::env::consts::EXE_SUFFIX)
+    let spore = dirs::home_dir()?.join(".cargo/bin").join(named("spore"))
+    let driver = bin.join(named("sapling-driver"))
+    (spore.is_file() && driver.is_file()).then_some(super::pages::Tools { spore, driver })
+}
+
+fn ask_pages(editor: &mut crate::editor::Editor, source: &Path) {
+    let (Some(tools), Ok(text)) = (page_tools(), std::fs::read_to_string(source)) else { return }
+    editor.pages_asked = Some(super::pages::asked(tools, source.to_path_buf(), text));
+}
+
 fn mark_note(editor: &mut crate::editor::Editor, sapling: &Path, note: &Path, tests: &Path) {
     let text = std::fs::read_to_string(note).unwrap_or_default()
     let held = std::fs::read_to_string(tests).unwrap_or_default()
@@ -46,12 +59,14 @@ fn mark_note(editor: &mut crate::editor::Editor, sapling: &Path, note: &Path, te
         }
         Err(_) => acord_viewport::seeds::unproven(tests, &held, &text),
     }
+    ask_pages(editor, &source)
     let state = editor.viewport.edit()
     state.tested_at = Some(tested_at)
     state.sapling = false
     if editor.file.as_deref().and_then(|file| acord_core::persist::real_path(file).ok()).as_deref() == Some(note) {
         state.inline_tests = inline_tests(&marks)
-        state.seed_marks = marks;
+        state.seed_marks = marks
+        state.tests_file = Some(tests.to_path_buf());
     }
 }
 
@@ -114,7 +129,7 @@ impl Runs {
     }
 }
 
-fn quietly(program: &Path) -> std::process::Command {
+pub(super) fn quietly(program: &Path) -> std::process::Command {
     #[allow(unused_mut)]
     let mut command = std::process::Command::new(program)
     #[cfg(windows)]
@@ -157,6 +172,7 @@ impl App {
         state.seed_marks.clear()
         state.inline_tests.clear()
         state.tested_at = None
+        state.tests_file = None
         let (Some(file), Some(sapling)) = (editor.file.clone(), sapling()) else {
             editor.viewport.edit().sapling = false
             return
@@ -168,16 +184,23 @@ impl App {
             editor.viewport.edit().sapling = false
             return
         }
+        let real = acord_core::persist::real_path(&file).unwrap_or_else(|_| file.clone())
         let at = file.parent().unwrap_or(Path::new("/")).to_path_buf()
         let marks = match asked(&sapling, &at, &["marks", &file.display().to_string()]) {
             Ok(said) => acord_viewport::seeds::read(&said),
             Err(_) => {
-                let tests = file.canonicalize().unwrap_or(file).with_extension(TESTS)
+                let tests = real.with_extension(TESTS)
                 let held = std::fs::read_to_string(&tests).unwrap_or_default()
                 acord_viewport::seeds::unproven(&tests, &held, &editor.viewport.state().get_clean_text())
             }
         }
+        if marks.iter().any(|mark| mark.seed != Standing::Absent) {
+            ask_pages(editor, &real);
+        }
+        let beside = real.with_extension(TESTS)
+        let written = marks.first().map_or(beside, |mark| mark.test.clone())
         let state = editor.viewport.edit()
+        state.tests_file = Some(written).filter(|tests| *tests != real && tests.is_file())
         state.sapling = !marks.is_empty()
         state.inline_tests = inline_tests(&marks)
         state.seed_marks = marks;

@@ -68,18 +68,21 @@ pub fn fitted((width, height): (f32, f32), (room_width, room_height): (f32, f32)
 }
 
 impl Drawn {
-    pub fn draw(&self, renderer: &mut iced_wgpu::Renderer, corner: Point, clip: Rectangle) {
-        use iced_wgpu::core::image::{FilterMethod, Image, Renderer as _}
-        let whole = |at: f32| on_whole_pixels(at, self.pixels_per_point)
-        let image = Image {
+    pub fn image(&self) -> iced_wgpu::core::image::Image {
+        iced_wgpu::core::image::Image {
             handle: self.handle.clone(),
-            filter_method: FilterMethod::Nearest,
+            filter_method: iced_wgpu::core::image::FilterMethod::Nearest,
             rotation: iced_wgpu::core::Radians(0.0),
             border_radius: iced_wgpu::core::border::Radius::default(),
             opacity: 1.0,
             snap: true,
         }
-        renderer.draw_image(image, Rectangle::new(Point::new(whole(corner.x), whole(corner.y)), self.size), clip);
+    }
+
+    pub fn draw(&self, renderer: &mut iced_wgpu::Renderer, corner: Point, clip: Rectangle) {
+        use iced_wgpu::core::image::Renderer as _
+        let whole = |at: f32| on_whole_pixels(at, self.pixels_per_point)
+        renderer.draw_image(self.image(), Rectangle::new(Point::new(whole(corner.x), whole(corner.y)), self.size), clip);
     }
 
     pub fn shown(self) -> Shown {
@@ -122,7 +125,7 @@ struct Picture {
     pixels: Vec<u8>,
 }
 
-fn css(colour: Color) -> String {
+pub(crate) fn css(colour: Color) -> String {
     let [r, g, b, _] = colour.into_rgba8()
     format!("rgb({r}, {g}, {b})")
 }
@@ -171,20 +174,32 @@ impl Picture {
 
 impl Icon {
     pub fn drawn(self, room: Size, pixels_per_point: f32) -> Drawn {
-        type Made = HashMap<(Icon, [u32; 3], String), (Handle, u32, u32)>
-        static MADE: OnceLock<Mutex<Made>> = OnceLock::new()
-        let ink = palette::current().text
-        let shape = [room.width, room.height, pixels_per_point].map(f32::to_bits)
-        let mut made = MADE.get_or_init(Mutex::default).lock().unwrap_or_else(PoisonError::into_inner)
-        let (handle, width, height) = made
-            .entry((self, shape, css(ink)))
-            .or_insert_with(|| {
-                let picture = Picture::of(&drawing(self, ink), (room.width, room.height), pixels_per_point)
-                (Handle::from_rgba(picture.width, picture.height, picture.pixels), picture.width, picture.height)
-            })
-            .clone()
-        Drawn { handle, size: Size::new(width as f32 / pixels_per_point, height as f32 / pixels_per_point), pixels_per_point }
+        drawn_from(drawing(self, palette::current().text), room, pixels_per_point)
     }
+}
+
+pub(crate) fn drawn_from(drawing: String, room: Size, pixels_per_point: f32) -> Drawn {
+    type Made = HashMap<(String, [u32; 3]), (Handle, u32, u32)>
+    static MADE: OnceLock<Mutex<Made>> = OnceLock::new()
+    let shape = [room.width, room.height, pixels_per_point].map(f32::to_bits)
+    let mut made = MADE.get_or_init(Mutex::default).lock().unwrap_or_else(PoisonError::into_inner)
+    let key = (drawing, shape)
+    let (handle, width, height) = match made.get(&key) {
+        Some(held) => held.clone(),
+        None => {
+            let picture = Picture::of(&key.0, (room.width, room.height), pixels_per_point)
+            let fresh = (Handle::from_rgba(picture.width, picture.height, picture.pixels), picture.width, picture.height)
+            made.insert(key, fresh.clone())
+            fresh
+        }
+    }
+    Drawn { handle, size: Size::new(width as f32 / pixels_per_point, height as f32 / pixels_per_point), pixels_per_point }
+}
+
+pub(crate) fn colours_at(drawing: &str, height: f32, places: &[(f32, f32)]) -> Vec<[u8; 3]> {
+    let drawn = Picture::of(drawing, (height * 4.0, height), 1.0)
+    let seen = |(across, down): &(f32, f32)| drawn.colour_at(f64::from(*across), f64::from(*down))
+    places.iter().map(seen).map(|colour| [colour[0], colour[1], colour[2]]).collect()
 }
 
 /// colours of the left and right halves

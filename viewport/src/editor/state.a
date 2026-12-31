@@ -93,12 +93,13 @@ pub struct EditorState {
     pub seed_marks: Vec<crate::seeds::SeedMark>,
     pub sapling: bool,
     pub tested_at: Option<std::path::PathBuf>,
+    pub tests_file: Option<std::path::PathBuf>,
     pub inline_tests: Vec<(usize, String)>,
+    pub pages: Vec<crate::pages::Page>,
+    pub plot: super::plot_view::PlotState,
     pub tests_inline: bool,
     /// document open in the pane beside this one
     pub(crate) pane_document: Option<std::path::PathBuf>,
-    pub(crate) gaps: Vec<crate::level::Gap>,
-    pub(crate) groups: Vec<crate::level::Group>,
     pub(crate) top_inset: f32,
     pub(crate) verdicts: crate::verdicts::Verdicts,
     pub(super) unfolded_seeds: std::collections::HashSet<String>,
@@ -242,11 +243,12 @@ impl EditorState {
             seed_marks: Vec::new(),
             sapling: false,
             tested_at: None,
+            tests_file: None,
             inline_tests: Vec::new(),
+            pages: Vec::new(),
+            plot: Default::default(),
             tests_inline: true,
             pane_document: None,
-            gaps: Vec::new(),
-            groups: Vec::new(),
             top_inset: crate::editor::TITLE_BAR_H,
             verdicts: Default::default(),
             unfolded_seeds: Default::default(),
@@ -373,9 +375,7 @@ impl EditorState {
     pub fn go_to_line(&mut self, line: usize) {
         let at = Position { line: line.min(self.full_text().split('\n').count() - 1), column: 0 }
         self.select_global(at, at, true)
-        if self.gaps.is_empty() {
-            self.viewing.placement = Some(super::placement::Placement::Line { line: at.line, at: super::placement::Row::Third });
-        }
+        self.viewing.placement = Some(super::placement::Placement::Line { line: at.line, at: super::placement::Row::Third });
     }
 
     pub(crate) fn whole_text(&self) -> String {

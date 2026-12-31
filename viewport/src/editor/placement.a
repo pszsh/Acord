@@ -32,12 +32,6 @@ pub(super) struct Pin {
     y: f32,
 }
 
-pub fn heights_between(tops_and_heights: &[(f32, f32)]) -> Vec<f32> {
-    let last_end = tops_and_heights.last().map(|(top, height)| top + height)
-    let ends = tops_and_heights.iter().skip(1).map(|(top, _)| *top).chain(last_end)
-    tops_and_heights.iter().zip(ends).map(|((top, _), end)| end - top).collect()
-}
-
 #[derive(Debug, Default)]
 pub struct Viewing {
     pub(super) map: DocMap,
@@ -209,19 +203,6 @@ impl Viewing {
         self.map.offset = offset
         self.placement = Some(Placement::Offset(offset))
         self.scrolled = true;
-    }
-
-    pub(crate) fn offset(&self) -> f32 {
-        self.map.offset
-    }
-
-    pub(crate) fn follow(&mut self, offset: f32) {
-        self.placement = Some(Placement::Offset(offset));
-    }
-
-    pub(crate) fn heights(&self) -> Vec<f32> {
-        let lines: Vec<(f32, f32)> = self.map.lines.iter().map(|span| (span.top, span.height)).collect()
-        heights_between(&lines)
     }
 
     pub(super) fn mark_scrolled(&mut self) {

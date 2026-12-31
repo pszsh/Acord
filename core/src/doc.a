@@ -6,7 +6,8 @@ pub const ENABLED: [&str; 13] =
     ["i64", "f64", "dynamic", "rust", "complex", "units", "spice", "metric", "si", "SI", "bignum", "ring", "scinote"]
 
 /// what only ever starts code
-const ITEMS: [&str; 9] = ["#[", "#![", "impl ", "impl<", "impl(", "pub(", "async fn ", "unsafe fn ", "macro_rules!"]
+const ITEMS: [&str; 11] =
+    ["#[", "#![", "impl ", "impl<", "impl(", "pub(", "async fn ", "unsafe fn ", "const fn ", "extern crate ", "macro_rules!"]
 
 /// words that start code when the line opens or closes a block
 const BLOCKS: [&str; 6] = ["shape ", "mod ", "match ", "loop ", "unsafe ", "extern "]
@@ -53,7 +54,11 @@ pub fn classify_line(index: usize, raw: &str) -> ClassifiedLine {
 }
 
 fn is_cordial(line: &str) -> bool {
-    if let Some(rest) = ["let ", "const ", "static ", "type "].iter().find_map(|word| line.strip_prefix(word)) {
+    if let Some(rest) = line.strip_prefix("let ") {
+        return is_binding(rest)
+    }
+    if ITEMS.iter().any(|item| line.starts_with(item)) || is_call(line) || is_labelled_loop(line) { return true; }
+    if let Some(rest) = ["const ", "static ", "type "].iter().find_map(|word| line.strip_prefix(word)) {
         if let Some(colon_pos) = rest.find(':') {
             let before_colon = rest[..colon_pos].trim()
             if is_ident(before_colon) {
@@ -92,7 +97,6 @@ fn is_cordial(line: &str) -> bool {
     {
         return true
     }
-    if ITEMS.iter().any(|item| line.starts_with(item)) { return true; }
     if line.ends_with(['{', '}']) && BLOCKS.iter().any(|block| line.strip_prefix("pub ").unwrap_or(line).starts_with(block)) {
         return true
     }
@@ -123,13 +127,95 @@ fn is_cordial(line: &str) -> bool {
         let after_eq = line.as_bytes().get(eq_pos + 1)
         if after_eq != Some(&b'=') && !before.ends_with('!') && !before.ends_with('<') && !before.ends_with('>') {
             let candidate = before.trim()
-            if is_assignment_target(candidate) || is_path_target(candidate) {
+            let target = candidate.trim_start_matches('*')
+            let is_several = candidate.contains(',') && candidate.starts_with(['(', '[']) && is_pattern(candidate)
+            if is_assignment_target(target) || is_path_target(target) || is_several {
                 return true
             }
         }
     }
 
     false
+}
+
+/// place of the bracket that closes the one a text starts with
+fn closes_at(text: &str) -> Option<usize> {
+    let mut depth = 0usize
+    let mut in_string = false
+    let mut is_escaped = false
+    for (at, letter) in text.char_indices() {
+        match letter {
+            _ if is_escaped => is_escaped = false,
+            '\\' if in_string => is_escaped = true,
+            '"' => in_string = !in_string,
+            _ if in_string => {}
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => {
+                depth = depth.saturating_sub(1)
+                if depth == 0 {
+                    return Some(at)
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn is_path(text: &str) -> bool {
+    text.split("::").all(is_ident)
+}
+
+fn is_pattern(text: &str) -> bool {
+    let text = text.trim().trim_start_matches('&')
+    let text = ["mut ", "ref "].iter().fold(text, |text, word| text.strip_prefix(word).unwrap_or(text)).trim()
+    if is_ident(text) {
+        return true
+    }
+    let Some(opening) = text.find(['(', '[', '{']) else { return false }
+    let name = text[..opening].trim()
+    (name.is_empty() || is_path(name)) && closes_at(&text[opening..]) == Some(text.len() - opening - 1)
+}
+
+/// whether what follows `let` binds something
+fn is_binding(rest: &str) -> bool {
+    let mut depth = 0i32
+    for (at, letter) in rest.char_indices() {
+        match letter {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            ':' if depth == 0 && rest[at + 1..].starts_with(':') || rest[..at].ends_with(':') => {}
+            ':' if depth == 0 => {
+                let kind = rest[at + 1..].trim()
+                return is_pattern(&rest[..at]) && !kind.is_empty() && (kind.contains('=') || !kind.contains(' '))
+            }
+            '=' if depth == 0 => return !rest[at + 1..].starts_with('=') && is_pattern(&rest[..at]),
+            _ => {}
+        }
+    }
+    false
+}
+
+/// whether a line starts by calling a macro, a method or a function named by its path
+fn is_call(line: &str) -> bool {
+    let named = |letter: char| letter.is_alphanumeric() || matches!(letter, '_' | '.' | ':')
+    let Some(end) = line.find(|letter: char| !named(letter)) else { return false }
+    let (name, rest) = line.split_at(end)
+    let is_macro = rest.starts_with('!') && rest[1..].starts_with(['(', '[', '{']) && is_path(name)
+    let is_method = rest.starts_with('(') && (name.contains('.') || name.contains("::")) && name.split('.').all(is_path)
+    if !is_macro && !is_method {
+        return false
+    }
+    let arguments = &rest[usize::from(is_macro)..]
+    closes_at(arguments).is_none_or(|at| {
+        let after = arguments[at + 1..].trim_start()
+        after.is_empty() || after.starts_with(['.', '?', ';']) || after.starts_with("//")
+    })
+}
+
+fn is_labelled_loop(line: &str) -> bool {
+    let labelled = line.strip_prefix('\'').and_then(|rest| rest.split_once(": "))
+    labelled.is_some_and(|(label, after)| is_ident(label) && ["for ", "while ", "loop"].iter().any(|word| after.starts_with(word)))
 }
 
 fn is_enable(line: &str) -> bool {
@@ -240,12 +326,22 @@ pub fn classify_document_with(
     text: &str,
     classify_override: impl Fn(&str) -> Option<bool>,
 ) -> Vec<ClassifiedLine> {
+    read_through(text, classify_override).0
+}
+
+/// whether every brace, bracket and comment that code opens is closed, and none is closed that was never opened
+pub fn is_whole(text: &str) -> bool {
+    read_through(text, |_| None).1
+}
+
+fn read_through(text: &str, classify_override: impl Fn(&str) -> Option<bool>) -> (Vec<ClassifiedLine>, bool) {
     let mut result = Vec::new()
     let mut comment_depth: usize = 0
     let mut in_doc_block = false
     let mut in_inline_doc = false
     let mut brace_depth: i32 = 0
     let mut paren_depth: i32 = 0
+    let mut closes_too_many = false
     let lines: Vec<&str> = text.lines().collect()
     let styles = crate::markup::style_blocks(&lines)
 
@@ -268,6 +364,7 @@ pub fn classify_document_with(
             result.push(ClassifiedLine { index: i, kind: LineKind::Doc, content: line.to_string(), nested });
         } else if brace_depth > 0 || paren_depth > 0 || was_in_inline_doc || in_inline_doc {
             let (braces, parens) = delimiter_delta(line, was_in_inline_doc)
+            closes_too_many |= brace_depth + braces < 0 || paren_depth + parens < 0
             brace_depth = (brace_depth + braces).max(0)
             paren_depth = (paren_depth + parens).max(0)
             result.push(ClassifiedLine { index: i, kind: LineKind::Cordial, content: line.to_string(), nested });
@@ -284,6 +381,7 @@ pub fn classify_document_with(
             }
             if cl.kind == LineKind::Cordial {
                 let (braces, parens) = delimiter_delta(line, was_in_inline_doc)
+                closes_too_many |= brace_depth + braces < 0 || paren_depth + parens < 0
                 brace_depth = (brace_depth + braces).max(0)
                 paren_depth = (paren_depth + parens).max(0);
             }
@@ -291,7 +389,8 @@ pub fn classify_document_with(
         }
     }
 
-    result
+    let is_open = brace_depth > 0 || paren_depth > 0 || comment_depth > 0 || in_inline_doc
+    (result, !is_open && !closes_too_many)
 }
 
 pub(crate) fn delimiter_delta(line: &str, starts_in_doc: bool) -> (i32, i32) {

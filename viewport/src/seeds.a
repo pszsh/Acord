@@ -74,3 +74,21 @@ pub fn unproven(test: &Path, tests: &str, source: &str) -> Vec<SeedMark> {
 pub fn places_unproven(tests: &str, source: &str) -> Vec<(usize, Standing, usize, usize)> {
     unproven(Path::new("a.b"), tests, source).iter().map(|mark| (mark.line, mark.seed, mark.test_line, mark.test_end)).collect()
 }
+
+/// line after the last of the function that starts at a line
+pub(crate) fn item_end(lines: &[&str], function: usize) -> usize {
+    let opening = lines[function]
+    let count = |of: char| opening.matches(of).count()
+    if count('{') > 0usize && count('{') == count('}') {
+        return function + 1
+    }
+    let indent = &opening[..opening.len() - opening.trim_start().len()]
+    let closing = lines.iter().skip(function + 1).position(|line| line.strip_prefix(indent).is_some_and(|rest| rest.starts_with('}')))
+    closing.map_or(function + 1, |rows| function + rows + 2)
+}
+
+/// first of the comments and attributes above a function
+pub(crate) fn item_start(lines: &[&str], function: usize) -> usize {
+    let above = lines[..function].iter().rev()
+    function - above.take_while(|line| line.trim_start().starts_with("//") || line.trim_start().starts_with("#[")).count()
+}

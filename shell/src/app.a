@@ -26,6 +26,7 @@ mod diffs
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod desktop_scale
 mod opening
+pub(crate) mod pages
 mod seeds
 pub(crate) use seeds::Runs
 mod workspaces

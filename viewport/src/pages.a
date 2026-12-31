@@ -1,0 +1,209 @@
+use std::collections::HashMap
+
+use serde_json::Value
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Member {
+    pub name: String,
+    pub kind: String,
+    pub description: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Page {
+    pub name: String,
+    pub line: usize,
+    pub visibility: String,
+    pub description: String,
+    pub arguments: Vec<Member>,
+    pub returns: Member,
+    pub calls: Vec<String>,
+    pub called_by: Vec<String>,
+}
+
+const UNKNOWN: &str = "any"
+const NOTHING: &str = "void"
+
+fn text(value: &Value) -> String {
+    value.as_str().unwrap_or_default().to_string()
+}
+
+fn listed(values: &Value, read: fn(&Value) -> String) -> String {
+    values.as_array().into_iter().flatten().map(read).collect::<Vec<String>>().join(", ")
+}
+
+fn last_name(path: &str) -> &str {
+    path.rsplit("::").next().unwrap_or(path)
+}
+
+fn kind_of(told: &Value) -> String {
+    let Some((shape, inside)) = told.as_object().and_then(|shapes| shapes.iter().next()) else { return UNKNOWN.to_string() }
+    match shape.as_str() {
+        "primitive" | "generic" => text(inside),
+        "tuple" => format!("({})", listed(inside, kind_of)),
+        "slice" => format!("[{}]", kind_of(inside)),
+        "array" => format!("[{}; {}]", kind_of(&inside["type"]), text(&inside["len"])),
+        "borrowed_ref" => format!("&{}{}", if inside["is_mutable"] == true { "mut " } else { "" }, kind_of(&inside["type"])),
+        "resolved_path" => {
+            let path = text(&inside["path"])
+            let within = listed(&inside["args"]["angle_bracketed"]["args"], |argument| kind_of(&argument["type"]))
+            match within.is_empty() {
+                true => last_name(&path).to_string(),
+                false => format!("{}<{within}>", last_name(&path)),
+            }
+        }
+        _ => UNKNOWN.to_string(),
+    }
+}
+
+/// description above the first heading, and what each named section says
+fn sections(docs: &str) -> (String, HashMap<String, Vec<String>>) {
+    let mut above = Vec::new()
+    let mut under: HashMap<String, Vec<String>> = HashMap::new()
+    let mut heading: Option<String> = None
+    for line in docs.lines() {
+        match (line.strip_prefix("# "), &heading) {
+            (Some(name), _) => heading = Some(name.trim().to_string()),
+            (None, Some(name)) => under.entry(name.clone()).or_default().push(line.to_string()),
+            (None, None) => above.push(line),
+        }
+    }
+    (above.join("\n").trim().to_string(), under)
+}
+
+fn described(lines: Option<&Vec<String>>) -> HashMap<String, String> {
+    let row = |line: &String| {
+        let (name, said) = line.trim().strip_prefix("* `")?.split_once('`')?
+        Some((name.to_string(), said.trim_start_matches([' ', '-']).to_string()))
+    }
+    lines.into_iter().flatten().filter_map(row).collect()
+}
+
+fn gathered<'a>(within: &'a Value, is_wanted: &dyn Fn(&Value) -> bool) -> Vec<&'a Value> {
+    let inside: Vec<&'a Value> = match within {
+        Value::Array(items) => items.iter().collect(),
+        Value::Object(fields) => fields.values().collect(),
+        _ => Vec::new(),
+    }
+    let own = is_wanted(within).then_some(within)
+    own.into_iter().chain(inside.into_iter().flat_map(|item| gathered(item, is_wanted))).collect()
+}
+
+fn called(function: &Value) -> Vec<String> {
+    let found = gathered(&function["body"], &|item| item["call"].is_string())
+    found.into_iter().map(|item| last_name(item["call"].as_str().unwrap_or_default()).to_string()).collect()
+}
+
+fn is_in(item: &Value, file: &str) -> bool {
+    let written_in = text(&item["span"]["filename"]).replace('\\', "/")
+    file == written_in || file.ends_with(&format!("/{written_in}"))
+}
+
+/// a page for each function of a file, from what the compiler's documentation and Sapling's reading say of it
+pub fn pages(documented: &str, read: &str, file: &str) -> Vec<Page> {
+    let (documented, read): (Value, Value) = (serde_json::from_str(documented).unwrap_or_default(), serde_json::from_str(read).unwrap_or_default())
+    let told: HashMap<(String, u64), &Value> = documented["index"]
+        .as_object()
+        .into_iter()
+        .flat_map(|items| items.values())
+        .filter(|item| item["inner"]["function"].is_object() && is_in(item, file))
+        .filter_map(|item| Some(((text(&item["name"]), item["span"]["begin"][0].as_u64()?), item)))
+        .collect()
+    let functions = gathered(&read, &|item| item["kind"] == "fn")
+    let names: Vec<String> = functions.iter().map(|function| text(&function["name"])).collect()
+    let mut out: Vec<Page> = functions
+        .iter()
+        .map(|function| {
+            let (name, line) = (text(&function["name"]), function["line"].as_u64().unwrap_or_default())
+            let item = told.get(&(name.clone(), line)).copied().unwrap_or(&Value::Null)
+            let sig = &item["inner"]["function"]["sig"]
+            let (description, under) = sections(item["docs"].as_str().unwrap_or_default())
+            let said = described(under.get("Arguments"))
+            let given = |argument: &str| {
+                let found = sig["inputs"].as_array().into_iter().flatten().find(|input| input[0] == argument)
+                found.map_or(UNKNOWN.to_string(), |input| kind_of(&input[1]))
+            }
+            let argument = |param: &Value| {
+                let (name, written) = (text(&param["name"]), text(&param["ty"]))
+                let kind = if written == name { given(&name) } else { written }
+                Member { description: said.get(&name).cloned().unwrap_or_default(), name, kind }
+            }
+            let kind = match (&function["returns"], &sig["output"]) {
+                (Value::String(written), _) => written.clone(),
+                (_, Value::Null) if sig.is_object() => NOTHING.to_string(),
+                (_, told) => kind_of(told),
+            }
+            let mut calls = Vec::new()
+            for call in called(function) {
+                if names.contains(&call) && !calls.contains(&call) {
+                    calls.push(call);
+                }
+            }
+            Page {
+                name,
+                line: line.saturating_sub(1) as usize,
+                visibility: text(&function["visibility"]),
+                description,
+                arguments: function["params"].as_array().into_iter().flatten().map(argument).collect(),
+                returns: Member { name: String::new(), kind, description: under.get("Returns").map(|lines| lines.join("\n").trim().to_string()).unwrap_or_default() },
+                calls,
+                called_by: Vec::new(),
+            }
+        })
+        .collect()
+    let callers: Vec<(String, Vec<String>)> = out.iter().map(|page| (page.name.clone(), page.calls.clone())).collect()
+    for page in &mut out {
+        page.called_by = callers.iter().filter(|(_, calls)| calls.contains(&page.name)).map(|(name, _)| name.clone()).collect();
+    }
+    out
+}
+
+/// pages with the types they had before, wherever the compiler has not said
+pub fn keeping(mut pages: Vec<Page>, before: &[Page]) -> Vec<Page> {
+    let keep = |now: &mut Member, then: &Member| {
+        if now.kind == UNKNOWN && now.name == then.name {
+            now.kind = then.kind.clone();
+        }
+        if now.description.is_empty() {
+            now.description = then.description.clone();
+        }
+    }
+    for page in &mut pages {
+        let Some(then) = before.iter().find(|then| then.name == page.name) else { continue }
+        for argument in &mut page.arguments {
+            if let Some(then) = then.arguments.iter().find(|then| then.name == argument.name) {
+                keep(argument, then);
+            }
+        }
+        keep(&mut page.returns, &then.returns)
+        if page.description.is_empty() {
+            page.description = then.description.clone();
+        }
+    }
+    pages
+}
+
+/// first line of each page once the types of earlier pages are kept
+pub fn kept(documented: &str, read: &str, file: &str, later: &str) -> Vec<String> {
+    keeping(pages("", later, file), &pages(documented, read, file)).iter().map(signature).collect()
+}
+
+/// a function's first line with every type in it
+pub fn signature(page: &Page) -> String {
+    let arguments: Vec<&str> = page.arguments.iter().map(|argument| argument.name.as_str()).collect()
+    let visibility = if page.visibility.is_empty() { String::new() } else { format!("{} ", page.visibility) }
+    let returns = if page.returns.kind == NOTHING { String::new() } else { format!(" -> {}", page.returns.kind) }
+    format!("{visibility}fn {}({}){returns}", page.name, arguments.join(", "))
+}
+
+/// first line, description, arguments and result of each page
+pub fn told(documented: &str, read: &str, file: &str) -> Vec<(String, String, Vec<[String; 3]>, String)> {
+    let row = |member: &Member| [member.name.clone(), member.kind.clone(), member.description.clone()]
+    let pages = pages(documented, read, file)
+    pages.iter().map(|page| (signature(page), page.description.clone(), page.arguments.iter().map(row).collect(), page.returns.description.clone())).collect()
+}
+
+/// what each function calls, and what calls it
+pub fn calls(read: &str) -> Vec<(String, Vec<String>, Vec<String>)> {
+    pages("", read, "").into_iter().map(|page| (page.name, page.calls, page.called_by)).collect()
+}

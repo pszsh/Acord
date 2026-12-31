@@ -260,9 +260,6 @@ fn gap_above(text: &str, collapsed: bool, accent_gap: f32) -> f32 {
 }
 
 const GROUP_FILL: f32 = 0.55
-const GROUP_SHADE: f32 = 0.06
-const GROUP_EDGE: f32 = 2.0
-const GROUP_BACK: f32 = 3.0
 
 #[allow(clippy::too_many_arguments)]
 fn line_spans(
@@ -794,8 +791,6 @@ pub struct TextEditor<
     on_note: Option<Box<dyn Fn(NoteEvent) -> Message + 'a>>,
     seed_leads: Vec<SeedLead<'a>>,
     unfolded: Vec<Unfolded>,
-    gaps: Vec<crate::level::Gap>,
-    groups: Vec<crate::level::Group>,
     line_icons: Vec<(usize, Drawn)>,
     on_seed: Option<Box<dyn Fn(std::path::PathBuf, usize) -> Message + 'a>>,
 }
@@ -856,8 +851,6 @@ where
             on_note: None,
             seed_leads: Vec::new(),
             unfolded: Vec::new(),
-            gaps: Vec::new(),
-            groups: Vec::new(),
             line_icons: Vec::new(),
             on_seed: None,
         }
@@ -1004,8 +997,6 @@ where
             on_note: self.on_note,
             seed_leads: self.seed_leads,
             unfolded: self.unfolded,
-            gaps: self.gaps,
-            groups: self.groups,
             line_icons: self.line_icons,
             on_seed: self.on_seed,
         }
@@ -1249,18 +1240,8 @@ where
         self
     }
 
-    pub fn gaps(mut self, gaps: Vec<crate::level::Gap>) -> Self {
-        self.gaps = gaps
-        self
-    }
-
     pub fn line_icons(mut self, icons: Vec<(usize, Drawn)>) -> Self {
         self.line_icons = icons
-        self
-    }
-
-    pub fn groups(mut self, groups: Vec<crate::level::Group>) -> Self {
-        self.groups = groups
         self
     }
 
@@ -1419,10 +1400,6 @@ where
 
                 let visible = top + full_h > view_top && top < view_bot
 
-                if visible {
-                    let to_next = metrics.get(line_i + 1).map_or(full_h, |next| next.widget_y - m.widget_y)
-                    self.draw_group(renderer, line_i, text_bounds, top, (gap_h, to_next.max(full_h)));
-                }
                 if visible && let Some(lead) = seed_lead {
                     let area = self.draw_seed_lead(renderer, &mut paras, lead, text_bounds, top + gap_h, line_h, text_size, style.value)
                     state.seed_regions.borrow_mut().push((area, lead.mark.test.clone(), lead.mark.test_line));
@@ -1925,31 +1902,9 @@ where
         }
     }
 
-    fn draw_group(&self, renderer: &mut iced_wgpu::Renderer, line_i: usize, text_bounds: Rectangle, top: f32, (gap_h, full_h): (f32, f32)) {
-        let p = crate::palette::current()
-        let mut fill = |x: f32, y: f32, width: f32, height: f32, color: Color| {
-            let bounds = Rectangle::new(Point::new(x, y), Size::new(width, height))
-            renderer.fill_quad(renderer::Quad { bounds, ..renderer::Quad::default() }, Background::Color(color));
-        }
-        let beside = Color { a: GROUP_SHADE, ..p.text }
-        let edge = text_bounds.x - GROUP_EDGE - GROUP_BACK
-        let hues = [p.teal, p.mauve, p.peach, p.blue, p.pink, p.yellow]
-        let hue = |group: Option<&crate::level::Group>| hues[group.map_or(0, |group| group.order) % hues.len()]
-        if gap_h > 0.0 && self.groups.iter().any(|group| group.has_tests_beside_gap_at(line_i)) {
-            fill(text_bounds.x, top, text_bounds.width, gap_h, beside)
-            let beside_gap = self.groups.iter().find(|group| group.has_tests_beside_gap_at(line_i))
-            fill(edge, top, GROUP_EDGE, gap_h, hue(beside_gap));
-        }
-        let Some(group) = self.groups.iter().find(|group| group.holds(line_i)) else { return }
-        if group.is_tests {
-            fill(text_bounds.x, top + gap_h, text_bounds.width, full_h - gap_h, beside);
-        }
-        fill(edge, top + gap_h, GROUP_EDGE, full_h - gap_h, hue(Some(group)));
-    }
-
+    /// height kept above a line for a test unfolded over it
     fn gap_height(&self, line_i: usize) -> f32 {
-        let gaps = self.gaps.iter().filter(|(line, _)| *line == line_i).map(|(_, height)| *height)
-        gaps.chain(self.unfolded.iter().filter(|open| open.below == line_i).map(|open| open.extra)).sum()
+        self.unfolded.iter().filter(|open| open.below == line_i).map(|open| open.extra).sum()
     }
 
     fn places_unfolded(&self, buffer: &cosmic_text::Buffer, room: f32, text_size: f32, line_h: f32) -> Vec<Unfolded> {
