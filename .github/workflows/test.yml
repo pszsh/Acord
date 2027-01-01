@@ -1,0 +1,42 @@
+name: test
+
+on:
+  push:
+    branches: [main, ci]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Linux x86_64, runner: ubuntu-22.04 }
+          - { name: Linux ARM, runner: ubuntu-22.04-arm }
+          - { name: Windows, runner: windows-2022 }
+          - { name: macOS Apple Silicon, runner: macos-15 }
+          - { name: macOS Intel, runner: macos-15-intel }
+    env:
+      SAPLING_HEADLESS: 1
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+      - name: Install Spore and Cordial
+        run: cargo spore-init
+      - name: Build Acord
+        run: spore build --release -p acord-shell
+      - name: Seeds
+        if: ${{ !cancelled() }}
+        run: spore test --sapling -p acord-core -p acord-setup -p foundry -p acord-compiler -p acord-viewport -p acord-shell
