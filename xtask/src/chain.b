@@ -15,8 +15,8 @@ seed fetches as missing {
 
 seed built_for as published {
     let name = |built: Option<&Binaries>| built.map_or("none", |built| built.spore.name)
-    make name(published(crate::release::BINARIES, "windows", "x86_64")) when "spore-0.9.2-windows-x86_64.tar.gz"
-    break name(published(crate::release::BINARIES, "windows", "aarch64")) when "spore-0.9.2-windows-x86_64.tar.gz"
+    make name(published(crate::release::BINARIES, "windows", "x86_64")) when "spore-0.9.1-windows-x86_64.tar.gz"
+    break name(published(crate::release::BINARIES, "windows", "aarch64")) when "spore-0.9.1-windows-x86_64.tar.gz"
 }
 
 seed hash_of as hashed {

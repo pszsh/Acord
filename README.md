@@ -213,7 +213,7 @@ I kept Rust too. It can compile both, and they can use each other's modules with
 A lot of the wiki is from before the new compiler, so parts of it are out of date.
 
 ## Status
-    0.9.2 Binaries for Windows, macOS and Linux, and `cargo spore-init`. Units, shapes, any width integers, and tests that run in the editor.
+    0.9.1 Binaries for Windows, macOS and Linux, and `cargo spore-init`. Units, shapes, any width integers, and tests that run in the editor.
     0.9.0 New compiler. Acord, Spore and Cordial can all be built from nothing with `bootstrap`.
     0.2.0 All platforms are fully supported. There's also been quite a bit of polish since 0.1.0.
     0.1.0 First Beta release. Primarily MacOS supported.

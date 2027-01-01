@@ -1,37 +1,37 @@
 use crate::chain::{Binaries, Published};
 
 /// the release this clone installs spore and Cordial from
-pub const TAG: &str = "0.9.2";
+pub const TAG: &str = "0.9.1";
 
 pub const BINARIES: &[Binaries] = &[
     Binaries {
         os: "macos",
         arch: "aarch64",
-        spore: Published { name: "spore-0.9.2-macos-aarch64.tar.xz", sha256: "f126fa3896ce751a2059b1862d2446f017a643da5479d677525c15d84fe19f82" },
-        cordial: Published { name: "cordial-0.9.2-macos-aarch64.tar.xz", sha256: "782f83bcd6dad61ff8ce3de1384e38c3539f7fd4b41a698168ff0b0393808175" },
+        spore: Published { name: "spore-0.9.1-macos-aarch64.tar.xz", sha256: "3d1416159eed1f5af96c2f11d10a1886eb053c4e624fd70860d29f75002f9530" },
+        cordial: Published { name: "cordial-0.9.1-macos-aarch64.tar.xz", sha256: "23a4beed4b90a14b43ea92f77a3a1b8bb976730b76ccb9706e29f62a847311bf" },
     },
     Binaries {
         os: "macos",
         arch: "x86_64",
-        spore: Published { name: "spore-0.9.2-macos-x86_64.tar.xz", sha256: "774ba97b26de6a93891c795c4822734f97f64355b3143e1e145d63d05add6b68" },
-        cordial: Published { name: "cordial-0.9.2-macos-x86_64.tar.xz", sha256: "04493edabbd03404d499f7335707417367770506e8e9b500530c5c81c2991219" },
+        spore: Published { name: "spore-0.9.1-macos-x86_64.tar.xz", sha256: "c074f7257c8ee85b419c6b20add1bd1c215ce4a4af3f9ebbacdde16c0bcc8c73" },
+        cordial: Published { name: "cordial-0.9.1-macos-x86_64.tar.xz", sha256: "2262fee4a09d6f06078a6900bcfb3dc7126278344da960965dc543e4ff93cd1c" },
     },
     Binaries {
         os: "linux",
         arch: "x86_64",
-        spore: Published { name: "spore-0.9.2-linux-x86_64.tar.xz", sha256: "b524e72972ec5a642fa2e69165c8bd1fe5e9c200836e4261a456dc32ae6c9116" },
-        cordial: Published { name: "cordial-0.9.2-linux-x86_64.tar.xz", sha256: "cc82ae233012b68808e2c212f597f5dd4e5525302ce534937de513f0a3120003" },
+        spore: Published { name: "spore-0.9.1-linux-x86_64.tar.xz", sha256: "b4c25d4fff90850a5925ba43b1f2e161908a4e79fb1f6497124666408d125d83" },
+        cordial: Published { name: "cordial-0.9.1-linux-x86_64.tar.xz", sha256: "5b85703e434cafcb3f54f7eed5d9d0d988627790ffee466615287a9999181719" },
     },
     Binaries {
         os: "linux",
         arch: "aarch64",
-        spore: Published { name: "spore-0.9.2-linux-aarch64.tar.xz", sha256: "03786865cbc2d4b396e3e96d08de11880490c90ff1568c5a21e3ae9a8f381846" },
-        cordial: Published { name: "cordial-0.9.2-linux-aarch64.tar.xz", sha256: "ee29f47d252c6558eca9bb51fe1a21f169abff6b93a185aab9a50441a51f427d" },
+        spore: Published { name: "spore-0.9.1-linux-aarch64.tar.xz", sha256: "6ea31074553538b536bf7ae883651c84809a7d2f4c0f21abb72e3eeea3f893fe" },
+        cordial: Published { name: "cordial-0.9.1-linux-aarch64.tar.xz", sha256: "adf7ee9e2997d9377e5d39e521a3988711ea426aad8d4ab2be42cf92036ad4ac" },
     },
     Binaries {
         os: "windows",
         arch: "x86_64",
-        spore: Published { name: "spore-0.9.2-windows-x86_64.tar.gz", sha256: "b9d386f5dd0a86400368fb1c031800a42cbd0d22963fe6cde69f67722849b17b" },
-        cordial: Published { name: "cordial-0.9.2-windows-x86_64.tar.gz", sha256: "10b69c469d16c2172d804cf19b653e96abb301bb1d8f3c751dcd2211ce41dbd0" },
+        spore: Published { name: "spore-0.9.1-windows-x86_64.tar.gz", sha256: "6435182cbf7f6db08095fffed3839d97bef5cd3878ccac59af7fd4f7e2671f94" },
+        cordial: Published { name: "cordial-0.9.1-windows-x86_64.tar.gz", sha256: "d27db4244989b842230194eb55c4e342cfd138c0ea10b309eacab47c8326086e" },
     },
 ];
