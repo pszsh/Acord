@@ -1,0 +1,25 @@
+name: placing
+on:
+  push:
+    branches: [ci]
+jobs:
+  placing:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+      - run: cargo spore-init
+      - name: seeds
+        continue-on-error: true
+        run: spore test --sapling -p acord-compiler --lib
+      - name: again and again
+        run: |
+          sw_vers; sysctl -n machdep.cpu.brand_string
+          host=target/placing-host/debug/host; folder=$PWD/target/acord-compiler-tests/placed-again
+          printf 'fn main() {}\n\n#[unsafe(no_mangle)]\npub extern "C" fn answer() -> i64 {\n    let v: Vec<i64> = Vec::new()\n    std::panic::catch_unwind(|| v[0]).unwrap_or(-1)\n}\n' > note.txt
+          for n in $(seq 1 15); do $host $folder < note.txt > out.txt 2> err.txt; echo "run $n: ended $? said $(cat out.txt)"; done
+          cat err.txt
+          lldb --batch -o "process launch -i $PWD/note.txt -- $folder" -k "bt all" -k "register read" -k "disassemble -p -c 12" -k "image list" -k quit $host || true
+          ls -t ~/Library/Logs/DiagnosticReports | head; cat "$(ls -t ~/Library/Logs/DiagnosticReports/host*.ips | head -1)" | head -c 9000 || true

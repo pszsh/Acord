@@ -70,21 +70,14 @@ pub fn bin_home() -> Result<PathBuf, String> {
     xdg("XDG_BIN_HOME", ".local/bin")
 }
 
-#[cfg(unix)]
-pub fn replaced(program: bool) -> Result<String, String> {
-    use std::os::unix::fs::PermissionsExt;
-    let folder = env::temp_dir().join(format!("acord-replaced-{}-{program}", std::process::id()));
+pub fn replaced(text: &str) -> Result<String, String> {
+    let folder = std::env::temp_dir().join(format!("acord-replaced-{}-{text}", std::process::id()));
     made(folder.clone())?;
     let path = folder.join("tool");
     fs::write(&path, "old").map_err(|why| format!("{}: {why}", path.display()))?;
-    let made = match program {
-        true => Made::Program,
-        false => Made::Data,
-    };
-    replace(&path, b"new", made)?;
-    let mode = fs::metadata(&path).map_err(|why| format!("{}: {why}", path.display()))?.permissions().mode() & 0o777;
-    let text = fs::read_to_string(&path).map_err(|why| format!("{}: {why}", path.display()))?;
+    replace(&path, text.as_bytes(), Made::Program)?;
+    let held = fs::read_to_string(&path).map_err(|why| format!("{}: {why}", path.display()))?;
     let files = fs::read_dir(&folder).map_err(|why| format!("{}: {why}", folder.display()))?.count();
     fs::remove_dir_all(&folder).map_err(|why| format!("{}: {why}", folder.display()))?;
-    Ok(format!("{mode:o} {text} {files}"))
+    Ok(format!("{held} {files}"))
 }

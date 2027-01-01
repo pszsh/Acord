@@ -1,11 +1,19 @@
 use std::io::Read
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+use acord_compiler::answered
+
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+fn answered(_folder: &str, _source: &str) -> Result<i64, String> {
+    Err("code is placed in memory only on Apple Silicon".to_string())
+}
+
 fn main() {
     acord_compiler::serve_if_sister()
     let folder = std::env::args().nth(1).expect("the host is given the document's folder")
     let mut source = String::new()
     std::io::stdin().read_to_string(&mut source).expect("the host reads its document")
-    match acord_compiler::answered(&folder, &source) {
+    match answered(&folder, &source) {
         Ok(answer) => println!("{answer}"),
         Err(why) => {
             eprintln!("{why}")

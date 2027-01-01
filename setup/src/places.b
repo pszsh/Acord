@@ -1,4 +1,4 @@
 seed replaced {
-    make replaced(true).unwrap() when "755 new 1"
-    break replaced(false).unwrap() when "755 new 1"
+    make replaced("new").unwrap() when "new 1"
+    break replaced("newer").unwrap() when "new 1"
 }

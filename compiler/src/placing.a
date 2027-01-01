@@ -84,7 +84,7 @@ pub fn hosted(folder: &str, source: &str) -> Result<i64, String> {
         true => stdout.parse().map_err(|_| format!("the host answered {stdout:?}")),
         false => Err(match String::from_utf8_lossy(&ran.stderr).trim() {
             "" => format!("the host said nothing and ended with {}", ran.status),
-            said => said.to_string(),
+            said => format!("{said}\nthe host ended with {}", ran.status),
         }),
     }
 }

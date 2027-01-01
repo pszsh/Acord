@@ -3,8 +3,9 @@ use std::process::{Command, ExitCode};
 
 use sha2::{Digest, Sha256};
 
-/// a file attached to a release, and the hash of what it holds
+/// a file, the release it is attached to, and the hash of what it holds
 pub struct Published {
+    pub tag: &'static str,
     pub name: &'static str,
     pub sha256: &'static str,
 }
@@ -137,8 +138,8 @@ pub fn hash_of(bytes: &[u8]) -> String {
 }
 
 /// a published file, once it is what this clone expects
-fn downloaded(repository: &str, tag: &str, file: &Published, folder: &Path) -> Result<PathBuf, ExitCode> {
-    let url = format!("{HOST}/{repository}/releases/download/{tag}/{}", file.name);
+fn downloaded(repository: &str, file: &Published, folder: &Path) -> Result<PathBuf, ExitCode> {
+    let url = format!("{HOST}/{repository}/releases/download/{}/{}", file.tag, file.name);
     in_folder("curl", folder, &["-fL", "-o", file.name, &url])?;
     let path = folder.join(file.name);
     let bytes = std::fs::read(&path).map_err(|why| failed(format!("{}: {why}", path.display())))?;
@@ -193,23 +194,23 @@ pub fn built_for<'a>(binaries: &'a [Binaries], os: &str, arch: &str) -> Option<&
     binaries.iter().find(|built| built.os == os && built.arch == arch)
 }
 
-fn fetched(tag: &str, built: &Binaries, folder: &Path) -> Result<(), ExitCode> {
-    let spore = unpacked(&downloaded("spore", tag, &built.spore, folder)?, folder)?;
-    let cordial = unpacked(&downloaded("cordial", tag, &built.cordial, folder)?, folder)?;
+fn fetched(built: &Binaries, folder: &Path) -> Result<(), ExitCode> {
+    let spore = unpacked(&downloaded("spore", &built.spore, folder)?, folder)?;
+    let cordial = unpacked(&downloaded("cordial", &built.cordial, folder)?, folder)?;
     crate::install_published(&spore.join("bin"), &cordial.join("toolchain")).map_err(failed)
 }
 
 /// installs the spore and Cordial published for this platform
 pub fn initialized(builds: &Path) -> Result<(), ExitCode> {
-    use crate::release::{BINARIES, TAG};
+    use crate::release::BINARIES;
     let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
     let Some(built) = built_for(BINARIES, os, arch) else {
         return Err(failed(format!("There is no Spore for {os} {arch} yet. `cargo xtask bootstrap` builds one.")));
     };
     let folder = builds.join("spore-init");
     emptied(&folder)?;
-    eprintln!("Installing Spore and Cordial {TAG} for {os} {arch}");
-    fetched(TAG, built, &folder)?;
+    eprintln!("Installing Spore {} and Cordial {} for {os} {arch}", built.spore.tag, built.cordial.tag);
+    fetched(built, &folder)?;
     std::fs::remove_dir_all(&folder).map_err(|why| failed(format!("{}: {why}", folder.display())))?;
     eprintln!("\nSpore and Cordial are installed. `spore install` builds Acord.");
     Ok(())
@@ -221,7 +222,7 @@ pub fn installed(place: &Place, builds: &Path) -> Result<(), ExitCode> {
     emptied(&folder)?;
     eprintln!("this release is built by {}'s spore, so that comes first", place.tag);
     if let Some(built) = built_for(place.binaries, std::env::consts::OS, std::env::consts::ARCH) {
-        return fetched(place.tag, built, &folder);
+        return fetched(built, &folder);
     }
     in_folder("git", &folder, &["clone", "--depth", "1", "--branch", place.tag, &format!("{HOST}/Acord.git"), "."])?;
     let commit = told(&folder, &["rev-parse", "HEAD"]).map_err(failed)?;

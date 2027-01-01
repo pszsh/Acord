@@ -3,6 +3,8 @@ pub mod associations;
 pub mod command;
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub mod fonts;
+#[cfg(unix)]
+pub mod mode;
 pub mod places;
 pub mod record;
 pub mod tools;
