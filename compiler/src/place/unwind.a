@@ -1,3 +1,8 @@
+use std::ops::Range
+use std::sync::{OnceLock, PoisonError, RwLock}
+
+use super::image::exported
+
 const MODE_MASK: u32 = 0x0f00_0000;
 const MODE_FRAMELESS: u32 = 0x0200_0000;
 const MODE_DWARF: u32 = 0x0300_0000;
@@ -130,7 +135,7 @@ pub fn is_dwarf(encoding: u32) -> bool {
     encoding & MODE_MASK == MODE_DWARF
 }
 
-pub fn records(entry: &Entry) -> (Vec<u8>, usize) {
+pub fn records(entry: &Entry) -> Vec<u8> {
     let mut records = common(entry);
     let fde_at = records.len();
     let mut body = Vec::new();
@@ -147,16 +152,56 @@ pub fn records(entry: &Entry) -> (Vec<u8>, usize) {
     body.extend_from_slice(&entry.rules.instructions);
     let mut fde = sized(body);
     records.append(&mut fde);
-    padded(&mut records);
-    (records, fde_at)
+    records
 }
 
-unsafe extern "C" {
-    fn __register_frame(fde: *const u8);
+#[repr(C)]
+pub struct Sections {
+    header: usize,
+    dwarf: usize,
+    dwarf_length: usize,
+    compact: usize,
+    compact_length: usize,
 }
 
-pub fn registered(fde: usize) {
-    unsafe { __register_frame(fde as *const u8) };
+struct Placed {
+    code: Range<usize>,
+    header: usize,
+    records: &'static [u8],
+}
+
+static PLACED: RwLock<Vec<Placed>> = RwLock::new(Vec::new())
+
+const FINDS: &str = "___unw_add_find_dynamic_unwind_sections"
+
+unsafe extern "C" fn sections_of(address: usize, sections: *mut Sections) -> i32 {
+    let placed = PLACED.read().unwrap_or_else(PoisonError::into_inner)
+    let Some(held) = placed.iter().find(|held| held.code.contains(&address)) else { return 0 }
+    unsafe {
+        sections.write(Sections { header: held.header, dwarf: held.records.as_ptr() as usize, dwarf_length: held.records.len(), compact: 0, compact_length: 0 })
+    }
+    1
+}
+
+fn finding() -> Result<(), String> {
+    static FINDING: OnceLock<Result<(), String>> = OnceLock::new()
+    let started = FINDING.get_or_init(|| {
+        let add = exported(FINDS).ok_or("placing code in memory needs macOS 14 or later")?
+        let add: extern "C" fn(unsafe extern "C" fn(usize, *mut Sections) -> i32) -> i32 = unsafe { std::mem::transmute(add) }
+        match add(sections_of) {
+            0 => Ok(()),
+            refused => Err(format!("libunwind would not take the placed code's unwinding: {refused}")),
+        }
+    })
+    started.clone()
+}
+
+/// lets a panic unwind through `code`, as if it were part of the image at `header`
+pub fn registered(code: Range<usize>, header: usize, records: Vec<u8>) -> Result<(), String> {
+    finding()?
+    let records = Box::leak(records.into_boxed_slice())
+    PLACED.write().unwrap_or_else(PoisonError::into_inner).push(Placed { code, header, records })
+    Ok(())
 }
 
 pub struct Reader<'b> {
