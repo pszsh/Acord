@@ -1,5 +1,6 @@
 [alias]
 xtask = "run --release --manifest-path xtask/Cargo.toml --"
+spore-init = "run --release --manifest-path xtask/Cargo.toml -- spore-init"
 
 [build]
 target-dir = "target"

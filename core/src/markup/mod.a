@@ -82,8 +82,8 @@ pub struct Doc<'a> {
     pub prose: Vec<bool>,
 }
 
-fn is_fence(line: &str) -> bool {
-    let t = line.trim_start();
+pub(crate) fn is_fence(line: &str) -> bool {
+    let t = line.trim_start()
     t.starts_with("```") || t.starts_with("~~~")
 }
 
@@ -123,7 +123,7 @@ fn list_marker_len(line: &str) -> Option<usize> {
     let t = line.trim_start();
     let lead = line.len() - t.len();
     let bytes = t.as_bytes();
-    if matches!(bytes.first(), Some(b'-' | b'*' | b'+')) && matches!(bytes.get(1), Some(b' ' | b'\t')) {
+    if matches!(bytes.first(), Some(b'-' | b'*' | b'+')) && matches!(bytes.get(1usize), Some(b' ' | b'\t')) {
         return Some(lead + 2);
     }
     let digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();

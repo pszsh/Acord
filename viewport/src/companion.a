@@ -31,15 +31,16 @@ fn mirrored(path: &Path, library: &Path) -> Option<PathBuf> {
 }
 
 fn flattened(document: &Path, library: &Path) -> PathBuf {
-    let name: String = canonical(document)
-        .to_string_lossy()
+    let found = canonical(document)
+    let found = found.to_string_lossy()
+    let name: String = acord_core::persist::without_lookup_prefix(&found)
         .trim_start_matches(['/', '\\'])
         .chars()
         .map(|c| match c {
             '/' | '\\' | ':' => '.',
             _ => c,
         })
-        .collect();
+        .collect()
     library.join(FOLDER).join(format!("{name}.acord"))
 }
 
@@ -161,7 +162,7 @@ fn is_markdown(path: &Path) -> bool {
         .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "md" | "markdown" | "mdown"))
 }
 
-fn separate_folder(folder: &Path, library: &Path, refused: &mut Vec<String>) {
+fn separate_folder(folder: &Path, library: &Path, refused: &mut Vec<String>) -> () {
     let entries = match std::fs::read_dir(folder) {
         Ok(entries) => entries,
         Err(e) => return refused.push(format!("{}: {e}", folder.display())),

@@ -17,10 +17,17 @@ seed whereabouts::shell_folder as at {
     break while_running(&started("/usr", b"sleep 0\r").front) when None
 
     as own_shell
+    let settings = std::env::temp_dir().join(format!("acord-shell-{}", std::process::id()))
+    std::fs::create_dir_all(&settings).unwrap()
+    std::fs::write(settings.join(".zshrc"), "").unwrap()
+    unsafe { std::env::set_var("ZDOTDIR", &settings) }
     let own = Terminal::spawn(Path::new("/usr/share"), Arc::new(|| {})).unwrap()
-    wait(2500u64)
+    let share = Some(std::path::PathBuf::from("/usr/share"))
+    let until = |is_there: bool| (0..100).any(|_| { wait(100u64); (whereabouts::shell_folder(&own.front) == share) == is_there })
+    until(true)
+    wait(1000u64)
     make own_shell(&own.front) when Some(std::path::PathBuf::from("/usr/share"))
     own.write(b"cd /\r".as_slice())
-    wait(700u64)
+    until(false)
     break own_shell(&own.front) when Some(std::path::PathBuf::from("/usr/share"))
 }

@@ -37,6 +37,15 @@ seed classify_document as reads {
     break as_read(assignments("*the last = 3")) when ["Cordial"]
 }
 
+seed classify_document as quotes {
+    let as_read = |lines: Vec<ClassifiedLine>| lines.iter().map(|line| format!("{:?}", line.kind)).collect::<Vec<_>>()
+    make as_read(quotes("```\nlet x = 1\n/= x\n```\nlet x = 1")) when ["Markdown", "Markdown", "Markdown", "Markdown", "Cordial"]
+    break as_read(quotes("``\nlet x = 1\n/= x\n``\nlet x = 1")) when ["Markdown", "Markdown", "Markdown", "Markdown", "Cordial"]
+
+    make as_read(quotes("fn a() {\n```\n}\n/= 1")) when ["Cordial", "Cordial", "Cordial", "Eval"]
+    break as_read(quotes("fn a() {}\n```\n}\n/= 1")) when ["Cordial", "Cordial", "Cordial", "Eval"]
+}
+
 seed is_whole {
     make is_whole("A note :}\n\nfn half(n) {\n    n / 2\n}\n/= half(4)")
     break is_whole("A note :}\n\nfn half(n) {\n    n / 2 }\n}\n/= half(4)")

@@ -37,6 +37,16 @@ seed rewrapped as untouched {
     break untouched(&whole.replace("/= coil(2)\n}\n", "}\n/= coil(2)\n"), true) when whole.replace("/= coil(2)\n}\n", "}\n/= coil(2)\n")
 }
 
+let quoted = "# Math\n\n```cordial\nlet m = 100\n/= m * 2\n```\n\n## Next\n\n```rust\nfn L(f, c) {\n    f * c\n}\n```\n"
+
+seed rewrapped as quoted_code {
+    make quoted_code(quoted, false) when quoted
+    break quoted_code(&quoted.replace("```cordial\n", ""), false) when quoted.replace("```cordial\n", "")
+
+    make quoted_code(&format!("{quoted}\n/= 2\n"), false) when format!("{quoted}\nfn main() {{\n/= 2\n}}\n")
+    break quoted_code(&format!("{quoted}```\n\n/= 2\n"), false) when format!("{quoted}```\n\nfn main() {{\n/= 2\n}}\n")
+}
+
 seed mains_shown as shown {
     make shown("A note.\n\nlet x = 4\n/= x * 3\n", 0) when ["fn main() { [50]", "} [50]"]
     break shown("A note.\n\nlet x = 4\n/= x * 3\n", 2) when ["fn main() { [50]", "} [50]"]

@@ -28,6 +28,8 @@ const BETWEEN: f32 = 12.0
 const FADED: f32 = 0.25
 /// most letters of a table's heading that share a line with its arguments
 const HEADING_LETTERS: usize = 44
+/// the widest an argument's column gets, in heights of its letters
+const WIDEST_ARGUMENT: f32 = 12.0
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum PlotMessage {
@@ -295,27 +297,29 @@ impl<'a> Plot<'a> {
     fn table(&self, test: &Test, page: &Page, tail: &str, is_faded: bool) -> Shown<'a> {
         let rows: Vec<(Vec<String>, &Case)> = test.cases.iter().filter_map(|case| Some((called_with(&case.claim, &test.name)?.0, case))).collect()
         let cell = |spans: Vec<Span<'a, ()>>| self.rich(spans, is_faded)
-        let mut table = iced_widget::Row::new().spacing(self.size())
-        for (at, argument) in page.arguments.iter().enumerate() {
-            let mut column = iced_widget::column![cell(vec![span(argument.name.clone(), self.name_color(&argument.name), CODE_FONT)])]
-            for (given, _) in &rows {
-                column = column.push(cell(self.code(given.get(at).map_or("", String::as_str))));
-            }
-            table = table.push(column);
+        let written = |given: &[String], at: usize| given.get(at).cloned().unwrap_or_default()
+        let widest = |(at, argument): (usize, &Member)| {
+            let texts = rows.iter().map(|(given, _)| written(given, at)).chain([argument.name.clone()])
+            let width = texts.map(|text| crate::fonts::width(&text, CODE_FONT, self.size())).fold(0.0f32, f32::max)
+            width.min(self.size() * WIDEST_ARGUMENT).ceil() + 1.0
+        }
+        let widths: Vec<f32> = page.arguments.iter().enumerate().map(widest).collect()
+        let row = |cells: Vec<Shown<'a>>, last: Shown<'a>| {
+            let cells = cells.into_iter().zip(&widths).map(|(cell, width)| iced_widget::container(cell).width(Length::Fixed(*width)).into())
+            iced_widget::Row::with_children(cells).push(iced_widget::container(last).width(Length::Fill)).spacing(self.size())
         }
         let names: Vec<&str> = page.arguments.iter().map(|argument| argument.name.as_str()).collect()
         let call = format!("{}({}){tail}", page.name, names.join(", "))
         let given = rows.iter().map(|(given, _)| given.iter().map(|text| text.chars().count() + 2).sum::<usize>()).max().unwrap_or(0)
         let is_beside = given + call.chars().count() <= HEADING_LETTERS
-        let mut results = iced_widget::column![cell(self.code(if is_beside { &call } else { " " }))]
-        for (_, case) in &rows {
-            results = results.push(cell(self.result(case)));
+        let titles = page.arguments.iter().map(|argument| cell(vec![span(argument.name.clone(), self.name_color(&argument.name), CODE_FONT)])).collect()
+        let mut table = iced_widget::Column::new().push((!is_beside).then(|| cell(self.code(&call))))
+        table = table.push(row(titles, cell(self.code(if is_beside { &call } else { " " }))))
+        for (given, case) in &rows {
+            let cells = (0..page.arguments.len()).map(|at| cell(self.code(&written(given, at)))).collect()
+            table = table.push(row(cells, cell(self.result(case))));
         }
-        let table = table.push(results)
-        match is_beside {
-            true => table.into(),
-            false => iced_widget::column![cell(self.code(&call)), table].into(),
-        }
+        table.into()
     }
 
     fn cases(&self, test: &Test, is_faded: bool) -> Shown<'a> {

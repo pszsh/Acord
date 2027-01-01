@@ -189,16 +189,39 @@ pub fn claimed(folder: &Path, owner: &str) -> Result<(), ExitCode> {
     std::fs::write(folder.join(OWNER), owner).map_err(refused)
 }
 
+pub fn built_for<'a>(binaries: &'a [Binaries], os: &str, arch: &str) -> Option<&'a Binaries> {
+    binaries.iter().find(|built| built.os == os && built.arch == arch)
+}
+
+fn fetched(tag: &str, built: &Binaries, folder: &Path) -> Result<(), ExitCode> {
+    let spore = unpacked(&downloaded("spore", tag, &built.spore, folder)?, folder)?;
+    let cordial = unpacked(&downloaded("cordial", tag, &built.cordial, folder)?, folder)?;
+    crate::install_published(&spore.join("bin"), &cordial.join("toolchain")).map_err(failed)
+}
+
+/// installs the spore and Cordial published for this platform
+pub fn initialized(builds: &Path) -> Result<(), ExitCode> {
+    use crate::release::{BINARIES, TAG};
+    let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
+    let Some(built) = built_for(BINARIES, os, arch) else {
+        return Err(failed(format!("There is no Spore for {os} {arch} yet. `cargo xtask bootstrap` builds one.")));
+    };
+    let folder = builds.join("spore-init");
+    emptied(&folder)?;
+    eprintln!("Installing Spore and Cordial {TAG} for {os} {arch}");
+    fetched(TAG, built, &folder)?;
+    std::fs::remove_dir_all(&folder).map_err(|why| failed(format!("{}: {why}", folder.display())))?;
+    eprintln!("\nSpore and Cordial are installed. `spore install` builds Acord.");
+    Ok(())
+}
+
 /// installs an earlier release's spore and Cordial: published ones, or built by its own bootstrap
 pub fn installed(place: &Place, builds: &Path) -> Result<(), ExitCode> {
     let folder = builds.join("bootstrap").join(place.tag);
     emptied(&folder)?;
     eprintln!("this release is built by {}'s spore, so that comes first", place.tag);
-    let published = place.binaries.iter().find(|built| built.os == std::env::consts::OS && built.arch == std::env::consts::ARCH);
-    if let Some(built) = published {
-        let spore = unpacked(&downloaded("spore", place.tag, &built.spore, &folder)?, &folder)?;
-        let cordial = unpacked(&downloaded("cordial", place.tag, &built.cordial, &folder)?, &folder)?;
-        return crate::install_published(&spore.join("bin"), &cordial.join("toolchain")).map_err(failed);
+    if let Some(built) = built_for(place.binaries, std::env::consts::OS, std::env::consts::ARCH) {
+        return fetched(place.tag, built, &folder);
     }
     in_folder("git", &folder, &["clone", "--depth", "1", "--branch", place.tag, &format!("{HOST}/Acord.git"), "."])?;
     let commit = told(&folder, &["rev-parse", "HEAD"]).map_err(failed)?;

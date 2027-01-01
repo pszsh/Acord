@@ -22,24 +22,28 @@ Or build it from source.
 
 ### Building
 
-Acord is written in Cordial, so you need [Spore](https://git.else-if.org/jess/spore) and the [Cordial](https://git.else-if.org/jess/cordial) compiler to build it. Spore is built with Spore, so if you don't have one yet, start with `bootstrap`:
+Acord is written in Cordial, so you need [Spore](https://git.else-if.org/jess/spore) and the [Cordial](https://git.else-if.org/jess/cordial) compiler to build it. `cargo spore-init` downloads both for your platform and installs them:
 
 ```bash
 git clone https://git.else-if.org/jess/Acord.git
 cd Acord
-cargo xtask bootstrap
+cargo spore-init
+spore install
 ```
 
-`bootstrap` is the chain build that makes a Spore binary on any OS. It starts from the version cargo can build, uses that Spore to build the next one, and so on until the current version can be built. It only builds the versions it needs to get there, not every commit. At the end, Spore, Cordial and Acord are installed.
+You only need to run `spore-init` once. After that, just use `spore`. `spore install` builds and installs Acord.
 
-You only need to run `bootstrap` once. After that, just use `spore`. `spore install` builds and installs Acord.
+If there isn't a Spore for your platform yet, or you want to build the whole thing from nothing, there's `cargo xtask bootstrap`.
+
+`bootstrap` is the chain build that makes a Spore binary on any OS. It starts from the version cargo can build, uses that Spore to build the next one, and so on until the current version can be built. It only builds the versions it needs to get there, not every commit. At the end, Spore, Cordial and Acord are installed.
 
 You need:
 
 - git
 - [rustup](https://rustup.rs)
-- Python 3
+- Python 3, for `bootstrap`
 - On macOS, the Xcode command line tools
+- On Linux, a C compiler
 - On Windows, Visual Studio with the C++ tools and the Windows SDK
 
 Where `spore install` puts it:
@@ -187,6 +191,10 @@ Even though everything up until the branch was able to pass, the branch itself f
 
 It's still not perfect. If `impedance` stopped at 5000 `hz` instead, everything would pass, because none of the tests go that high. A test is only evidence. It can't prove a function is right, it can only show a small slice of it.
 
+I may be foreshadowing a bit... I'm pretty sure. I am me after all, so, it's a fair guess on my part. 
+
+Enjoy! Happy New Years!
+
 ## Spore and Cordial
 
 I took the entire cargo and rustc sources, renamed them to spore and cordial, and wrote Cordial directly into the compiler as a new edition.
@@ -205,7 +213,7 @@ I kept Rust too. It can compile both, and they can use each other's modules with
 A lot of the wiki is from before the new compiler, so parts of it are out of date.
 
 ## Status
-    0.9.1 Binaries for Windows, macOS and Linux. Units, shapes, any width integers, and tests that run in the editor.
+    0.9.2 Binaries for Windows, macOS and Linux, and `cargo spore-init`. Units, shapes, any width integers, and tests that run in the editor.
     0.9.0 New compiler. Acord, Spore and Cordial can all be built from nothing with `bootstrap`.
     0.2.0 All platforms are fully supported. There's also been quite a bit of polish since 0.1.0.
     0.1.0 First Beta release. Primarily MacOS supported.

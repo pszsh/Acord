@@ -2,6 +2,7 @@ mod chain;
 mod console;
 mod fonts;
 mod progress;
+mod release;
 
 use std::env;
 use std::ffi::OsStr;
@@ -93,6 +94,10 @@ fn main() -> ExitCode {
         };
     }
 
+    if cmd == "spore-init" {
+        return finished(chain::initialized(&target_dir(&repo_root)));
+    }
+
     if let Some(tool) = TOOLS.iter().find(|t| t.command == action) {
         return finished(build_tools(&repo_root, &[(tool, Step::Install)]).and_then(|()| install_tool(&repo_root, tool)));
     }
@@ -153,7 +158,7 @@ fn main() -> ExitCode {
     let hands_over = script_compiles(&action) && !run_by_spore();
     let installs_spore = tool_steps.iter().any(|(tool, step)| tool.source.is_fork() && *step == Step::Install);
     if hands_over && !installs_spore && !spore_is_installed() {
-        eprintln!("Acord is built by spore, which isn't installed. `cargo xtask bootstrap --toolchain=2` installs it.");
+        eprintln!("Acord is built by spore, which isn't installed. `cargo spore-init` installs it.");
         return ExitCode::from(1);
     }
 
@@ -488,7 +493,7 @@ fn install_published(bin: &Path, toolchain: &Path) -> Result<(), String> {
     }
     copy_tree(toolchain, &dest)?;
     eprintln!("installed {}", dest.display());
-    Ok(())
+    install_from(&dest.join("bin"), &["sapling", "cargo-sapling"])
 }
 
 fn install_compiler(repo_root: &Path, stage: &Path) -> Result<PathBuf, String> {
@@ -653,7 +658,9 @@ fn print_help() {
     eprintln!("usage: cargo xtask <command>");
     eprintln!();
     eprintln!("commands:");
-    eprintln!("  bootstrap          the chain build: starts from the spore cargo can build, and uses it");
+    eprintln!("  spore-init         downloads spore and the cordial compiler for this platform and");
+    eprintln!("                     installs them. `cargo spore-init` is the same thing");
+    eprintln!("  bootstrap         the chain build: starts from the spore cargo can build, and uses it");
     eprintln!("                     to build and install the latest spore, cordial compiler and Acord");
     eprintln!("                       --toolchain=2      0=nothing 1=build 2=build and install: default");
     eprintln!("  build              release build for the current platform");

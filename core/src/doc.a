@@ -342,6 +342,7 @@ fn read_through(text: &str, classify_override: impl Fn(&str) -> Option<bool>) ->
     let mut brace_depth: i32 = 0
     let mut paren_depth: i32 = 0
     let mut closes_too_many = false
+    let mut is_quoted = false
     let lines: Vec<&str> = text.lines().collect()
     let styles = crate::markup::style_blocks(&lines)
 
@@ -349,6 +350,12 @@ fn read_through(text: &str, classify_override: impl Fn(&str) -> Option<bool>) ->
         let nested = brace_depth > 0 || paren_depth > 0 || in_inline_doc
         if styles.iter().any(|block| block.contains(&i)) {
             result.push(ClassifiedLine { index: i, kind: LineKind::Style, content: line.to_string(), nested })
+            continue
+        }
+        let is_fence = crate::markup::is_fence(line) && !nested && comment_depth == 0 && !in_doc_block
+        if is_fence || is_quoted {
+            is_quoted = is_quoted != is_fence
+            result.push(ClassifiedLine { index: i, kind: LineKind::Markdown, content: line.to_string(), nested })
             continue
         }
         let was_in_comment = comment_depth > 0
