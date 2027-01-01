@@ -7,10 +7,10 @@ seed split as parted {
 }
 
 seed of as companion {
-    make companion(Path::new("/nowhere/notes/Bills/Rent.md"), Path::new("/nowhere/notes")).to_string_lossy().into_owned() when "/nowhere/notes/.external/notes/Bills/Rent.md.acord"
-    break companion(Path::new("/nowhere/other/Bills/Rent.md"), Path::new("/nowhere/notes")).to_string_lossy().into_owned() when "/nowhere/notes/.external/notes/Bills/Rent.md.acord"
+    make companion(Path::new("/nowhere/notes/Bills/Rent.md"), Path::new("/nowhere/notes")) when PathBuf::from("/nowhere/notes/.external/notes/Bills/Rent.md.acord")
+    break companion(Path::new("/nowhere/other/Bills/Rent.md"), Path::new("/nowhere/notes")) when PathBuf::from("/nowhere/notes/.external/notes/Bills/Rent.md.acord")
 
     as on_windows
-    make on_windows(Path::new("\\\\?\\C:\\other\\Rent.md"), Path::new("/nowhere/notes")).to_string_lossy().into_owned() when "/nowhere/notes/.external/C..other.Rent.md.acord"
-    break on_windows(Path::new("\\\\!\\C:\\other\\Rent.md"), Path::new("/nowhere/notes")).to_string_lossy().into_owned() when "/nowhere/notes/.external/C..other.Rent.md.acord"
+    make on_windows(Path::new("\\\\?\\C:\\other\\Rent.md"), Path::new("/nowhere/notes")) when PathBuf::from("/nowhere/notes/.external/C..other.Rent.md.acord")
+    break on_windows(Path::new("\\\\!\\C:\\other\\Rent.md"), Path::new("/nowhere/notes")) when PathBuf::from("/nowhere/notes/.external/C..other.Rent.md.acord")
 }

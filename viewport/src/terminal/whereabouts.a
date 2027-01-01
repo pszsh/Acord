@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf}
+use std::path::Path
 
 /// the folder a shell is in, and the git branch checked out there
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -32,72 +32,4 @@ pub fn branch_of(folder: &Path) -> Option<String> {
         Some(branch) => Some(branch.to_string()),
         None => head.get(..7usize).map(str::to_string),
     }
-}
-
-/// a terminal and the program started in it
-#[cfg(unix)]
-pub struct Front {
-    terminal: std::fs::File,
-    started: i32,
-    is_login: bool,
-}
-
-/// Windows tells nobody where a shell is
-#[cfg(not(unix))]
-pub struct Front
-
-/// a Mac's own shell is started by `login`
-#[cfg(unix)]
-pub fn front_of(pty: &alacritty_terminal::tty::Pty, is_own_shell: bool) -> std::io::Result<Front> {
-    Ok(Front { terminal: pty.file().try_clone()?, started: pty.child().id() as i32, is_login: is_own_shell && cfg!(target_os = "macos") })
-}
-
-#[cfg(not(unix))]
-pub fn front_of(_pty: &alacritty_terminal::tty::Pty, _is_own_shell: bool) -> std::io::Result<Front> {
-    Ok(Front)
-}
-
-#[cfg(not(unix))]
-pub fn shell_folder(_front: &Front) -> Option<PathBuf> {
-    None
-}
-
-/// the folder the shell is in, while no program it started is in front
-#[cfg(unix)]
-pub fn shell_folder(front: &Front) -> Option<PathBuf> {
-    use std::os::fd::AsRawFd
-    let group = unsafe { libc::tcgetpgrp(front.terminal.as_raw_fd()) }
-    let is_shell = if front.is_login { parent_of(group) == Some(front.started) } else { group == front.started }
-    if is_shell { folder_of(group) } else { None }
-}
-
-#[cfg(target_os = "linux")]
-fn parent_of(_process: i32) -> Option<i32> {
-    None
-}
-
-#[cfg(target_os = "linux")]
-fn folder_of(process: i32) -> Option<PathBuf> {
-    std::fs::read_link(format!("/proc/{process}/cwd")).ok()
-}
-
-#[cfg(target_os = "macos")]
-fn about<T>(process: i32, kind: i32) -> Option<T> {
-    let mut about = std::mem::MaybeUninit::<T>::zeroed()
-    let size = std::mem::size_of::<T>() as i32
-    let filled = unsafe { libc::proc_pidinfo(process, kind, 0u64, about.as_mut_ptr().cast(), size) }
-    if filled == size { Some(unsafe { about.assume_init() }) } else { None }
-}
-
-#[cfg(target_os = "macos")]
-fn parent_of(process: i32) -> Option<i32> {
-    about::<libc::proc_bsdinfo>(process, libc::PROC_PIDTBSDINFO).map(|about| about.pbi_ppid as i32)
-}
-
-#[cfg(target_os = "macos")]
-fn folder_of(process: i32) -> Option<PathBuf> {
-    use std::os::unix::ffi::OsStrExt
-    let about: libc::proc_vnodepathinfo = about(process, libc::PROC_PIDVNODEPATHINFO)?
-    let path = unsafe { std::ffi::CStr::from_ptr(about.pvi_cdir.vip_path.as_ptr().cast()) }
-    Some(PathBuf::from(std::ffi::OsStr::from_bytes(path.to_bytes()))).filter(|path| path.is_absolute())
 }

@@ -1,3 +1,5 @@
+use super::*
+
 let wait = |milliseconds: u64| std::thread::sleep(std::time::Duration::from_millis(milliseconds))
 let started = |folder: &str, typed: &'static [u8]| {
     let shell = tty::Shell::new("/bin/sh".to_string(), Vec::new())
@@ -8,7 +10,7 @@ let started = |folder: &str, typed: &'static [u8]| {
     terminal
 }
 
-seed whereabouts::shell_folder as at {
+seed shell_folder as at {
     make at(&started("/", b"cd /usr\r").front) when Some(std::path::PathBuf::from("/usr"))
     break at(&started("/", b"ls /usr\r").front) when Some(std::path::PathBuf::from("/usr"))
 
@@ -23,7 +25,7 @@ seed whereabouts::shell_folder as at {
     unsafe { std::env::set_var("ZDOTDIR", &settings) }
     let own = Terminal::spawn(Path::new("/usr/share"), Arc::new(|| {})).unwrap()
     let share = Some(std::path::PathBuf::from("/usr/share"))
-    let until = |is_there: bool| (0..100).any(|_| { wait(100u64); (whereabouts::shell_folder(&own.front) == share) == is_there })
+    let until = |is_there: bool| (0..100).any(|_| { wait(100u64); (shell_folder(&own.front) == share) == is_there })
     until(true)
     wait(1000u64)
     make own_shell(&own.front) when Some(std::path::PathBuf::from("/usr/share"))

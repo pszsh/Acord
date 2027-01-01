@@ -187,8 +187,15 @@ impl Program {
 
     /// what was said about this program, naming its source as the note does
     pub fn as_the_note_says(&self, said: &str) -> String {
-        let folder = format!("{}{}", self.folder.display(), std::path::MAIN_SEPARATOR)
-        let source = |separator: &str| SOURCE.replace('/', separator)
-        said.replace(&folder, "").replace(&folder.replace('\\', r"\\"), "").replace(&source(r"\\"), SOURCE).replace(&source(r"\"), SOURCE)
+        without_folder(said, &format!("{}{}", plain(&self.folder), std::path::MAIN_SEPARATOR))
     }
+}
+
+/// `said` with the folder left out of every path, written plainly, in Windows' long form, or inside JSON
+fn without_folder(said: &str, folder: &str) -> String {
+    let in_json = |path: &str| path.replace('\\', r"\\")
+    let long = format!(r"\\?\{folder}")
+    let mut said = said.to_string()
+    for held in [in_json(&long), long, in_json(folder), folder.to_string()] { said = said.replace(&held, "") }
+    said.replace(&SOURCE.replace('/', r"\\"), SOURCE).replace(&SOURCE.replace('/', r"\"), SOURCE)
 }

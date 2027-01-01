@@ -1,0 +1,12 @@
+use std::path::PathBuf
+
+/// Windows tells nobody where a shell is
+pub struct Front
+
+pub fn front_of(_pty: &alacritty_terminal::tty::Pty, _is_own_shell: bool) -> std::io::Result<Front> {
+    Ok(Front)
+}
+
+pub fn shell_folder(_front: &Front) -> Option<PathBuf> {
+    None
+}

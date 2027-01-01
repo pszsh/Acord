@@ -25,6 +25,7 @@ pub struct Found {
 }
 
 pub struct Image {
+    pub header: usize,
     pub start: usize,
     pub end: usize,
     symbols: HashMap<String, Found>,
@@ -139,7 +140,7 @@ impl Image {
                 }
             }
         }
-        Image { start, end, symbols }
+        Image { header, start, end, symbols }
     }
 
     pub fn symbol(&self, name: &str) -> Option<Found> {

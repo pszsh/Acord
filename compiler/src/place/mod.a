@@ -717,7 +717,8 @@ impl Writing<'_, '_> {
         Ok(())
     }
 
-    fn frames_registered(&self) {
+    fn frames_registered(&self, code: usize) -> Result<(), String> {
+        let mut records = Vec::new()
         for frame in self.linking.frames.values() {
             let entry = unwind::Entry {
                 start: self.address(frame.function),
@@ -726,10 +727,9 @@ impl Writing<'_, '_> {
                 lsda: frame.lsda.map(|t| self.address(t)),
                 rules: &frame.rules,
             };
-            let (records, fde) = unwind::records(&entry);
-            let records: &'static [u8] = Box::leak(records.into_boxed_slice());
-            unwind::registered(records.as_ptr() as usize + fde);
+            records.append(&mut unwind::records(&entry));
         }
+        unwind::registered(self.base..self.base + code, self.linking.image.header, records)
     }
 }
 
@@ -781,7 +781,7 @@ pub fn place(objects: &[&[u8]], image: &Image, library: &Library) -> Result<Plac
         unsafe { ((region.base + slot) as *mut u64).write(address as u64) };
     }
     region.sealed(layout.code, layout.constant)?;
-    writing.frames_registered();
+    writing.frames_registered(layout.code)?;
     let mut functions = HashMap::new();
     for (index, input) in linking.inputs[..given].iter().enumerate() {
         for symbol in input.object.symbols.iter().filter(|symbol| symbol.external) {
